@@ -29,10 +29,7 @@ struct Cover {
 const WATCH_COVERS: &[&str] = &[
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_arrived (
         tbl TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (tbl, id))",
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_book_arrived AFTER INSERT ON main.books
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('books', new.id);
-     END",
+    // A book another device made arrives without sort keys, so the repair writing them records it.
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_book_changed
      AFTER UPDATE OF title, sort_title, sort_author, isbn_10, isbn_13, openlibrary_key,
                      googlebooks_id ON main.books
@@ -121,7 +118,6 @@ async fn arrived(conn: &mut SqliteConnection) -> Result<Arrived> {
         .fetch_all(&mut *conn)
         .await?;
     for sql in [
-        "DROP TRIGGER IF EXISTS temp.bookmole_book_arrived",
         "DROP TRIGGER IF EXISTS temp.bookmole_book_changed",
         "DROP TRIGGER IF EXISTS temp.bookmole_copy_arrived",
         "DROP TRIGGER IF EXISTS temp.bookmole_copy_changed",
