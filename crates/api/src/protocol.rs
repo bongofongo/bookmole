@@ -1046,6 +1046,24 @@ pub enum Request {
     /// `sync_busy` when another process is syncing this data directory. Leaving a library that
     /// does not sync is not an error.
     LeaveSyncLibrary,
+    /// Rows that may be one thing recorded twice and that nothing merges on its own: copies of
+    /// one book of the same form and tenure; readings of one book finished on one day, or put
+    /// down having begun on one day; books with neither ISBN under one filing title and author,
+    /// or one Open Library or Google Books id. Read from the library each time; nothing is stored.
+    PossibleDuplicates,
+    /// Fold the copy `drop` into `keep`, both of one book: places and highlights move, `keep`'s
+    /// fields win and `drop`'s fill its gaps, notes join, and `drop` is deleted.
+    MergeCopies {
+        keep: i64,
+        drop: i64,
+    },
+    /// Fold the reading `drop` into `keep`, both of one book: highlights, notes and logged days
+    /// move; a reflection or review `keep` already has stays and `drop`'s becomes a plain note;
+    /// `keep` begins at the earlier start and keeps its own status and finish; `drop` is deleted.
+    MergeReadings {
+        keep: i64,
+        drop: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1212,6 +1230,7 @@ pub enum Response {
     /// A secret: show it to the reader, never log it.
     RecoveryCode(RecoveryCodeDto),
     SyncOutcome(SyncOutcomeDto),
+    PossibleDuplicates(PossibleDuplicatesDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

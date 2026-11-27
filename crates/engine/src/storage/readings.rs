@@ -813,6 +813,79 @@ impl Storage {
     /// Assigns `highlights.reading_id` by matching `ko_datetime` into reading windows, from scratch.
     /// `NULL` is correct when no window holds it; a missing `started_at` begins where the previous
     /// reading ended (+1, exclusive), never -infinity.
+    /// Folds the reading `drop` into `keep`, both of one book, and deletes `drop`. Highlights,
+    /// notes and logged reading days move to `keep`. A reflection or review `keep` already has
+    /// stays, and `drop`'s becomes a plain note, as when two devices' readings clash. `keep` begins
+    /// at the earlier start, keeps its own status, finish and put-down, and takes `drop`'s page,
+    /// device fields and card passage only where it has none.
+    pub async fn merge_readings(&self, keep: i64, drop: i64) -> Result<()> {
+        if keep == drop {
+            return Ok(());
+        }
+        // Immediate: a read before the write would otherwise fail at once on a sync's lock.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let books: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, book_id FROM readings WHERE id IN (?1, ?2)")
+                .bind(keep)
+                .bind(drop)
+                .fetch_all(&mut *tx)
+                .await?;
+        let book_of = |id: i64| books.iter().find(|r| r.0 == id).map(|r| r.1);
+        let (Some(kept), Some(dropped)) = (book_of(keep), book_of(drop)) else {
+            return Err(EngineError::NotFound(format!(
+                "no such reading to merge: {keep} / {drop}"
+            )));
+        };
+        if kept != dropped {
+            return Err(EngineError::InvalidInput(
+                "readings of two different books are not the same reading".into(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE notes SET kind = 'note'
+              WHERE reading_id = ?2 AND kind IN ('reflection', 'review')
+                AND EXISTS (SELECT 1 FROM notes o WHERE o.reading_id = ?1 AND o.kind = notes.kind)",
+        )
+        .bind(keep)
+        .bind(drop)
+        .execute(&mut *tx)
+        .await?;
+        for table in ["notes", "highlights", "reading_events"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET reading_id = ?1 WHERE reading_id = ?2"
+            ))
+            .bind(keep)
+            .bind(drop)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE readings SET
+                    started_at = CASE WHEN d.started_at IS NULL THEN readings.started_at
+                                      WHEN readings.started_at IS NULL THEN d.started_at
+                                      ELSE min(readings.started_at, d.started_at) END,
+                    current_page = COALESCE(readings.current_page, d.current_page),
+                    ko_status = COALESCE(readings.ko_status, d.ko_status),
+                    ko_percent = COALESCE(readings.ko_percent, d.ko_percent),
+                    ko_rating = COALESCE(readings.ko_rating, d.ko_rating),
+                    card_highlight_id = COALESCE(readings.card_highlight_id, d.card_highlight_id),
+                    last_modified = ?3
+               FROM (SELECT * FROM readings WHERE id = ?2) AS d
+              WHERE readings.id = ?1",
+        )
+        .bind(keep)
+        .bind(drop)
+        .bind(now_unix())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM readings WHERE id = ?")
+            .bind(drop)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn attribute_highlights(&self, book_id: i64) -> Result<usize> {
         sqlx::query(&format!(
             "WITH windows AS ({READING_WINDOWS})

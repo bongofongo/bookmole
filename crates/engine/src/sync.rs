@@ -16,7 +16,7 @@ use fongo_sync_sqlite::{Applied, Collected, Collection, LocalDefault, Registry, 
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
-use crate::storage::{Storage, clashes, synced};
+use crate::storage::{Arrived, Storage, clashes, synced};
 
 #[expect(clippy::too_many_lines)]
 pub(crate) fn registry() -> Result<Registry> {
@@ -248,6 +248,10 @@ pub(crate) struct Receiver {
     pub(crate) vault: Option<std::path::PathBuf>,
     /// [`Pace::held`] for the next sync: how long the one just before it held the write lock.
     pub(crate) held: std::time::Duration,
+    /// Rows the applies and steps brought in or changed so that they may be alike another, asked
+    /// about once the sync is done. Only ever added to: an apply repeated after a rollback brings
+    /// in the same rows again.
+    pub(crate) arrived: Arrived,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -317,7 +321,9 @@ impl Apply for Receiver {
         changes: &[Change],
     ) -> std::result::Result<Applied, ClientError> {
         let vault = self.vault.as_deref();
-        let (applied, timing) = apply_and_repair(conn, replica, changes, false, vault).await?;
+        let (applied, timing, arrived) =
+            apply_and_repair(conn, replica, changes, false, vault).await?;
+        self.arrived.extend(arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -345,8 +351,9 @@ impl Apply for Receiver {
         replica: &Replica,
         rows: usize,
     ) -> std::result::Result<Collected, ClientError> {
-        let (collected, timing) =
+        let (collected, timing, arrived) =
             step_and_repair(conn, replica, Step::Collect, rows, self.vault.as_deref()).await?;
+        self.arrived.extend(arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -370,9 +377,10 @@ impl Apply for Receiver {
         if std::mem::take(&mut self.faults.fail_caught_up) {
             return Err(application(EngineError::Other("injected failure".into())));
         }
-        apply_and_repair(conn, replica, &[], true, self.vault.as_deref())
-            .await
-            .map(|(applied, _)| Some(applied))
+        let (applied, _, arrived) =
+            apply_and_repair(conn, replica, &[], true, self.vault.as_deref()).await?;
+        self.arrived.extend(arrived);
+        Ok(Some(applied))
     }
 
     #[cfg(test)]
@@ -456,7 +464,7 @@ async fn apply_and_repair(
     changes: &[Change],
     give_way: bool,
     vault: Option<&Path>,
-) -> std::result::Result<(Applied, Timing), ClientError> {
+) -> std::result::Result<(Applied, Timing, Arrived), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
     let mut applied = replica.apply(conn, changes).await?;
@@ -475,7 +483,7 @@ async fn apply_and_repair(
         merge_applied(&mut applied, again);
     }
     let kernel = started.elapsed();
-    synced::repair(conn, &touched, vault)
+    let repaired = synced::repair(conn, &touched, vault)
         .await
         .map_err(application)?;
     let ended = std::time::Instant::now();
@@ -490,7 +498,7 @@ async fn apply_and_repair(
         repair: ended - started - kernel,
         touched: touched.len(),
     };
-    Ok((applied, timing))
+    Ok((applied, timing, repaired.arrived))
 }
 
 /// Which of the kernel's bounded steps [`step_and_repair`] takes.
@@ -511,7 +519,7 @@ pub(crate) async fn step_and_repair(
     step: Step,
     rows: usize,
     vault: Option<&Path>,
-) -> std::result::Result<(Collected, Timing), ClientError> {
+) -> std::result::Result<(Collected, Timing, Arrived), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
     let collected = match step {
@@ -519,7 +527,7 @@ pub(crate) async fn step_and_repair(
         Step::Collect => replica.collect_step(conn, rows).await?,
     };
     let kernel = started.elapsed();
-    synced::repair(conn, &collected.touched, vault)
+    let repaired = synced::repair(conn, &collected.touched, vault)
         .await
         .map_err(application)?;
     let ended = std::time::Instant::now();
@@ -534,7 +542,7 @@ pub(crate) async fn step_and_repair(
         repair: ended - started - kernel,
         touched: collected.touched.len(),
     };
-    Ok((collected, timing))
+    Ok((collected, timing, repaired.arrived))
 }
 
 /// How many books a sync hands back to fetch covers for at most.
@@ -681,6 +689,8 @@ pub use session::{
 mod clash_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod notice_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
 
@@ -781,9 +791,9 @@ mod tests {
         }
     }
 
-    type Side<'a> = (&'a Replica, &'a Storage);
+    pub(super) type Side<'a> = (&'a Replica, &'a Storage);
 
-    async fn installed_pair() -> ((Replica, Storage), (Replica, Storage)) {
+    pub(super) async fn installed_pair() -> ((Replica, Storage), (Replica, Storage)) {
         let (a, b) = (fresh().await, fresh().await);
         let (ra, rb) = (replica().unwrap(), replica().unwrap());
         for (s, r) in [(&a, &ra), (&b, &rb)] {
@@ -795,7 +805,7 @@ mod tests {
     }
 
     /// What `side` would send now.
-    async fn outbox(side: Side<'_>) -> fongo_sync_sqlite::Outbox {
+    pub(super) async fn outbox(side: Side<'_>) -> fongo_sync_sqlite::Outbox {
         let mut conn = side.1.pool().acquire().await.unwrap();
         side.0.collect(&mut conn).await.unwrap();
         side.0.outbox(&mut conn, 100_000).await.unwrap()
@@ -803,7 +813,7 @@ mod tests {
 
     /// Sends what `from` wrote to `to`, through [`receive`]. A side with nothing of its own to
     /// send has nothing after receiving either: no repair of what arrived is sent back.
-    async fn send(from: Side<'_>, to: Side<'_>) -> Option<Received> {
+    pub(super) async fn send(from: Side<'_>, to: Side<'_>) -> Option<Received> {
         let out = outbox(from).await;
         if out.changes.is_empty() {
             return None;
@@ -837,7 +847,7 @@ mod tests {
 
     /// Sends both ways until neither side has anything to send, then checks that one more collect
     /// on each finds nothing: what a repair wrote is either local or already agreed.
-    async fn exchange(a: Side<'_>, b: Side<'_>) {
+    pub(super) async fn exchange(a: Side<'_>, b: Side<'_>) {
         for _ in 0..6 {
             let there = send(a, b).await;
             let back = send(b, a).await;
@@ -1241,7 +1251,7 @@ mod tests {
         assert_eq!(list_order(&b).await, made);
     }
 
-    async fn count(s: &Storage, sql: &str) -> i64 {
+    pub(super) async fn count(s: &Storage, sql: &str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(s.pool()).await.unwrap()
     }
 

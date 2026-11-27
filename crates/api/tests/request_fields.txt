@@ -204,3 +204,6 @@ JoinSyncLibrary server recovery_code device_label
 SyncNow
 SyncRecoveryCode
 LeaveSyncLibrary
+PossibleDuplicates
+MergeCopies keep drop
+MergeReadings keep drop

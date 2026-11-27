@@ -3,9 +3,9 @@
 
 use bookmole::test_server::TestServer;
 use bookmole_api::{
-    Api, ApiError, BookDto, BookQueryDto, Call, CopyFormDto, EntryShowDto, EntrySortDto, ErrorCode,
-    NewCopyDto, NewNoteDto, Outcome, RecoveryCodeDto, Reply, Request, Response, SyncStatusDto,
-    TenureDto,
+    Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, EntryShowDto,
+    EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome, PossibleDuplicatesDto,
+    ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response, SyncStatusDto, TenureDto,
 };
 
 struct Device {
@@ -532,5 +532,118 @@ async fn known_rejoining_the_same_library_duplicates_rows_without_identity() {
             notes: 1,
             scales: 2,
         }
+    );
+}
+
+async fn duplicates(d: &Device) -> PossibleDuplicatesDto {
+    match wire(d, Request::PossibleDuplicates).await.unwrap() {
+        Response::PossibleDuplicates(found) => found,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn is_empty(found: &PossibleDuplicatesDto) -> bool {
+    found.copies.is_empty() && found.readings.is_empty() && found.books.is_empty()
+}
+
+/// After a rejoin, everything the notice lists is something the reader can fold away, and the
+/// other device applies each fold with nothing held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_rejoin_every_possible_duplicate_can_be_folded_away() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let middlemarch = save(&a, "Middlemarch", "9780141439549").await;
+    a.api
+        .update_progress(middlemarch, None, Some(true))
+        .await
+        .unwrap();
+    let felix = a
+        .api
+        .save_book(BookDto {
+            title: Some("Felix Holt".into()),
+            authors: vec!["George Eliot".into()],
+            openlibrary_key: Some("/works/OL1W".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    a.api
+        .create_highlight(felix, "There is no private life.", None, None)
+        .await
+        .unwrap();
+
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+    assert!(is_empty(&duplicates(&b).await));
+    b.api.leave_sync_library().await.unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    let first = b.api.sync_now().await.unwrap();
+    assert_eq!(first.duplicates_arrived, Some(true));
+    converge(&[&a, &b]).await;
+
+    let found = duplicates(&a).await;
+    assert_eq!(found.copies.len(), 1, "{found:?}");
+    assert_eq!(found.readings.len(), 1, "{found:?}");
+    assert_eq!(found.readings[0].alike, ReadingsAlikeDto::FinishedSameDay);
+    assert_eq!(found.books.len(), 1, "{found:?}");
+    assert_eq!(
+        found.books[0].alike,
+        [BooksAlikeDto::TitleAndAuthor, BooksAlikeDto::OpenLibraryId]
+    );
+
+    for _ in 0..4 {
+        let found = duplicates(&a).await;
+        if is_empty(&found) {
+            break;
+        }
+        for g in &found.copies {
+            let [keep, drop] = g.copy_ids[..] else {
+                panic!("{g:?}")
+            };
+            wire(&a, Request::MergeCopies { keep, drop }).await.unwrap();
+        }
+        for g in &found.readings {
+            let [keep, drop] = g.reading_ids[..] else {
+                panic!("{g:?}")
+            };
+            wire(&a, Request::MergeReadings { keep, drop })
+                .await
+                .unwrap();
+        }
+        for g in &found.books {
+            let [dst, src] = g.book_ids[..] else {
+                panic!("{g:?}")
+            };
+            wire(&a, Request::MergeBooks { src, dst }).await.unwrap();
+        }
+        converge(&[&a, &b]).await;
+    }
+    for d in [&a, &b] {
+        assert!(is_empty(&duplicates(d).await));
+    }
+    let folded = counts(&a).await;
+    assert_eq!(counts(&b).await, folded);
+    assert_eq!(
+        (
+            folded.books,
+            folded.copies,
+            folded.readings,
+            folded.highlights
+        ),
+        (2, 1, 1, 1)
     );
 }

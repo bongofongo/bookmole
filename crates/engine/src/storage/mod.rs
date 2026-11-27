@@ -5,6 +5,7 @@ mod books;
 pub(crate) mod clashes;
 mod copies;
 mod device_books;
+mod duplicates;
 mod field_provenance;
 mod flashcards;
 mod fts;
@@ -39,6 +40,11 @@ pub(crate) use books::{
 };
 pub use copies::{in_library_sql, touched_sql};
 pub use device_books::LinkedBy;
+pub(crate) use duplicates::Arrived;
+pub use duplicates::{
+    BookDuplicates, BooksAlike, CopyDuplicates, PossibleDuplicates, ReadingDuplicates,
+    ReadingsAlike,
+};
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};

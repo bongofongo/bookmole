@@ -31,7 +31,8 @@ use bookmole::{
     UnmatchedRow,
 };
 use bookmole::{
-    EngineError, GoodreadsMatch, RecoveryCode, SyncConflict, SyncOutcome, SyncRow, SyncState,
+    BookDuplicates, BooksAlike, CopyDuplicates, EngineError, GoodreadsMatch, PossibleDuplicates,
+    ReadingDuplicates, ReadingsAlike, RecoveryCode, SyncConflict, SyncOutcome, SyncRow, SyncState,
     SyncStatus,
 };
 
@@ -6863,6 +6864,11 @@ pub struct SyncOutcomeDto {
     /// Books whose cover changed on another device. A sync downloads nothing; fetch these with
     /// `FetchCover`.
     pub covers_to_fetch: Vec<i64>,
+    /// A book, copy or reading this sync brought in or changed may now be one already here
+    /// recorded twice; `PossibleDuplicates` lists them. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub duplicates_arrived: Option<bool>,
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -6875,6 +6881,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             blocked,
             refused_notes,
             covers_to_fetch,
+            duplicates_arrived,
         } = o;
         SyncOutcomeDto {
             received,
@@ -6884,6 +6891,136 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             blocked,
             refused_notes,
             covers_to_fetch,
+            duplicates_arrived: Some(duplicates_arrived),
+        }
+    }
+}
+
+/// Rows that may be one thing recorded twice and that nothing merges on its own, read from the
+/// library on each request; nothing is stored. Each group holds two or more ids, ascending.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PossibleDuplicatesDto {
+    /// Copies of one book of the same form and tenure. `MergeCopies` folds one into another.
+    pub copies: Vec<CopyDuplicatesDto>,
+    /// Readings of one book that may be one read. `MergeReadings` folds one into another.
+    pub readings: Vec<ReadingDuplicatesDto>,
+    /// Books with neither ISBN that may be one book. `MergeBooks` folds one into another.
+    pub books: Vec<BookDuplicatesDto>,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyDuplicatesDto {
+    pub book_id: i64,
+    pub copy_ids: Vec<i64>,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingDuplicatesDto {
+    pub book_id: i64,
+    pub reading_ids: Vec<i64>,
+    pub alike: ReadingsAlikeDto,
+}
+
+/// Why readings of one book may be one. Days are UTC calendar days.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingsAlikeDto {
+    /// Finished on the same day.
+    FinishedSameDay,
+    /// Put down, begun on the same day or both on a day not recorded; with them the book's open
+    /// reading if it began that day too.
+    PutDownSameStart,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookDuplicatesDto {
+    pub book_ids: Vec<i64>,
+    /// Every way these books are alike.
+    pub alike: Vec<BooksAlikeDto>,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BooksAlikeDto {
+    /// The same filing title, case aside, and filing author.
+    TitleAndAuthor,
+    OpenLibraryId,
+    GoogleBooksId,
+}
+
+impl From<PossibleDuplicates> for PossibleDuplicatesDto {
+    fn from(d: PossibleDuplicates) -> Self {
+        let PossibleDuplicates {
+            copies,
+            readings,
+            books,
+        } = d;
+        PossibleDuplicatesDto {
+            copies: copies
+                .into_iter()
+                .map(|CopyDuplicates { book_id, copy_ids }| CopyDuplicatesDto { book_id, copy_ids })
+                .collect(),
+            readings: readings
+                .into_iter()
+                .map(
+                    |ReadingDuplicates {
+                         book_id,
+                         reading_ids,
+                         alike,
+                     }| ReadingDuplicatesDto {
+                        book_id,
+                        reading_ids,
+                        alike: match alike {
+                            ReadingsAlike::FinishedSameDay => ReadingsAlikeDto::FinishedSameDay,
+                            ReadingsAlike::PutDownSameStart => ReadingsAlikeDto::PutDownSameStart,
+                        },
+                    },
+                )
+                .collect(),
+            books: books
+                .into_iter()
+                .map(|BookDuplicates { book_ids, alike }| BookDuplicatesDto {
+                    book_ids,
+                    alike: alike
+                        .into_iter()
+                        .map(|a| match a {
+                            BooksAlike::TitleAndAuthor => BooksAlikeDto::TitleAndAuthor,
+                            BooksAlike::OpenLibraryId => BooksAlikeDto::OpenLibraryId,
+                            BooksAlike::GoogleBooksId => BooksAlikeDto::GoogleBooksId,
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }
