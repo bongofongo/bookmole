@@ -398,3 +398,69 @@ fn a_sync_in_another_process_holds_the_lock_until_that_process_ends() {
         after.text()
     );
 }
+
+/// `sync duplicates` lists what may be recorded twice and names the command that folds each kind
+/// away; `sync merge-copies` and `sync merge-readings` fold them.
+#[test]
+fn sync_duplicates_lists_and_the_merge_commands_fold() {
+    let d = Device::new();
+    let none = d.run(&["sync", "duplicates"]);
+    assert_eq!(
+        none.stdout,
+        "nothing here looks recorded twice.\n",
+        "{}",
+        none.text()
+    );
+    let (copies, readings) = d.engine(async |e| {
+        let book = e
+            .save_book(&Book {
+                title: Some("Romola".into()),
+                authors: vec!["George Eliot".into()],
+                isbn_13: Some("9780140434705".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        let storage = e.storage();
+        let mut copies = Vec::new();
+        let mut readings = Vec::new();
+        for _ in 0..2 {
+            copies.push(
+                storage
+                    .create_copy(&bookmole::NewCopy::new(
+                        book,
+                        Some(bookmole::CopyForm::Print),
+                        bookmole::Tenure::Own,
+                        bookmole::LearnedFrom::User,
+                    ))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+            readings.push(
+                storage
+                    .record_reading(book, None, Some(1_728_000_000), "finished", "manual")
+                    .await
+                    .unwrap(),
+            );
+        }
+        (copies, readings)
+    });
+    let found = d.run(&["sync", "duplicates"]);
+    for named in ["merge-copies", "merge-readings", "Romola"] {
+        assert!(found.stdout.contains(named), "{}", found.text());
+    }
+    let (keep, drop) = (copies[0].to_string(), copies[1].to_string());
+    d.run(&["sync", "merge-copies", &keep, &drop, "--yes"]);
+    let (keep, drop) = (readings[0].to_string(), readings[1].to_string());
+    d.run(&["sync", "merge-readings", &keep, &drop, "--yes"]);
+    let after = d.run(&["sync", "duplicates"]);
+    assert_eq!(
+        after.stdout,
+        "nothing here looks recorded twice.\n",
+        "{}",
+        after.text()
+    );
+}

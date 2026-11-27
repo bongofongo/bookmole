@@ -143,12 +143,13 @@ pub use search::works::{Edition, WorkResult};
 pub use search::{FieldClaim, IsbnLookup, RankedResult, SearchOutcome};
 pub use storage::imported_identity_hash;
 pub use storage::{
-    ActivitySummary, AnnotationAlternative, BookFile, BookFilter, BookMatch, BookQuery, BookSort,
-    BookSummary, BookTag, Confidence, DayActivity, DayRange, FieldSource, FillStats, FlashcardRow,
-    Highlight, LibraryScope, MergeReport, Moment, MomentKind, MonthActivity, NewHighlight,
-    NewReadingEvent, NoteCitations, NoteRecord, NoteScope, OutgoingLink, PairedDevice,
-    RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
-    ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort, ReadingYears, RefillReport,
+    ActivitySummary, AnnotationAlternative, BookDuplicates, BookFile, BookFilter, BookMatch,
+    BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
+    DayRange, FieldSource, FillStats, FlashcardRow, Highlight, LibraryScope, MergeReport, Moment,
+    MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations, NoteRecord, NoteScope,
+    OutgoingLink, PairedDevice, PossibleDuplicates, RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating,
+    RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates, ReadingEvent, ReadingFilter,
+    ReadingQuery, ReadingRow, ReadingSort, ReadingYears, ReadingsAlike, RefillReport,
     ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit, SearchSource, Setting, Source,
     StatusFilter, Storage, parse_local_date,
 };
@@ -3192,6 +3193,22 @@ impl Engine {
 
     pub async fn merge_copies(&self, keep: i64, drop: i64) -> Result<()> {
         self.storage.merge_copies(keep, drop).await
+    }
+
+    /// See [`Storage::merge_readings`].
+    pub async fn merge_readings(&self, keep: i64, drop: i64) -> Result<()> {
+        self.storage.merge_readings(keep, drop).await
+    }
+
+    /// Rows that may be one thing recorded twice and that nothing merges on its own, as when two
+    /// devices that both held a library join one synced library: copies of one book of the same
+    /// form and tenure; readings of one book finished on one day, or put down having begun on one
+    /// day; books without an ISBN under one filing title and author, or one Open Library or Google
+    /// Books id. Read from the library each time; nothing is stored or counted.
+    /// [`Engine::merge_copies`], [`Engine::merge_readings`] and [`Engine::merge_books`] resolve
+    /// them.
+    pub async fn possible_duplicates(&self) -> Result<PossibleDuplicates> {
+        self.storage.possible_duplicates().await
     }
 
     pub async fn refresh_place(

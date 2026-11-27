@@ -116,6 +116,10 @@ impl fmt::Debug for RecoveryCode {
 
 /// What one [`Engine::sync_now`] did. It says whether things happened, never how many.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says whether one thing happened, apart from the others"
+)]
 pub struct SyncOutcome {
     /// The sync wrote rows here, besides collecting this device's own edits: changes another
     /// device sent, or rows it could write only now, such as one held back until an edit here
@@ -136,6 +140,9 @@ pub struct SyncOutcome {
     /// Books whose cover changed on another device. A sync downloads nothing; the caller fetches
     /// these as it fetches any cover.
     pub covers_to_fetch: Vec<i64>,
+    /// A book, copy or reading this sync brought in or changed may now be one already here
+    /// recorded twice: [`crate::Engine::possible_duplicates`] lists them.
+    pub duplicates_arrived: bool,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -679,6 +686,7 @@ impl Engine {
             }
         }
         outcome.received |= prepared_wrote;
+        outcome.duplicates_arrived = self.storage.duplicates_arrived(&receiver.arrived).await?;
         outcome.conflicts = self.conflicts_of(&replica, conflicts).await?;
         let after = super::after_sync(
             &self.storage,
@@ -745,7 +753,7 @@ impl Engine {
 pub(super) async fn prepare(
     conn: &mut SqliteConnection,
     replica: &Replica,
-    receiver: &Receiver,
+    receiver: &mut Receiver,
 ) -> std::result::Result<Collected, ClientError> {
     let app = |e: EngineError| ClientError::Application(Box::new(e));
     let rows = receiver.collect_rows();
@@ -761,7 +769,7 @@ pub(super) async fn prepare(
         tx.commit().await?;
         return Ok(Collected::default());
     }
-    let (collected, timing) = step_and_repair(
+    let (collected, timing, arrived) = step_and_repair(
         &mut tx,
         replica,
         Step::Install,
@@ -770,6 +778,7 @@ pub(super) async fn prepare(
     )
     .await?;
     tx.commit().await?;
+    receiver.arrived.extend(arrived);
     #[cfg(test)]
     if let Some(steps) = &receiver.faults.steps {
         steps.lock().unwrap().push((timing, collected.clone()));
@@ -794,7 +803,7 @@ async fn install_step(
     let rows = PACE_COLLECT;
     let began = std::time::Instant::now();
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-    let (collected, _) =
+    let (collected, _, _) =
         step_and_repair(&mut tx, replica, step, rows, receiver.vault.as_deref()).await?;
     tx.commit().await?;
     #[cfg(test)]

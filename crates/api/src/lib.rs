@@ -1221,6 +1221,18 @@ impl Api {
         Ok(self.engine.leave_sync_library().await?)
     }
 
+    pub async fn possible_duplicates(&self) -> ApiResult<PossibleDuplicatesDto> {
+        Ok(self.engine.possible_duplicates().await?.into())
+    }
+
+    pub async fn merge_copies(&self, keep: i64, drop: i64) -> ApiResult<()> {
+        Ok(self.engine.merge_copies(keep, drop).await?)
+    }
+
+    pub async fn merge_readings(&self, keep: i64, drop: i64) -> ApiResult<()> {
+        Ok(self.engine.merge_readings(keep, drop).await?)
+    }
+
     async fn note(&self, note_id: i64) -> ApiResult<NoteRecord> {
         self.engine
             .get_note(note_id)
@@ -2008,6 +2020,17 @@ impl Api {
             R::SyncRecoveryCode => Response::RecoveryCode(self.sync_recovery_code().await?),
             R::LeaveSyncLibrary => {
                 self.leave_sync_library().await?;
+                Response::Unit
+            }
+            R::PossibleDuplicates => {
+                Response::PossibleDuplicates(self.possible_duplicates().await?)
+            }
+            R::MergeCopies { keep, drop } => {
+                self.merge_copies(keep, drop).await?;
+                Response::Unit
+            }
+            R::MergeReadings { keep, drop } => {
+                self.merge_readings(keep, drop).await?;
                 Response::Unit
             }
         })

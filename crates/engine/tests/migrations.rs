@@ -1350,3 +1350,24 @@ async fn annotation_alternatives_hold_each_text_once_and_go_with_their_highlight
         .unwrap();
     assert_eq!(left, 0);
 }
+
+const PROVIDER_ID_INDEXES: i64 = 37;
+
+/// The books alike to a few by a provider id are found by a lookup once the indexes exist, and by
+/// reading every book before.
+#[tokio::test]
+async fn the_provider_id_indexes_are_the_plan_the_planner_picks() {
+    let mut conn = migrated_below(PROVIDER_ID_INDEXES).await;
+    let sql = "SELECT b.id FROM books n JOIN books b ON b.openlibrary_key = n.openlibrary_key
+                WHERE n.id = 1
+               UNION
+               SELECT b.id FROM books n JOIN books b ON b.googlebooks_id = n.googlebooks_id
+                WHERE n.id = 1";
+    let before = plan(&mut conn, sql).await;
+    assert!(before.contains("SCAN b"), "{before}");
+    apply(&mut conn, PROVIDER_ID_INDEXES).await;
+    let after = plan(&mut conn, sql).await;
+    assert!(!after.contains("SCAN b"), "{after}");
+    assert!(after.contains("idx_books_openlibrary_key"), "{after}");
+    assert!(after.contains("idx_books_googlebooks_id"), "{after}");
+}

@@ -4,7 +4,10 @@
 use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
-use bookmole::{Engine, EngineError, SyncError, SyncOutcome, SyncStatus};
+use bookmole::{
+    BooksAlike, Engine, EngineError, PossibleDuplicates, ReadingsAlike, SyncError, SyncOutcome,
+    SyncStatus,
+};
 use clap::Subcommand;
 
 use crate::prompt;
@@ -51,6 +54,32 @@ pub enum SyncCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// List what may be one thing recorded twice, as after joining a library this one also held
+    ///
+    /// Copies of one book of the same form and tenure; readings of one book finished on one day,
+    /// or put down having begun on one day; books without an ISBN under one title and author, or
+    /// one Open Library or Google Books id. Nothing is changed.
+    Duplicates,
+    /// Fold one copy of a book into another (places, highlights and notes move)
+    MergeCopies {
+        /// The copy to keep
+        keep: i64,
+        /// The duplicate, deleted once folded in
+        drop: i64,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Fold one reading of a book into another (highlights, notes and logged days move)
+    MergeReadings {
+        /// The reading to keep; its status and finish stay
+        keep: i64,
+        /// The duplicate, deleted once folded in
+        drop: i64,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
@@ -61,6 +90,13 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
+        SyncCmd::Duplicates => duplicates(engine).await,
+        SyncCmd::MergeCopies { keep, drop, yes } => {
+            merge(engine, Merge::Copies, keep, drop, yes).await
+        }
+        SyncCmd::MergeReadings { keep, drop, yes } => {
+            merge(engine, Merge::Readings, keep, drop, yes).await
+        }
     }
 }
 
@@ -243,6 +279,13 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             ids.join(", ")
         ));
     }
+    if o.duplicates_arrived {
+        lines.push(
+            "some of what came in may already have been here; `bookmole sync duplicates` \
+             shows what may be recorded twice."
+                .to_string(),
+        );
+    }
     lines
 }
 
@@ -302,6 +345,114 @@ async fn leave(engine: &Engine, yes: bool, quiet: bool) -> Result<()> {
     Ok(())
 }
 
+fn ids(ids: &[i64]) -> String {
+    ids.iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn book_line(engine: &Engine, book_id: i64) -> Result<String> {
+    Ok(engine
+        .get_book(book_id)
+        .await?
+        .map_or_else(|| format!("#{book_id}"), |b| crate::render::book_line(&b)))
+}
+
+async fn duplicates(engine: &Engine) -> Result<()> {
+    let found = engine.possible_duplicates().await?;
+    for line in duplicate_lines(engine, &found).await? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+async fn duplicate_lines(engine: &Engine, found: &PossibleDuplicates) -> Result<Vec<String>> {
+    if found.is_empty() {
+        return Ok(vec!["nothing here looks recorded twice.".into()]);
+    }
+    let mut lines = Vec::new();
+    if !found.copies.is_empty() {
+        lines.push(
+            "copies of one book of the same form and tenure; \
+             `bookmole sync merge-copies <keep> <duplicate>` folds one into the other:"
+                .into(),
+        );
+        for g in &found.copies {
+            let book = book_line(engine, g.book_id).await?;
+            lines.push(format!("  {book}: copies {}", ids(&g.copy_ids)));
+        }
+    }
+    if !found.readings.is_empty() {
+        lines.push(
+            "readings that may be one read; \
+             `bookmole sync merge-readings <keep> <duplicate>` folds one into the other:"
+                .into(),
+        );
+        for g in &found.readings {
+            let book = book_line(engine, g.book_id).await?;
+            let why = match g.alike {
+                ReadingsAlike::FinishedSameDay => "finished the same day",
+                ReadingsAlike::PutDownSameStart => "put down, begun the same day",
+            };
+            lines.push(format!(
+                "  {book}: readings {} ({why})",
+                ids(&g.reading_ids)
+            ));
+        }
+    }
+    if !found.books.is_empty() {
+        lines.push(
+            "books without an ISBN that may be one book; \
+             `bookmole merge <duplicate> <keep>` folds one into the other:"
+                .into(),
+        );
+        for g in &found.books {
+            let why: Vec<&str> = g
+                .alike
+                .iter()
+                .map(|a| match a {
+                    BooksAlike::TitleAndAuthor => "same title and author",
+                    BooksAlike::OpenLibraryId => "same Open Library id",
+                    BooksAlike::GoogleBooksId => "same Google Books id",
+                })
+                .collect();
+            lines.push(format!("  {} ({})", ids(&g.book_ids), why.join(", ")));
+            for &id in &g.book_ids {
+                lines.push(format!("    {}", book_line(engine, id).await?));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+#[derive(Clone, Copy)]
+enum Merge {
+    Copies,
+    Readings,
+}
+
+async fn merge(engine: &Engine, what: Merge, keep: i64, drop: i64, yes: bool) -> Result<()> {
+    let noun = match what {
+        Merge::Copies => "copy",
+        Merge::Readings => "reading",
+    };
+    if !yes
+        && !prompt::confirm(&format!(
+            "fold {noun} #{drop} into {noun} #{keep}? #{drop} is deleted"
+        ))?
+    {
+        println!("cancelled.");
+        return Ok(());
+    }
+    match what {
+        Merge::Copies => engine.merge_copies(keep, drop).await?,
+        Merge::Readings => engine.merge_readings(keep, drop).await?,
+    }
+    println!("folded {noun} #{drop} into #{keep}.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use bookmole::{SyncConflict, SyncRow};
@@ -316,6 +467,7 @@ mod tests {
         let busy = SyncOutcome {
             sent: true,
             received: true,
+            duplicates_arrived: true,
             held: vec![SyncRow {
                 collection: "highlights".into(),
                 key: None,
@@ -324,6 +476,7 @@ mod tests {
         };
         let lines = summary(&busy).join("\n") + &warnings(&busy).join("\n");
         assert!(!lines.chars().any(|c| c.is_ascii_digit()), "{lines}");
+        assert!(lines.contains("`bookmole sync duplicates`"), "{lines}");
     }
 
     #[test]

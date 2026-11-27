@@ -2759,10 +2759,13 @@ async fn a_round_after_another_engine_left_does_not_turn_sync_back_on() {
         .unwrap();
     other.leave_sync_library().await.unwrap();
     let mut conn = a.engine.storage().pool().acquire().await.unwrap();
-    let refused =
-        super::session::prepare(&mut conn, &super::replica().unwrap(), &Receiver::default())
-            .await
-            .unwrap_err();
+    let refused = super::session::prepare(
+        &mut conn,
+        &super::replica().unwrap(),
+        &mut Receiver::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         super::unwrap_application(refused),
         Ok(EngineError::Sync(SyncError::Off))
