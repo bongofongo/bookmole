@@ -304,3 +304,30 @@ async fn readings_of_two_books_are_never_folded_together() {
     s.merge_readings(one, one).await.unwrap();
     assert_eq!(count(&s, "SELECT count(*) FROM readings").await, 2);
 }
+
+fn bare(title: &str) -> Book {
+    Book {
+        title: Some(title.into()),
+        authors: vec!["George Eliot".into()],
+        ..Default::default()
+    }
+}
+
+/// A book without an ISBN arriving under a title one here has is reported; so is one renamed
+/// elsewhere to such a title.
+#[tokio::test]
+async fn a_book_without_an_isbn_that_arrives_or_is_renamed_alike_is_reported() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    b.upsert_book(&bare("Felix Holt"), None).await.unwrap();
+    b.upsert_book(&bare("Adam Bede"), None).await.unwrap();
+    assert!(!arrive((&rb, &b), (&ra, &a)).await, "nothing was here");
+    a.upsert_book(&bare("Felix Holt"), None).await.unwrap();
+    assert!(arrive((&ra, &a), (&rb, &b)).await, "a second Felix Holt");
+
+    let silas = a.upsert_book(&bare("Silas Marner"), None).await.unwrap();
+    assert!(!arrive((&ra, &a), (&rb, &b)).await, "no other Silas Marner");
+    a.enrich_book(silas, &bare("Adam Bede"), None)
+        .await
+        .unwrap();
+    assert!(arrive((&ra, &a), (&rb, &b)).await, "now a second Adam Bede");
+}
