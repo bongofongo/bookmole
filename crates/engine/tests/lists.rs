@@ -168,16 +168,16 @@ async fn merging_books_that_share_a_list() {
     e.add_to_list(shared, d, Some("from dst")).await.unwrap();
     e.add_to_list(only_src, b, None).await.unwrap();
 
-    e.merge_books(b, d).await.unwrap();
+    let m = e.merge_books(b, d).await.unwrap().remains;
 
-    assert_eq!(order(&e, shared).await, [a, d, c]);
+    assert_eq!(order(&e, shared).await, [a, m, c]);
     let got = e
         .list_entries(shared, EntryShow::All, EntrySort::Yours)
         .await
         .unwrap();
     assert_eq!(got[1].note.as_deref(), Some("from src\n\nfrom dst"));
-    assert_eq!(order(&e, only_src).await, [d]);
-    assert_eq!(e.lists_for_book(d).await.unwrap().len(), 2);
+    assert_eq!(order(&e, only_src).await, [m]);
+    assert_eq!(e.lists_for_book(m).await.unwrap().len(), 2);
 
     let [x, y] = [seed_book(&e, "X").await, seed_book(&e, "Y").await];
     let l = e.create_list("l", None).await.unwrap().id;

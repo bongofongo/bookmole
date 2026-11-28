@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use sqlx::Row;
 use sqlx::query::Query;
 use sqlx::sqlite::{Sqlite, SqliteArguments, SqliteRow};
+use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use super::copies;
@@ -28,18 +28,22 @@ pub enum BookSort {
     Year,
 }
 
-/// What `merge_books` moved; the dropped counts tell a clean merge from one that lost duplicates.
+/// What `merge_books` moved from the book it removed to the one that remains; the dropped counts
+/// tell a clean merge from one that lost duplicates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
-    /// False when `src` was already gone; every other field is then zero, so a repeat merge is a no-op.
+    /// False when `src` was already gone; every other field but `remains` is then zero, so a
+    /// repeat merge is a no-op.
     pub src_existed: bool,
+    /// The book that remains, holding `dst`'s details: `dst` or `src`, whichever
+    /// [`super::survivor`] picks.
+    pub remains: i64,
     pub highlights_moved: usize,
-    /// Highlights that collided on identity with one on `dst`; dropped after their dependents were
-    /// repointed.
+    /// Highlights that collided on identity with one on the remaining book; dropped after their
+    /// dependents were repointed.
     pub highlights_dropped: usize,
     pub notes_moved: usize,
-    /// Readings repointed at `dst`; when both had one open, the older is closed as `abandoned`, not
-    /// deleted.
+    /// When both had one open, the older is closed as `abandoned`, not deleted.
     pub readings_moved: usize,
     pub flashcards_moved: usize,
     /// A word both books captured cannot move (`UNIQUE(book_id, word)`).
@@ -47,7 +51,7 @@ pub struct MergeReport {
     pub device_links_moved: usize,
     /// No `dropped` twin: `book_files` is keyed on the sha256, so a collision cannot occur.
     pub files_moved: usize,
-    /// `src`'s cover file when `dst` kept its own; now unreferenced, so the caller deletes it.
+    /// `src`'s cover file when `dst` had its own; now unreferenced, so the caller deletes it.
     pub orphaned_cover: Option<String>,
 }
 
@@ -962,13 +966,21 @@ impl Storage {
         Ok(book_ids.iter().map(|id| totals[id]).collect())
     }
 
-    /// Folds `src` into `dst` in one transaction: moves highlights, notes, flashcards, readings, device
-    /// links and files, fills only `dst`'s empty fields, then deletes `src`. A moved highlight that
-    /// collides with one on `dst` is dropped after its anchors and cards are repointed.
-    /// Repeating it returns a report with `src_existed == false`; a missing `dst` is an error.
-    #[expect(clippy::too_many_lines)]
+    /// Folds two books into one in one transaction: `src`, the duplicate, and `dst`, the book whose
+    /// details to keep. Which row remains is not the caller's choice: it is the one
+    /// [`super::survivor`] picks, the same on every device, so the same fold made on two devices
+    /// with the books named either way round removes the same row. The row that remains takes
+    /// `dst`'s details with the gaps filled from `src`'s, and everything of the row removed:
+    /// highlights, notes, flashcards, readings, copies, tags, external ids, list entries, logged
+    /// days, device links and files. A moved highlight that collides with one on the remaining
+    /// row is dropped after its anchors and cards are repointed. Once `src` is gone, merging it
+    /// again returns a report with `src_existed == false`; a missing `dst` is an error, as it is
+    /// after a merge that kept the row of `src`.
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
-        let mut report = MergeReport::default();
+        let mut report = MergeReport {
+            remains: dst,
+            ..MergeReport::default()
+        };
         if src == dst {
             // Not an error: merging a book into itself is already true, and proceeding would delete it.
             report.src_existed = self.get_book(src).await?.is_some();
@@ -976,155 +988,93 @@ impl Storage {
         }
 
         // Nothing below may call back through `self`: an in-memory Storage has one connection and would
-        // deadlock.
-        let mut tx = self.pool().begin().await?;
+        // deadlock. Immediate: a read before the write would otherwise fail at once on a sync's lock.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
 
-        // Read before the fill, which changes which fields `dst` is silent about.
         let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
-        let dst_row = sqlx::query(&sql).bind(dst).fetch_optional(&mut *tx).await?;
-        let Some(dst_row) = dst_row else {
+        let Some(keep_row) = sqlx::query(&sql).bind(dst).fetch_optional(&mut *tx).await? else {
             return Err(EngineError::NotFound(format!("book id {dst}")));
         };
-        let dst_book = row_to_book(&dst_row)?;
-
-        let Some(src_row) = sqlx::query(&sql).bind(src).fetch_optional(&mut *tx).await? else {
+        let keep = row_to_book(&keep_row)?;
+        let Some(other_row) = sqlx::query(&sql).bind(src).fetch_optional(&mut *tx).await? else {
             // Already merged or never existed: an empty report makes merging twice equal merging once.
             return Ok(report);
         };
-        let src_book = row_to_book(&src_row)?;
+        let other = row_to_book(&other_row)?;
         report.src_existed = true;
 
-        // A highlight's hash does not name its book, so the same highlight on both books collides.
-        let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
-            .bind(src)
-            .fetch_all(&mut *tx)
-            .await?;
-        for r in &rows {
-            let id: i64 = r.try_get("id")?;
-            let hash: String = r.try_get("identity_hash")?;
-            let survivor: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?",
-            )
-            .bind(dst)
-            .bind(&hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-            match survivor {
-                Some(keep) => {
-                    fold_highlight(&mut tx, id, keep).await?;
-                    report.highlights_dropped += 1;
-                }
-                None => {
-                    sqlx::query("UPDATE highlights SET book_id = ? WHERE id = ?")
-                        .bind(dst)
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await?;
-                    report.highlights_moved += 1;
-                }
-            }
+        let (stays, goes) = super::survivor(&mut tx, "books", dst, src).await?;
+        report.remains = stays;
+        move_dependents(&mut tx, goes, stays, &mut report).await?;
+
+        // Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and
+        // every field `dst` says when `src`'s row remains and takes `dst`'s details.
+        if stays == dst {
+            field_provenance::move_claims(&mut tx, goes, stays, &gap_fields(&keep, &other)).await?;
+        } else {
+            let mut said = fields_said(&keep);
+            said.push("sort_title");
+            field_provenance::take_claims(&mut tx, goes, stays, &said).await?;
         }
 
-        report.notes_moved = sqlx::query("UPDATE notes SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-
-        report.flashcards_dropped = sqlx::query(
-            "DELETE FROM flashcards WHERE book_id = ?1
-             AND word IN (SELECT word FROM flashcards WHERE book_id = ?2)",
-        )
-        .bind(src)
-        .bind(dst)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected() as usize;
-        report.flashcards_moved = sqlx::query("UPDATE flashcards SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-
-        // Two open readings would violate `idx_readings_one_open`: close the older as `abandoned` first,
-        // before the
-        // move and before `src`'s delete cascades its readings away.
-        let older: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM readings
-              WHERE book_id IN (?1, ?2) AND finished_at IS NULL
-                AND (SELECT count(*) FROM readings
-                      WHERE book_id IN (?1, ?2) AND finished_at IS NULL) > 1
-              ORDER BY COALESCE(started_at, created_at) ASC, id ASC
-              LIMIT 1",
-        )
-        .bind(src)
-        .bind(dst)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(older) = older {
-            super::readings::give_up_open_reading(&mut tx, older).await?;
-        }
-        report.readings_moved = sqlx::query("UPDATE readings SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-
-        report.device_links_moved =
-            sqlx::query("UPDATE device_books SET book_id = ? WHERE book_id = ?")
-                .bind(dst)
-                .bind(src)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected() as usize;
-
-        copies::repoint_copies(&mut tx, src, dst).await?;
-
-        // `book_files` cascades on `books`: left alone, its rows would be deleted with `src` while the
-        // bytes stay on disk.
-        // Plain UPDATE: the sha256 is the primary key, so `src` and `dst` cannot both hold one file.
-        report.files_moved = sqlx::query("UPDATE book_files SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected() as usize;
-
-        // `external_ids` and `book_tags` cascade on `books`; losing `external_ids` would make the next
-        // Goodreads
-        // import recreate the duplicate. `UPDATE OR IGNORE` for tags: both books on one shelf is ordinary.
-        sqlx::query("UPDATE external_ids SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE OR IGNORE book_tags SET book_id = ? WHERE book_id = ?")
-            .bind(dst)
-            .bind(src)
-            .execute(&mut *tx)
-            .await?;
-
-        // List entries cascade too: repoint them, keeping the earlier position.
-        super::lists::repoint_entries(&mut tx, src, dst).await?;
-
-        // Only the gaps' claims travel: the fill is `dst`-wins, so `src`'s claim on a field `dst` has would
-        // mis-attribute it.
-        field_provenance::move_claims(&mut tx, src, dst, &gap_fields(&dst_book, &src_book)).await?;
-
-        // `src` goes before `dst` is updated: isbn_10 and isbn_13 are UNIQUE, so giving `dst` an ISBN `src`
-        // still holds would fail.
+        // `goes` before the remaining row's details: isbn_10 and isbn_13 are UNIQUE, so the
+        // remaining row cannot take an ISBN `goes` still holds.
         sqlx::query("DELETE FROM books WHERE id = ?")
-            .bind(src)
+            .bind(goes)
             .execute(&mut *tx)
             .await?;
+
+        // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
+        // off; both books are ours.
+        let (winner, incoming) = if stays == dst {
+            (Winner::Stored, &other)
+        } else {
+            (Winner::Incoming, &keep)
+        };
+        let (modified, id_param) = tail_params();
+        let write = format!(
+            "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
+            merge_set(winner, false, |i, _| format!("?{}", i + 1))
+        );
+        bind_merge_columns(sqlx::query(&write), incoming)?
+            .bind(now_unix())
+            .bind(stays)
+            .execute(&mut *tx)
+            .await?;
+        if stays != dst {
+            // Kept only where `dst`'s claim on it came along; otherwise re-derived below.
+            sqlx::query("UPDATE books SET sort_title = ? WHERE id = ?")
+                .bind(&keep.sort_title)
+                .bind(stays)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // Cover metrics describe the file they were measured from, so they come with it from the
+        // row removed.
+        let cover_from = if keep.cover_path.is_some() {
+            &keep
+        } else {
+            &other
+        };
+        if cover_from.id == Some(goes) && cover_from.cover_path.is_some() {
+            sqlx::query(
+                "UPDATE books SET cover_width = ?1, cover_height = ?2, cover_accent = ?3,
+                        cover_thumb_path = ?4 WHERE id = ?5",
+            )
+            .bind(cover_from.cover_width)
+            .bind(cover_from.cover_height)
+            .bind(cover_from.cover_accent)
+            .bind(cover_from.cover_thumb_path.clone())
+            .bind(stays)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         // Covers are content-addressed, so another book may share `src`'s file; only report a path nothing
         // else references.
-        if dst_book.cover_path.is_some()
-            && let Some(src_cover) = &src_book.cover_path
+        if keep.cover_path.is_some()
+            && let Some(src_cover) = &other.cover_path
         {
             let others: i64 = sqlx::query_scalar("SELECT count(*) FROM books WHERE cover_path = ?")
                 .bind(src_cover)
@@ -1135,37 +1085,8 @@ impl Storage {
             }
         }
 
-        // `dst` wins: `src` fills only what `dst` lacks (the inverse of `upsert_book`). The user guard is
-        // off; both books are ours.
-        let (modified, id_param) = tail_params();
-        let fill = format!(
-            "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
-            merge_set(Winner::Stored, false, |i, _| format!("?{}", i + 1))
-        );
-        bind_merge_columns(sqlx::query(&fill), &src_book)?
-            .bind(now_unix())
-            .bind(dst)
-            .execute(&mut *tx)
-            .await?;
-
-        // Cover metrics move with the path, and only when `dst` had none and takes `src`'s; they describe
-        // that file.
-        if dst_book.cover_path.is_none() && src_book.cover_path.is_some() {
-            sqlx::query(
-                "UPDATE books SET cover_width = ?1, cover_height = ?2, cover_accent = ?3,
-                        cover_thumb_path = ?4 WHERE id = ?5",
-            )
-            .bind(src_book.cover_width)
-            .bind(src_book.cover_height)
-            .bind(src_book.cover_accent)
-            .bind(src_book.cover_thumb_path.clone())
-            .bind(dst)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Filing keys are re-derived from the merged row: `dst` may have taken `src`'s title or authors.
-        refresh_sort_keys(&mut tx, dst).await?;
+        // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
+        refresh_sort_keys(&mut tx, stays).await?;
 
         tx.commit().await?;
         Ok(report)
@@ -1357,6 +1278,134 @@ impl Storage {
         tx.commit().await?;
         Ok(orphaned)
     }
+}
+
+/// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
+/// `goes` is deleted, because deleting first would cascade.
+async fn move_dependents(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    stays: i64,
+    report: &mut MergeReport,
+) -> Result<()> {
+    // A highlight's hash does not name its book, so the same highlight on both books collides.
+    let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
+        .bind(goes)
+        .fetch_all(&mut *conn)
+        .await?;
+    for r in &rows {
+        let id: i64 = r.try_get("id")?;
+        let hash: String = r.try_get("identity_hash")?;
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?")
+                .bind(stays)
+                .bind(&hash)
+                .fetch_optional(&mut *conn)
+                .await?;
+        match held {
+            Some(keep) => {
+                fold_highlight(conn, id, keep).await?;
+                report.highlights_dropped += 1;
+            }
+            None => {
+                sqlx::query("UPDATE highlights SET book_id = ? WHERE id = ?")
+                    .bind(stays)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                report.highlights_moved += 1;
+            }
+        }
+    }
+
+    report.notes_moved = sqlx::query("UPDATE notes SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize;
+
+    report.flashcards_dropped = sqlx::query(
+        "DELETE FROM flashcards WHERE book_id = ?1
+         AND word IN (SELECT word FROM flashcards WHERE book_id = ?2)",
+    )
+    .bind(goes)
+    .bind(stays)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected() as usize;
+    report.flashcards_moved = sqlx::query("UPDATE flashcards SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize;
+
+    // Two open readings would violate `idx_readings_one_open`: close the older as `abandoned` first,
+    // before the move and before the delete of `goes` cascades its readings away.
+    let open: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, COALESCE(started_at, created_at) FROM readings
+          WHERE book_id IN (?1, ?2) AND finished_at IS NULL",
+    )
+    .bind(goes)
+    .bind(stays)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let [(a, a_began), (b, b_began)] = open[..] {
+        let older = match a_began.cmp(&b_began) {
+            std::cmp::Ordering::Less => a,
+            std::cmp::Ordering::Greater => b,
+            std::cmp::Ordering::Equal => super::survivor(conn, "readings", a, b).await?.0,
+        };
+        super::readings::give_up_open_reading(conn, older).await?;
+    }
+    report.readings_moved = sqlx::query("UPDATE readings SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize;
+
+    report.device_links_moved = sqlx::query("UPDATE device_books SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize;
+
+    copies::repoint_copies(conn, goes, stays).await?;
+
+    // `book_files` cascades on `books`: left alone, its rows would be deleted with `goes` while the
+    // bytes stay on disk.
+    // Plain UPDATE: the sha256 is the primary key, so two books cannot both hold one file.
+    report.files_moved = sqlx::query("UPDATE book_files SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected() as usize;
+
+    // `external_ids`, `book_tags` and `reading_events` cascade on `books`; losing `external_ids`
+    // would make the next Goodreads import recreate the duplicate. `UPDATE OR IGNORE` where a key
+    // names the book: both books on one shelf is ordinary, and a day logged for both from one
+    // source keeps the remaining book's.
+    for sql in [
+        "UPDATE external_ids SET book_id = ? WHERE book_id = ?",
+        "UPDATE OR IGNORE book_tags SET book_id = ? WHERE book_id = ?",
+        "UPDATE OR IGNORE reading_events SET book_id = ? WHERE book_id = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(stays)
+            .bind(goes)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    // List entries cascade too: repoint them, keeping the earlier position.
+    super::lists::repoint_entries(conn, goes, stays).await?;
+
+    super::moments::repoint_book(conn, goes, stays).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1642,8 +1691,9 @@ mod tests {
     #[tokio::test]
     async fn merge_moves_everything_and_drops_the_identity_collision() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let src = book(&s, "Middlemarch (dupe)").await;
+        // `dst` first, so its row is the older and remains, and the counts are of `src`'s.
         let dst = book(&s, "Middlemarch").await;
+        let src = book(&s, "Middlemarch (dupe)").await;
 
         // Same annotation on both sides: it differs only because `book_id` feeds the hash.
         let shared = hl(
@@ -1669,9 +1719,10 @@ mod tests {
         assert_eq!(r.flashcards_moved, 1);
         assert_eq!(r.device_links_moved, 1);
 
-        assert!(s.get_book(src).await.unwrap().is_none(), "src is gone");
+        let (stays, goes) = (r.remains, if r.remains == src { dst } else { src });
+        assert!(s.get_book(goes).await.unwrap().is_none(), "one is gone");
         let texts: Vec<String> = s
-            .list_highlights(dst)
+            .list_highlights(stays)
             .await
             .unwrap()
             .into_iter()
@@ -1680,10 +1731,15 @@ mod tests {
         assert_eq!(texts.len(), 2, "two distinct annotations, got {texts:?}");
         assert_eq!(
             s.find_book_by_partial_md5("abc").await.unwrap().unwrap().id,
-            Some(dst)
+            Some(stays)
         );
         assert_eq!(
-            count(&s, "SELECT count(*) FROM flashcards WHERE book_id = ?", dst).await,
+            count(
+                &s,
+                "SELECT count(*) FROM flashcards WHERE book_id = ?",
+                stays
+            )
+            .await,
             1
         );
     }
@@ -1695,32 +1751,35 @@ mod tests {
         let dst = book(&s, "Middlemarch").await;
 
         let shared = hl("a shared passage", "2026-01-05 21:14:08");
-        let keep = s.insert_highlight(dst, &shared).await.unwrap().unwrap();
-        let doomed = s.insert_highlight(src, &shared).await.unwrap().unwrap();
-        s.insert_flashcard(src, Some(doomed), "shared", None)
+        let on_dst = s.insert_highlight(dst, &shared).await.unwrap().unwrap();
+        let on_src = s.insert_highlight(src, &shared).await.unwrap().unwrap();
+        s.insert_flashcard(dst, Some(on_dst), "shared", None)
+            .await
+            .unwrap();
+        s.insert_flashcard(src, Some(on_src), "passage", None)
             .await
             .unwrap();
 
-        s.merge_books(src, dst).await.unwrap();
+        let r = s.merge_books(src, dst).await.unwrap();
+        let keep = if r.remains == src { on_src } else { on_dst };
 
-        let anchored: Option<i64> =
-            sqlx::query_scalar("SELECT highlight_id FROM flashcards WHERE word = ?")
-                .bind("shared")
-                .fetch_one(s.pool())
-                .await
-                .unwrap();
+        let anchored: Vec<Option<i64>> = sqlx::query_scalar("SELECT highlight_id FROM flashcards")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
         assert_eq!(
             anchored,
-            Some(keep),
-            "the flashcard must follow the survivor"
+            [Some(keep), Some(keep)],
+            "the flashcards must follow the survivor"
         );
     }
 
     #[tokio::test]
     async fn a_word_both_books_captured_is_dropped_not_a_constraint_error() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let src = book(&s, "Middlemarch (dupe)").await;
+        // `dst` first, so its row is the older and remains, and the counts are of `src`'s.
         let dst = book(&s, "Middlemarch").await;
+        let src = book(&s, "Middlemarch (dupe)").await;
         s.insert_flashcard(src, None, "middlemarch", None)
             .await
             .unwrap();
@@ -1733,7 +1792,12 @@ mod tests {
         assert_eq!(r.flashcards_dropped, 1);
         assert_eq!(r.flashcards_moved, 1);
         assert_eq!(
-            count(&s, "SELECT count(*) FROM flashcards WHERE book_id = ?", dst).await,
+            count(
+                &s,
+                "SELECT count(*) FROM flashcards WHERE book_id = ?",
+                r.remains
+            )
+            .await,
             2
         );
     }
@@ -1767,9 +1831,10 @@ mod tests {
             .await
             .unwrap();
 
-        s.merge_books(src, dst).await.unwrap();
+        let r = s.merge_books(src, dst).await.unwrap();
+        assert_eq!(r.remains, src, "the older row remains");
 
-        let got = s.get_book(dst).await.unwrap().unwrap();
+        let got = s.get_book(r.remains).await.unwrap().unwrap();
         assert_eq!(got.title.as_deref(), Some("Middlemarch (the keeper)"));
         assert_eq!(got.description.as_deref(), Some("the one to keep"));
         assert_eq!(got.isbn_13.as_deref(), Some("9781900000178"), "gap filled");
@@ -1810,25 +1875,30 @@ mod tests {
             .await
             .unwrap();
 
-        s.merge_books(src, dst).await.unwrap();
-
-        let got = s.get_book(dst).await.unwrap().unwrap();
+        let r = s.merge_books(src, dst).await.unwrap();
+        let got = s.get_book(r.remains).await.unwrap().unwrap();
         assert_eq!(got.description.as_deref(), Some("the one to keep"));
         assert_eq!(got.page_count, Some(490), "the gap is filled");
         assert_eq!(got.publisher.as_deref(), Some("unattributed history"));
 
         assert_eq!(
-            s.field_source(dst, "description").await.unwrap().as_deref(),
+            s.field_source(r.remains, "description")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("calibre"),
             "dst kept its value, so it keeps its claim"
         );
         assert_eq!(
-            s.field_source(dst, "page_count").await.unwrap().as_deref(),
+            s.field_source(r.remains, "page_count")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("goodreads"),
             "src's value arrived, so src's claim arrived with it"
         );
         assert_eq!(
-            s.field_source(dst, "publisher").await.unwrap(),
+            s.field_source(r.remains, "publisher").await.unwrap(),
             None,
             "an unattributed value must not inherit the claim of a discarded one"
         );
@@ -1923,8 +1993,9 @@ mod tests {
     #[tokio::test]
     async fn merging_moves_readings_and_leaves_exactly_one_open() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let src = book(&s, "Middlemarch (dupe)").await;
+        // `dst` first, so its row is the older and remains, and the counts are of `src`'s.
         let dst = book(&s, "Middlemarch").await;
+        let src = book(&s, "Middlemarch (dupe)").await;
 
         s.open_reading(src, Some(1_000), "manual").await.unwrap();
         s.finish_reading(src).await.unwrap();
@@ -1934,7 +2005,7 @@ mod tests {
         let r = s.merge_books(src, dst).await.unwrap();
         assert_eq!(r.readings_moved, 2);
 
-        let readings = s.list_readings(dst).await.unwrap();
+        let readings = s.list_readings(r.remains).await.unwrap();
         assert_eq!(readings.len(), 3, "nothing is deleted");
         let open: Vec<&Reading> = readings
             .iter()
@@ -1958,8 +2029,8 @@ mod tests {
         let dst = book(&s, "Middlemarch").await;
         s.open_reading(src, Some(2_000), "manual").await.unwrap();
 
-        s.merge_books(src, dst).await.unwrap();
-        let readings = s.list_readings(dst).await.unwrap();
+        let r = s.merge_books(src, dst).await.unwrap();
+        let readings = s.list_readings(r.remains).await.unwrap();
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0].finished_at, None);
         assert_eq!(readings[0].status, crate::storage::STATUS_READING);
@@ -1995,7 +2066,7 @@ mod tests {
             let r = s.merge_books(src, dst).await.unwrap();
             assert_eq!(r.orphaned_cover.as_deref(), expect_orphan);
             assert_eq!(
-                s.get_book(dst)
+                s.get_book(r.remains)
                     .await
                     .unwrap()
                     .unwrap()
@@ -2004,6 +2075,35 @@ mod tests {
                 Some(dst_cover.unwrap_or("src.jpg"))
             );
         }
+    }
+
+    /// What was shown of the book removed is not shown again as the remaining book's.
+    #[tokio::test]
+    async fn a_merge_carries_which_moments_were_shown() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let dst = book(&s, "Middlemarch").await;
+        let src = book(&s, "Middlemarch (dupe)").await;
+        let other = format!("reflection_reached:7:1{src}");
+        for id in [
+            format!("first_annotation:{src}"),
+            format!("reflection_reached:7:{src}"),
+            other.clone(),
+        ] {
+            s.acknowledge_moment(&id).await.unwrap();
+        }
+        assert_eq!(s.merge_books(src, dst).await.unwrap().remains, dst);
+        let mut shown: Vec<String> = sqlx::query_scalar("SELECT id FROM moments")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        shown.sort();
+        let mut want = vec![
+            format!("first_annotation:{dst}"),
+            format!("reflection_reached:7:{dst}"),
+            other,
+        ];
+        want.sort();
+        assert_eq!(shown, want);
     }
 
     #[tokio::test]
@@ -2218,7 +2318,7 @@ mod tests {
             .await
             .unwrap();
         let report = s.merge_books(src, dst).await.unwrap();
-        let got = s.get_book(dst).await.unwrap().unwrap();
+        let got = s.get_book(report.remains).await.unwrap().unwrap();
         assert_eq!(got.cover_path.as_deref(), Some("/img/src.jpg"));
         assert_eq!(got.cover_width, Some(600));
         assert_eq!(got.cover_thumb_path.as_deref(), Some("/img/src.thumb.jpg"));
@@ -2241,7 +2341,7 @@ mod tests {
         .await
         .unwrap();
         let report = s.merge_books(src, dst).await.unwrap();
-        let got = s.get_book(dst).await.unwrap().unwrap();
+        let got = s.get_book(report.remains).await.unwrap().unwrap();
         assert_eq!(got.cover_path.as_deref(), Some("/img/dst.jpg"));
         assert_eq!(
             (got.cover_width, got.cover_height, got.cover_accent),
@@ -2263,7 +2363,11 @@ mod tests {
             "unlinking this would take the surviving book's cover with it"
         );
         assert_eq!(
-            s.get_book(dst).await.unwrap().unwrap().cover_width,
+            s.get_book(report.remains)
+                .await
+                .unwrap()
+                .unwrap()
+                .cover_width,
             Some(600)
         );
     }
@@ -2454,6 +2558,8 @@ mod tests {
             "a fill that filled nothing must not move a key"
         );
 
+        // `dst` first, so its row is the older and remains, and takes the title.
+        let dst = s.upsert_book(&Book::default(), None).await.unwrap();
         let src = s
             .upsert_book(
                 &titled("The Left Hand of Darkness", &["Ursula K. Le Guin"]),
@@ -2461,8 +2567,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let dst = s.upsert_book(&Book::default(), None).await.unwrap();
-        s.merge_books(src, dst).await.unwrap();
+        assert_eq!(s.merge_books(src, dst).await.unwrap().remains, dst);
         assert_eq!(
             keys(&s, dst).await.0.as_deref(),
             Some("Left Hand of Darkness"),
@@ -3360,12 +3465,16 @@ mod props {
 
                 let first = s.storage.merge_books(src, dst).await.unwrap();
                 prop_assert!(first.src_existed);
-                let after_one = snapshot(&s.storage, dst).await;
+                let (stays, goes) = (first.remains, if first.remains == src { dst } else { src });
+                let after_one = snapshot(&s.storage, stays).await;
 
-                let second = s.storage.merge_books(src, dst).await.unwrap();
-                prop_assert!(!second.src_existed, "src is gone; there is nothing left to do");
-                prop_assert_eq!(second, super::MergeReport::default());
-                prop_assert_eq!(after_one, snapshot(&s.storage, dst).await);
+                let second = s.storage.merge_books(goes, stays).await.unwrap();
+                prop_assert!(!second.src_existed, "one is gone; there is nothing left to do");
+                prop_assert_eq!(
+                    second,
+                    super::MergeReport { remains: stays, ..super::MergeReport::default() }
+                );
+                prop_assert_eq!(after_one, snapshot(&s.storage, stays).await);
                 Ok(())
             })?;
         }

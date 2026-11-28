@@ -296,10 +296,10 @@ async fn a_merged_book_keeps_its_imported_identity() {
     let (src, dst) = (seed_book(&e, "A").await, seed_book(&e, "B").await);
     let h = imp(HighlightOrigin::Kindle, None, "loc 1", "t");
     let id = s.upsert_imported_highlight(src, &h).await.unwrap().id();
-    s.merge_books(src, dst).await.unwrap();
-    assert_eq!(s.get_highlight(id).await.unwrap().unwrap().book_id, dst);
+    let remains = s.merge_books(src, dst).await.unwrap().remains;
+    assert_eq!(s.get_highlight(id).await.unwrap().unwrap().book_id, remains);
     assert_eq!(
-        s.upsert_imported_highlight(dst, &h).await.unwrap(),
+        s.upsert_imported_highlight(remains, &h).await.unwrap(),
         ImportedOutcome::Unchanged(id)
     );
 }
@@ -604,12 +604,13 @@ async fn a_row_holding_only_an_alternative_annotation_is_kept() {
     let theirs = s.upsert_imported_highlight(src, &h).await.unwrap().id();
     s.set_annotation(mine, Some("mine")).await.unwrap();
     s.set_annotation(theirs, Some("theirs")).await.unwrap();
-    s.merge_books(src, dst).await.unwrap();
+    let remains = s.merge_books(src, dst).await.unwrap().remains;
+    let kept = if remains == dst { mine } else { theirs };
 
-    s.set_annotation(mine, None).await.unwrap();
-    assert!(s.imported_highlight_kept(mine).await.unwrap());
+    s.set_annotation(kept, None).await.unwrap();
+    assert!(s.imported_highlight_kept(kept).await.unwrap());
     assert!(
-        !s.remove_imported_highlight(dst, HighlightOrigin::Preview, "a")
+        !s.remove_imported_highlight(remains, HighlightOrigin::Preview, "a")
             .await
             .unwrap()
     );

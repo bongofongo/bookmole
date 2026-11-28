@@ -646,6 +646,11 @@ impl From<BookTag> for BookTagDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeReportDto {
     pub src_existed: bool,
+    /// The book that remains, holding `dst`'s details: `dst` or `src`, the same on every device
+    /// that folds the same two. `null` only from a build that does not say, where it is `dst`.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub remains: Option<i64>,
     pub highlights_moved: usize,
     pub highlights_dropped: usize,
     pub notes_moved: usize,
@@ -662,6 +667,7 @@ impl From<MergeReport> for MergeReportDto {
     fn from(r: MergeReport) -> Self {
         let MergeReport {
             src_existed,
+            remains,
             highlights_moved,
             highlights_dropped,
             notes_moved,
@@ -674,6 +680,7 @@ impl From<MergeReport> for MergeReportDto {
         } = r;
         MergeReportDto {
             src_existed,
+            remains: Some(remains),
             highlights_moved,
             highlights_dropped,
             notes_moved,

@@ -686,6 +686,8 @@ pub use session::{
 };
 
 #[cfg(test)]
+mod book_fold_tests;
+#[cfg(test)]
 mod clash_tests;
 #[cfg(test)]
 mod engine_tests;

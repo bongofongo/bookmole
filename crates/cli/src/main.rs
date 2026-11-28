@@ -193,10 +193,13 @@ enum Cmd {
     /// Show a book's highlights
     Highlights { book: String },
     /// Fold one book into another (moves highlights, notes, cards, links)
+    ///
+    /// Which of the two rows remains is the same on every synced device, whichever way round they
+    /// are named; it takes the kept book's details, and its id is printed.
     Merge {
-        /// The duplicate, deleted once folded in
+        /// The duplicate: its details fill only what the kept book lacks
         src: String,
-        /// The book to keep
+        /// The book whose details to keep
         dst: String,
         /// Skip the confirmation prompt
         #[arg(long)]

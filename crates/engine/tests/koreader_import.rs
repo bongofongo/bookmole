@@ -1103,7 +1103,7 @@ async fn a_reimport_after_a_merge_adds_nothing() {
         )
         .await
         .unwrap();
-    storage.merge_books(src, dst).await.unwrap();
+    let remains = storage.merge_books(src, dst).await.unwrap().remains;
     assert_eq!(
         stored_hashes(&pool).await,
         before,
@@ -1113,10 +1113,13 @@ async fn a_reimport_after_a_merge_adds_nothing() {
     let again = koreader::import(&storage, &dir, false)
         .await
         .expect("again");
-    assert_eq!(again.imported[0].book_id, dst, "the device link moved too");
+    assert_eq!(
+        again.imported[0].book_id, remains,
+        "the device link moved too"
+    );
     assert_eq!(again.imported[0].inserted, 0);
     assert_eq!(
-        storage.list_highlights(dst).await.unwrap().len(),
+        storage.list_highlights(remains).await.unwrap().len(),
         before.len()
     );
 }

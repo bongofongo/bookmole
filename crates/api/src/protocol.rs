@@ -111,6 +111,10 @@ pub enum Request {
     FetchCover {
         book_id: i64,
     },
+    /// Fold book `src` into book `dst`: `dst`'s details win and `src`'s fill its gaps; highlights,
+    /// notes, readings, copies and everything else of the two move to one. The report's `remains`
+    /// is the book that remains, which may be either: every device folding the same two removes
+    /// the same row.
     MergeBooks {
         src: i64,
         dst: i64,

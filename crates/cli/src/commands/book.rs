@@ -179,10 +179,9 @@ pub async fn merge(
 
     if !yes
         && !prompt::confirm(&format!(
-            "fold {} into {}? {} is deleted",
+            "fold {} into {}, keeping the second's details? one of the two is deleted",
             render::book_line(&src),
             render::book_line(&dst),
-            src.display_title()
         ))?
     {
         println!("cancelled.");
@@ -190,7 +189,11 @@ pub async fn merge(
     }
 
     let r = engine.merge_books(src_id, dst_id).await?;
-    println!("merged into {}", render::book_line(&dst));
+    let remains = engine
+        .get_book(r.remains)
+        .await?
+        .map_or_else(|| format!("#{}", r.remains), |b| render::book_line(&b));
+    println!("merged into {remains}");
     println!(
         "  {} highlights moved, {} dropped as duplicates",
         r.highlights_moved, r.highlights_dropped
