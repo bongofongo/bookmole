@@ -6,6 +6,7 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use super::copies;
+use super::duplicates::DuplicateKind;
 use super::field_provenance::{self, Source};
 use super::highlights::fold_highlight;
 use super::query::{Bind, BookFilter, BookQuery, BookSummary, LibraryScope};
@@ -973,9 +974,19 @@ impl Storage {
     /// `dst`'s details with the gaps filled from `src`'s, and everything of the row removed:
     /// highlights, notes, flashcards, readings, copies, tags, external ids, list entries, logged
     /// days, device links and files. A moved highlight that collides with one on the remaining
-    /// row is dropped after its anchors and cards are repointed. Once `src` is gone, merging it
-    /// again returns a report with `src_existed == false`; a missing `dst` is an error, as it is
-    /// after a merge that kept the row of `src`.
+    /// row is dropped after its anchors and cards are repointed. Marks of the row removed as not a
+    /// duplicate of others are carried to the row that remains.
+    ///
+    /// Repeating it once `src` is gone returns a report with `src_existed == false` and changes
+    /// nothing. Repeating it once `dst` is gone, because `src`'s row remained, also changes
+    /// nothing, but is not found: no stored state tells that from a wrong id, so the error names
+    /// `src` as the book that remains if the two were folded already.
+    ///
+    /// Across devices, as long as it is a delete of one row and edits to the other: another
+    /// device that has not made the same fold loses the removed book's local file and device
+    /// links; two devices folding overlapping but different pairs of books before they sync can
+    /// still lose one book's dependents; and anything added under the removed book on a device
+    /// that has not synced yet goes with it.
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         let mut report = MergeReport {
             remains: dst,
@@ -993,7 +1004,20 @@ impl Storage {
 
         let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
         let Some(keep_row) = sqlx::query(&sql).bind(dst).fetch_optional(&mut *tx).await? else {
-            return Err(EngineError::NotFound(format!("book id {dst}")));
+            // Nothing stored tells a repeat of a fold that kept `src`'s row from a wrong id.
+            let src_here = sqlx::query_scalar::<_, i64>("SELECT 1 FROM books WHERE id = ?")
+                .bind(src)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+            return Err(EngineError::NotFound(if src_here {
+                format!(
+                    "book id {dst}; if it was already folded together with book {src}, \
+                     book {src} is the one that remains"
+                )
+            } else {
+                format!("book id {dst}")
+            }));
         };
         let keep = row_to_book(&keep_row)?;
         let Some(other_row) = sqlx::query(&sql).bind(src).fetch_optional(&mut *tx).await? else {
@@ -1405,6 +1429,7 @@ async fn move_dependents(
     super::lists::repoint_entries(conn, goes, stays).await?;
 
     super::moments::repoint_book(conn, goes, stays).await?;
+    super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
     Ok(())
 }
 
@@ -1843,65 +1868,78 @@ mod tests {
     }
 
     #[tokio::test]
+    /// Run with each book's row remaining in turn: the kept book's row takes the other's claims
+    /// on the gaps it fills, and the other's row gives up its claims on the fields it takes.
     async fn a_merge_moves_a_claim_only_where_it_moved_the_value() {
-        let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let src = s
-            .upsert_book(
-                &Book {
-                    title: Some("Middlemarch (dupe)".into()),
-                    description: Some("from the duplicate".into()),
-                    page_count: Some(490),
-                    publisher: Some("from the duplicate".into()),
-                    ..Default::default()
-                },
-                Some(Source::Goodreads),
-            )
-            .await
-            .unwrap();
-        let dst = s
-            .upsert_book(
-                &Book {
-                    title: Some("Middlemarch".into()),
-                    description: Some("the one to keep".into()),
-                    ..Default::default()
-                },
-                Some(Source::Calibre),
-            )
-            .await
-            .unwrap();
-        sqlx::query("UPDATE books SET publisher = 'unattributed history' WHERE id = ?")
-            .bind(dst)
-            .execute(s.pool())
-            .await
-            .unwrap();
-
-        let r = s.merge_books(src, dst).await.unwrap();
-        let got = s.get_book(r.remains).await.unwrap().unwrap();
-        assert_eq!(got.description.as_deref(), Some("the one to keep"));
-        assert_eq!(got.page_count, Some(490), "the gap is filled");
-        assert_eq!(got.publisher.as_deref(), Some("unattributed history"));
-
-        assert_eq!(
-            s.field_source(r.remains, "description")
+        for dst_first in [true, false] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let make_src = async || {
+                s.upsert_book(
+                    &Book {
+                        title: Some("Middlemarch (dupe)".into()),
+                        description: Some("from the duplicate".into()),
+                        page_count: Some(490),
+                        publisher: Some("from the duplicate".into()),
+                        ..Default::default()
+                    },
+                    Some(Source::Goodreads),
+                )
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("calibre"),
-            "dst kept its value, so it keeps its claim"
-        );
-        assert_eq!(
-            s.field_source(r.remains, "page_count")
+            };
+            let make_dst = async || {
+                s.upsert_book(
+                    &Book {
+                        title: Some("Middlemarch".into()),
+                        description: Some("the one to keep".into()),
+                        ..Default::default()
+                    },
+                    Some(Source::Calibre),
+                )
                 .await
                 .unwrap()
-                .as_deref(),
-            Some("goodreads"),
-            "src's value arrived, so src's claim arrived with it"
-        );
-        assert_eq!(
-            s.field_source(r.remains, "publisher").await.unwrap(),
-            None,
-            "an unattributed value must not inherit the claim of a discarded one"
-        );
+            };
+            let (src, dst) = if dst_first {
+                let dst = make_dst().await;
+                (make_src().await, dst)
+            } else {
+                let src = make_src().await;
+                (src, make_dst().await)
+            };
+            sqlx::query("UPDATE books SET publisher = 'unattributed history' WHERE id = ?")
+                .bind(dst)
+                .execute(s.pool())
+                .await
+                .unwrap();
+
+            let r = s.merge_books(src, dst).await.unwrap();
+            assert_eq!(
+                r.remains,
+                if dst_first { dst } else { src },
+                "the older row remains"
+            );
+            let got = s.get_book(r.remains).await.unwrap().unwrap();
+            assert_eq!(got.description.as_deref(), Some("the one to keep"));
+            assert_eq!(got.page_count, Some(490), "the gap is filled");
+            assert_eq!(got.publisher.as_deref(), Some("unattributed history"));
+
+            let claim = async |field: &str| s.field_source(r.remains, field).await.unwrap();
+            assert_eq!(
+                claim("description").await.as_deref(),
+                Some("calibre"),
+                "dst kept its value, so it keeps its claim ({dst_first})"
+            );
+            assert_eq!(
+                claim("page_count").await.as_deref(),
+                Some("goodreads"),
+                "src's value arrived, so src's claim arrived with it ({dst_first})"
+            );
+            assert_eq!(
+                claim("publisher").await,
+                None,
+                "an unattributed value must not inherit the claim of a discarded one ({dst_first})"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2125,6 +2163,28 @@ mod tests {
             s.get_book(id).await.unwrap().is_some(),
             "must not self-delete"
         );
+    }
+
+    /// A fold sent again after it kept `src`'s row changes nothing; it cannot be told from a wrong
+    /// id, so it is not found, and the error names the book that remains.
+    #[tokio::test]
+    async fn a_fold_repeated_after_it_kept_the_duplicates_row_changes_nothing() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let src = book(&s, "Middlemarch (dupe)").await;
+        let dst = book(&s, "Middlemarch").await;
+        assert_eq!(s.merge_books(src, dst).await.unwrap().remains, src);
+        let before = format!("{:?}", s.get_book(src).await.unwrap());
+        let again = s.merge_books(src, dst).await.unwrap_err();
+        assert!(matches!(again, EngineError::NotFound(_)), "{again}");
+        assert!(
+            again
+                .to_string()
+                .contains(&format!("book {src} is the one that remains")),
+            "{again}"
+        );
+        assert_eq!(format!("{:?}", s.get_book(src).await.unwrap()), before);
+        let wrong = s.merge_books(9998, 9999).await.unwrap_err();
+        assert_eq!(wrong.to_string(), "not found: book id 9999");
     }
 
     fn cover_at(path: &str) -> crate::images::CoverFile {

@@ -7,6 +7,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 
 use super::books::{BOOK_COLUMNS, BOOK_FROM, bind_all, book_current_join, row_to_book};
+use super::duplicates::DuplicateKind;
 use super::query::{Predicate, ReadingFilter, ReadingQuery};
 use super::{Highlight, Storage, now_unix};
 use crate::book::Book;
@@ -891,6 +892,7 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
         }
+        super::duplicates::carry_marks(&mut tx, DuplicateKind::Readings, goes, stays).await?;
         sqlx::query("DELETE FROM readings WHERE id = ?")
             .bind(goes)
             .execute(&mut *tx)

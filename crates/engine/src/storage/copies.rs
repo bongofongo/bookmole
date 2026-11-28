@@ -5,6 +5,7 @@
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
+use super::duplicates::DuplicateKind;
 use super::readings::STATUS_FINISHED;
 use super::{Storage, now_unix};
 use crate::copies::{
@@ -182,6 +183,7 @@ async fn fold_copies(
     .bind(stays)
     .execute(&mut *conn)
     .await?;
+    super::duplicates::carry_marks(conn, DuplicateKind::Copies, goes, stays).await?;
     sqlx::query("DELETE FROM copies WHERE id = ?")
         .bind(goes)
         .execute(&mut *conn)
