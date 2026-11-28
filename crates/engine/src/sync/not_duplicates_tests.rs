@@ -261,3 +261,118 @@ async fn arrive(from: Side<'_>, to: Side<'_>) -> bool {
     from.0.acknowledge(&mut conn, out.through).await.unwrap();
     to.1.duplicates_arrived(&receiver.arrived).await.unwrap()
 }
+
+/// Three rows `[a, b, c]` of `kind` made on the first device, alike, `a` the oldest when
+/// `a_first` and otherwise `b`; the pairs `marks` names, by index, marked as not duplicates; all
+/// synced.
+async fn three_marked(
+    x: Side<'_>,
+    y: Side<'_>,
+    kind: DuplicateKind,
+    a_first: bool,
+    marks: &[(usize, usize)],
+) -> [i64; 3] {
+    let s = x.1;
+    let romola = s
+        .upsert_book(&eliot("Romola", Some("9780140434705")), None)
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        rows.push(match kind {
+            DuplicateKind::Copies => borrowed(s, romola).await,
+            DuplicateKind::Readings => s
+                .record_reading(romola, None, Some(OCT_4 + 3_600), "finished", "manual")
+                .await
+                .unwrap(),
+            DuplicateKind::Books => s
+                .upsert_book(&eliot("Felix Holt", None), None)
+                .await
+                .unwrap(),
+        });
+    }
+    let table = match kind {
+        DuplicateKind::Copies => "copies",
+        DuplicateKind::Readings => "readings",
+        DuplicateKind::Books => "books",
+    };
+    let a_at = if a_first { 0 } else { 2 };
+    for (id, at) in rows.iter().zip([a_at, 1, 3]) {
+        sqlx::query(&format!("UPDATE {table} SET created_at = ? WHERE id = ?"))
+            .bind(OCT_4 + at)
+            .bind(id)
+            .execute(s.pool())
+            .await
+            .unwrap();
+    }
+    for &(i, j) in marks {
+        s.mark_not_duplicates(kind, &[rows[i], rows[j]])
+            .await
+            .unwrap();
+    }
+    exchange(x, y).await;
+    [rows[0], rows[1], rows[2]]
+}
+
+fn groups(found: &PossibleDuplicates, kind: DuplicateKind) -> Vec<Vec<i64>> {
+    match kind {
+        DuplicateKind::Copies => found.copies.iter().map(|g| g.copy_ids.clone()).collect(),
+        DuplicateKind::Readings => found
+            .readings
+            .iter()
+            .map(|g| g.reading_ids.clone())
+            .collect(),
+        DuplicateKind::Books => found.books.iter().map(|g| g.book_ids.clone()).collect(),
+    }
+}
+
+/// Rows A, B and C alike; A folded into B on one device, keeping B's details. The marks the row
+/// removed had are carried to the row that remains, whichever of A and B it is, and a mark of
+/// the two with each other goes: after the sync the two rows left are marked on both devices, by
+/// one mark, and nothing is held. With every pair marked, and with only A with B and the row
+/// removed with C, where nothing but the carried mark keeps the two left marked.
+#[tokio::test]
+async fn marks_are_carried_to_the_row_a_fold_keeps() {
+    for kind in [
+        DuplicateKind::Copies,
+        DuplicateKind::Readings,
+        DuplicateKind::Books,
+    ] {
+        for (a_first, every) in [(false, true), (true, true), (false, false), (true, false)] {
+            let goes = if a_first { 1 } else { 0 };
+            let marks: &[(usize, usize)] = if every {
+                &[(0, 1), (0, 2), (1, 2)]
+            } else {
+                &[(0, 1), (goes, 2)]
+            };
+            let ((ra, a), (rb, b)) = installed_pair().await;
+            let [one, two, three] = three_marked((&ra, &a), (&rb, &b), kind, a_first, marks).await;
+            let remains = match kind {
+                DuplicateKind::Copies => a.merge_copies(two, one).await.unwrap(),
+                DuplicateKind::Readings => a.merge_readings(two, one).await.unwrap(),
+                DuplicateKind::Books => a.merge_books(one, two).await.unwrap().remains,
+            };
+            assert_eq!(remains, if a_first { one } else { two }, "{kind:?}");
+            exchange((&ra, &a), (&rb, &b)).await;
+            for s in [&a, &b] {
+                assert_eq!(
+                    count(s, "SELECT count(*) FROM not_duplicates").await,
+                    1,
+                    "{kind:?} {a_first}"
+                );
+                assert!(
+                    groups(&s.possible_duplicates().await.unwrap(), kind).is_empty(),
+                    "{kind:?} {a_first}"
+                );
+                let marked = groups(&s.marked_not_duplicates().await.unwrap(), kind);
+                assert_eq!(marked.len(), 1, "{kind:?} {a_first}");
+                assert_eq!(marked[0].len(), 2, "{kind:?} {a_first}");
+            }
+            let mut left = groups(&a.marked_not_duplicates().await.unwrap(), kind)[0].clone();
+            left.sort_unstable();
+            let mut want = vec![remains, three];
+            want.sort_unstable();
+            assert_eq!(left, want, "{kind:?} {a_first}");
+        }
+    }
+}

@@ -4,7 +4,8 @@
 //! keeps their group out of the listing until a row joins it (`not_duplicates`).
 //!
 //! Every query groups with a window function over one sort, so the whole library costs a sort and
-//! a set of book ids costs an index lookup for each.
+//! a set of book ids costs an index lookup for each. Marks are read only for the rows of the
+//! groups found, an index lookup for each, however many marks there are.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,20 +107,36 @@ const MOST_MARKED: usize = 64;
 struct Marks(BTreeSet<(DuplicateKind, i64, i64)>);
 
 impl Marks {
-    async fn read(conn: &mut SqliteConnection) -> Result<Marks> {
-        let rows = sqlx::query(
-            "SELECT copy_a, copy_b, reading_a, reading_b, book_a, book_b FROM not_duplicates",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
+    /// The marks among the rows of `found`'s groups: only a pair both of whose rows are in one
+    /// group can hide it. Each kind is read through the unique index on its pairs.
+    async fn among(conn: &mut SqliteConnection, found: &PossibleDuplicates) -> Result<Marks> {
         let mut marks = BTreeSet::new();
-        for r in &rows {
-            for kind in DuplicateKind::ALL {
-                let (a, b) = kind.columns();
-                if let (Some(a), Some(b)) = (r.try_get::<Option<i64>, _>(a)?, r.try_get(b)?) {
-                    marks.insert((kind, a.min(b), a.max(b)));
-                }
+        for kind in DuplicateKind::ALL {
+            let ids: BTreeSet<i64> = match kind {
+                DuplicateKind::Copies => found
+                    .copies
+                    .iter()
+                    .flat_map(|g| g.copy_ids.clone())
+                    .collect(),
+                DuplicateKind::Readings => found
+                    .readings
+                    .iter()
+                    .flat_map(|g| g.reading_ids.clone())
+                    .collect(),
+                DuplicateKind::Books => found
+                    .books
+                    .iter()
+                    .flat_map(|g| g.book_ids.clone())
+                    .collect(),
+            };
+            if ids.len() < 2 {
+                continue;
             }
+            let pairs: Vec<(i64, i64)> = sqlx::query_as(&marks_among(kind))
+                .bind(serde_json::to_string(&ids)?)
+                .fetch_all(&mut *conn)
+                .await?;
+            marks.extend(pairs.into_iter().map(|(a, b)| (kind, a.min(b), a.max(b))));
         }
         Ok(Marks(marks))
     }
@@ -161,6 +178,73 @@ impl Marks {
         }
         (listed, marked)
     }
+}
+
+/// The marks of `kind` both of whose rows are among the JSON array `?1`.
+fn marks_among(kind: DuplicateKind) -> String {
+    let (ca, cb) = kind.columns();
+    format!(
+        "SELECT {ca}, {cb} FROM not_duplicates
+          WHERE {ca} IN (SELECT value FROM json_each(?1))
+            AND {cb} IN (SELECT value FROM json_each(?1))"
+    )
+}
+
+/// Marks the pair `(a, b)` of `kind`, `a` the row a fold of the two would keep, unless it is
+/// marked either way round already.
+async fn insert_mark(
+    conn: &mut SqliteConnection,
+    kind: DuplicateKind,
+    a: i64,
+    b: i64,
+) -> Result<()> {
+    let (ca, cb) = kind.columns();
+    sqlx::query(&format!(
+        "INSERT INTO not_duplicates ({ca}, {cb}, created_at)
+         SELECT ?1, ?2, ?3
+          WHERE NOT EXISTS (SELECT 1 FROM not_duplicates
+                             WHERE ({ca} = ?1 AND {cb} = ?2) OR ({ca} = ?2 AND {cb} = ?1))"
+    ))
+    .bind(a)
+    .bind(b)
+    .bind(now_unix())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A fold of the row `goes` into `stays`, of `kind`, gives `stays` the marks `goes` had, so a
+/// group marked before the fold stays marked after it. A mark of the two with each other goes.
+/// Called inside the fold's transaction, before `goes` is deleted.
+pub(super) async fn carry_marks(
+    conn: &mut SqliteConnection,
+    kind: DuplicateKind,
+    goes: i64,
+    stays: i64,
+) -> Result<()> {
+    let (ca, cb) = kind.columns();
+    let others: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT {cb} FROM not_duplicates WHERE {ca} = ?1
+         UNION SELECT {ca} FROM not_duplicates WHERE {cb} = ?1"
+    ))
+    .bind(goes)
+    .fetch_all(&mut *conn)
+    .await?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    let survivors = super::Survivors::of(&mut *conn).await?;
+    for other in others.into_iter().filter(|&o| o != stays) {
+        let (a, b) = survivors.pick(conn, kind.table(), stays, other).await?;
+        insert_mark(conn, kind, a, b).await?;
+    }
+    sqlx::query(&format!(
+        "DELETE FROM not_duplicates WHERE {ca} = ?1 OR {cb} = ?1"
+    ))
+    .bind(goes)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// `ids` once each, ascending, refused unless two to [`MOST_MARKED`].
@@ -488,7 +572,7 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
         return Ok(false);
     }
     let found = find(conn, Some(&serde_json::to_string(&books)?)).await?;
-    let found = Marks::read(conn).await?.split(found).0;
+    let found = Marks::among(conn, &found).await?.split(found).0;
     let none = BTreeSet::new();
     let joined_by = |table: &'static str, kind: usize| joined.get(&(table, kind)).unwrap_or(&none);
     let any = |ids: &[i64], rows: &BTreeSet<i64>| ids.iter().any(|id| rows.contains(id));
@@ -521,7 +605,7 @@ impl Storage {
     pub async fn possible_duplicates(&self) -> Result<PossibleDuplicates> {
         let mut conn = self.pool().acquire().await?;
         let found = find(&mut conn, None).await?;
-        Ok(Marks::read(&mut conn).await?.split(found).0)
+        Ok(Marks::among(&mut conn, &found).await?.split(found).0)
     }
 
     /// The groups [`Self::possible_duplicates`] leaves out: every two of their rows are marked as
@@ -529,7 +613,7 @@ impl Storage {
     pub async fn marked_not_duplicates(&self) -> Result<PossibleDuplicates> {
         let mut conn = self.pool().acquire().await?;
         let found = find(&mut conn, None).await?;
-        Ok(Marks::read(&mut conn).await?.split(found).1)
+        Ok(Marks::among(&mut conn, &found).await?.split(found).1)
     }
 
     /// Marks every two of `ids`, rows of `kind`, as two things rather than one recorded twice.
@@ -567,25 +651,17 @@ impl Storage {
                  twice"
             )));
         }
-        let (ca, cb) = kind.columns();
-        let insert = format!(
-            "INSERT INTO not_duplicates ({ca}, {cb}, created_at)
-             SELECT ?1, ?2, ?3
-              WHERE NOT EXISTS (SELECT 1 FROM not_duplicates
-                                 WHERE ({ca} = ?1 AND {cb} = ?2) OR ({ca} = ?2 AND {cb} = ?1))"
-        );
-        let now = now_unix();
-        for (i, &x) in ids.iter().enumerate() {
-            for &y in &ids[i + 1..] {
-                // The order a fold would pick the row that remains in, so two devices marking the
-                // same pair write equal rows.
-                let (a, b) = super::survivor(&mut tx, table, x, y).await?;
-                sqlx::query(&insert)
-                    .bind(a)
-                    .bind(b)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
+        // The order a fold picks the row that remains in, so two devices marking the same pair
+        // write equal rows.
+        let survivors = super::Survivors::of(&mut tx).await?;
+        let mut ranked = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            ranked.push((survivors.rank(&mut tx, table, id).await?, id));
+        }
+        ranked.sort();
+        for (i, (_, a)) in ranked.iter().enumerate() {
+            for (_, b) in &ranked[i + 1..] {
+                insert_mark(&mut tx, kind, *a, *b).await?;
             }
         }
         tx.commit().await?;
@@ -890,6 +966,10 @@ mod tests {
                 "{plan}"
             );
         }
+        for kind in DuplicateKind::ALL {
+            let plan = plan(&mut conn, &marks_among(kind)).await;
+            assert!(!plan.contains("SCAN not_duplicates"), "{plan}");
+        }
         let plan = plan(&mut conn, BARE_BOOKS_NEAR).await;
         for index in [
             "idx_books_sort_title",
@@ -899,6 +979,32 @@ mod tests {
             assert!(plan.contains(index), "{plan}");
         }
         assert!(!plan.contains("SCAN b"), "{plan}");
+    }
+
+    /// Marks [`MOST_MARKED`] copies of one book in `s`, synced, and prints how long it took.
+    async fn mark_many_timed(s: &Storage) {
+        // Synced, so each row's place in the order is read through the sync id.
+        let mut conn = s.pool().acquire().await.unwrap();
+        crate::sync::replica()
+            .unwrap()
+            .install(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let mut copies = Vec::new();
+        for _ in 0..MOST_MARKED {
+            copies.push(copy(s, 1, CopyForm::File, Tenure::Borrowed).await);
+        }
+        let started = std::time::Instant::now();
+        s.mark_not_duplicates(DuplicateKind::Copies, &copies)
+            .await
+            .unwrap();
+        eprintln!(
+            "marking {} copies, {} pairs, among 10,000 marks, synced: {:?}",
+            copies.len(),
+            copies.len() * (copies.len() - 1) / 2,
+            started.elapsed()
+        );
     }
 
     /// Times the notice over a large library: `cargo nextest run -p bookmole --run-ignored only
@@ -923,6 +1029,9 @@ mod tests {
              INSERT INTO copies (book_id, form, tenure, learned_from, created_at, updated_at)
              SELECT 1 + i % 10000, CASE WHEN i % 2 = 0 THEN 'print' ELSE 'file' END, 'own',
                     'user', i, i FROM n",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+             INSERT INTO not_duplicates (reading_a, reading_b, created_at)
+             SELECT 2 * i - 1, 2 * i, i FROM n",
             "ANALYZE",
         ] {
             sqlx::query(sql).execute(s.pool()).await.unwrap();
@@ -962,6 +1071,9 @@ mod tests {
             found.readings.len(),
             found.books.len()
         );
+        drop(conn);
+        mark_many_timed(&s).await;
+        let mut conn = s.pool().acquire().await.unwrap();
         let ids = Some("[3, 4500, 9999]");
         for (name, sql) in [
             ("copies", COPIES),

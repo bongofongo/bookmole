@@ -33,3 +33,9 @@ CREATE TABLE not_duplicates (
 CREATE UNIQUE INDEX idx_not_duplicates_copies   ON not_duplicates (copy_a, copy_b);
 CREATE UNIQUE INDEX idx_not_duplicates_readings ON not_duplicates (reading_a, reading_b);
 CREATE UNIQUE INDEX idx_not_duplicates_books    ON not_duplicates (book_a, book_b);
+
+-- A row's marks are found by either side of the pair: when it is folded into
+-- another or deleted.
+CREATE INDEX idx_not_duplicates_copy_b    ON not_duplicates (copy_b);
+CREATE INDEX idx_not_duplicates_reading_b ON not_duplicates (reading_b);
+CREATE INDEX idx_not_duplicates_book_b    ON not_duplicates (book_b);

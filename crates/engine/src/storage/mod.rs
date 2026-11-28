@@ -487,28 +487,66 @@ pub(crate) async fn survivor(
     a: i64,
     b: i64,
 ) -> Result<(i64, i64)> {
-    let synced = crate::sync::installed(&mut *conn).await?;
-    let replica = crate::sync::replica()?;
-    let mut ranked = Vec::with_capacity(2);
-    for id in [a, b] {
+    Survivors::of(&mut *conn)
+        .await?
+        .pick(conn, collection, a, b)
+        .await
+}
+
+/// [`survivor`] for many pairs, the sync registry built once.
+pub(crate) struct Survivors {
+    replica: Option<fongo_sync_sqlite::Replica>,
+}
+
+impl Survivors {
+    pub(crate) async fn of(conn: &mut SqliteConnection) -> Result<Survivors> {
+        let replica = if crate::sync::installed(conn).await? {
+            Some(crate::sync::replica()?)
+        } else {
+            None
+        };
+        Ok(Survivors { replica })
+    }
+
+    pub(crate) async fn pick(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+        a: i64,
+        b: i64,
+    ) -> Result<(i64, i64)> {
+        let (ra, rb) = (
+            self.rank(conn, collection, a).await?,
+            self.rank(conn, collection, b).await?,
+        );
+        Ok(if ra <= rb { (a, b) } else { (b, a) })
+    }
+
+    /// The key a row is ordered by: the lesser remains.
+    pub(crate) async fn rank(
+        &self,
+        conn: &mut SqliteConnection,
+        collection: &str,
+        id: i64,
+    ) -> Result<Rank> {
         let created: i64 =
             sqlx::query_scalar(&format!("SELECT created_at FROM {collection} WHERE id = ?"))
                 .bind(id)
                 .fetch_one(&mut *conn)
                 .await?;
-        let gid = if synced {
-            replica
+        let gid = match &self.replica {
+            Some(replica) => replica
                 .gid_of(&mut *conn, collection, id)
                 .await
-                .map_err(crate::sync::kernel)?
-        } else {
-            None
+                .map_err(crate::sync::kernel)?,
+            None => None,
         };
-        ranked.push(((created, gid.is_none(), gid, id), id));
+        Ok((created, gid.is_none(), gid, id))
     }
-    ranked.sort();
-    Ok((ranked[0].1, ranked[1].1))
 }
+
+/// `(created_at, no sync id, sync id, local id)`.
+pub(crate) type Rank = (i64, bool, Option<fongo_sync_sqlite::core::Gid>, i64);
 
 pub(crate) fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
