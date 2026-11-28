@@ -3,8 +3,8 @@
 
 use bookmole::test_server::{HttpServer, TestServer};
 use bookmole_api::{
-    Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, EntryShowDto,
-    EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome, PossibleDuplicatesDto,
+    Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
+    EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome, PossibleDuplicatesDto,
     ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response, SyncStatusDto, TenureDto,
 };
 
@@ -868,4 +868,126 @@ async fn set_pages_of(d: &Device, id: i64, pages: i64) {
         )
         .await
         .unwrap();
+}
+
+async fn borrow(d: &Device, book_id: i64) -> i64 {
+    d.api
+        .add_copy(NewCopyDto {
+            book_id,
+            form: Some(CopyFormDto::Print),
+            tenure: TenureDto::Borrowed,
+            have_now: None,
+            from_whom: None,
+            app: None,
+            location: None,
+            started_at: None,
+            due_at: None,
+            note: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+async fn copies_of_romola(d: &Device) -> Vec<i64> {
+    let book = d.api.resolve_books("Romola").await.unwrap()[0].id.unwrap();
+    let mut ids: Vec<i64> = d
+        .api
+        .copies_for_book(book)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.tenure == TenureDto::Borrowed)
+        .map(|c| c.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+async fn marked(d: &Device) -> PossibleDuplicatesDto {
+    match wire(d, Request::MarkedNotDuplicates).await.unwrap() {
+        Response::PossibleDuplicates(found) => found,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn mark(d: &Device, ids: Vec<i64>) {
+    let marked = wire(
+        d,
+        Request::MarkNotDuplicates {
+            kind: DuplicateKindDto::Copies,
+            ids,
+        },
+    )
+    .await;
+    assert_eq!(marked.unwrap(), Response::Unit);
+}
+
+/// Romola borrowed twice is two borrowings, not one recorded twice. Marked so on one device, the
+/// pair leaves the listing on both; a third borrowing made elsewhere brings the whole group back,
+/// and the device it arrives on is told; both devices marking the three at once keep them out;
+/// taking the marks back lists them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_marked_as_not_duplicates_stay_out_of_the_listing_on_every_device() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let romola = save(&a, "Romola", "9780140434705").await;
+    borrow(&a, romola).await;
+    borrow(&a, romola).await;
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+    assert_eq!(duplicates(&b).await.copies.len(), 1);
+
+    mark(&a, copies_of_romola(&a).await).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(is_empty(&duplicates(d).await));
+        assert_eq!(marked(d).await.copies.len(), 1);
+    }
+
+    let on_b = b.api.resolve_books("Romola").await.unwrap()[0].id.unwrap();
+    borrow(&b, on_b).await;
+    b.api.sync_now().await.unwrap();
+    assert_eq!(
+        a.api.sync_now().await.unwrap().duplicates_arrived,
+        Some(true)
+    );
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let found = duplicates(d).await;
+        assert_eq!(found.copies.len(), 1, "{found:?}");
+        assert_eq!(found.copies[0].copy_ids.len(), 3);
+    }
+
+    for d in [&a, &b] {
+        mark(d, copies_of_romola(d).await).await;
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(is_empty(&duplicates(d).await));
+    }
+
+    let taken_back = wire(
+        &b,
+        Request::UnmarkNotDuplicates {
+            kind: DuplicateKindDto::Copies,
+            ids: copies_of_romola(&b).await,
+        },
+    )
+    .await;
+    assert_eq!(taken_back.unwrap(), Response::Bool(true));
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(duplicates(d).await.copies[0].copy_ids.len(), 3);
+        assert!(is_empty(&marked(d).await));
+    }
 }

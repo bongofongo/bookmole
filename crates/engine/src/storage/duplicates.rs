@@ -1,6 +1,7 @@
 //! Rows that may be one thing recorded twice and that nothing merges on its own: copies, readings,
 //! and books without an ISBN. Read from the rows each time and never stored; the reader decides,
-//! with `merge_copies`, `merge_readings` and `merge_books`.
+//! with `merge_copies`, `merge_readings` and `merge_books`, or marks rows as two things, which
+//! keeps their group out of the listing until a row joins it (`not_duplicates`).
 //!
 //! Every query groups with a window function over one sort, so the whole library costs a sort and
 //! a set of book ids costs an index lookup for each.
@@ -9,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{Row, SqliteConnection};
 
-use super::Storage;
-use crate::error::Result;
+use super::{Storage, now_unix};
+use crate::error::{EngineError, Result};
 
 /// What [`Storage::possible_duplicates`] found. Each group holds two or more ids in ascending
 /// order.
@@ -67,6 +68,119 @@ pub enum BooksAlike {
     GoogleBooksId,
 }
 
+/// A kind of row the reader can mark as not duplicates of one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DuplicateKind {
+    Copies,
+    Readings,
+    Books,
+}
+
+impl DuplicateKind {
+    const ALL: [DuplicateKind; 3] = [Self::Copies, Self::Readings, Self::Books];
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::Copies => "copies",
+            Self::Readings => "readings",
+            Self::Books => "books",
+        }
+    }
+
+    /// The columns of `not_duplicates` that name a pair of this kind.
+    fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Copies => ("copy_a", "copy_b"),
+            Self::Readings => ("reading_a", "reading_b"),
+            Self::Books => ("book_a", "book_b"),
+        }
+    }
+}
+
+/// Most rows one mark names. A group of possible duplicates is a handful of rows; this bounds the
+/// pairs one call writes.
+const MOST_MARKED: usize = 64;
+
+/// Every pair marked as not duplicates, either way round, as `(kind, lesser id, greater id)`.
+#[derive(Debug, Default)]
+struct Marks(BTreeSet<(DuplicateKind, i64, i64)>);
+
+impl Marks {
+    async fn read(conn: &mut SqliteConnection) -> Result<Marks> {
+        let rows = sqlx::query(
+            "SELECT copy_a, copy_b, reading_a, reading_b, book_a, book_b FROM not_duplicates",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut marks = BTreeSet::new();
+        for r in &rows {
+            for kind in DuplicateKind::ALL {
+                let (a, b) = kind.columns();
+                if let (Some(a), Some(b)) = (r.try_get::<Option<i64>, _>(a)?, r.try_get(b)?) {
+                    marks.insert((kind, a.min(b), a.max(b)));
+                }
+            }
+        }
+        Ok(Marks(marks))
+    }
+
+    /// Whether every two of `ids` are marked.
+    fn cover(&self, kind: DuplicateKind, ids: &[i64]) -> bool {
+        ids.iter().enumerate().all(|(i, &a)| {
+            ids[i + 1..]
+                .iter()
+                .all(|&b| self.0.contains(&(kind, a.min(b), a.max(b))))
+        })
+    }
+
+    /// What [`find`] found, as `(listed, marked)`: the groups some pair of which is not marked,
+    /// and those every pair of which is.
+    fn split(&self, found: PossibleDuplicates) -> (PossibleDuplicates, PossibleDuplicates) {
+        let (mut listed, mut marked) =
+            (PossibleDuplicates::default(), PossibleDuplicates::default());
+        for g in found.copies {
+            if self.cover(DuplicateKind::Copies, &g.copy_ids) {
+                marked.copies.push(g);
+            } else {
+                listed.copies.push(g);
+            }
+        }
+        for g in found.readings {
+            if self.cover(DuplicateKind::Readings, &g.reading_ids) {
+                marked.readings.push(g);
+            } else {
+                listed.readings.push(g);
+            }
+        }
+        for g in found.books {
+            if self.cover(DuplicateKind::Books, &g.book_ids) {
+                marked.books.push(g);
+            } else {
+                listed.books.push(g);
+            }
+        }
+        (listed, marked)
+    }
+}
+
+/// `ids` once each, ascending, refused unless two to [`MOST_MARKED`].
+fn two_or_more(ids: &[i64]) -> Result<Vec<i64>> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() < 2 {
+        return Err(EngineError::InvalidInput(
+            "name at least two rows that are not one thing recorded twice".into(),
+        ));
+    }
+    if ids.len() > MOST_MARKED {
+        return Err(EngineError::InvalidInput(format!(
+            "name at most {MOST_MARKED} rows at once"
+        )));
+    }
+    Ok(ids)
+}
+
 /// Of each table, the columns a change to which can make a row alike another, and the key of
 /// each kind of group its rows fall in, `{r}` standing for the row: NULL where the row is in no
 /// group of that kind. A row joins a group of a kind only by a change to that kind's key.
@@ -82,9 +196,9 @@ pub(super) const KEYS: [(&str, &[&str], &[&str]); 3] = [
         &[
             "CASE WHEN {r}status = 'finished' AND {r}finished_at IS NOT NULL
                   THEN {r}book_id || '|' || date({r}finished_at, 'unixepoch') END",
+            // Not the status: an open reading picked up or put down again stays in its group.
             "CASE WHEN {r}status = 'abandoned' OR {r}finished_at IS NULL
-                  THEN {r}book_id || '|' || COALESCE(date({r}started_at, 'unixepoch'), '')
-                       || '|' || {r}status END",
+                  THEN {r}book_id || '|' || COALESCE(date({r}started_at, 'unixepoch'), '') END",
         ],
     ),
     (
@@ -374,6 +488,7 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
         return Ok(false);
     }
     let found = find(conn, Some(&serde_json::to_string(&books)?)).await?;
+    let found = Marks::read(conn).await?.split(found).0;
     let none = BTreeSet::new();
     let joined_by = |table: &'static str, kind: usize| joined.get(&(table, kind)).unwrap_or(&none);
     let any = |ids: &[i64], rows: &BTreeSet<i64>| ids.iter().any(|id| rows.contains(id));
@@ -401,10 +516,95 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
 }
 
 impl Storage {
-    /// Rows that may be one thing recorded twice and that nothing merges on its own.
+    /// Rows that may be one thing recorded twice and that nothing merges on its own, but for the
+    /// groups every two of whose rows are marked as not duplicates.
     pub async fn possible_duplicates(&self) -> Result<PossibleDuplicates> {
         let mut conn = self.pool().acquire().await?;
-        find(&mut conn, None).await
+        let found = find(&mut conn, None).await?;
+        Ok(Marks::read(&mut conn).await?.split(found).0)
+    }
+
+    /// The groups [`Self::possible_duplicates`] leaves out: every two of their rows are marked as
+    /// not duplicates.
+    pub async fn marked_not_duplicates(&self) -> Result<PossibleDuplicates> {
+        let mut conn = self.pool().acquire().await?;
+        let found = find(&mut conn, None).await?;
+        Ok(Marks::read(&mut conn).await?.split(found).1)
+    }
+
+    /// Marks every two of `ids`, rows of `kind`, as two things rather than one recorded twice.
+    /// Copies and readings must be of one book. Marking a pair already marked changes nothing.
+    pub async fn mark_not_duplicates(&self, kind: DuplicateKind, ids: &[i64]) -> Result<()> {
+        let ids = two_or_more(ids)?;
+        let table = kind.table();
+        let book = if kind == DuplicateKind::Books {
+            "id"
+        } else {
+            "book_id"
+        };
+        // Immediate: a read before the write would otherwise fail at once on a sync's lock.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<(i64, i64)> = sqlx::query_as(&format!(
+            "SELECT id, {book} FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
+        ))
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        if rows.len() != ids.len() {
+            let missing: Vec<String> = ids
+                .iter()
+                .filter(|id| !rows.iter().any(|r| r.0 == **id))
+                .map(ToString::to_string)
+                .collect();
+            return Err(EngineError::NotFound(format!(
+                "{table} {}",
+                missing.join(", ")
+            )));
+        }
+        if kind != DuplicateKind::Books && rows.iter().any(|r| r.1 != rows[0].1) {
+            return Err(EngineError::InvalidInput(format!(
+                "these {table} belong to different books, so they cannot be one thing recorded \
+                 twice"
+            )));
+        }
+        let (ca, cb) = kind.columns();
+        let insert = format!(
+            "INSERT INTO not_duplicates ({ca}, {cb}, created_at)
+             SELECT ?1, ?2, ?3
+              WHERE NOT EXISTS (SELECT 1 FROM not_duplicates
+                                 WHERE ({ca} = ?1 AND {cb} = ?2) OR ({ca} = ?2 AND {cb} = ?1))"
+        );
+        let now = now_unix();
+        for (i, &x) in ids.iter().enumerate() {
+            for &y in &ids[i + 1..] {
+                // The order a fold would pick the row that remains in, so two devices marking the
+                // same pair write equal rows.
+                let (a, b) = super::survivor(&mut tx, table, x, y).await?;
+                sqlx::query(&insert)
+                    .bind(a)
+                    .bind(b)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes back the marks between every two of `ids`, rows of `kind`; whether there were any.
+    pub async fn unmark_not_duplicates(&self, kind: DuplicateKind, ids: &[i64]) -> Result<bool> {
+        let ids = two_or_more(ids)?;
+        let (ca, cb) = kind.columns();
+        let done = sqlx::query(&format!(
+            "DELETE FROM not_duplicates
+              WHERE {ca} IN (SELECT value FROM json_each(?1))
+                AND {cb} IN (SELECT value FROM json_each(?1))"
+        ))
+        .bind(serde_json::to_string(&ids)?)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Whether any of `arrived` is now a possible duplicate.
@@ -590,6 +790,52 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A put-down group marked whole leaves the listing, and a row that joins it brings it back
+    /// whole; a group marked only in part stays.
+    #[tokio::test]
+    async fn a_group_is_left_out_only_while_every_two_of_its_rows_are_marked() {
+        let s = fresh().await;
+        let book = s.upsert_book(&eliot("Romola"), None).await.unwrap();
+        let put_down = |start: i64| {
+            let s = s.clone();
+            async move {
+                s.record_reading(book, Some(start), Some(start + DAY), "abandoned", "manual")
+                    .await
+                    .unwrap()
+            }
+        };
+        let (one, two, three) = (
+            put_down(OCT_4).await,
+            put_down(OCT_4 + 60).await,
+            put_down(OCT_4 + 120).await,
+        );
+        s.mark_not_duplicates(DuplicateKind::Readings, &[one, two])
+            .await
+            .unwrap();
+        assert_eq!(s.possible_duplicates().await.unwrap().readings.len(), 1);
+        assert!(s.marked_not_duplicates().await.unwrap().is_empty());
+        s.mark_not_duplicates(DuplicateKind::Readings, &[one, two, three])
+            .await
+            .unwrap();
+        assert!(s.possible_duplicates().await.unwrap().is_empty());
+        let marked = s.marked_not_duplicates().await.unwrap();
+        assert_eq!(marked.readings[0].reading_ids, [one, two, three]);
+        assert_eq!(marked.readings[0].alike, ReadingsAlike::PutDownSameStart);
+        let four = put_down(OCT_4 + 180).await;
+        let found = s.possible_duplicates().await.unwrap();
+        assert_eq!(found.readings[0].reading_ids, [one, two, three, four]);
+        assert!(
+            s.unmark_not_duplicates(DuplicateKind::Readings, &[one, two])
+                .await
+                .unwrap()
+        );
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM not_duplicates")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 2, "only the mark between the two named goes");
     }
 
     /// Asked about a few rows, the answer is the whole library's answer for them.
