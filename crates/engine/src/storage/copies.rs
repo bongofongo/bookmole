@@ -114,12 +114,24 @@ async fn copy_in(conn: &mut SqliteConnection, id: i64) -> Result<Option<Copy>> {
 /// Folds `drop` into `keep`: places move, gaps fill (`keep` wins), notes join. `have_now` is filled
 /// only when `keep` has not answered.
 async fn merge_copies_in(conn: &mut SqliteConnection, keep: i64, drop: i64) -> Result<()> {
-    if keep == drop {
+    fold_copies(conn, keep, drop, keep, drop).await
+}
+
+/// Folds the row `goes` into the row `stays`, which takes the values of `keep` with the gaps
+/// filled from `other`; `{stays, goes}` and `{keep, other}` name the same two copies.
+async fn fold_copies(
+    conn: &mut SqliteConnection,
+    stays: i64,
+    goes: i64,
+    keep: i64,
+    other: i64,
+) -> Result<()> {
+    if keep == other {
         return Ok(());
     }
-    let (Some(k), Some(d)) = (copy_in(conn, keep).await?, copy_in(conn, drop).await?) else {
+    let (Some(k), Some(d)) = (copy_in(conn, keep).await?, copy_in(conn, other).await?) else {
         return Err(EngineError::InvalidInput(format!(
-            "no such copy to merge: {keep} / {drop}"
+            "no such copy to merge: {keep} / {other}"
         )));
     };
     if k.book_id != d.book_id {
@@ -128,14 +140,14 @@ async fn merge_copies_in(conn: &mut SqliteConnection, keep: i64, drop: i64) -> R
         ));
     }
     sqlx::query("UPDATE copy_places SET copy_id = ? WHERE copy_id = ?")
-        .bind(keep)
-        .bind(drop)
+        .bind(stays)
+        .bind(goes)
         .execute(&mut *conn)
         .await?;
     // Highlights made in the absorbed copy were made in the survivor; the FK would otherwise null them.
     sqlx::query("UPDATE highlights SET copy_id = ? WHERE copy_id = ?")
-        .bind(keep)
-        .bind(drop)
+        .bind(stays)
+        .bind(goes)
         .execute(&mut *conn)
         .await?;
     let note = match (&k.note, &d.note) {
@@ -167,11 +179,11 @@ async fn merge_copies_in(conn: &mut SqliteConnection, keep: i64, drop: i64) -> R
     .bind(k.unreadable || d.unreadable)
     .bind(note)
     .bind(now_unix())
-    .bind(keep)
+    .bind(stays)
     .execute(&mut *conn)
     .await?;
     sqlx::query("DELETE FROM copies WHERE id = ?")
-        .bind(drop)
+        .bind(goes)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -358,12 +370,27 @@ impl Storage {
         Ok(outcome)
     }
 
-    /// Merges `drop` into `keep`; errors if they belong to different books.
-    pub async fn merge_copies(&self, keep: i64, drop: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
-        merge_copies_in(&mut tx, keep, drop).await?;
+    /// Folds two copies of one book into one, whose fields are `keep`'s with the gaps filled from
+    /// `other`'s, and returns the copy that remains. Which row remains is [`super::survivor`]'s
+    /// choice, the same on every device, so the same fold made on two devices with the copies
+    /// named either way round removes the same row. Errors if they belong to different books.
+    pub async fn merge_copies(&self, keep: i64, other: i64) -> Result<i64> {
+        if keep == other {
+            return Err(EngineError::InvalidInput(
+                "that is one copy; name two copies of one book".into(),
+            ));
+        }
+        // Immediate: a read before the write would otherwise fail at once on a sync's lock.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if copy_in(&mut tx, keep).await?.is_none() || copy_in(&mut tx, other).await?.is_none() {
+            return Err(EngineError::InvalidInput(format!(
+                "no such copy to merge: {keep} / {other}"
+            )));
+        }
+        let (stays, goes) = super::survivor(&mut tx, "copies", keep, other).await?;
+        fold_copies(&mut tx, stays, goes, keep, other).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(stays)
     }
 
     /// Records `last_hash`, `last_mtime` and `last_seen_at` = now; new bytes at a known place are the

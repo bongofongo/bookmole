@@ -60,22 +60,24 @@ pub enum SyncCmd {
     /// or put down having begun on one day; books without an ISBN under one title and author, or
     /// one Open Library or Google Books id. Nothing is changed.
     Duplicates,
-    /// Fold one copy of a book into another (places, highlights and notes move)
+    /// Fold two copies of a book into one (places, highlights and notes move), as `merge` folds
+    /// two books
     MergeCopies {
-        /// The copy to keep
+        /// The duplicate: its details fill only what the kept copy lacks
+        duplicate: i64,
+        /// The copy whose details to keep
         keep: i64,
-        /// The duplicate, deleted once folded in
-        drop: i64,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
     },
-    /// Fold one reading of a book into another (highlights, notes and logged days move)
+    /// Fold two readings of a book into one (highlights, notes and logged days move), as `merge`
+    /// folds two books
     MergeReadings {
-        /// The reading to keep; its status and finish stay
+        /// The duplicate: its page and device details fill only what the kept reading lacks
+        duplicate: i64,
+        /// The reading whose status, finish and reflection to keep
         keep: i64,
-        /// The duplicate, deleted once folded in
-        drop: i64,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
@@ -91,12 +93,16 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
         SyncCmd::Duplicates => duplicates(engine).await,
-        SyncCmd::MergeCopies { keep, drop, yes } => {
-            merge(engine, Merge::Copies, keep, drop, yes).await
-        }
-        SyncCmd::MergeReadings { keep, drop, yes } => {
-            merge(engine, Merge::Readings, keep, drop, yes).await
-        }
+        SyncCmd::MergeCopies {
+            duplicate,
+            keep,
+            yes,
+        } => merge(engine, Merge::Copies, duplicate, keep, yes).await,
+        SyncCmd::MergeReadings {
+            duplicate,
+            keep,
+            yes,
+        } => merge(engine, Merge::Readings, duplicate, keep, yes).await,
     }
 }
 
@@ -279,7 +285,7 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             ids.join(", ")
         ));
     }
-    if o.duplicates_arrived {
+    if o.duplicates_arrived == Some(true) {
         lines.push(
             "some of what came in may already have been here; `bookmole sync duplicates` \
              shows what may be recorded twice."
@@ -375,7 +381,7 @@ async fn duplicate_lines(engine: &Engine, found: &PossibleDuplicates) -> Result<
     if !found.copies.is_empty() {
         lines.push(
             "copies of one book of the same form and tenure; \
-             `bookmole sync merge-copies <keep> <duplicate>` folds one into the other:"
+             `bookmole sync merge-copies <duplicate> <keep>` folds one into the other:"
                 .into(),
         );
         for g in &found.copies {
@@ -386,7 +392,7 @@ async fn duplicate_lines(engine: &Engine, found: &PossibleDuplicates) -> Result<
     if !found.readings.is_empty() {
         lines.push(
             "readings that may be one read; \
-             `bookmole sync merge-readings <keep> <duplicate>` folds one into the other:"
+             `bookmole sync merge-readings <duplicate> <keep>` folds one into the other:"
                 .into(),
         );
         for g in &found.readings {
@@ -432,24 +438,27 @@ enum Merge {
     Readings,
 }
 
-async fn merge(engine: &Engine, what: Merge, keep: i64, drop: i64, yes: bool) -> Result<()> {
+async fn merge(engine: &Engine, what: Merge, duplicate: i64, keep: i64, yes: bool) -> Result<()> {
     let noun = match what {
         Merge::Copies => "copy",
         Merge::Readings => "reading",
     };
     if !yes
         && !prompt::confirm(&format!(
-            "fold {noun} #{drop} into {noun} #{keep}? #{drop} is deleted"
+            "fold {noun} #{duplicate} into {noun} #{keep}, keeping #{keep}'s details? \
+             one of the two is deleted"
         ))?
     {
         println!("cancelled.");
         return Ok(());
     }
-    match what {
-        Merge::Copies => engine.merge_copies(keep, drop).await?,
-        Merge::Readings => engine.merge_readings(keep, drop).await?,
-    }
-    println!("folded {noun} #{drop} into #{keep}.");
+    let stays = match what {
+        Merge::Copies => engine.merge_copies(keep, duplicate).await?,
+        Merge::Readings => engine.merge_readings(keep, duplicate).await?,
+    };
+    println!(
+        "folded {noun}s #{duplicate} and #{keep} into {noun} #{stays}, with #{keep}'s details."
+    );
     Ok(())
 }
 
@@ -467,7 +476,7 @@ mod tests {
         let busy = SyncOutcome {
             sent: true,
             received: true,
-            duplicates_arrived: true,
+            duplicates_arrived: Some(true),
             held: vec![SyncRow {
                 collection: "highlights".into(),
                 key: None,

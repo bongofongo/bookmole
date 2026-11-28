@@ -411,7 +411,7 @@ fn sync_duplicates_lists_and_the_merge_commands_fold() {
         "{}",
         none.text()
     );
-    let (copies, readings) = d.engine(async |e| {
+    let (book, copies, readings) = d.engine(async |e| {
         let book = e
             .save_book(&Book {
                 title: Some("Romola".into()),
@@ -426,36 +426,67 @@ fn sync_duplicates_lists_and_the_merge_commands_fold() {
         let storage = e.storage();
         let mut copies = Vec::new();
         let mut readings = Vec::new();
-        for _ in 0..2 {
-            copies.push(
-                storage
-                    .create_copy(&bookmole::NewCopy::new(
-                        book,
-                        Some(bookmole::CopyForm::Print),
-                        bookmole::Tenure::Own,
-                        bookmole::LearnedFrom::User,
-                    ))
-                    .await
-                    .unwrap()
-                    .id,
+        for (location, source) in [("the study", "manual"), ("the attic", "goodreads")] {
+            let mut copy = bookmole::NewCopy::new(
+                book,
+                Some(bookmole::CopyForm::Print),
+                bookmole::Tenure::Own,
+                bookmole::LearnedFrom::User,
             );
+            copy.location = Some(location.into());
+            copies.push(storage.create_copy(&copy).await.unwrap().id);
             readings.push(
                 storage
-                    .record_reading(book, None, Some(1_728_000_000), "finished", "manual")
+                    .record_reading(book, None, Some(1_728_000_000), "finished", source)
                     .await
                     .unwrap(),
             );
         }
-        (copies, readings)
+        (book, copies, readings)
     });
     let found = d.run(&["sync", "duplicates"]);
     for named in ["merge-copies", "merge-readings", "Romola"] {
         assert!(found.stdout.contains(named), "{}", found.text());
     }
-    let (keep, drop) = (copies[0].to_string(), copies[1].to_string());
-    d.run(&["sync", "merge-copies", &keep, &drop, "--yes"]);
-    let (keep, drop) = (readings[0].to_string(), readings[1].to_string());
-    d.run(&["sync", "merge-readings", &keep, &drop, "--yes"]);
+    // The duplicate comes first and the kept details second, as with `bookmole merge`; the older
+    // row is the one that remains, carrying the kept one's details.
+    let folded = d.run(&[
+        "sync",
+        "merge-copies",
+        &copies[0].to_string(),
+        &copies[1].to_string(),
+        "--yes",
+    ]);
+    assert!(
+        folded.stdout.contains(&format!("into copy #{}", copies[0])),
+        "{}",
+        folded.text()
+    );
+    let folded = d.run(&[
+        "sync",
+        "merge-readings",
+        &readings[0].to_string(),
+        &readings[1].to_string(),
+        "--yes",
+    ]);
+    assert!(
+        folded
+            .stdout
+            .contains(&format!("into reading #{}", readings[0])),
+        "{}",
+        folded.text()
+    );
+    let (location, source) = d.engine(async |e| {
+        let storage = e.storage();
+        let copy = storage.get_copy(copies[0]).await.unwrap().unwrap();
+        let left = storage.list_readings(book).await.unwrap();
+        assert!(storage.get_copy(copies[1]).await.unwrap().is_none());
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, readings[0]);
+        (copy.location, left[0].source.clone())
+    });
+    assert_eq!(location.as_deref(), Some("the attic"));
+    assert_eq!(source, "goodreads");
     let after = d.run(&["sync", "duplicates"]);
     assert_eq!(
         after.stdout,

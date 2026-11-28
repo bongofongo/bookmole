@@ -611,16 +611,18 @@ async fn after_a_rejoin_every_possible_duplicate_can_be_folded_away() {
             break;
         }
         for g in &found.copies {
-            let [keep, drop] = g.copy_ids[..] else {
+            let [keep, other] = g.copy_ids[..] else {
                 panic!("{g:?}")
             };
-            wire(&a, Request::MergeCopies { keep, drop }).await.unwrap();
+            wire(&a, Request::MergeCopies { keep, other })
+                .await
+                .unwrap();
         }
         for g in &found.readings {
-            let [keep, drop] = g.reading_ids[..] else {
+            let [keep, other] = g.reading_ids[..] else {
                 panic!("{g:?}")
             };
-            wire(&a, Request::MergeReadings { keep, drop })
+            wire(&a, Request::MergeReadings { keep, other })
                 .await
                 .unwrap();
         }

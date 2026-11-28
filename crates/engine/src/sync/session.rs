@@ -116,10 +116,6 @@ impl fmt::Debug for RecoveryCode {
 
 /// What one [`Engine::sync_now`] did. It says whether things happened, never how many.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each says whether one thing happened, apart from the others"
-)]
 pub struct SyncOutcome {
     /// The sync wrote rows here, besides collecting this device's own edits: changes another
     /// device sent, or rows it could write only now, such as one held back until an edit here
@@ -140,9 +136,10 @@ pub struct SyncOutcome {
     /// Books whose cover changed on another device. A sync downloads nothing; the caller fetches
     /// these as it fetches any cover.
     pub covers_to_fetch: Vec<i64>,
-    /// A book, copy or reading this sync brought in or changed may now be one already here
-    /// recorded twice: [`crate::Engine::possible_duplicates`] lists them.
-    pub duplicates_arrived: bool,
+    /// A book, copy or reading this sync brought in or changed now makes a possible duplicate
+    /// that was not one before: [`crate::Engine::possible_duplicates`] lists them. `None` when
+    /// that could not be asked; the sync itself succeeded.
+    pub duplicates_arrived: Option<bool>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -686,7 +683,14 @@ impl Engine {
             }
         }
         outcome.received |= prepared_wrote;
-        outcome.duplicates_arrived = self.storage.duplicates_arrived(&receiver.arrived).await?;
+        outcome.duplicates_arrived = match self.storage.duplicates_arrived(&receiver.arrived).await
+        {
+            Ok(arrived) => Some(arrived),
+            Err(error) => {
+                tracing::warn!(%error, "could not ask whether the sync brought in duplicates");
+                None
+            }
+        };
         outcome.conflicts = self.conflicts_of(&replica, conflicts).await?;
         let after = super::after_sync(
             &self.storage,
