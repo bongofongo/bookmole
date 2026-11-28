@@ -119,6 +119,24 @@ pub(super) async fn stamp(
     Ok(())
 }
 
+/// Gives `to` exactly `from`'s claims on the listed fields: `to`'s own claims on them go, even
+/// where `from` has none, because the values those claims attributed are being replaced.
+pub(super) async fn take_claims(
+    conn: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+    fields: &[&'static str],
+) -> Result<()> {
+    for field in fields {
+        sqlx::query("DELETE FROM field_provenance WHERE book_id = ? AND field = ?")
+            .bind(to)
+            .bind(field)
+            .execute(&mut *conn)
+            .await?;
+    }
+    move_claims(conn, from, to, fields).await
+}
+
 /// Moves `src`'s claims to `dst` for the listed fields only, since `merge_books`' fill is
 /// `dst`-wins.
 /// `UPDATE OR IGNORE`: a field both books claim cannot move, and the loser cascades away.

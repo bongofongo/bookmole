@@ -1,7 +1,7 @@
 //! Sync across the seam: two libraries, each its own data directory, syncing through a server on
 //! a loopback port, driven by typed methods and by dispatch as a frontend would.
 
-use bookmole::test_server::TestServer;
+use bookmole::test_server::{HttpServer, TestServer};
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, EntryShowDto,
     EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome, PossibleDuplicatesDto,
@@ -648,4 +648,224 @@ async fn after_a_rejoin_every_possible_duplicate_can_be_folded_away() {
         ),
         (2, 1, 1, 1)
     );
+}
+
+/// A Felix Holt without an ISBN, told apart by `description`, with a finished reading, a
+/// highlight, a reflection on that reading, a print copy and an entry in `list`.
+async fn furnished_felix(d: &Device, description: &str, list: i64) -> i64 {
+    let id = d
+        .api
+        .save_book(BookDto {
+            title: Some("Felix Holt".into()),
+            authors: vec!["George Eliot".into()],
+            description: Some(description.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.api.update_progress(id, None, Some(true)).await.unwrap();
+    d.api
+        .create_highlight(id, &format!("Marked {description}."), None, None)
+        .await
+        .unwrap();
+    d.api.open_reflection(id, None).await.unwrap();
+    d.api
+        .add_copy(NewCopyDto {
+            book_id: id,
+            form: Some(CopyFormDto::Print),
+            tenure: TenureDto::Own,
+            have_now: None,
+            from_whom: None,
+            app: None,
+            location: None,
+            started_at: None,
+            due_at: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+    d.api.add_to_list(list, id, None).await.unwrap();
+    id
+}
+
+/// The book on `d` whose description is `description`.
+async fn felix_on(d: &Device, description: &str) -> i64 {
+    let found = d.api.resolve_books("Felix Holt").await.unwrap();
+    found
+        .iter()
+        .find(|b| b.description.as_deref() == Some(description))
+        .and_then(|b| b.id)
+        .unwrap_or_else(|| panic!("{description}: {found:?}"))
+}
+
+/// Two synced devices holding two Felix Holts, each furnished, and the list both are in.
+async fn two_felixes(server: &TestServer) -> (HttpServer, Device, Device) {
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let list = a.api.create_list("Eliot", None).await.unwrap().id;
+    furnished_felix(&a, "the one", list).await;
+    furnished_felix(&a, "the other", list).await;
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+    (http, a, b)
+}
+
+async fn merge(d: &Device, src: i64, dst: i64) -> i64 {
+    match wire(d, Request::MergeBooks { src, dst }).await.unwrap() {
+        Response::MergeReport(report) => report.remains.unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Both books' readings, highlights, reflections and copies under one book, and the book once in
+/// the list. Both readings, finished the same day, and both copies stay and are listed as
+/// possible duplicates: the reader folds those on their own.
+async fn one_felix_with_everything(d: &Device) {
+    let c = counts(d).await;
+    assert_eq!(
+        (
+            c.books,
+            c.readings,
+            c.highlights,
+            c.copies,
+            c.entries,
+            c.notes
+        ),
+        (1, 2, 2, 2, 1, 2),
+        "{c:?}"
+    );
+    let found = duplicates(d).await;
+    assert_eq!(
+        (found.readings.len(), found.copies.len(), found.books.len()),
+        (1, 1, 0),
+        "{found:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_folding_the_same_two_books_either_way_round_keep_one() {
+    let server = TestServer::default();
+    let (_http, a, b) = two_felixes(&server).await;
+    let kept_on_a = merge(
+        &a,
+        felix_on(&a, "the other").await,
+        felix_on(&a, "the one").await,
+    )
+    .await;
+    let kept_on_b = merge(
+        &b,
+        felix_on(&b, "the one").await,
+        felix_on(&b, "the other").await,
+    )
+    .await;
+    let kept_on_a = a.api.get_book(kept_on_a).await.unwrap().unwrap();
+    let kept_on_b = b.api.get_book(kept_on_b).await.unwrap().unwrap();
+    assert_eq!(kept_on_a.description.as_deref(), Some("the one"));
+    assert_eq!(kept_on_b.description.as_deref(), Some("the other"));
+    converge(&[&a, &b]).await;
+    let mut shown = Vec::new();
+    for d in [&a, &b] {
+        one_felix_with_everything(d).await;
+        shown.push(
+            d.api.resolve_books("Felix Holt").await.unwrap()[0]
+                .description
+                .clone(),
+        );
+    }
+    assert_eq!(shown[0], shown[1], "one book, shown alike");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_folding_the_same_two_books_the_same_way_round_keep_one() {
+    let server = TestServer::default();
+    let (_http, a, b) = two_felixes(&server).await;
+    for d in [&a, &b] {
+        merge(
+            d,
+            felix_on(d, "the other").await,
+            felix_on(d, "the one").await,
+        )
+        .await;
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        one_felix_with_everything(d).await;
+        assert_eq!(
+            d.api.resolve_books("Felix Holt").await.unwrap()[0]
+                .description
+                .as_deref(),
+            Some("the one")
+        );
+    }
+}
+
+/// While one device folds, the other edits both books and marks a passage in each. Its edit to
+/// the book whose row remains survives, and so does the passage it marked there; its edit to the
+/// row removed, and the passage marked in it, go with that row on both devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
+    let server = TestServer::default();
+    let (_http, a, b) = two_felixes(&server).await;
+    merge(
+        &a,
+        felix_on(&a, "the other").await,
+        felix_on(&a, "the one").await,
+    )
+    .await;
+    let rows = [
+        (felix_on(&b, "the one").await, 400),
+        (felix_on(&b, "the other").await, 500),
+    ];
+    for (id, pages) in rows {
+        set_pages_of(&b, id, pages).await;
+        b.api
+            .create_highlight(id, &format!("Marked at {pages} pages."), None, None)
+            .await
+            .unwrap();
+    }
+    converge(&[&a, &b]).await;
+    let remains = b.api.resolve_books("Felix Holt").await.unwrap()[0]
+        .id
+        .unwrap();
+    let (_, pages) = rows.into_iter().find(|(id, _)| *id == remains).unwrap();
+    for d in [&a, &b] {
+        let books = d.api.resolve_books("Felix Holt").await.unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        assert_eq!(books[0].description.as_deref(), Some("the one"));
+        assert_eq!(books[0].page_count, Some(pages));
+        let mut marked: Vec<String> = d
+            .api
+            .list_highlights(books[0].id.unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.text)
+            .filter(|t| t.starts_with("Marked at"))
+            .collect();
+        marked.sort();
+        assert_eq!(marked, [format!("Marked at {pages} pages.")]);
+    }
+}
+
+async fn set_pages_of(d: &Device, id: i64, pages: i64) {
+    d.api
+        .set_book_fields(
+            id,
+            BookDto {
+                page_count: Some(pages),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 }

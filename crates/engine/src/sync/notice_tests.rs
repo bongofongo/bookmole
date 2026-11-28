@@ -648,24 +648,3 @@ async fn one_fold_of_copies_made_on_two_devices_either_way_round_keeps_one_copy(
         );
     }
 }
-
-/// Recorded behaviour, not wanted behaviour: the same two books folded on two devices named
-/// either way round remove both, and everything that hangs off a book goes with them. A book
-/// carries far more than a reading or a copy, so this waits for a change of its own.
-#[tokio::test]
-async fn known_one_fold_of_books_made_on_two_devices_either_way_round_removes_both() {
-    let ((ra, a), (rb, b)) = installed_pair().await;
-    let one = a.upsert_book(&bare("Felix Holt"), None).await.unwrap();
-    let two = a.upsert_book(&bare("Felix Holt"), None).await.unwrap();
-    exchange((&ra, &a), (&rb, &b)).await;
-    let (one_b, two_b) = (
-        same_row((&ra, &a), (&rb, &b), "books", one).await,
-        same_row((&ra, &a), (&rb, &b), "books", two).await,
-    );
-    a.merge_books(two, one).await.unwrap();
-    b.merge_books(one_b, two_b).await.unwrap();
-    exchange((&ra, &a), (&rb, &b)).await;
-    for s in [&a, &b] {
-        assert_eq!(count(s, "SELECT count(*) FROM books").await, 0);
-    }
-}

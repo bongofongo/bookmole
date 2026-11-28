@@ -459,12 +459,12 @@ mod storage_tests {
             .await
             .unwrap();
         assert_eq!(found(&s, "middlemarch").await.len(), 2);
-        s.merge_books(src, dst).await.unwrap();
+        let remains = s.merge_books(src, dst).await.unwrap().remains;
         index_is_true(&s).await;
-        assert_eq!(found(&s, "middlemarch").await, vec![dst]);
-        assert_eq!(found(&s, "978-1-900000-17-8").await, vec![dst]);
+        assert_eq!(found(&s, "middlemarch").await, vec![remains]);
+        assert_eq!(found(&s, "978-1-900000-17-8").await, vec![remains]);
 
-        s.delete_book(dst).await.unwrap();
+        s.delete_book(remains).await.unwrap();
         index_is_true(&s).await;
         assert!(found(&s, "middlemarch").await.is_empty());
         assert!(found(&s, "9781900000178").await.is_empty());

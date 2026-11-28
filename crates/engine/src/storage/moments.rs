@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
@@ -97,6 +97,41 @@ impl Moment {
             occurred_at: at,
         })
     }
+}
+
+/// After a merge of books, the moments of `goes` already shown are recorded as `stays`'s, so the
+/// remaining book does not show again what was shown for the one removed. Where both were shown,
+/// `stays`'s record is kept.
+pub(super) async fn repoint_book(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
+    let first = MomentKind::FirstAnnotation.tag();
+    sqlx::query("UPDATE OR IGNORE moments SET id = ?1 || ':' || ?3 WHERE id = ?1 || ':' || ?2")
+        .bind(first)
+        .bind(goes)
+        .bind(stays)
+        .execute(&mut *conn)
+        .await?;
+    let reached = MomentKind::ReflectionReached {
+        note_id: 0,
+        reached_book_id: 0,
+    }
+    .tag();
+    let pattern = format!("{reached}:*:{goes}");
+    sqlx::query(
+        "UPDATE OR IGNORE moments SET id = substr(id, 1, length(id) - length(?2)) || ?3
+          WHERE id GLOB ?1",
+    )
+    .bind(&pattern)
+    .bind(goes.to_string())
+    .bind(stays.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM moments WHERE id = ?1 || ':' || ?2 OR id GLOB ?3")
+        .bind(first)
+        .bind(goes)
+        .bind(&pattern)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 fn day_of_unix(ts: i64) -> Result<String> {
