@@ -42,8 +42,8 @@ pub use copies::{in_library_sql, touched_sql};
 pub use device_books::LinkedBy;
 pub(crate) use duplicates::Arrived;
 pub use duplicates::{
-    BookDuplicates, BooksAlike, CopyDuplicates, PossibleDuplicates, ReadingDuplicates,
-    ReadingsAlike,
+    BookDuplicates, BooksAlike, CopyDuplicates, DuplicateKind, PossibleDuplicates,
+    ReadingDuplicates, ReadingsAlike,
 };
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
@@ -665,7 +665,7 @@ mod tests {
         .execute(&mut conn)
         .await
         .unwrap();
-        let replica = crate::sync::replica().unwrap();
+        let replica = crate::sync::replica_of_tables(&mut conn).await;
         replica.install(&mut conn).await.unwrap();
         replica.collect(&mut conn).await.unwrap();
         let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
@@ -674,6 +674,7 @@ mod tests {
         conn.close().await.unwrap();
 
         let s = Storage::connect(&url).await.unwrap();
+        let replica = crate::sync::replica().unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
         let hash: String = sqlx::query_scalar("SELECT identity_hash FROM highlights")
             .fetch_one(&mut *conn)
@@ -727,7 +728,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let replica = crate::sync::replica().unwrap();
+        let replica = crate::sync::replica_of_tables(&mut conn).await;
         assert!(replica.install_step(&mut conn, 1).await.unwrap().more);
         let rename =
             |from: &str, to: &str| format!("ALTER TABLE books RENAME COLUMN {from} TO {to}");

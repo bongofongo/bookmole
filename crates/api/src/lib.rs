@@ -1235,6 +1235,23 @@ impl Api {
         Ok(self.engine.merge_readings(keep, other).await?)
     }
 
+    pub async fn mark_not_duplicates(&self, kind: DuplicateKindDto, ids: &[i64]) -> ApiResult<()> {
+        Ok(self.engine.mark_not_duplicates(kind.into(), ids).await?)
+    }
+
+    /// Whether any mark was there to take back.
+    pub async fn unmark_not_duplicates(
+        &self,
+        kind: DuplicateKindDto,
+        ids: &[i64],
+    ) -> ApiResult<bool> {
+        Ok(self.engine.unmark_not_duplicates(kind.into(), ids).await?)
+    }
+
+    pub async fn marked_not_duplicates(&self) -> ApiResult<PossibleDuplicatesDto> {
+        Ok(self.engine.marked_not_duplicates().await?.into())
+    }
+
     async fn note(&self, note_id: i64) -> ApiResult<NoteRecord> {
         self.engine
             .get_note(note_id)
@@ -2030,6 +2047,16 @@ impl Api {
             R::MergeCopies { keep, other } => Response::Id(self.merge_copies(keep, other).await?),
             R::MergeReadings { keep, other } => {
                 Response::Id(self.merge_readings(keep, other).await?)
+            }
+            R::MarkNotDuplicates { kind, ids } => {
+                self.mark_not_duplicates(kind, &ids).await?;
+                Response::Unit
+            }
+            R::UnmarkNotDuplicates { kind, ids } => {
+                Response::Bool(self.unmark_not_duplicates(kind, &ids).await?)
+            }
+            R::MarkedNotDuplicates => {
+                Response::PossibleDuplicates(self.marked_not_duplicates().await?)
             }
         })
     }

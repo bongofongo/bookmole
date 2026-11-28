@@ -1071,6 +1071,21 @@ pub enum Request {
         keep: i64,
         other: i64,
     },
+    /// Mark rows of one kind as two or more things, not one recorded twice: every two of `ids`
+    /// (copies or readings of one book, or books). The mark syncs. `PossibleDuplicates` leaves out
+    /// a group every two of whose rows are marked, on every device, until a row joins it; the
+    /// group is then listed again whole. Marking a pair already marked changes nothing.
+    MarkNotDuplicates {
+        kind: DuplicateKindDto,
+        ids: Vec<i64>,
+    },
+    /// Take back the marks between every two of `ids`. Answers whether there were any.
+    UnmarkNotDuplicates {
+        kind: DuplicateKindDto,
+        ids: Vec<i64>,
+    },
+    /// The groups `PossibleDuplicates` leaves out because every two of their rows are marked.
+    MarkedNotDuplicates,
 }
 
 #[allow(clippy::large_enum_variant)]

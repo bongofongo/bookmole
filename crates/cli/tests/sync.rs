@@ -495,3 +495,79 @@ fn sync_duplicates_lists_and_the_merge_commands_fold() {
         after.text()
     );
 }
+
+/// `sync not-duplicates` keeps a group that is two things out of `sync duplicates`, which says
+/// that groups are left out and how to see them; `--undo` takes the marks back.
+#[test]
+fn sync_not_duplicates_keeps_a_group_out_and_undo_brings_it_back() {
+    let d = Device::new();
+    let copies = d.engine(async |e| {
+        let book = e
+            .save_book(&Book {
+                title: Some("Romola".into()),
+                authors: vec!["George Eliot".into()],
+                isbn_13: Some("9780140434705".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        let mut copies = Vec::new();
+        for _ in 0..2 {
+            let copy = bookmole::NewCopy::new(
+                book,
+                Some(bookmole::CopyForm::Print),
+                bookmole::Tenure::Borrowed,
+                bookmole::LearnedFrom::User,
+            );
+            copies.push(e.storage().create_copy(&copy).await.unwrap().id.to_string());
+        }
+        copies
+    });
+    let listed = d.run(&["sync", "duplicates"]);
+    assert!(
+        listed.stdout.contains("sync not-duplicates"),
+        "{}",
+        listed.text()
+    );
+    let refused = d.try_run(&["sync", "not-duplicates", "copies", &copies[0]]);
+    assert!(!refused.ok, "{}", refused.text());
+
+    let marked = d.run(&["sync", "not-duplicates", "copies", &copies[0], &copies[1]]);
+    assert!(
+        marked.stdout.starts_with("marked copies"),
+        "{}",
+        marked.text()
+    );
+    let left = d.run(&["sync", "duplicates"]);
+    assert_eq!(
+        left.stdout,
+        "nothing here looks recorded twice.\ngroups marked as not duplicates are left out; \
+         `bookmole sync duplicates --marked` lists them.\n",
+        "{}",
+        left.text()
+    );
+    let shown = d.run(&["sync", "duplicates", "--marked"]);
+    for id in &copies {
+        assert!(shown.stdout.contains(&format!("#{id}")), "{}", shown.text());
+    }
+
+    let undone = d.run(&[
+        "sync",
+        "not-duplicates",
+        "copies",
+        &copies[0],
+        &copies[1],
+        "--undo",
+    ]);
+    assert!(undone.stdout.starts_with("took back"), "{}", undone.text());
+    let again = d.run(&["sync", "duplicates"]);
+    assert!(again.stdout.contains("Romola"), "{}", again.text());
+    let none = d.run(&["sync", "duplicates", "--marked"]);
+    assert!(
+        none.stdout.starts_with("nothing is marked"),
+        "{}",
+        none.text()
+    );
+}

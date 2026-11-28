@@ -5,10 +5,10 @@ use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
-    BooksAlike, Engine, EngineError, PossibleDuplicates, ReadingsAlike, SyncError, SyncOutcome,
-    SyncStatus,
+    BooksAlike, DuplicateKind, Engine, EngineError, PossibleDuplicates, ReadingsAlike, SyncError,
+    SyncOutcome, SyncStatus,
 };
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 
 use crate::prompt;
 
@@ -58,8 +58,27 @@ pub enum SyncCmd {
     ///
     /// Copies of one book of the same form and tenure; readings of one book finished on one day,
     /// or put down having begun on one day; books without an ISBN under one title and author, or
-    /// one Open Library or Google Books id. Nothing is changed.
-    Duplicates,
+    /// one Open Library or Google Books id. Groups marked with `sync not-duplicates` are left
+    /// out. Nothing is changed.
+    Duplicates {
+        /// List the groups marked as not duplicates instead
+        #[arg(long)]
+        marked: bool,
+    },
+    /// Mark rows that look alike as two or more things, not one recorded twice
+    ///
+    /// Every two of the ids are marked, and the marks sync. A group every two of whose rows are
+    /// marked leaves `sync duplicates` on every device until another row joins it.
+    NotDuplicates {
+        /// What the ids name
+        kind: Kind,
+        /// Two or more ids, as `sync duplicates` lists them
+        #[arg(required = true, num_args = 2..)]
+        ids: Vec<i64>,
+        /// Take back the marks between these instead
+        #[arg(long)]
+        undo: bool,
+    },
     /// Fold two copies of a book into one (places, highlights and notes move), as `merge` folds
     /// two books
     MergeCopies {
@@ -92,7 +111,10 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
-        SyncCmd::Duplicates => duplicates(engine).await,
+        SyncCmd::Duplicates { marked } => duplicates(engine, marked).await,
+        SyncCmd::NotDuplicates { kind, ids, undo } => {
+            not_duplicates(engine, kind, &ids, undo).await
+        }
         SyncCmd::MergeCopies {
             duplicate,
             keep,
@@ -365,36 +387,135 @@ async fn book_line(engine: &Engine, book_id: i64) -> Result<String> {
         .map_or_else(|| format!("#{book_id}"), |b| crate::render::book_line(&b)))
 }
 
-async fn duplicates(engine: &Engine) -> Result<()> {
-    let found = engine.possible_duplicates().await?;
-    for line in duplicate_lines(engine, &found).await? {
+/// What `sync not-duplicates` marks.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Kind {
+    Copies,
+    Readings,
+    Books,
+}
+
+impl Kind {
+    fn engine(self) -> DuplicateKind {
+        match self {
+            Kind::Copies => DuplicateKind::Copies,
+            Kind::Readings => DuplicateKind::Readings,
+            Kind::Books => DuplicateKind::Books,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Copies => "copies",
+            Kind::Readings => "readings",
+            Kind::Books => "books",
+        }
+    }
+}
+
+async fn duplicates(engine: &Engine, marked: bool) -> Result<()> {
+    let lines = if marked {
+        let found = engine.marked_not_duplicates().await?;
+        if found.is_empty() {
+            vec![
+                "nothing is marked as not duplicates; \
+                 `bookmole sync not-duplicates <kind> <ids>...` marks a group."
+                    .into(),
+            ]
+        } else {
+            let mut lines = vec![
+                "marked as not duplicates, and left out of `bookmole sync duplicates`; \
+                 `bookmole sync not-duplicates --undo <kind> <ids>...` lists a group again:"
+                    .into(),
+            ];
+            lines.extend(group_lines(engine, &found, false).await?);
+            lines
+        }
+    } else {
+        let found = engine.possible_duplicates().await?;
+        let mut lines = if found.is_empty() {
+            vec!["nothing here looks recorded twice.".into()]
+        } else {
+            group_lines(engine, &found, true).await?
+        };
+        if !found.is_empty() {
+            lines.push(
+                "if a group is two things, not one recorded twice, \
+                 `bookmole sync not-duplicates <kind> <ids>...` keeps it out of this list."
+                    .into(),
+            );
+        }
+        if !engine.marked_not_duplicates().await?.is_empty() {
+            lines.push(
+                "groups marked as not duplicates are left out; \
+                 `bookmole sync duplicates --marked` lists them."
+                    .into(),
+            );
+        }
+        lines
+    };
+    for line in lines {
         println!("{line}");
     }
     Ok(())
 }
 
-async fn duplicate_lines(engine: &Engine, found: &PossibleDuplicates) -> Result<Vec<String>> {
-    if found.is_empty() {
-        return Ok(vec!["nothing here looks recorded twice.".into()]);
+async fn not_duplicates(engine: &Engine, kind: Kind, ids: &[i64], undo: bool) -> Result<()> {
+    let named = format!("{} {}", kind.name(), self::ids(ids));
+    if undo {
+        if engine.unmark_not_duplicates(kind.engine(), ids).await? {
+            println!("took back the marks between {named}; `bookmole sync duplicates` lists them.");
+        } else {
+            println!(
+                "no two of {named} were marked as not duplicates; \
+                 `bookmole sync duplicates --marked` lists what is."
+            );
+        }
+        return Ok(());
     }
+    match engine.mark_not_duplicates(kind.engine(), ids).await {
+        Err(e @ (EngineError::NotFound(_) | EngineError::InvalidInput(_))) => {
+            bail!("{e}; `bookmole sync duplicates` lists the groups and their ids")
+        }
+        other => other?,
+    }
+    println!(
+        "marked {named} as not duplicates; `bookmole sync duplicates` leaves them out until \
+         another joins them."
+    );
+    Ok(())
+}
+
+/// The groups of `found`, each under a line saying what they are; with `fold`, each such line
+/// names the command that folds one of them into another.
+async fn group_lines(
+    engine: &Engine,
+    found: &PossibleDuplicates,
+    fold: bool,
+) -> Result<Vec<String>> {
+    let how = |command: &str| {
+        if fold {
+            format!("; `bookmole {command} <duplicate> <keep>` folds one into the other:")
+        } else {
+            ":".into()
+        }
+    };
     let mut lines = Vec::new();
     if !found.copies.is_empty() {
-        lines.push(
-            "copies of one book of the same form and tenure; \
-             `bookmole sync merge-copies <duplicate> <keep>` folds one into the other:"
-                .into(),
-        );
+        lines.push(format!(
+            "copies of one book of the same form and tenure{}",
+            how("sync merge-copies")
+        ));
         for g in &found.copies {
             let book = book_line(engine, g.book_id).await?;
             lines.push(format!("  {book}: copies {}", ids(&g.copy_ids)));
         }
     }
     if !found.readings.is_empty() {
-        lines.push(
-            "readings that may be one read; \
-             `bookmole sync merge-readings <duplicate> <keep>` folds one into the other:"
-                .into(),
-        );
+        lines.push(format!(
+            "readings that may be one read{}",
+            how("sync merge-readings")
+        ));
         for g in &found.readings {
             let book = book_line(engine, g.book_id).await?;
             let why = match g.alike {
@@ -408,11 +529,10 @@ async fn duplicate_lines(engine: &Engine, found: &PossibleDuplicates) -> Result<
         }
     }
     if !found.books.is_empty() {
-        lines.push(
-            "books without an ISBN that may be one book; \
-             `bookmole merge <duplicate> <keep>` folds one into the other:"
-                .into(),
-        );
+        lines.push(format!(
+            "books without an ISBN that may be one book{}",
+            how("merge")
+        ));
         for g in &found.books {
             let why: Vec<&str> = g
                 .alike

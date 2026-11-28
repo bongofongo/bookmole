@@ -201,12 +201,42 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("source")
             .field("tag")
             .field("dismissed_at"),
+        Collection::minted("not_duplicates", "not_duplicates", "id")
+            .owner("copy_a", "copies")
+            .owner("copy_b", "copies")
+            .owner("reading_a", "readings")
+            .owner("reading_b", "readings")
+            .owner("book_a", "books")
+            .owner("book_b", "books")
+            .field("created_at")
+            .identity(&["copy_a", "copy_b"])
+            .identity(&["reading_a", "reading_b"])
+            .identity(&["book_a", "book_b"]),
     ])
     .map_err(kernel)
 }
 
 pub(crate) fn replica() -> Result<Replica> {
     Ok(Replica::new(registry()?))
+}
+
+/// The replica of a build whose registry had only the collections whose tables exist here: an
+/// older build's, for a library not yet migrated to the tables later collections need.
+#[cfg(test)]
+pub(crate) async fn replica_of_tables(conn: &mut SqliteConnection) -> Replica {
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(conn)
+            .await
+            .unwrap();
+    let collections = registry()
+        .unwrap()
+        .collections()
+        .iter()
+        .filter(|c| tables.contains(&c.table))
+        .cloned()
+        .collect();
+    Replica::new(Registry::new(collections).unwrap())
 }
 
 /// Whether sync was ever installed on this database. Asked before anything writes to it.
@@ -691,6 +721,8 @@ mod book_fold_tests;
 mod clash_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod not_duplicates_tests;
 #[cfg(test)]
 mod notice_tests;
 #[cfg(any(test, feature = "internals"))]

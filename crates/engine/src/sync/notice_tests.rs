@@ -648,3 +648,87 @@ async fn one_fold_of_copies_made_on_two_devices_either_way_round_keeps_one_copy(
         );
     }
 }
+
+/// Each apply of one sync records the rows it touches; a row touched by two is judged against
+/// how it stood before the first. A copy that left its group and came back within one sync joined
+/// nothing.
+#[tokio::test]
+async fn a_row_changed_in_two_applies_of_one_sync_is_judged_against_how_it_stood_before_both() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    print_copy(&a, book, CopyForm::Print).await;
+    let copy = print_copy(&a, book, CopyForm::Print).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let on_b = same_row((&ra, &a), (&rb, &b), "copies", copy).await;
+    let mut pages = Vec::new();
+    for form in [CopyForm::File, CopyForm::Print] {
+        let mut changed = b.get_copy(on_b).await.unwrap().unwrap();
+        changed.form = Some(form);
+        b.update_copy(&changed).await.unwrap();
+        let out = outbox((&rb, &b)).await;
+        rb.acknowledge(&mut b.pool().acquire().await.unwrap(), out.through)
+            .await
+            .unwrap();
+        pages.push(out.changes);
+    }
+    let mut receiver = Receiver::default();
+    for changes in &pages {
+        let mut conn = a.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let applied = receiver.apply(&mut tx, &ra, changes).await.unwrap();
+        assert!(applied.held.is_empty());
+        tx.commit().await.unwrap();
+    }
+    assert!(!a.duplicates_arrived(&receiver.arrived).await.unwrap());
+}
+
+/// An open reading put down or picked up again on another device stays in the put-down group it
+/// was in: not news. A finished reading changed to put down from that start joins it: news.
+#[tokio::test]
+async fn a_reading_picked_up_in_its_put_down_group_is_not_news_and_one_put_down_into_it_is() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    a.record_reading(
+        book,
+        Some(OCT_4),
+        Some(OCT_4 + 5 * DAY),
+        "abandoned",
+        "manual",
+    )
+    .await
+    .unwrap();
+    let finished = a
+        .record_reading(
+            book,
+            Some(OCT_4 - 20 * DAY),
+            Some(OCT_4 - 10 * DAY),
+            "finished",
+            "manual",
+        )
+        .await
+        .unwrap();
+    a.record_reading(book, Some(OCT_4 + 3_600), None, "abandoned", "manual")
+        .await
+        .unwrap();
+    assert!(arrive((&ra, &a), (&rb, &b)).await, "a put-down group");
+    let on_b = book_on(&b).await;
+    assert!(b.pick_up_reading(on_b).await.unwrap());
+    assert!(
+        !arrive((&rb, &b), (&ra, &a)).await,
+        "picked up, and still in the group"
+    );
+    assert_eq!(a.possible_duplicates().await.unwrap().readings.len(), 1);
+    let finished_b = same_row((&ra, &a), (&rb, &b), "readings", finished).await;
+    sqlx::query("UPDATE readings SET status = 'abandoned', started_at = ? WHERE id = ?")
+        .bind(OCT_4 + 7_200)
+        .bind(finished_b)
+        .execute(b.pool())
+        .await
+        .unwrap();
+    assert!(
+        arrive((&rb, &b), (&ra, &a)).await,
+        "put down into the group"
+    );
+    let found = a.possible_duplicates().await.unwrap();
+    assert_eq!(found.readings[0].reading_ids.len(), 3, "{found:?}");
+}

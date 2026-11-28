@@ -31,9 +31,9 @@ use bookmole::{
     UnmatchedRow,
 };
 use bookmole::{
-    BookDuplicates, BooksAlike, CopyDuplicates, EngineError, GoodreadsMatch, PossibleDuplicates,
-    ReadingDuplicates, ReadingsAlike, RecoveryCode, SyncConflict, SyncOutcome, SyncRow, SyncState,
-    SyncStatus,
+    BookDuplicates, BooksAlike, CopyDuplicates, DuplicateKind, EngineError, GoodreadsMatch,
+    PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode, SyncConflict, SyncOutcome,
+    SyncRow, SyncState, SyncStatus,
 };
 
 fn path_str(p: &Path) -> String {
@@ -6984,6 +6984,30 @@ pub enum BooksAlikeDto {
     TitleAndAuthor,
     OpenLibraryId,
     GoogleBooksId,
+}
+
+/// A kind of row `MarkNotDuplicates` marks.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateKindDto {
+    Copies,
+    Readings,
+    Books,
+}
+
+impl From<DuplicateKindDto> for DuplicateKind {
+    fn from(k: DuplicateKindDto) -> Self {
+        match k {
+            DuplicateKindDto::Copies => DuplicateKind::Copies,
+            DuplicateKindDto::Readings => DuplicateKind::Readings,
+            DuplicateKindDto::Books => DuplicateKind::Books,
+        }
+    }
 }
 
 impl From<PossibleDuplicates> for PossibleDuplicatesDto {

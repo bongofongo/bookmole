@@ -145,13 +145,13 @@ pub use storage::imported_identity_hash;
 pub use storage::{
     ActivitySummary, AnnotationAlternative, BookDuplicates, BookFile, BookFilter, BookMatch,
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
-    DayRange, FieldSource, FillStats, FlashcardRow, Highlight, LibraryScope, MergeReport, Moment,
-    MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations, NoteRecord, NoteScope,
-    OutgoingLink, PairedDevice, PossibleDuplicates, RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating,
-    RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates, ReadingEvent, ReadingFilter,
-    ReadingQuery, ReadingRow, ReadingSort, ReadingYears, ReadingsAlike, RefillReport,
-    ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit, SearchSource, Setting, Source,
-    StatusFilter, Storage, parse_local_date,
+    DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, LibraryScope,
+    MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
+    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, RESURFACE_REST_DAYS,
+    RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates,
+    ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort, ReadingYears,
+    ReadingsAlike, RefillReport, ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit,
+    SearchSource, Setting, Source, StatusFilter, Storage, parse_local_date,
 };
 #[cfg(feature = "internals")]
 #[doc(hidden)]
@@ -3207,9 +3207,28 @@ impl Engine {
     /// day; books without an ISBN under one filing title and author, or one Open Library or Google
     /// Books id. Read from the library each time; nothing is stored or counted.
     /// [`Engine::merge_copies`], [`Engine::merge_readings`] and [`Engine::merge_books`] resolve
-    /// them.
+    /// them, and [`Engine::mark_not_duplicates`] keeps a group that really is two things out.
     pub async fn possible_duplicates(&self) -> Result<PossibleDuplicates> {
         self.storage.possible_duplicates().await
+    }
+
+    /// Marks every two of `ids`, copies, readings or books, as two things rather than one
+    /// recorded twice (copies and readings of one book). The mark syncs; a group every two of
+    /// whose rows are marked is left out of [`Engine::possible_duplicates`] on every device until
+    /// another row joins it, and then listed again whole.
+    pub async fn mark_not_duplicates(&self, kind: DuplicateKind, ids: &[i64]) -> Result<()> {
+        self.storage.mark_not_duplicates(kind, ids).await
+    }
+
+    /// Takes back the marks between every two of `ids`; whether there were any.
+    pub async fn unmark_not_duplicates(&self, kind: DuplicateKind, ids: &[i64]) -> Result<bool> {
+        self.storage.unmark_not_duplicates(kind, ids).await
+    }
+
+    /// The groups [`Engine::possible_duplicates`] leaves out because every two of their rows are
+    /// marked as not duplicates.
+    pub async fn marked_not_duplicates(&self) -> Result<PossibleDuplicates> {
+        self.storage.marked_not_duplicates().await
     }
 
     pub async fn refresh_place(

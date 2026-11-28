@@ -207,3 +207,6 @@ LeaveSyncLibrary
 PossibleDuplicates
 MergeCopies keep other
 MergeReadings keep other
+MarkNotDuplicates kind ids
+UnmarkNotDuplicates kind ids
+MarkedNotDuplicates

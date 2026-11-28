@@ -1,0 +1,263 @@
+//! Marks of rows that look alike but are two things, made on one device and kept on every other:
+//! a marked group stays out of the listing until a row joins it.
+
+use fongo_sync_client::Apply;
+use sqlx::Connection;
+
+use super::Receiver;
+use super::tests::{Side, count, exchange, installed_pair, outbox};
+use crate::book::Book;
+use crate::copies::{CopyForm, LearnedFrom, NewCopy, Tenure};
+use crate::storage::{DuplicateKind, PossibleDuplicates, Storage};
+
+const DAY: i64 = 86_400;
+/// 2024-10-04, midnight UTC.
+const OCT_4: i64 = 20_000 * DAY;
+
+fn eliot(title: &str, isbn_13: Option<&str>) -> Book {
+    Book {
+        title: Some(title.into()),
+        authors: vec!["George Eliot".into()],
+        isbn_13: isbn_13.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+async fn borrowed(s: &Storage, book: i64) -> i64 {
+    s.create_copy(&NewCopy::new(
+        book,
+        Some(CopyForm::Print),
+        Tenure::Borrowed,
+        LearnedFrom::User,
+    ))
+    .await
+    .unwrap()
+    .id
+}
+
+/// Ids of the rows of `table` on `s`, ascending.
+async fn ids(s: &Storage, table: &str) -> Vec<i64> {
+    sqlx::query_scalar(&format!("SELECT id FROM {table} ORDER BY id"))
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
+}
+
+/// How many groups of each kind, as (copies, readings, books).
+fn shape(found: &PossibleDuplicates) -> (usize, usize, usize) {
+    (found.copies.len(), found.readings.len(), found.books.len())
+}
+
+/// Romola borrowed twice and read twice on one day, and two books named Felix Holt without an
+/// ISBN, all made on the first device and synced to the second.
+async fn alike_on_two_devices(a: Side<'_>, b: Side<'_>) {
+    let romola =
+        a.1.upsert_book(&eliot("Romola", Some("9780140434705")), None)
+            .await
+            .unwrap();
+    for _ in 0..2 {
+        borrowed(a.1, romola).await;
+    }
+    for hour in [1, 20] {
+        a.1.record_reading(
+            romola,
+            None,
+            Some(OCT_4 + hour * 3_600),
+            "finished",
+            "manual",
+        )
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        a.1.upsert_book(&eliot("Felix Holt", None), None)
+            .await
+            .unwrap();
+    }
+    exchange(a, b).await;
+    for s in [a.1, b.1] {
+        assert_eq!(shape(&s.possible_duplicates().await.unwrap()), (1, 1, 1));
+    }
+}
+
+async fn mark_all(s: &Storage) {
+    let felix: Vec<i64> = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Felix Holt'")
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+    for (kind, rows) in [
+        (DuplicateKind::Copies, ids(s, "copies").await),
+        (DuplicateKind::Readings, ids(s, "readings").await),
+        (DuplicateKind::Books, felix),
+    ] {
+        s.mark_not_duplicates(kind, &rows).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_group_marked_on_one_device_leaves_the_listing_on_both_and_comes_back_when_unmarked() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    mark_all(&a).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert!(s.possible_duplicates().await.unwrap().is_empty());
+        assert_eq!(shape(&s.marked_not_duplicates().await.unwrap()), (1, 1, 1));
+    }
+
+    let copies = ids(&b, "copies").await;
+    assert!(
+        b.unmark_not_duplicates(DuplicateKind::Copies, &copies)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !b.unmark_not_duplicates(DuplicateKind::Copies, &copies)
+            .await
+            .unwrap(),
+        "nothing left to take back"
+    );
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(shape(&s.possible_duplicates().await.unwrap()), (1, 0, 0));
+        assert_eq!(shape(&s.marked_not_duplicates().await.unwrap()), (0, 1, 1));
+    }
+}
+
+/// A row alike the marked ones, made on the other device, is in no mark: the whole group is listed
+/// again on both, and the device it arrives on is told.
+#[tokio::test]
+async fn a_new_look_alike_brings_the_whole_group_back_on_both_devices() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    mark_all(&a).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let romola: i64 = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Romola'")
+        .fetch_one(b.pool())
+        .await
+        .unwrap();
+    borrowed(&b, romola).await;
+    assert!(arrive((&rb, &b), (&ra, &a)).await);
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        let found = s.possible_duplicates().await.unwrap();
+        assert_eq!(shape(&found), (1, 0, 0));
+        assert_eq!(found.copies[0].copy_ids.len(), 3);
+    }
+}
+
+/// A change to a row of a marked group that leaves it where it was is not news; nor is a row that
+/// arrives with the marks that cover it, as when the reader marked it on the other device.
+#[tokio::test]
+async fn a_touch_inside_a_marked_group_or_a_row_arriving_already_marked_is_not_news() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    mark_all(&a).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let copy = ids(&b, "copies").await[0];
+    let mut touched = b.get_copy(copy).await.unwrap().unwrap();
+    touched.note = Some("returned to the library".into());
+    b.update_copy(&touched).await.unwrap();
+    assert!(!arrive((&rb, &b), (&ra, &a)).await);
+
+    let book = touched.book_id;
+    borrowed(&b, book).await;
+    b.mark_not_duplicates(DuplicateKind::Copies, &ids(&b, "copies").await)
+        .await
+        .unwrap();
+    assert!(!arrive((&rb, &b), (&ra, &a)).await);
+    assert!(a.possible_duplicates().await.unwrap().is_empty());
+}
+
+/// Both devices mark the same group before either hears of the other's mark: they end with one
+/// mark of each pair, the group out of the listing on both.
+#[tokio::test]
+async fn two_devices_marking_one_group_at_once_keep_one_mark() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    mark_all(&a).await;
+    mark_all(&b).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM not_duplicates").await, 3);
+        assert!(s.possible_duplicates().await.unwrap().is_empty());
+    }
+}
+
+/// A mark goes with either of its rows: a pair folded into one, or a row deleted, on one device,
+/// leaves no mark on either.
+#[tokio::test]
+async fn a_mark_goes_when_its_rows_are_folded_or_deleted() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    mark_all(&a).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let copies = ids(&b, "copies").await;
+    b.merge_copies(copies[0], copies[1]).await.unwrap();
+    let readings = ids(&a, "readings").await;
+    sqlx::query("DELETE FROM readings WHERE id = ?")
+        .bind(readings[1])
+        .execute(a.pool())
+        .await
+        .unwrap();
+    let felix: Vec<i64> = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Felix Holt'")
+        .fetch_all(a.pool())
+        .await
+        .unwrap();
+    a.merge_books(felix[0], felix[1]).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM not_duplicates").await, 0);
+        assert!(s.possible_duplicates().await.unwrap().is_empty());
+        assert!(s.marked_not_duplicates().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_mark_names_two_or_more_rows_that_exist_of_one_book() {
+    let (_, (_, s)) = installed_pair().await;
+    let romola = s
+        .upsert_book(&eliot("Romola", Some("9780140434705")), None)
+        .await
+        .unwrap();
+    let felix = s
+        .upsert_book(&eliot("Felix Holt", None), None)
+        .await
+        .unwrap();
+    let (one, two) = (borrowed(&s, romola).await, borrowed(&s, felix).await);
+    let kind = DuplicateKind::Copies;
+    for (ids, refused) in [
+        (vec![one], "two"),
+        (vec![one, one], "two"),
+        (vec![one, 999], "not found: copies 999"),
+        (vec![one, two], "different books"),
+        ((1..=65).collect(), "at most"),
+    ] {
+        let err = s.mark_not_duplicates(kind, &ids).await.unwrap_err();
+        assert!(err.to_string().contains(refused), "{ids:?}: {err}");
+    }
+    assert_eq!(count(&s, "SELECT count(*) FROM not_duplicates").await, 0);
+    s.mark_not_duplicates(DuplicateKind::Books, &[romola, felix])
+        .await
+        .unwrap();
+    s.mark_not_duplicates(DuplicateKind::Books, &[felix, romola])
+        .await
+        .unwrap();
+    assert_eq!(count(&s, "SELECT count(*) FROM not_duplicates").await, 1);
+}
+
+/// Applies what `from` wrote on `to` through a sync's receiver, and says whether it brought in or
+/// changed something that may now be held twice.
+async fn arrive(from: Side<'_>, to: Side<'_>) -> bool {
+    let out = outbox(from).await;
+    let mut receiver = Receiver::default();
+    let mut conn = to.1.pool().acquire().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let applied = receiver.apply(&mut tx, to.0, &out.changes).await.unwrap();
+    assert!(applied.held.is_empty(), "{:?}", applied.held);
+    tx.commit().await.unwrap();
+    drop(conn);
+    let mut conn = from.1.pool().acquire().await.unwrap();
+    from.0.acknowledge(&mut conn, out.through).await.unwrap();
+    to.1.duplicates_arrived(&receiver.arrived).await.unwrap()
+}
