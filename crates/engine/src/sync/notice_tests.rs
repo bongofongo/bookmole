@@ -2,6 +2,7 @@
 //! sync raises, and a merge of readings another device applies as it applies any edit.
 
 use fongo_sync_client::Apply;
+use fongo_sync_sqlite::Replica;
 use sqlx::Connection;
 
 use super::Receiver;
@@ -263,12 +264,6 @@ async fn readings_folded_on_one_device_are_folded_on_the_other() {
         assert!(card.is_some());
         assert!(s.possible_duplicates().await.unwrap().is_empty());
     }
-    let kept_reflection: String =
-        sqlx::query_scalar("SELECT file_path FROM notes WHERE kind = 'reflection'")
-            .fetch_one(b.pool())
-            .await
-            .unwrap();
-    assert_eq!(kept_reflection, "Romola/one.md");
 }
 
 #[tokio::test]
@@ -301,7 +296,10 @@ async fn readings_of_two_books_are_never_folded_together() {
         s.merge_readings(one, 999).await,
         Err(crate::EngineError::NotFound(_))
     ));
-    s.merge_readings(one, one).await.unwrap();
+    assert!(matches!(
+        s.merge_readings(one, one).await,
+        Err(crate::EngineError::InvalidInput(_))
+    ));
     assert_eq!(count(&s, "SELECT count(*) FROM readings").await, 2);
 }
 
@@ -330,4 +328,344 @@ async fn a_book_without_an_isbn_that_arrives_or_is_renamed_alike_is_reported() {
         .await
         .unwrap();
     assert!(arrive((&ra, &a), (&rb, &b)).await, "now a second Adam Bede");
+}
+
+async fn reading_ids(s: &Storage) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM readings ORDER BY finished_at, id")
+        .fetch_all(s.pool())
+        .await
+        .unwrap()
+}
+
+/// A row that stays in the group it was in is not news, whatever else changed about it: filling
+/// in the start of one of two readings finished on one day says nothing. A third reading arriving
+/// into that pair, or one re-dated out of one group into another, does.
+#[tokio::test]
+async fn only_a_row_that_joins_a_group_is_news() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    for at in [OCT_4, OCT_4 + 3_600, OCT_4 + 7_200, OCT_4 + 9 * DAY] {
+        a.record_reading(book, None, Some(at), "finished", "manual")
+            .await
+            .unwrap();
+    }
+    assert!(
+        arrive((&ra, &a), (&rb, &b)).await,
+        "three finished on one day"
+    );
+
+    let on_b = reading_ids(&b).await;
+    b.fill_reading_start(on_b[0], OCT_4 - 9 * DAY)
+        .await
+        .unwrap();
+    assert!(
+        !arrive((&rb, &b), (&ra, &a)).await,
+        "the group is as it was"
+    );
+
+    let on_b_book = book_on(&b).await;
+    b.record_reading(on_b_book, None, Some(OCT_4 + 60), "finished", "manual")
+        .await
+        .unwrap();
+    assert!(
+        arrive((&rb, &b), (&ra, &a)).await,
+        "a fourth joins the group"
+    );
+
+    b.close_reading_at(on_b[2], OCT_4 + 9 * DAY + 60, "finished")
+        .await
+        .unwrap();
+    assert!(
+        arrive((&rb, &b), (&ra, &a)).await,
+        "one moves to the lone reading's day"
+    );
+}
+
+/// A book with neither ISBN arriving under an Open Library id one here has is news, though its
+/// title differs.
+#[tokio::test]
+async fn a_book_arriving_under_a_provider_id_here_is_news() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    b.upsert_book(
+        &Book {
+            openlibrary_key: Some("/works/OL1W".into()),
+            ..bare("Felix Holt")
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    arrive((&rb, &b), (&ra, &a)).await;
+    a.upsert_book(
+        &Book {
+            openlibrary_key: Some("/works/OL1W".into()),
+            ..bare("Felix Holt, the Radical")
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(arrive((&ra, &a), (&rb, &b)).await);
+}
+
+/// Two readings of one book on both devices, with a highlight, a reflection and a logged day each.
+async fn folded_pair() -> ((Replica, Storage), (Replica, Storage), [i64; 2]) {
+    use crate::storage::{Confidence, NewReadingEvent};
+
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    let mut ids = [0; 2];
+    for (n, (at, text, path, day)) in [
+        (
+            OCT_4,
+            "The highest love is ready to suffer.",
+            "Romola/one.md",
+            "2024-09-26",
+        ),
+        (
+            OCT_4 + 3_600,
+            "We can only have the highest happiness.",
+            "Romola/two.md",
+            "2024-09-27",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reading = a
+            .record_reading(book, None, Some(at), "finished", "manual")
+            .await
+            .unwrap();
+        ids[n] = reading;
+        let h = a
+            .insert_highlight(book, &passage(text))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE highlights SET reading_id = ? WHERE id = ?")
+            .bind(reading)
+            .bind(h)
+            .execute(a.pool())
+            .await
+            .unwrap();
+        reflection(&a, book, reading, path).await;
+        a.record_reading_events(&[NewReadingEvent {
+            book_id: book,
+            reading_id: Some(reading),
+            day: day.into(),
+            minutes: Some(30),
+            pages: Some(12),
+            source: "local".into(),
+            confidence: Confidence::Measured,
+        }])
+        .await
+        .unwrap();
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    ((ra, a), (rb, b), ids)
+}
+
+/// One reading, with both highlights, both notes and both logged days on it.
+async fn one_reading_with_everything(s: &Storage) {
+    assert_eq!(count(s, "SELECT count(*) FROM readings").await, 1);
+    for sql in [
+        "SELECT count(*) FROM highlights WHERE reading_id = (SELECT id FROM readings)",
+        "SELECT count(*) FROM notes WHERE reading_id = (SELECT id FROM readings)",
+        "SELECT count(*) FROM reading_events WHERE reading_id = (SELECT id FROM readings)",
+    ] {
+        assert_eq!(count(s, sql).await, 2, "{sql}");
+    }
+}
+
+/// The same two readings folded on both devices, named either way round: one row is removed on
+/// both, so one reading remains with everything on it. Which device's choice of status wins is
+/// the later edit's.
+#[tokio::test]
+async fn one_fold_made_on_two_devices_either_way_round_keeps_one_reading() {
+    for swapped in [true, false] {
+        let ((ra, a), (rb, b), [one, two]) = folded_pair().await;
+        let on_b = reading_ids(&b).await;
+        let stays_a = a.merge_readings(one, two).await.unwrap();
+        let stays_b = if swapped {
+            b.merge_readings(on_b[1], on_b[0]).await.unwrap()
+        } else {
+            b.merge_readings(on_b[0], on_b[1]).await.unwrap()
+        };
+        let gid = |r: &Replica, s: &Storage, id: i64| {
+            let (r, s) = (r.clone(), s.clone());
+            async move {
+                r.gid_of(&mut s.pool().acquire().await.unwrap(), "readings", id)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(gid(&ra, &a, stays_a).await, gid(&rb, &b, stays_b).await);
+        exchange((&ra, &a), (&rb, &b)).await;
+        let mut kept = Vec::new();
+        for s in [&a, &b] {
+            one_reading_with_everything(s).await;
+            let reflections: Vec<String> =
+                sqlx::query_scalar("SELECT file_path FROM notes WHERE kind = 'reflection'")
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap();
+            kept.push(reflections);
+        }
+        assert_eq!(kept[0].len(), 1, "{kept:?}");
+        assert_eq!(kept[0], kept[1]);
+    }
+}
+
+/// While one device folds two readings, the other attaches a highlight and a reflection to the
+/// row the fold removes. Those arrive pointing at a reading that is gone: they are kept, attached
+/// to the book and to no reading, as any highlight or note of a deleted reading is.
+#[tokio::test]
+async fn what_another_device_attaches_to_the_removed_reading_is_kept_on_no_reading() {
+    let ((ra, a), (rb, b), [one, two]) = folded_pair().await;
+    let stays = a.merge_readings(one, two).await.unwrap();
+    let goes = if stays == one { two } else { one };
+    let gid = ra
+        .gid_of(&mut a.pool().acquire().await.unwrap(), "readings", goes)
+        .await
+        .unwrap();
+    assert!(gid.is_some());
+    let goes_on_b: i64 = rb
+        .key_for_gid(
+            &mut b.pool().acquire().await.unwrap(),
+            "readings",
+            gid.unwrap(),
+        )
+        .await
+        .unwrap()
+        .and_then(|k| serde_json::from_str::<Vec<i64>>(&k).ok())
+        .and_then(|k| k.first().copied())
+        .unwrap();
+    let book = book_on(&b).await;
+    let h = b
+        .insert_highlight(book, &passage("A third passage, marked late."))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE highlights SET reading_id = ? WHERE id = ?")
+        .bind(goes_on_b)
+        .bind(h)
+        .execute(b.pool())
+        .await
+        .unwrap();
+    b.insert_note(
+        NewNoteMeta {
+            book_id: Some(book),
+            reading_id: Some(goes_on_b),
+            highlight_id: None,
+            page: None,
+            location: None,
+            file_path: "Romola/late.md",
+            title: "Romola",
+            kind: "note",
+        },
+        "Written while the other device folded.",
+        &[],
+    )
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM readings").await, 1);
+        assert_eq!(count(s, "SELECT count(*) FROM highlights").await, 3);
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM highlights WHERE reading_id IS NULL"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM notes WHERE file_path = 'Romola/late.md' AND reading_id IS NULL"
+            )
+            .await,
+            1
+        );
+    }
+}
+
+/// The row on `to` that is the row `id` of `from`.
+async fn same_row(from: Side<'_>, to: Side<'_>, table: &str, id: i64) -> i64 {
+    let gid = from
+        .0
+        .gid_of(&mut from.1.pool().acquire().await.unwrap(), table, id)
+        .await
+        .unwrap()
+        .unwrap();
+    to.0.key_for_gid(&mut to.1.pool().acquire().await.unwrap(), table, gid)
+        .await
+        .unwrap()
+        .and_then(|k| serde_json::from_str::<Vec<i64>>(&k).ok())
+        .and_then(|k| k.first().copied())
+        .unwrap()
+}
+
+/// The same two copies folded on both devices, named either way round, leave one copy with
+/// both copies' places and highlights.
+#[tokio::test]
+async fn one_fold_of_copies_made_on_two_devices_either_way_round_keeps_one_copy() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    let one = print_copy(&a, book, CopyForm::Print).await;
+    let two = print_copy(&a, book, CopyForm::Print).await;
+    for (copy, text) in [(one, "The first passage."), (two, "The second passage.")] {
+        let h = a
+            .insert_highlight(book, &passage(text))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE highlights SET copy_id = ? WHERE id = ?")
+            .bind(copy)
+            .bind(h)
+            .execute(a.pool())
+            .await
+            .unwrap();
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    let (one_b, two_b) = (
+        same_row((&ra, &a), (&rb, &b), "copies", one).await,
+        same_row((&ra, &a), (&rb, &b), "copies", two).await,
+    );
+    a.merge_copies(one, two).await.unwrap();
+    b.merge_copies(two_b, one_b).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM copies").await, 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM highlights WHERE copy_id = (SELECT id FROM copies)"
+            )
+            .await,
+            2
+        );
+    }
+}
+
+/// Recorded behaviour, not wanted behaviour: the same two books folded on two devices named
+/// either way round remove both, and everything that hangs off a book goes with them. A book
+/// carries far more than a reading or a copy, so this waits for a change of its own.
+#[tokio::test]
+async fn known_one_fold_of_books_made_on_two_devices_either_way_round_removes_both() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let one = a.upsert_book(&bare("Felix Holt"), None).await.unwrap();
+    let two = a.upsert_book(&bare("Felix Holt"), None).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    let (one_b, two_b) = (
+        same_row((&ra, &a), (&rb, &b), "books", one).await,
+        same_row((&ra, &a), (&rb, &b), "books", two).await,
+    );
+    a.merge_books(two, one).await.unwrap();
+    b.merge_books(one_b, two_b).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM books").await, 0);
+    }
 }

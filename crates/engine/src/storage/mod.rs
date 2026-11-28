@@ -477,6 +477,39 @@ fn from_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Of two rows of a synced table being folded into one, the one that remains and the one that
+/// goes: the older by `created_at`, then by the id sync gives the row, which every device holds
+/// alike, then by the local id for rows no sync has seen. Every device holding both rows picks
+/// the same, so one fold made on two devices removes one row, never both.
+pub(crate) async fn survivor(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    a: i64,
+    b: i64,
+) -> Result<(i64, i64)> {
+    let synced = crate::sync::installed(&mut *conn).await?;
+    let replica = crate::sync::replica()?;
+    let mut ranked = Vec::with_capacity(2);
+    for id in [a, b] {
+        let created: i64 =
+            sqlx::query_scalar(&format!("SELECT created_at FROM {collection} WHERE id = ?"))
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let gid = if synced {
+            replica
+                .gid_of(&mut *conn, collection, id)
+                .await
+                .map_err(crate::sync::kernel)?
+        } else {
+            None
+        };
+        ranked.push(((created, gid.is_none(), gid, id), id));
+    }
+    ranked.sort();
+    Ok((ranked[0].1, ranked[1].1))
+}
+
 pub(crate) fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }

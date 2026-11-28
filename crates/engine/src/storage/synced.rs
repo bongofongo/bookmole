@@ -8,7 +8,7 @@ use std::path::Path;
 use fongo_sync_sqlite::Touched;
 use sqlx::{Row, SqliteConnection};
 
-use super::duplicates::Arrived;
+use super::duplicates::{self, Arrived};
 use crate::error::Result;
 
 /// A book's cover as it stood before an apply.
@@ -22,46 +22,10 @@ struct Cover {
 }
 
 /// Temporary triggers on this connection record a book's cover as it stood before the apply
-/// removed the row or changed its cover URL, the path of every note it removed or moved, and the
-/// books, copies and readings it brought in or changed in a way that can make them alike another,
-/// so the repair reads only the rows the apply touched. Made inside the apply's transaction and
-/// dropped by [`repair`] in it.
+/// removed the row or changed its cover URL, and the path of every note it removed or moved, so
+/// the repair reads only the rows the apply touched. Made inside the apply's transaction and
+/// dropped by [`repair`] in it. [`watch_arrivals`] adds more.
 const WATCH_COVERS: &[&str] = &[
-    "CREATE TEMP TABLE IF NOT EXISTS bookmole_arrived (
-        tbl TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (tbl, id))",
-    // A book another device made arrives without sort keys, so the repair writing them records it.
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_book_changed
-     AFTER UPDATE OF title, sort_title, sort_author, isbn_10, isbn_13, openlibrary_key,
-                     googlebooks_id ON main.books
-     WHEN old.title IS NOT new.title OR old.sort_title IS NOT new.sort_title
-       OR old.sort_author IS NOT new.sort_author OR old.isbn_10 IS NOT new.isbn_10
-       OR old.isbn_13 IS NOT new.isbn_13 OR old.openlibrary_key IS NOT new.openlibrary_key
-       OR old.googlebooks_id IS NOT new.googlebooks_id
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('books', new.id);
-     END",
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_copy_arrived AFTER INSERT ON main.copies
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('copies', new.id);
-     END",
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_copy_changed
-     AFTER UPDATE OF book_id, form, tenure ON main.copies
-     WHEN old.book_id IS NOT new.book_id OR old.form IS NOT new.form
-       OR old.tenure IS NOT new.tenure
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('copies', new.id);
-     END",
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_reading_arrived AFTER INSERT ON main.readings
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('readings', new.id);
-     END",
-    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_reading_changed
-     AFTER UPDATE OF book_id, status, started_at, finished_at ON main.readings
-     WHEN old.book_id IS NOT new.book_id OR old.status IS NOT new.status
-       OR old.started_at IS NOT new.started_at OR old.finished_at IS NOT new.finished_at
-     BEGIN
-        INSERT OR IGNORE INTO bookmole_arrived VALUES ('readings', new.id);
-     END",
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_cover_before (
         id INTEGER PRIMARY KEY,
         url_changed INTEGER NOT NULL,
@@ -94,7 +58,50 @@ pub(crate) async fn watch_covers(conn: &mut SqliteConnection) -> Result<()> {
     for sql in WATCH_COVERS {
         sqlx::query(sql).execute(&mut *conn).await?;
     }
+    for sql in watch_arrivals() {
+        sqlx::query(&sql).execute(&mut *conn).await?;
+    }
     Ok(())
+}
+
+/// Temporary triggers recording the books, copies and readings the apply brings in, and those it
+/// changes with the keys of possible duplicates (`duplicates::KEYS`) as they stood before; the
+/// first record of a row is kept. A book another device made arrives without sort keys, so the
+/// repair writing them changes it too.
+fn watch_arrivals() -> Vec<String> {
+    let mut sql = vec![
+        "CREATE TEMP TABLE IF NOT EXISTS bookmole_arrived (
+            tbl TEXT NOT NULL, id INTEGER NOT NULL, inserted INTEGER NOT NULL,
+            k1 TEXT, k2 TEXT, k3 TEXT, PRIMARY KEY (tbl, id))"
+            .to_string(),
+    ];
+    for (table, columns, keys) in duplicates::KEYS {
+        let mut old: Vec<String> = keys.iter().map(|k| k.replace("{r}", "old.")).collect();
+        old.resize(3, "NULL".into());
+        let changed = columns
+            .iter()
+            .map(|c| format!("old.{c} IS NOT new.{c}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        sql.push(format!(
+            "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_{table}_arrived AFTER INSERT ON main.{table}
+             BEGIN
+                INSERT OR IGNORE INTO bookmole_arrived VALUES ('{table}', new.id, 1, NULL, NULL,
+                                                               NULL);
+             END"
+        ));
+        sql.push(format!(
+            "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_{table}_changed
+             AFTER UPDATE OF {} ON main.{table}
+             WHEN {changed}
+             BEGIN
+                INSERT OR IGNORE INTO bookmole_arrived VALUES ('{table}', new.id, 0, {});
+             END",
+            columns.join(", "),
+            old.join(", ")
+        ));
+    }
+    sql
 }
 
 /// The paths of notes the apply removed or moved, as [`watch_covers`] recorded them.
@@ -112,28 +119,38 @@ async fn paths_before(conn: &mut SqliteConnection) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// The rows [`watch_covers`] saw arrive or change, after which it records no more.
+/// A row of `temp.bookmole_arrived`: table, id, whether inserted, and its keys before.
+type ArrivedRow = (
+    String,
+    i64,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The rows [`watch_arrivals`] saw arrive or change, after which it records no more.
 async fn arrived(conn: &mut SqliteConnection) -> Result<Arrived> {
-    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT tbl, id FROM temp.bookmole_arrived")
-        .fetch_all(&mut *conn)
-        .await?;
-    for sql in [
-        "DROP TRIGGER IF EXISTS temp.bookmole_book_changed",
-        "DROP TRIGGER IF EXISTS temp.bookmole_copy_arrived",
-        "DROP TRIGGER IF EXISTS temp.bookmole_copy_changed",
-        "DROP TRIGGER IF EXISTS temp.bookmole_reading_arrived",
-        "DROP TRIGGER IF EXISTS temp.bookmole_reading_changed",
-        "DROP TABLE IF EXISTS temp.bookmole_arrived",
-    ] {
-        sqlx::query(sql).execute(&mut *conn).await?;
+    let rows: Vec<ArrivedRow> =
+        sqlx::query_as("SELECT tbl, id, inserted, k1, k2, k3 FROM temp.bookmole_arrived")
+            .fetch_all(&mut *conn)
+            .await?;
+    for (table, _, _) in duplicates::KEYS {
+        for change in ["arrived", "changed"] {
+            sqlx::query(&format!(
+                "DROP TRIGGER IF EXISTS temp.bookmole_{table}_{change}"
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
     }
+    sqlx::query("DROP TABLE IF EXISTS temp.bookmole_arrived")
+        .execute(&mut *conn)
+        .await?;
     let mut arrived = Arrived::default();
-    for (table, id) in rows {
-        match table.as_str() {
-            "books" => arrived.books.insert(id),
-            "copies" => arrived.copies.insert(id),
-            _ => arrived.readings.insert(id),
-        };
+    for (table, id, inserted, k1, k2, k3) in rows {
+        let before = (!inserted).then_some([k1, k2, k3]);
+        arrived.record(&table, id, before);
     }
     Ok(arrived)
 }

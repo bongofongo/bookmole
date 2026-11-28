@@ -205,5 +205,5 @@ SyncNow
 SyncRecoveryCode
 LeaveSyncLibrary
 PossibleDuplicates
-MergeCopies keep drop
-MergeReadings keep drop
+MergeCopies keep other
+MergeReadings keep other

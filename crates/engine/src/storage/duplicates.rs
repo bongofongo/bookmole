@@ -67,23 +67,75 @@ pub enum BooksAlike {
     GoogleBooksId,
 }
 
-/// Rows a sync brought in or changed so that they may now be alike another.
+/// Of each table, the columns a change to which can make a row alike another, and the key of
+/// each kind of group its rows fall in, `{r}` standing for the row: NULL where the row is in no
+/// group of that kind. A row joins a group of a kind only by a change to that kind's key.
+pub(super) const KEYS: [(&str, &[&str], &[&str]); 3] = [
+    (
+        "copies",
+        &["book_id", "form", "tenure"],
+        &["{r}book_id || '|' || COALESCE({r}form, '') || '|' || {r}tenure"],
+    ),
+    (
+        "readings",
+        &["book_id", "status", "started_at", "finished_at"],
+        &[
+            "CASE WHEN {r}status = 'finished' AND {r}finished_at IS NOT NULL
+                  THEN {r}book_id || '|' || date({r}finished_at, 'unixepoch') END",
+            "CASE WHEN {r}status = 'abandoned' OR {r}finished_at IS NULL
+                  THEN {r}book_id || '|' || COALESCE(date({r}started_at, 'unixepoch'), '')
+                       || '|' || {r}status END",
+        ],
+    ),
+    (
+        "books",
+        &[
+            "title",
+            "sort_title",
+            "sort_author",
+            "isbn_10",
+            "isbn_13",
+            "openlibrary_key",
+            "googlebooks_id",
+        ],
+        &[
+            "CASE WHEN {r}isbn_10 IS NULL AND {r}isbn_13 IS NULL
+                  THEN lower(COALESCE({r}sort_title, {r}title)) || '|'
+                       || COALESCE({r}sort_author, '') END",
+            "CASE WHEN {r}isbn_10 IS NULL AND {r}isbn_13 IS NULL
+                  THEN NULLIF({r}openlibrary_key, '') END",
+            "CASE WHEN {r}isbn_10 IS NULL AND {r}isbn_13 IS NULL
+                  THEN NULLIF({r}googlebooks_id, '') END",
+        ],
+    ),
+];
+
+/// A row's keys before a sync first changed it, or `None` for a row the sync brought in.
+pub(crate) type Before = Option<[Option<String>; 3]>;
+
+/// Rows a sync brought in, or changed in a way that can make them alike another.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Arrived {
-    pub copies: BTreeSet<i64>,
-    pub readings: BTreeSet<i64>,
-    pub books: BTreeSet<i64>,
+    rows: BTreeMap<(String, i64), Before>,
 }
 
 impl Arrived {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.copies.is_empty() && self.readings.is_empty() && self.books.is_empty()
+    /// The first record of a row is the one kept: it is the row as it stood before the sync.
+    pub(crate) fn record(&mut self, table: &str, id: i64, before: Before) {
+        self.rows.entry((table.to_owned(), id)).or_insert(before);
     }
 
     pub(crate) fn extend(&mut self, other: Arrived) {
-        self.copies.extend(other.copies);
-        self.readings.extend(other.readings);
-        self.books.extend(other.books);
+        for ((table, id), before) in other.rows {
+            self.record(&table, id, before);
+        }
+    }
+
+    fn of(&self, table: &str) -> impl Iterator<Item = (i64, &Before)> {
+        self.rows
+            .iter()
+            .filter(move |((t, _), _)| t == table)
+            .map(|((_, id), before)| (*id, before))
     }
 }
 
@@ -279,39 +331,73 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
     Ok(out)
 }
 
-/// Whether any row in `arrived` is now a possible duplicate. Reads only the books those rows
-/// belong to, and the books without an ISBN alike to them.
+/// Whether any row in `arrived` is now in a group of possible duplicates it was not in before:
+/// it is new, or it changed the key of that kind of group. A row that stays in the group it was
+/// in does not count, whatever else changed. Reads only the books those rows belong to, and the
+/// books without an ISBN alike to them.
 pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) -> Result<bool> {
-    if arrived.is_empty() {
-        return Ok(false);
-    }
-    let mut books = arrived.books.clone();
-    for (table, ids) in [("copies", &arrived.copies), ("readings", &arrived.readings)] {
+    // Of each table, by kind of key: the rows that may have joined a group of that kind.
+    let mut joined: BTreeMap<(&'static str, usize), BTreeSet<i64>> = BTreeMap::new();
+    let mut books = BTreeSet::new();
+    for (table, _, keys) in KEYS {
+        let ids: Vec<i64> = arrived.of(table).map(|(id, _)| id).collect();
         if ids.is_empty() {
             continue;
         }
-        let of: Vec<i64> = sqlx::query_scalar(&format!(
-            "SELECT DISTINCT book_id FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
+        let book = if table == "books" { "id" } else { "book_id" };
+        let now = keys
+            .iter()
+            .map(|k| k.replace("{r}", ""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = sqlx::query(&format!(
+            "SELECT id, {book} AS book, {now} FROM {table}
+              WHERE id IN (SELECT value FROM json_each(?))"
         ))
-        .bind(serde_json::to_string(ids)?)
+        .bind(serde_json::to_string(&ids)?)
         .fetch_all(&mut *conn)
         .await?;
-        books.extend(of);
+        let before: BTreeMap<i64, &Before> = arrived.of(table).collect();
+        for r in &rows {
+            let id: i64 = r.try_get(0)?;
+            for kind in 0..keys.len() {
+                let key: Option<String> = r.try_get(2 + kind)?;
+                let was = before[&id].as_ref().map(|b| &b[kind]);
+                if key.is_some() && was.is_none_or(|was| *was != key) {
+                    joined.entry((table, kind)).or_default().insert(id);
+                    books.insert(r.try_get::<i64, _>(1)?);
+                }
+            }
+        }
+    }
+    if joined.is_empty() {
+        return Ok(false);
     }
     let found = find(conn, Some(&serde_json::to_string(&books)?)).await?;
-    let among = |ids: &[i64], arrived: &BTreeSet<i64>| ids.iter().any(|id| arrived.contains(id));
+    let none = BTreeSet::new();
+    let joined_by = |table: &'static str, kind: usize| joined.get(&(table, kind)).unwrap_or(&none);
+    let any = |ids: &[i64], rows: &BTreeSet<i64>| ids.iter().any(|id| rows.contains(id));
     Ok(found
         .copies
         .iter()
-        .any(|g| among(&g.copy_ids, &arrived.copies))
-        || found
-            .readings
-            .iter()
-            .any(|g| among(&g.reading_ids, &arrived.readings))
-        || found
-            .books
-            .iter()
-            .any(|g| among(&g.book_ids, &arrived.books)))
+        .any(|g| any(&g.copy_ids, joined_by("copies", 0)))
+        || found.readings.iter().any(|g| {
+            let kind = match g.alike {
+                ReadingsAlike::FinishedSameDay => 0,
+                ReadingsAlike::PutDownSameStart => 1,
+            };
+            any(&g.reading_ids, joined_by("readings", kind))
+        })
+        || found.books.iter().any(|g| {
+            g.alike.iter().any(|alike| {
+                let kind = match alike {
+                    BooksAlike::TitleAndAuthor => 0,
+                    BooksAlike::OpenLibraryId => 1,
+                    BooksAlike::GoogleBooksId => 2,
+                };
+                any(&g.book_ids, joined_by("books", kind))
+            })
+        }))
 }
 
 impl Storage {
@@ -515,10 +601,15 @@ mod tests {
         let alone = s.upsert_book(&eliot("Romola"), None).await.unwrap();
         let c = copy(&s, alone, CopyForm::Print, Tenure::Own).await;
         let mut conn = s.pool().acquire().await.unwrap();
-        let ask = |books: &[i64], copies: &[i64]| Arrived {
-            books: books.iter().copied().collect(),
-            copies: copies.iter().copied().collect(),
-            ..Arrived::default()
+        let ask = |books: &[i64], copies: &[i64]| {
+            let mut arrived = Arrived::default();
+            for &id in books {
+                arrived.record("books", id, None);
+            }
+            for &id in copies {
+                arrived.record("copies", id, None);
+            }
+            arrived
         };
         assert!(any_arrived(&mut conn, &ask(&[again], &[])).await.unwrap());
         assert!(any_arrived(&mut conn, &ask(&[felix], &[])).await.unwrap());
@@ -607,11 +698,16 @@ mod tests {
         }
         let mut conn = s.pool().acquire().await.unwrap();
         let (whole, found) = least(async || find(&mut conn, None).await.unwrap()).await;
-        let few = Arrived {
-            books: [3, 4_500, 9_999].into_iter().collect(),
-            copies: [2, 3].into_iter().collect(),
-            readings: [7, 8].into_iter().collect(),
-        };
+        let mut few = Arrived::default();
+        for (table, ids) in [
+            ("books", &[3, 4_500, 9_999][..]),
+            ("copies", &[2, 3]),
+            ("readings", &[7, 8]),
+        ] {
+            for &id in ids {
+                few.record(table, id, None);
+            }
+        }
         let (scoped, any) = least(async || any_arrived(&mut conn, &few).await.unwrap()).await;
         eprintln!(
             "whole library: {whole:?} ({} copy, {} reading, {} book groups); a few rows: \

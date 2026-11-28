@@ -6864,8 +6864,9 @@ pub struct SyncOutcomeDto {
     /// Books whose cover changed on another device. A sync downloads nothing; fetch these with
     /// `FetchCover`.
     pub covers_to_fetch: Vec<i64>,
-    /// A book, copy or reading this sync brought in or changed may now be one already here
-    /// recorded twice; `PossibleDuplicates` lists them. `null` from a build that does not say.
+    /// A book, copy or reading this sync brought in or changed now makes a possible duplicate
+    /// that was not one before; `PossibleDuplicates` lists them. `null` when that could not be
+    /// asked, or from a build that does not say.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub duplicates_arrived: Option<bool>,
@@ -6891,7 +6892,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             blocked,
             refused_notes,
             covers_to_fetch,
-            duplicates_arrived: Some(duplicates_arrived),
+            duplicates_arrived,
         }
     }
 }

@@ -1225,12 +1225,14 @@ impl Api {
         Ok(self.engine.possible_duplicates().await?.into())
     }
 
-    pub async fn merge_copies(&self, keep: i64, drop: i64) -> ApiResult<()> {
-        Ok(self.engine.merge_copies(keep, drop).await?)
+    /// Returns the copy that remains.
+    pub async fn merge_copies(&self, keep: i64, other: i64) -> ApiResult<i64> {
+        Ok(self.engine.merge_copies(keep, other).await?)
     }
 
-    pub async fn merge_readings(&self, keep: i64, drop: i64) -> ApiResult<()> {
-        Ok(self.engine.merge_readings(keep, drop).await?)
+    /// Returns the reading that remains.
+    pub async fn merge_readings(&self, keep: i64, other: i64) -> ApiResult<i64> {
+        Ok(self.engine.merge_readings(keep, other).await?)
     }
 
     async fn note(&self, note_id: i64) -> ApiResult<NoteRecord> {
@@ -2025,13 +2027,9 @@ impl Api {
             R::PossibleDuplicates => {
                 Response::PossibleDuplicates(self.possible_duplicates().await?)
             }
-            R::MergeCopies { keep, drop } => {
-                self.merge_copies(keep, drop).await?;
-                Response::Unit
-            }
-            R::MergeReadings { keep, drop } => {
-                self.merge_readings(keep, drop).await?;
-                Response::Unit
+            R::MergeCopies { keep, other } => Response::Id(self.merge_copies(keep, other).await?),
+            R::MergeReadings { keep, other } => {
+                Response::Id(self.merge_readings(keep, other).await?)
             }
         })
     }

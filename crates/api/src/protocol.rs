@@ -1051,18 +1051,21 @@ pub enum Request {
     /// down having begun on one day; books with neither ISBN under one filing title and author,
     /// or one Open Library or Google Books id. Read from the library each time; nothing is stored.
     PossibleDuplicates,
-    /// Fold the copy `drop` into `keep`, both of one book: places and highlights move, `keep`'s
-    /// fields win and `drop`'s fill its gaps, notes join, and `drop` is deleted.
+    /// Fold two copies of one book into one: `keep`'s fields win and `other`'s fill its gaps,
+    /// notes join, places and highlights move. Answers the id of the copy that remains, which
+    /// may be either: every device folding the same two removes the same row.
     MergeCopies {
         keep: i64,
-        drop: i64,
+        other: i64,
     },
-    /// Fold the reading `drop` into `keep`, both of one book: highlights, notes and logged days
-    /// move; a reflection or review `keep` already has stays and `drop`'s becomes a plain note;
-    /// `keep` begins at the earlier start and keeps its own status and finish; `drop` is deleted.
+    /// Fold two readings of one book into one, which says what `keep` says (status, finish,
+    /// put-down, its reflection or review where both have one; `other`'s page and device fields
+    /// fill its gaps) and begins at the earlier start; highlights, notes and logged days move.
+    /// Answers the id of the reading that remains, which may be either: every device folding the
+    /// same two removes the same row.
     MergeReadings {
         keep: i64,
-        drop: i64,
+        other: i64,
     },
 }
 

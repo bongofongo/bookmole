@@ -3191,13 +3191,14 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("copy id {copy_id}")))
     }
 
-    pub async fn merge_copies(&self, keep: i64, drop: i64) -> Result<()> {
-        self.storage.merge_copies(keep, drop).await
+    /// See [`Storage::merge_copies`]; returns the copy that remains.
+    pub async fn merge_copies(&self, keep: i64, other: i64) -> Result<i64> {
+        self.storage.merge_copies(keep, other).await
     }
 
-    /// See [`Storage::merge_readings`].
-    pub async fn merge_readings(&self, keep: i64, drop: i64) -> Result<()> {
-        self.storage.merge_readings(keep, drop).await
+    /// See [`Storage::merge_readings`]; returns the reading that remains.
+    pub async fn merge_readings(&self, keep: i64, other: i64) -> Result<i64> {
+        self.storage.merge_readings(keep, other).await
     }
 
     /// Rows that may be one thing recorded twice and that nothing merges on its own, as when two
