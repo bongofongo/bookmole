@@ -3181,3 +3181,33 @@ async fn an_open_brings_older_kernel_tables_up_to_date_before_any_sync() {
     converge(&[&a, &b], &server).await;
     assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
 }
+
+/// A copy of a device's data directory, syncing as that device, is noticed by the other copy,
+/// which is told so; nothing is held back.
+#[tokio::test]
+async fn a_copied_data_directory_syncing_as_its_device_is_reported() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("database")).unwrap();
+    for file in ["database/app.db", super::identity::FILE_NAME] {
+        std::fs::copy(a.root.join(file), root.join(file)).unwrap();
+    }
+    let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();
+    let copy = Device {
+        _dir: dir,
+        root,
+        engine,
+    };
+    add_book(&copy, "Felix Holt").await;
+    assert!(sync(&copy, &server).await.sent);
+    let got = sync(&a, &server).await;
+    assert!(got.copied_here, "{got:?}");
+    assert!(got.held.is_empty(), "{got:?}");
+    assert_eq!(
+        rows(&a, "SELECT title FROM books ORDER BY title").await,
+        ["Felix Holt", "Middlemarch"]
+    );
+    converge(&[&a, &b], &server).await;
+}
