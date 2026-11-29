@@ -88,7 +88,7 @@ deny = [
     # Sync goes through the engine; a frontend never drives the kernel itself.
     { crate = "fongo-sync-sqlite", wrappers = ["bookmole", "fongo-sync-client"] },
     { crate = "fongo-sync-client", wrappers = ["bookmole"] },
-    { crate = "fongo-sync-protocol", wrappers = ["fongo-sync-client"] },
+    { crate = "fongo-sync-protocol", wrappers = ["fongo-sync-client", "fongo-sync-sqlite"] },
 ]
 
 [sources]
