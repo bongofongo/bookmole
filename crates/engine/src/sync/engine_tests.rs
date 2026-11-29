@@ -2280,7 +2280,7 @@ async fn a_row_the_first_step_of_a_sync_writes_is_repaired_and_reported() {
 }
 
 /// A database whose sync tables are of the layout the kernel used before installing in steps
-/// opens, is upgraded in place by its next sync, and sends what waited: changes already in its
+/// is upgraded in place as it opens, and its next sync sends what waited: changes already in its
 /// outbox and a write not yet collected.
 #[tokio::test]
 async fn a_library_of_the_earlier_sync_layout_is_upgraded_and_keeps_its_outbox() {
@@ -2320,14 +2320,10 @@ async fn a_library_of_the_earlier_sync_layout_is_upgraded_and_keeps_its_outbox()
     let a = reopen(a).await;
     assert_eq!(
         scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        3
+        5
     );
     let got = sync(&a, &server).await;
     assert!(got.sent, "{got:?}");
-    assert_eq!(
-        scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        4
-    );
     assert_eq!(
         scalar::<i64>(
             &a,
@@ -2384,8 +2380,8 @@ async fn turning_sync_on_and_the_sync_after_it_leave_the_lock_free_for_the_pause
     assert!(gaps.iter().all(|&gap| gap >= pause), "{gaps:?}");
 }
 
-/// A create whose first step fails leaves sync off and no identity behind, so it can be tried
-/// again.
+/// A create whose first step fails leaves sync off, with the identity it registered kept, so it
+/// can be tried again without making a second library.
 #[tokio::test]
 async fn a_create_whose_install_fails_leaves_sync_off() {
     let server = TestServer::default();
@@ -2402,8 +2398,9 @@ async fn a_create_whose_install_fails_leaves_sync_off() {
         .create_sync_library_via(origin(), "Study", &server)
         .await;
     assert!(refused.is_err(), "{refused:?}");
-    assert!(!a.root.join(super::identity::FILE_NAME).exists());
+    assert!(a.root.join(super::identity::FILE_NAME).exists());
     assert_eq!(a.engine.sync_status().await.unwrap(), SyncStatus::Off);
+    assert_eq!(server.devices(), 1);
 
     sqlx::query(&rename("dismissed_on", "dismissed_at"))
         .execute(a.engine.storage().pool())
@@ -2414,6 +2411,7 @@ async fn a_create_whose_install_fails_leaves_sync_off() {
         a.engine.sync_status().await.unwrap(),
         SyncStatus::On(_)
     ));
+    assert_eq!(server.devices(), 1);
 }
 
 async fn kernel_tables(d: &Device) -> Vec<String> {
@@ -2772,4 +2770,414 @@ async fn a_round_after_another_engine_left_does_not_turn_sync_back_on() {
     ));
     drop(conn);
     assert_eq!(kernel_tables(&a).await, Vec::<String>::new());
+}
+
+/// A connection of its own to `d`'s database, as another process would have.
+async fn raw(d: &Device) -> sqlx::SqliteConnection {
+    sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(d.root.join("database/app.db"))
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .connect()
+        .await
+        .unwrap()
+}
+
+async fn raw_sql(d: &Device, sql: &str) {
+    let mut conn = raw(d).await;
+    sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+}
+
+async fn synced_pair(server: &TestServer) -> (Device, Device) {
+    let (a, b) = (device().await, device().await);
+    add_book(&a, "Middlemarch").await;
+    let code = create(&a, server).await;
+    join(&b, server, &code).await;
+    converge(&[&a, &b], server).await;
+    (a, b)
+}
+
+const RETITLED: &str = "UPDATE books SET title = 'Middlemarch: A Study of Provincial Life' \
+                        WHERE title = 'Middlemarch'";
+
+/// A process that stopped between suspending capture and resuming it leaves the suspension
+/// recorded, and the kernel then refuses to install. The next open resumes, and what was written
+/// meanwhile is sent.
+#[tokio::test]
+async fn an_open_after_a_stop_between_suspending_and_resuming_sends_what_was_written_meanwhile() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let mut conn = raw(&a).await;
+    super::replica().unwrap().suspend(&mut conn).await.unwrap();
+    sqlx::query(RETITLED).execute(&mut conn).await.unwrap();
+    let refused = super::replica().unwrap().install(&mut conn).await;
+    assert!(
+        matches!(refused, Err(fongo_sync_sqlite::Error::Suspended)),
+        "{refused:?}"
+    );
+    conn.close().await.unwrap();
+
+    let a = reopen(a).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(
+        rows(&b, "SELECT title FROM books").await,
+        ["Middlemarch: A Study of Provincial Life"]
+    );
+}
+
+/// A synced table that lost one of its capture triggers, as rebuilding the table drops them,
+/// counts as suspended though the others remain: the open resumes, and the edit the lost trigger
+/// missed is sent.
+#[tokio::test]
+async fn a_table_that_lost_a_capture_trigger_is_resumed_at_open() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    raw_sql(&a, &format!("DROP TRIGGER fongo_books_au; {RETITLED}")).await;
+    let a = reopen(a).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(
+        rows(&b, "SELECT title FROM books").await,
+        ["Middlemarch: A Study of Provincial Life"]
+    );
+}
+
+/// Sync tables a newer version wrote are refused on every call: the library still opens, and a
+/// sync asks for an update without trying the server, however often it is asked.
+#[tokio::test]
+async fn sync_tables_a_newer_version_wrote_ask_for_an_update_and_never_reach_the_server() {
+    for newer in [
+        "UPDATE fongo_meta SET value = 99 WHERE key = 'layout'",
+        "UPDATE fongo_client_meta SET layout = 99",
+    ] {
+        let server = TestServer::default();
+        let (a, _b) = synced_pair(&server).await;
+        raw_sql(&a, newer).await;
+        let a = reopen(a).await;
+        add_book(&a, "Felix Holt").await;
+        let before = server.requests();
+        for _ in 0..3 {
+            let refused = sync_with(&a, &server, Receiver::default()).await;
+            assert!(
+                matches!(refused, Err(EngineError::Sync(SyncError::SchemaMismatch))),
+                "{newer}: {refused:?}"
+            );
+        }
+        assert_eq!(server.requests(), before, "{newer}");
+        let status = a.engine.sync_status().await;
+        assert!(
+            matches!(status, Err(EngineError::Sync(SyncError::SchemaMismatch))),
+            "{newer}: {status:?}"
+        );
+    }
+}
+
+/// An envelope of a format a newer version writes stops what this device reads at it; what it
+/// writes is still sent, and the sync ends.
+#[tokio::test]
+async fn a_change_from_a_newer_version_stops_reading_but_not_sending() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let mut later = server.envelopes()[0].clone();
+    later[0] = fongo_sync_client::protocol::ENVELOPE_FORMAT + 1;
+    server.append_raw(&later);
+    let before = server.log_len();
+    add_book(&b, "Romola").await;
+    let got = tokio::time::timeout(std::time::Duration::from_secs(30), sync(&b, &server))
+        .await
+        .unwrap();
+    assert!(got.needs_update, "{got:?}");
+    assert!(got.sent, "{got:?}");
+    assert!(server.log_len() > before);
+    let again = sync(&b, &server).await;
+    assert!(again.needs_update && !again.sent, "{again:?}");
+    assert!(sync(&a, &server).await.needs_update);
+    assert_eq!(scalar::<i64>(&a, "SELECT count(*) FROM books").await, 1);
+}
+
+/// The identity file an earlier version wrote, with credentials that hold no wrap secret, still
+/// syncs; the sync stores it in the current format, and the status says that the device will
+/// have to join again when the library's secret is changed.
+#[tokio::test]
+async fn an_identity_an_earlier_version_stored_syncs_and_is_stored_anew() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let path = b.root.join(super::identity::FILE_NAME);
+    let super::identity::Stored::Found(identity) = super::identity::read(&path).unwrap() else {
+        panic!("no identity");
+    };
+    let library = identity.credentials.library();
+    let without_wrap = fongo_sync_client::Credentials::new(
+        fongo_sync_client::protocol::LibraryKeys::new(library.id, *library.secret()),
+        identity.credentials.device().clone(),
+        identity.credentials.epoch(),
+    );
+    let mut first = b"BMSI\x01".to_vec();
+    for text in [identity.origin.as_str(), &identity.device_label] {
+        first.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+        first.extend_from_slice(text.as_bytes());
+    }
+    first.extend_from_slice(&without_wrap.to_bytes());
+    std::fs::write(&path, &first).unwrap();
+
+    add_book(&b, "Romola").await;
+    assert!(sync(&b, &server).await.sent);
+    assert_eq!(std::fs::read(&path).unwrap()[4], 2);
+    let SyncStatus::On(state) = b.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert!(state.rejoin_at_secret_change);
+    let SyncStatus::On(state) = a.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert!(!state.rejoin_at_secret_change);
+    converge(&[&a, &b], &server).await;
+    assert_eq!(
+        rows(&a, "SELECT title FROM books ORDER BY title").await,
+        ["Middlemarch", "Romola"]
+    );
+}
+
+/// A create or join whose answer was lost after the server acted on it is repeated with the
+/// credentials stored before it, so the server ends with one library and one slot per device.
+#[tokio::test]
+async fn a_create_and_a_join_whose_answers_were_lost_register_nothing_twice() {
+    let wait = std::time::Duration::from_secs(5);
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    add_book(&a, "Middlemarch").await;
+    server.lose_answer_at(2);
+    let lost = tokio::time::timeout(
+        wait,
+        a.engine.create_sync_library_via(origin(), "Study", &server),
+    )
+    .await;
+    assert!(lost.is_err());
+    assert_eq!(a.engine.sync_status().await.unwrap(), SyncStatus::Off);
+    assert_eq!(server.devices(), 1);
+    let code = create(&a, &server).await;
+    assert_eq!(server.devices(), 1);
+
+    server.lose_answer_at(2);
+    let lost = tokio::time::timeout(
+        wait,
+        b.engine
+            .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server),
+    )
+    .await;
+    assert!(lost.is_err());
+    assert_eq!(b.engine.sync_status().await.unwrap(), SyncStatus::Off);
+    assert_eq!(server.devices(), 2);
+    join(&b, &server, &code).await;
+    assert_eq!(server.devices(), 2);
+    converge(&[&a, &b], &server).await;
+    assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
+}
+
+/// A change larger than the server accepts stops this device's sending with an error that
+/// names the row and field, every sync until it is cleared; what other devices send still
+/// arrives.
+#[tokio::test]
+async fn a_change_too_large_to_send_names_its_row_and_lets_changes_in() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    server.max_batch_bytes(8 << 10);
+    let long = "A Study of Provincial Life. ".repeat(600);
+    let book = add_book(&a, &long).await;
+    let refused = sync_with(&a, &server, Receiver::default()).await;
+    let Err(EngineError::Sync(SyncError::ChangeTooLarge { row, field })) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(row.collection, "books");
+    assert_eq!(row.key, Some(format!("[{book}]")));
+    assert_eq!(field, "title");
+    let SyncStatus::On(state) = a.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert!(
+        matches!(state.last_problem, Some(SyncError::ChangeTooLarge { .. })),
+        "{:?}",
+        state.last_problem
+    );
+
+    add_book(&b, "Romola").await;
+    sync(&b, &server).await;
+    let still = sync_with(&a, &server, Receiver::default()).await;
+    assert!(
+        matches!(
+            still,
+            Err(EngineError::Sync(SyncError::ChangeTooLarge { .. }))
+        ),
+        "{still:?}"
+    );
+    assert_eq!(
+        scalar::<i64>(&a, "SELECT count(*) FROM books WHERE title = 'Romola'").await,
+        1
+    );
+}
+
+/// A server restored from an older backup is found by the next sync, which stops; every later
+/// sync stops so before reaching the server, and the status says why, after a restart too.
+#[tokio::test]
+async fn a_server_restored_from_an_older_backup_stops_sync_and_the_status_says_so() {
+    let server = TestServer::default();
+    let (a, _b) = synced_pair(&server).await;
+    add_book(&a, "Felix Holt").await;
+    assert!(sync(&a, &server).await.sent);
+    server.roll_back_to(1);
+    let refused = sync_with(&a, &server, Receiver::default()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(EngineError::Sync(SyncError::ServerLogChanged { .. }))
+        ),
+        "{refused:?}"
+    );
+    let a = reopen(a).await;
+    let SyncStatus::On(state) = a.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert!(
+        matches!(state.last_problem, Some(SyncError::ServerLogChanged { .. })),
+        "{:?}",
+        state.last_problem
+    );
+    let before = server.requests();
+    let again = sync_with(&a, &server, Receiver::default()).await;
+    assert!(
+        matches!(
+            again,
+            Err(EngineError::Sync(SyncError::ServerLogChanged { .. }))
+        ),
+        "{again:?}"
+    );
+    assert_eq!(server.requests(), before);
+}
+
+/// A conflict an apply found is reported although the sync's send then failed: by the next
+/// sync, since the kernel reports each conflict once.
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    a.engine
+        .storage()
+        .insert_note(
+            NewNoteMeta {
+                book_id: None,
+                reading_id: None,
+                highlight_id: None,
+                page: None,
+                location: None,
+                file_path: "Middlemarch/prelude.md",
+                title: "Prelude",
+                kind: "note",
+            },
+            "Who that cares much to know the history of man",
+            &[],
+        )
+        .await
+        .unwrap();
+    let code = create(&a, &server).await;
+    join(&b, &server, &code).await;
+    converge(&[&a, &b], &server).await;
+    raw_sql(&a, "UPDATE note_bodies SET body = 'Here and now'").await;
+    raw_sql(&b, "UPDATE note_bodies SET body = 'There and then'").await;
+    assert!(sync(&b, &server).await.sent);
+
+    server.refuse_appends(Some(RefusalCode::NotEntitled));
+    let refused = sync_with(&a, &server, Receiver::default()).await;
+    assert!(
+        matches!(refused, Err(EngineError::Sync(SyncError::Refused { .. }))),
+        "{refused:?}"
+    );
+    server.refuse_appends(None);
+    let got = sync(&a, &server).await;
+    assert_eq!(got.conflicts.len(), 1, "{got:?}");
+    assert_eq!(got.conflicts[0].row.collection, "note_bodies");
+    assert_eq!(got.conflicts[0].field, "body");
+    assert!(sync(&a, &server).await.conflicts.is_empty());
+}
+
+/// Two engines on one data directory asked to sync at once: one syncs, the other gives way busy
+/// without reaching the server, and the next sync of either finds nothing left to send.
+#[tokio::test]
+async fn two_engines_on_one_data_directory_never_sync_at_once() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let other = Engine::open(EngineConfig::rooted_at(&a.root))
+        .await
+        .unwrap();
+    add_book(&a, "Felix Holt").await;
+    server.hold_at(1);
+    let second = async {
+        server.held().await;
+        let requests = server.arrived();
+        let second = other
+            .sync_now_with(|_| Ok(server.clone()), Receiver::default())
+            .await;
+        assert_eq!(server.arrived(), requests);
+        server.release();
+        second
+    };
+    let (first, second) = tokio::join!(sync(&a, &server), second);
+    assert!(first.sent, "{first:?}");
+    assert!(is_busy(&second), "{second:?}");
+    let again = other
+        .sync_now_with(|_| Ok(server.clone()), Receiver::default())
+        .await
+        .unwrap();
+    assert!(!again.sent, "{again:?}");
+    converge(&[&a, &b], &server).await;
+    assert_eq!(
+        rows(&b, "SELECT title FROM books ORDER BY title").await,
+        ["Felix Holt", "Middlemarch"]
+    );
+}
+
+/// A library that names no files, against a server that offers none, sends nothing but rows:
+/// the client's work on files asks the server nothing.
+#[tokio::test]
+async fn a_library_without_files_asks_the_server_only_about_rows() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    add_book(&b, "Romola").await;
+    converge(&[&a, &b], &server).await;
+    let asked: std::collections::BTreeSet<_> = server.endpoints().into_iter().collect();
+    assert_eq!(
+        asked.into_iter().collect::<Vec<_>>(),
+        [
+            "add device",
+            "append",
+            "capabilities",
+            "create",
+            "devices",
+            "read"
+        ]
+    );
+}
+
+/// Kernel tables of a layout an earlier version laid are brought up to date by the open itself,
+/// so what asks the kernel outside a sync, such as folding one book into another, works before
+/// the first sync after an update.
+#[tokio::test]
+async fn an_open_brings_older_kernel_tables_up_to_date_before_any_sync() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    let twice = add_book(&a, "Middlemarch, entered twice").await;
+    sync(&a, &server).await;
+    raw_sql(&a, "UPDATE fongo_meta SET value = 4 WHERE key = 'layout'").await;
+    let a = reopen(a).await;
+    assert_eq!(
+        scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
+        5
+    );
+    a.engine
+        .merge_books(twice, book(&a, "Middlemarch").await)
+        .await
+        .unwrap();
+    converge(&[&a, &b], &server).await;
+    assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
 }

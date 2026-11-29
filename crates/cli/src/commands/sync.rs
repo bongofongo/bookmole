@@ -149,6 +149,13 @@ fn explain(e: EngineError) -> anyhow::Error {
         SyncError::ClockSkew => "set this computer's clock right, then try again",
         SyncError::SchemaMismatch => "update bookmole, then try again",
         SyncError::Interrupted => "try again",
+        SyncError::ServerLogChanged { .. } => {
+            "nothing here is lost, and nothing more is sent or brought in until it is put right"
+        }
+        SyncError::ChangeTooLarge { .. } => {
+            "nothing here is lost, and changes from other devices still come in; writing the \
+             field again does not clear it yet"
+        }
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")
@@ -177,6 +184,12 @@ async fn status(engine: &Engine) -> Result<()> {
             }
             if let Some(problem) = state.last_problem {
                 println!("the last sync stopped: {problem}");
+            }
+            if state.rejoin_at_secret_change {
+                println!(
+                    "this device was registered without the keys a change of the library's \
+                     secret is sent to, so it will have to join again if the secret is changed."
+                );
             }
         }
     }
@@ -330,6 +343,24 @@ fn warnings(o: &SyncOutcome) -> Vec<&'static str> {
         lines.push(
             "reading stopped at a change from a device the server does not list yet; the next \
              sync tries again.",
+        );
+    }
+    if o.needs_update {
+        lines.push(
+            "reading stopped at a change a newer version of bookmole wrote; update bookmole to \
+             bring in the rest. what changed here was still sent.",
+        );
+    }
+    if o.copied_here {
+        lines.push(
+            "another copy of this library, such as a copied data directory or a restored backup, \
+             syncs as this device; on one of the two, `bookmole sync leave`, then join again.",
+        );
+    }
+    if o.copied_elsewhere {
+        lines.push(
+            "two copies of another device's library sync as that one device; on one of the two, \
+             leave and join again.",
         );
     }
     lines
@@ -626,5 +657,20 @@ mod tests {
         assert!(lines[1].contains("books [7] `title`"), "{lines:?}");
         assert!(lines[1].contains("another device's"), "{lines:?}");
         assert!(lines[2].ends_with("#12, #15"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_sync_says_when_an_update_is_needed_and_when_a_device_was_copied() {
+        let o = SyncOutcome {
+            needs_update: true,
+            copied_here: true,
+            copied_elsewhere: true,
+            ..SyncOutcome::default()
+        };
+        let lines = warnings(&o).join("\n");
+        assert!(lines.contains("update bookmole"), "{lines}");
+        assert!(lines.contains("syncs as this device"), "{lines}");
+        assert!(lines.contains("another device's library"), "{lines}");
+        assert!(!lines.chars().any(|c| c.is_ascii_digit()), "{lines}");
     }
 }

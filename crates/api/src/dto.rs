@@ -6771,8 +6771,16 @@ pub enum SyncStatusDto {
         device_label: String,
         /// How far into the server's log this library has read; 0 before the first sync.
         log_position: u64,
-        /// What stopped the last sync in this process, until one succeeds.
+        /// What stopped the last sync in this process, until one succeeds; or what stops every
+        /// sync of this library until it is put right, such as `sync_server_log_changed`, which
+        /// survives a restart.
         last_problem: Option<ApiError>,
+        /// This device will have to join again when the library's secret is changed: the server
+        /// did not keep what it registered, or it joined with an earlier version. `null` from a
+        /// build that does not say.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        rejoin_at_secret_change: Option<bool>,
     },
 }
 
@@ -6787,12 +6795,14 @@ impl From<SyncStatus> for SyncStatusDto {
                 device_label,
                 log_position,
                 last_problem,
+                rejoin_at_secret_change,
             }) => SyncStatusDto::On {
                 library_id,
                 server,
                 device_label,
                 log_position,
                 last_problem: last_problem.map(|e| EngineError::Sync(e).into()),
+                rejoin_at_secret_change: Some(rejoin_at_secret_change),
             },
         }
     }
@@ -6877,6 +6887,23 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub duplicates_arrived: Option<bool>,
+    /// Reading stopped at a change a newer version of Bookmole wrote: nothing after it arrives
+    /// until this one is updated. What was written here was still sent. `null` from a build
+    /// that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub needs_update: Option<bool>,
+    /// Another copy of this device's library, such as a copied data directory or a backup
+    /// restored elsewhere, syncs as this device; one copy should leave and join again. Nothing
+    /// is held back for it. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub copied_device: Option<bool>,
+    /// Two copies of another device's library sync as that one device. `null` from a build that
+    /// does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub copied_other_device: Option<bool>,
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -6890,6 +6917,9 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             refused_notes,
             covers_to_fetch,
             duplicates_arrived,
+            needs_update,
+            copied_here,
+            copied_elsewhere,
         } = o;
         SyncOutcomeDto {
             received,
@@ -6900,6 +6930,9 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             refused_notes,
             covers_to_fetch,
             duplicates_arrived,
+            needs_update: Some(needs_update),
+            copied_device: Some(copied_here),
+            copied_other_device: Some(copied_elsewhere),
         }
     }
 }

@@ -109,6 +109,14 @@ impl Storage {
     }
 
     pub(crate) async fn open(db_url: &str) -> Result<Storage> {
+        Self::open_with_vault(db_url, None).await
+    }
+
+    /// [`Storage::open`], checking the notes a sync step brings in at open against `vault`.
+    pub(crate) async fn open_with_vault(
+        db_url: &str,
+        vault: Option<&std::path::Path>,
+    ) -> Result<Storage> {
         let opts = SqliteConnectOptions::from_str(db_url)?
             .create_if_missing(true)
             .foreign_keys(true)
@@ -123,7 +131,7 @@ impl Storage {
         {
             let mut conn = pool.acquire().await?;
             if crate::sync::installed(&mut conn).await? {
-                open_synced(&mut conn).await?;
+                open_synced(&mut conn, vault).await?;
             } else {
                 migrate(&mut conn).await?;
                 rehash(&mut conn).await;
@@ -324,46 +332,40 @@ async fn rehash(conn: &mut SqliteConnection) {
 }
 
 /// Opens a library that syncs. Every device runs the same migrations, so the rows they rewrite
-/// are kept as this device's own rather than sent; for that, change capture is suspended around
-/// them while this connection holds the write lock, so no other process writes uncaptured.
-/// Capture an earlier open left suspended resumes sending differences, since anything may have
-/// been written meanwhile. A failure to resume is logged, not returned: the library still opens,
-/// and the next open finds capture suspended and tries again. A failure to suspend is returned,
-/// and nothing is migrated.
-async fn open_synced(conn: &mut SqliteConnection) -> Result<()> {
-    let capture_on = capture_installed(conn).await?;
+/// are kept as this device's own rather than sent; for that, what was written before them is
+/// collected, then change capture is suspended around them while this connection holds the write
+/// lock, so no other process writes uncaptured. Capture an earlier open left suspended, as when
+/// it stopped between suspending and resuming, resumes sending differences, since anything may
+/// have been written meanwhile. Every open installs the registry, which also brings the kernel's
+/// tables to this build's layout. A failure to resume or install is logged, not returned: the
+/// library still opens, and the next open or sync tries again. A failure to suspend is
+/// returned, and nothing is migrated.
+async fn open_synced(conn: &mut SqliteConnection, vault: Option<&std::path::Path>) -> Result<()> {
     if !migrations_pending(conn).await? {
+        settle(conn, Resume::Send, vault).await;
         rehash(conn).await;
-        if !capture_on {
-            resume(conn, Resume::Send).await;
-        }
         return Ok(());
     }
     hold_write_lock(conn).await?;
-    // Read again under the lock: another open may have suspended capture and stopped since.
-    let capture_on = match capture_installed(conn).await {
-        Ok(on) => on,
+    let paused = match pause_for_migrations(conn, vault).await {
+        Ok(paused) => paused,
         Err(error) => {
             release_write_lock(conn).await?;
-            return Err(error);
+            return Err(crate::sync::SyncError::CannotPause(error.to_string()).into());
         }
     };
-    // Migrating with capture on would send every row rewritten, and could leave sync refused.
-    if capture_on && let Err(error) = suspend(conn).await {
-        release_write_lock(conn).await?;
-        return Err(crate::sync::SyncError::CannotPause(error.to_string()).into());
-    }
     let migrated = migrate(conn).await;
     if migrated.is_ok() {
         rehash(conn).await;
     }
-    resume(
+    settle(
         conn,
-        if capture_on {
+        if paused {
             Resume::Baseline
         } else {
             Resume::Send
         },
+        vault,
     )
     .await;
     let released = release_write_lock(conn).await;
@@ -371,34 +373,107 @@ async fn open_synced(conn: &mut SqliteConnection) -> Result<()> {
     released
 }
 
-async fn suspend(conn: &mut SqliteConnection) -> Result<()> {
-    crate::sync::replica()?
-        .suspend(conn)
-        .await
-        .map_err(crate::sync::kernel)
+/// Collects what was written before the migrations, then suspends capture, and says whether it
+/// did: capture an earlier open left suspended stays so, since what was written while it was
+/// cannot be told from what the migrations write.
+async fn pause_for_migrations(
+    conn: &mut SqliteConnection,
+    vault: Option<&std::path::Path>,
+) -> Result<bool> {
+    let replica = crate::sync::replica()?;
+    if replica.suspended(conn).await.map_err(crate::sync::kernel)? {
+        return Ok(false);
+    }
+    if let Err(error) = collect_all(conn, &replica, vault).await {
+        tracing::warn!(
+            %error,
+            "could not collect what was written before this library's update; \
+             resuming after it sends it instead"
+        );
+    }
+    replica.suspend(conn).await.map_err(crate::sync::kernel)?;
+    Ok(true)
 }
 
-async fn resume(conn: &mut SqliteConnection, how: Resume) {
-    if let Err(error) = resume_installed(conn, how).await {
-        tracing::warn!(%error, "could not resume sync; the next open tries again");
+/// Collects every row written since the last collect, in steps of their own transactions. Fails
+/// on a database the kernel has not yet brought to this build's layout, or whose tables do not
+/// yet have what the registry names: then the marks are left for the resume.
+async fn collect_all(
+    conn: &mut SqliteConnection,
+    replica: &fongo_sync_sqlite::Replica,
+    vault: Option<&std::path::Path>,
+) -> Result<()> {
+    loop {
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let (collected, _, _) = crate::sync::step_and_repair(
+            &mut tx,
+            replica,
+            crate::sync::Step::Collect,
+            crate::sync::PACE_COLLECT,
+            vault,
+        )
+        .await
+        .map_err(crate::sync::client_error)?;
+        tx.commit().await?;
+        if !collected.more {
+            return Ok(());
+        }
     }
 }
 
-/// Resuming installs, so it is done only while the kernel's tables are there: another engine on
-/// this database may have left sync since this open looked.
-pub(crate) async fn resume_installed(conn: &mut SqliteConnection, how: Resume) -> Result<()> {
+/// Rows the install at open collects: it is there to install, and leaves collecting to syncs,
+/// which pace their steps.
+const OPEN_COLLECT: usize = 1;
+
+/// Never fatal; see [`settle_capture`].
+async fn settle(conn: &mut SqliteConnection, how: Resume, vault: Option<&std::path::Path>) {
+    if let Err(error) = settle_capture(conn, how, vault).await {
+        tracing::warn!(%error, "could not bring sync up to date at open; the next sync tries again");
+    }
+}
+
+/// Resumes capture as `how` says where it is suspended, and otherwise installs the registry and
+/// takes the smallest step of collecting, in one transaction that takes the write lock with its first
+/// statement, repairing what this device derives from the rows the kernel wrote. Done only
+/// while the kernel's tables are there: another engine on this database may have left sync since
+/// this open looked.
+pub(crate) async fn settle_capture(
+    conn: &mut SqliteConnection,
+    how: Resume,
+    vault: Option<&std::path::Path>,
+) -> Result<()> {
     let replica = crate::sync::replica()?;
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-    if crate::sync::installed(&mut tx).await? {
-        replica
-            .resume(&mut tx, how)
+    if !crate::sync::installed(&mut tx).await? {
+        return Ok(());
+    }
+    if replica
+        .suspended(&mut tx)
+        .await
+        .map_err(crate::sync::kernel)?
+    {
+        synced::watch_covers(&mut tx).await?;
+        let resumed = replica
+            .resume_reported(&mut tx, how)
             .await
             .map_err(crate::sync::kernel)?;
+        synced::repair(&mut tx, &resumed.touched, vault).await?;
+    } else {
+        crate::sync::step_and_repair(
+            &mut tx,
+            &replica,
+            crate::sync::Step::Install,
+            OPEN_COLLECT,
+            vault,
+        )
+        .await
+        .map_err(crate::sync::client_error)?;
     }
     tx.commit().await?;
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn capture_installed(conn: &mut SqliteConnection) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master
@@ -932,7 +1007,7 @@ mod tests {
         let url = format!("sqlite://{}", dir.path().join("app.db").display());
         let s = Storage::connect(&url).await.unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
-        resume_installed(&mut conn, Resume::Send).await.unwrap();
+        settle_capture(&mut conn, Resume::Send, None).await.unwrap();
         let kernel: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE name LIKE 'fongo!_%' ESCAPE '!'",
         )

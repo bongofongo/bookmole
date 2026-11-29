@@ -472,7 +472,7 @@ impl Engine {
         let client = Client::builder()
             .user_agent(concat!("bookmole/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        let storage = Storage::open(&config.db_url).await?;
+        let storage = Storage::open_with_vault(&config.db_url, Some(&config.vault_dir)).await?;
         reroot_covers(&storage, &config.images_dir).await;
         if let Err(e) = storage.purge_search_cache(storage::now_unix()).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not purge kept searches");
