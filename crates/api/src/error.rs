@@ -71,10 +71,12 @@ pub enum ErrorCode {
     SyncCannotPause,
     /// The address answers, but not as a sync server should.
     SyncServerFault,
-    /// The sync server's copy of the library is not the one this device synced with: it was
-    /// restored from a backup or lost changes. This device has stopped syncing, and every sync
-    /// fails so until it is put right; the library here is untouched. `SyncStatus` keeps saying
-    /// so across restarts.
+    /// The sync server's copy of the library changed in a way this device cannot follow: it was
+    /// restored from a backup or lost changes. Nothing on this device is lost, but this version
+    /// has no repair, and every sync fails so; `SyncStatus` keeps saying so across restarts. The
+    /// only way to sync again is to leave and join again with the recovery code on each device
+    /// that says so, which duplicates on every device the books without an ISBN, with their
+    /// highlights, every copy and reading, and the lists with their entries.
     SyncServerLogChanged,
     /// One change written here is larger than the sync server accepts, so nothing written here
     /// since can be sent; what other devices send still arrives. The message names the table

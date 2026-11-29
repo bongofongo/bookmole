@@ -3,6 +3,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::{
     Apply, Credentials, Error as ClientError, Registered, SyncReport, Transport, WrapListing,
     merge_applied,
@@ -62,13 +63,14 @@ pub enum SyncError {
     #[error("this library needs an update, and sync could not be paused for it: {0}")]
     CannotPause(String),
     /// The server's log of this library is not the one this device read or wrote: the server
-    /// was restored from a backup or rolled back, or lost changes it had accepted. This device
-    /// stopped syncing, every sync fails so until the fault is resolved, and the library here is
-    /// untouched. `at` is the position in the log where it was found.
+    /// was restored from a backup or rolled back, or lost changes it had accepted. Nothing on
+    /// this device is lost, and every sync fails so; this version has no repair. The only way to
+    /// sync again is to leave and join again with the recovery code on each device that says so,
+    /// which duplicates what leaving warns of. `at` is the position in the log where it was found.
     #[error(
-        "the sync server's copy of this library is not the one this device synced with (it was \
-         restored from a backup or lost changes); this device stopped syncing, and its library \
-         is untouched"
+        "the sync server's copy of this library changed in a way this device cannot follow (it \
+         was restored from a backup or lost changes); nothing on this device is lost, but this \
+         version cannot repair it, so this device no longer syncs"
     )]
     ServerLogChanged { at: u64 },
     /// One change written here is larger than the sync server accepts in a sync, so it cannot be
@@ -119,8 +121,8 @@ pub struct SyncState {
     /// How far into the server's log this library has read; 0 before the first sync.
     pub log_position: u64,
     /// What stopped the last sync in this process, until one succeeds; or what stops every
-    /// sync of this library until it is put right, read from the library itself: a server log
-    /// that is not the one this device synced with, or sync tables a newer version wrote.
+    /// sync of this library for good, read from the library itself: a server log that is not
+    /// the one this device synced with.
     pub last_problem: Option<SyncError>,
     /// The server lists this device without the wrap key or membership proof it registered, or
     /// it registered none (it joined with an earlier version): it will have to join again when
@@ -463,7 +465,7 @@ impl Engine {
         identity::write(&self.config.sync_identity, &identity)?;
         let registered =
             fongo_sync_client::create_library_with(transport, &identity.credentials, now).await;
-        identity.registration = registration(registered)?;
+        identity.registration = self.registration(registered)?;
         self.install_identity(&mut held, &identity).await?;
         Ok(code)
     }
@@ -513,20 +515,51 @@ impl Engine {
         identity::write(&self.config.sync_identity, &identity)?;
         let registered =
             fongo_sync_client::join_library_with(transport, &identity.credentials, now).await;
-        identity.registration = registration(registered)?;
+        identity.registration = self.registration(registered)?;
         self.install_identity(&mut held, &identity).await
     }
 
     /// The credentials a create or join for `purpose` on `origin` stored and did not finish, as
     /// when its answer was lost: registering them again registers nothing twice. Asked only
     /// while sync is off.
+    /// A file a newer version wrote is refused, never overwritten.
     fn unfinished(&self, origin: &Origin, purpose: Purpose) -> Result<Option<Credentials>> {
         Ok(match identity::read(&self.config.sync_identity)? {
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
             Stored::Found(stored) if stored.purpose == purpose && stored.origin == *origin => {
                 Some(stored.credentials)
             }
             _ => None,
         })
+    }
+
+    /// What a registration's answer says of the device: an error unless the server lists it. A
+    /// listing with another wrap key or membership proof is a registration all the same: the
+    /// device syncs, but cannot be sent a new library secret. Told the device was removed, it
+    /// drops the stored credentials, since registering a removed key again restores it: a
+    /// repeat registers a new device instead.
+    fn registration(
+        &self,
+        answer: std::result::Result<Registered, ClientError>,
+    ) -> Result<Registration> {
+        match answer {
+            Ok(Registered {
+                wrap: WrapListing::Kept,
+                proof_kept: true,
+                ..
+            }) => Ok(Registration::Member),
+            Ok(_) | Err(ClientError::RegisteredOtherwise { .. }) => Ok(Registration::NotMember),
+            Err(
+                e @ ClientError::Server {
+                    code: ErrorCode::DeviceRemoved,
+                    ..
+                },
+            ) => {
+                identity::remove(&self.config.sync_identity)?;
+                Err(engine_error(e))
+            }
+            Err(e) => Err(engine_error(e)),
+        }
     }
 
     /// Records that the server registered the identity, then installs change capture. The
@@ -606,6 +639,9 @@ impl Engine {
         let wait = LEAVE_WAIT;
         let _lock = self.sync_lock_within(wait).await?;
         held.last = None;
+        if matches!(identity::read(&self.config.sync_identity)?, Stored::Newer) {
+            return Err(SyncError::SchemaMismatch.into());
+        }
         // Identity first: a stop between the two leaves `NeedsCredentials`, which syncs nothing
         // and which leaving again finishes, never a secret on disk under a status of off.
         identity::remove(&self.config.sync_identity)?;
@@ -713,7 +749,13 @@ impl Engine {
         let mut elsewhere = 0;
         let mut prepared_wrote = false;
         loop {
-            let mut conn = SyncConnection::open(self, held).await?;
+            let mut conn = match SyncConnection::open(self, held).await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    self.keep_unreported(conflicts);
+                    return Err(e);
+                }
+            };
             #[cfg(test)]
             if let Some(paces) = &receiver.faults.paces {
                 paces.lock().unwrap().push(receiver.held);
@@ -775,11 +817,7 @@ impl Engine {
                 }
                 Err(ClientError::ResolvedMeanwhile) if busy < BUSY_RETRIES => busy += 1,
                 Err(e) => {
-                    *self
-                        .sync
-                        .unreported
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = conflicts;
+                    self.keep_unreported(conflicts);
                     return Err(match e {
                         ClientError::ConnectionUnsound { .. } => SyncError::Interrupted.into(),
                         e => engine_error(e),
@@ -796,16 +834,51 @@ impl Engine {
                 None
             }
         };
-        outcome.conflicts = self.conflicts_of(&replica, conflicts).await?;
+        let (reported, after) = match self.finish(&replica, receiver, &conflicts).await {
+            Ok(finished) => finished,
+            Err(e) => {
+                self.keep_unreported(conflicts);
+                return Err(e);
+            }
+        };
+        outcome.conflicts = reported;
+        outcome.covers_to_fetch = after.covers_to_fetch;
+        outcome.refused_notes = after.refused_notes;
+        Ok(outcome)
+    }
+
+    /// What a sync reports once its rounds are done: its conflicts, and what the database says
+    /// is left to do.
+    async fn finish(
+        &self,
+        replica: &Replica,
+        receiver: &mut Receiver,
+        conflicts: &[Vec<Conflict>],
+    ) -> Result<(Vec<SyncConflict>, super::After)> {
+        #[cfg(test)]
+        if std::mem::take(&mut receiver.faults.fail_after_rounds) {
+            return Err(EngineError::Other("injected failure".into()));
+        }
+        #[cfg(not(test))]
+        let _ = receiver;
+        let reported = self.conflicts_of(replica, conflicts.to_vec()).await?;
         let after = super::after_sync(
             &self.storage,
             &self.config.images_dir,
             &self.config.vault_dir,
         )
         .await?;
-        outcome.covers_to_fetch = after.covers_to_fetch;
-        outcome.refused_notes = after.refused_notes;
-        Ok(outcome)
+        Ok((reported, after))
+    }
+
+    /// Keeps the conflicts of a sync that failed after its applies committed them, for the next
+    /// sync to report: the kernel reports each conflict once.
+    fn keep_unreported(&self, conflicts: Vec<Vec<Conflict>>) {
+        *self
+            .sync
+            .unreported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = conflicts;
     }
 }
 
@@ -980,21 +1053,6 @@ fn add(outcome: &mut SyncOutcome, report: SyncReport) {
     }
     if let Some(failed) = &report.files.failed {
         tracing::warn!(%failed, "sync exchanged its rows, but its work on files stopped");
-    }
-}
-
-/// What a registration's answer says of the device: an error unless the server lists it. A
-/// listing with another wrap key or membership proof is a registration all the same: the device
-/// syncs, but cannot be sent a new library secret.
-fn registration(answer: std::result::Result<Registered, ClientError>) -> Result<Registration> {
-    match answer {
-        Ok(Registered {
-            wrap: WrapListing::Kept,
-            proof_kept: true,
-            ..
-        }) => Ok(Registration::Member),
-        Ok(_) | Err(ClientError::RegisteredOtherwise { .. }) => Ok(Registration::NotMember),
-        Err(e) => Err(engine_error(e)),
     }
 }
 

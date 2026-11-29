@@ -149,9 +149,7 @@ fn explain(e: EngineError) -> anyhow::Error {
         SyncError::ClockSkew => "set this computer's clock right, then try again",
         SyncError::SchemaMismatch => "update bookmole, then try again",
         SyncError::Interrupted => "try again",
-        SyncError::ServerLogChanged { .. } => {
-            "nothing here is lost, and nothing more is sent or brought in until it is put right"
-        }
+        SyncError::ServerLogChanged { .. } => LOG_CHANGED,
         SyncError::ChangeTooLarge { .. } => {
             "nothing here is lost, and changes from other devices still come in; writing the \
              field again does not clear it yet"
@@ -160,6 +158,11 @@ fn explain(e: EngineError) -> anyhow::Error {
     };
     anyhow!("{e} — {next}")
 }
+
+const LOG_CHANGED: &str = "this version has no repair for it. the only way to sync again is \
+     `bookmole sync leave`, then `bookmole sync join <server>` with the recovery code, on each \
+     device that says this; joining again makes duplicates on every device: of books without an \
+     ISBN and their highlights, of every copy and reading, and of lists and their entries";
 
 const NEEDS_CREDENTIALS: &str = "`bookmole sync leave` stops syncing here and keeps everything; \
      then `bookmole sync join <server>` with the recovery code";
@@ -184,12 +187,9 @@ async fn status(engine: &Engine) -> Result<()> {
             }
             if let Some(problem) = state.last_problem {
                 println!("the last sync stopped: {problem}");
-            }
-            if state.rejoin_at_secret_change {
-                println!(
-                    "this device was registered without the keys a change of the library's \
-                     secret is sent to, so it will have to join again if the secret is changed."
-                );
+                if matches!(problem, SyncError::ServerLogChanged { .. }) {
+                    println!("{LOG_CHANGED}.");
+                }
             }
         }
     }

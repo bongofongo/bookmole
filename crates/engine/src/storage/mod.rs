@@ -811,6 +811,51 @@ mod tests {
         assert_eq!(replica.collect(&mut conn).await.unwrap(), 1);
     }
 
+    /// What was written before an update is collected before capture is paused for its
+    /// migrations: the edit is sent once, and what a migration rewrites in the same row stays
+    /// this device's own rather than going out with it.
+    #[tokio::test]
+    async fn an_edit_made_before_an_update_is_sent_without_what_the_update_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("app.db").display());
+        let s = Storage::connect(&url).await.unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        replica.install(&mut conn).await.unwrap();
+        sqlx::query(
+            "INSERT INTO books (title, publisher, created_at, last_modified)
+             VALUES ('Middlemarch', 'Blackwood', 0, 0)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
+        replica.acknowledge(&mut conn, sent.through).await.unwrap();
+
+        sqlx::query("UPDATE books SET title = 'Middlemarch: A Study of Provincial Life'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(pause_for_migrations(&mut conn, None).await.unwrap());
+        sqlx::query("UPDATE books SET publisher = 'William Blackwood and Sons'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        settle_capture(&mut conn, Resume::Baseline, None)
+            .await
+            .unwrap();
+
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        let fields: Vec<&str> = out
+            .changes
+            .iter()
+            .filter(|c| c.collection == "books")
+            .map(|c| c.field.as_str())
+            .collect();
+        assert_eq!(fields, ["title"], "{:?}", out.changes);
+    }
+
     /// An open that cannot suspend sync before migrating refuses to open and migrates nothing:
     /// here a first install in steps still waits to adopt rows, and a column it reads is gone.
     /// Once the column is back, the open suspends, migrates and resumes.

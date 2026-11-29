@@ -311,6 +311,8 @@ pub(crate) struct Faults {
     pub(crate) panic: bool,
     /// Fail once a pull has read the whole log, after its applies committed.
     pub(crate) fail_caught_up: bool,
+    /// Fail once every round of a sync is done, before its outcome is read.
+    pub(crate) fail_after_rounds: bool,
     /// Where to record, for each apply, the time in the kernel's apply and in the repair.
     pub(crate) timings: Option<std::sync::Arc<std::sync::Mutex<Vec<Timing>>>>,
     /// Where to record, for the step of installing before each round and each step of
