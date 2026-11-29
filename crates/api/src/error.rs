@@ -71,6 +71,15 @@ pub enum ErrorCode {
     SyncCannotPause,
     /// The address answers, but not as a sync server should.
     SyncServerFault,
+    /// The sync server's copy of the library is not the one this device synced with: it was
+    /// restored from a backup or lost changes. This device has stopped syncing, and every sync
+    /// fails so until it is put right; the library here is untouched. `SyncStatus` keeps saying
+    /// so across restarts.
+    SyncServerLogChanged,
+    /// One change written here is larger than the sync server accepts, so nothing written here
+    /// since can be sent; what other devices send still arrives. The message names the table
+    /// and field.
+    SyncChangeTooLarge,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -155,7 +164,7 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::Unreachable => ErrorCode::SyncUnreachable,
         SyncError::Refused { code, .. } => match code.as_str() {
             "unauthenticated" | "unknown_device" | "bad_signature" | "forbidden"
-            | "library_not_found" | "invalid_proof" => ErrorCode::SyncRefused,
+            | "library_not_found" | "invalid_proof" | "device_removed" => ErrorCode::SyncRefused,
             "device_limit" | "library_full" | "quota_exceeded" | "not_entitled" => {
                 ErrorCode::SyncLimitReached
             }
@@ -171,6 +180,8 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::SchemaMismatch => ErrorCode::SyncNeedsUpdate,
         SyncError::Interrupted | SyncError::Busy => ErrorCode::SyncBusy,
         SyncError::CannotPause(_) => ErrorCode::SyncCannotPause,
+        SyncError::ServerLogChanged { .. } => ErrorCode::SyncServerLogChanged,
+        SyncError::ChangeTooLarge { .. } => ErrorCode::SyncChangeTooLarge,
         _ => ErrorCode::Internal,
     }
 }
@@ -360,6 +371,44 @@ mod tests {
         }
     }
 
+    /// What stops a device's syncing until it is put right, and a device the library removed.
+    #[test]
+    fn a_sync_stopped_for_good_says_why() {
+        let cases = [
+            (
+                SyncError::Refused {
+                    status: 401,
+                    code: "device_removed".into(),
+                },
+                ErrorCode::SyncRefused,
+                "sync_refused",
+            ),
+            (
+                SyncError::ServerLogChanged { at: 7 },
+                ErrorCode::SyncServerLogChanged,
+                "sync_server_log_changed",
+            ),
+            (
+                SyncError::ChangeTooLarge {
+                    row: bookmole::SyncRow {
+                        collection: "note_bodies".into(),
+                        key: Some("[3]".into()),
+                    },
+                    field: "body".into(),
+                },
+                ErrorCode::SyncChangeTooLarge,
+                "sync_change_too_large",
+            ),
+        ];
+        for (error, code, wire) in cases {
+            let message = error.to_string();
+            let api = ApiError::from(EngineError::Sync(error));
+            assert_eq!(api.code, code, "{message}");
+            assert_eq!(api.message, message);
+            assert_eq!(serde_json::to_value(api.code).unwrap(), wire);
+        }
+    }
+
     /// Every refusal the sync protocol defines is decided here; a code added to the kernel does
     /// not compile until it is.
     #[test]
@@ -373,7 +422,8 @@ mod tests {
                 | R::BadSignature
                 | R::Forbidden
                 | R::LibraryNotFound
-                | R::InvalidProof => ErrorCode::SyncRefused,
+                | R::InvalidProof
+                | R::DeviceRemoved => ErrorCode::SyncRefused,
                 R::DeviceLimit | R::LibraryFull | R::QuotaExceeded | R::NotEntitled => {
                     ErrorCode::SyncLimitReached
                 }
@@ -387,7 +437,11 @@ mod tests {
                 | R::LibraryExists
                 | R::EnvelopeWrongLibrary
                 | R::EnvelopeWrongDevice
-                | R::EnvelopeBadSignature => ErrorCode::Internal,
+                | R::EnvelopeBadSignature
+                | R::BlobNotFound
+                | R::BlobIncomplete
+                | R::BlobMismatch
+                | R::BlobTooLarge => ErrorCode::Internal,
             };
             let error = SyncError::Refused {
                 status: refusal.status(),

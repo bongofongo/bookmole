@@ -3,14 +3,17 @@
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fongo_sync_client::{Apply, Error as ClientError, SyncReport, Transport, merge_applied};
+use fongo_sync_client::{
+    Apply, Credentials, Error as ClientError, Registered, SyncReport, Transport, WrapListing,
+    merge_applied,
+};
 use fongo_sync_sqlite::{Applied, Collected, Conflict, Replica, Resume};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{ConnectOptions, Connection};
 use zeroize::Zeroizing;
 
 use super::http::{HttpTransport, Origin};
-use super::identity::{self, Identity, Stored};
+use super::identity::{self, Identity, Purpose, Registration, Stored};
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -58,6 +61,25 @@ pub enum SyncError {
     /// the update was not made and the library did not open. `0` says why.
     #[error("this library needs an update, and sync could not be paused for it: {0}")]
     CannotPause(String),
+    /// The server's log of this library is not the one this device read or wrote: the server
+    /// was restored from a backup or rolled back, or lost changes it had accepted. This device
+    /// stopped syncing, every sync fails so until the fault is resolved, and the library here is
+    /// untouched. `at` is the position in the log where it was found.
+    #[error(
+        "the sync server's copy of this library is not the one this device synced with (it was \
+         restored from a backup or lost changes); this device stopped syncing, and its library \
+         is untouched"
+    )]
+    ServerLogChanged { at: u64 },
+    /// One change written here is larger than the sync server accepts in a sync, so it cannot be
+    /// sent, and nothing written here after it is sent either; what arrives from other devices
+    /// is still applied.
+    #[error(
+        "a change to `{field}` of a row of {collection} is larger than the sync server accepts, \
+         so nothing written here since can be sent",
+        collection = .row.collection
+    )]
+    ChangeTooLarge { row: SyncRow, field: String },
 }
 
 impl SyncError {
@@ -72,6 +94,8 @@ impl SyncError {
                 | SyncError::ClockSkew
                 | SyncError::SchemaMismatch
                 | SyncError::Interrupted
+                | SyncError::ServerLogChanged { .. }
+                | SyncError::ChangeTooLarge { .. }
         )
     }
 }
@@ -94,8 +118,14 @@ pub struct SyncState {
     pub device_label: String,
     /// How far into the server's log this library has read; 0 before the first sync.
     pub log_position: u64,
-    /// What stopped the last sync in this process, until one succeeds.
+    /// What stopped the last sync in this process, until one succeeds; or what stops every
+    /// sync of this library until it is put right, read from the library itself: a server log
+    /// that is not the one this device synced with, or sync tables a newer version wrote.
     pub last_problem: Option<SyncError>,
+    /// The server lists this device without the wrap key or membership proof it registered, or
+    /// it registered none (it joined with an earlier version): it will have to join again when
+    /// the library's secret is changed.
+    pub rejoin_at_secret_change: bool,
 }
 
 /// The code that joins another device to a library. Whoever holds it holds the library: show it
@@ -116,6 +146,10 @@ impl fmt::Debug for RecoveryCode {
 
 /// What one [`Engine::sync_now`] did. It says whether things happened, never how many.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says whether one independent thing happened"
+)]
 pub struct SyncOutcome {
     /// The sync wrote rows here, besides collecting this device's own edits: changes another
     /// device sent, or rows it could write only now, such as one held back until an edit here
@@ -140,6 +174,16 @@ pub struct SyncOutcome {
     /// that was not one before: [`crate::Engine::possible_duplicates`] lists them. `None` when
     /// that could not be asked; the sync itself succeeded.
     pub duplicates_arrived: Option<bool>,
+    /// The pull stopped at a change a newer version of Bookmole wrote, or sealed under a key this
+    /// device does not hold yet: nothing after it is read until Bookmole is updated. What was
+    /// written here was still sent.
+    pub needs_update: bool,
+    /// Another copy of this device's library, such as a copied data directory or a backup
+    /// restored elsewhere, syncs as this device. Nothing is held back for it; one copy should
+    /// leave and join again.
+    pub copied_here: bool,
+    /// Two copies of another device's library sync as that one device.
+    pub copied_elsewhere: bool,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -163,6 +207,8 @@ pub struct SyncConflict {
 pub(crate) struct Slot {
     pub(crate) held: tokio::sync::Mutex<Held>,
     problem: std::sync::Mutex<Option<SyncError>>,
+    /// Conflicts applies committed in syncs that then failed, for the next sync to report.
+    unreported: std::sync::Mutex<Vec<Vec<Conflict>>>,
 }
 
 /// The turn of the one sync, create or join running at a time. It holds no connection between
@@ -283,6 +329,9 @@ const BUSY_BACKOFF: Duration = Duration::from_millis(100);
 /// rather than wait, since in rollback-journal mode two waiting writers can only fail anyway.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Rounds one sync runs again after another sync on the same database held its changes back.
+const SENDING_ELSEWHERE_ROUNDS: u32 = 2;
+
 const LABEL_MAX: usize = 64;
 
 fn now() -> u64 {
@@ -332,31 +381,42 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether this library syncs, and with what. Never waits for a sync in progress.
+    /// Whether this library syncs, and with what. Never waits for a sync in progress. Fails with
+    /// [`SyncError::SchemaMismatch`] where a newer version wrote the library's sync tables or this
+    /// device's identity.
     pub async fn sync_status(&self) -> Result<SyncStatus> {
         if !self.sync_installed().await? {
             return Ok(SyncStatus::Off);
         }
-        let Stored::Found(identity) = identity::read(&self.config.sync_identity)? else {
-            return Ok(SyncStatus::NeedsCredentials);
+        let identity = match identity::read(&self.config.sync_identity)? {
+            Stored::Found(identity) => identity,
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+            Stored::Missing | Stored::Unreadable => return Ok(SyncStatus::NeedsCredentials),
         };
         let library = identity.credentials.library_id();
         let mut conn = self.storage.pool().acquire().await?;
         let log_position = fongo_sync_client::cursor(&mut conn, library)
             .await
             .map_err(engine_error)?;
-        let last_problem = self
-            .sync
-            .problem
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let fault = fongo_sync_client::log_fault(&mut conn, library)
+            .await
+            .map_err(engine_error)?;
+        let last_problem = match fault {
+            Some(fault) => Some(SyncError::ServerLogChanged { at: fault.seq() }),
+            None => self
+                .sync
+                .problem
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
         Ok(SyncStatus::On(SyncState {
             library_id: library.to_hex(),
             server: identity.origin.as_str().to_owned(),
             device_label: identity.device_label.clone(),
             log_position,
             last_problem,
+            rejoin_at_secret_change: identity.registration != Registration::Member,
         }))
     }
 
@@ -387,19 +447,24 @@ impl Engine {
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
         }
-        let credentials = fongo_sync_client::create_library(transport, now)
-            .await
-            .map_err(engine_error)?;
+        let credentials = match self.unfinished(&origin, Purpose::Create)? {
+            Some(credentials) => credentials,
+            None => Credentials::for_new_library().map_err(engine_error)?,
+        };
         let code = RecoveryCode(Zeroizing::new(credentials.recovery_code()));
-        self.install_identity(
-            &mut held,
-            &Identity {
-                origin,
-                device_label,
-                credentials,
-            },
-        )
-        .await?;
+        let mut identity = Identity {
+            origin,
+            device_label,
+            credentials,
+            purpose: Purpose::Create,
+            registration: Registration::Pending,
+            format: 0,
+        };
+        identity::write(&self.config.sync_identity, &identity)?;
+        let registered =
+            fongo_sync_client::create_library_with(transport, &identity.credentials, now).await;
+        identity.registration = registration(registered)?;
+        self.install_identity(&mut held, &identity).await?;
         Ok(code)
     }
 
@@ -432,26 +497,45 @@ impl Engine {
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
         }
-        let credentials = fongo_sync_client::join_library(transport, recovery_code, now)
-            .await
-            .map_err(engine_error)?;
-        self.install_identity(
-            &mut held,
-            &Identity {
-                origin,
-                device_label,
-                credentials,
-            },
-        )
-        .await
+        let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
+        let credentials = match self.unfinished(&origin, Purpose::Join)? {
+            Some(stored) if stored.recovery_code() == fresh.recovery_code() => stored,
+            _ => fresh,
+        };
+        let mut identity = Identity {
+            origin,
+            device_label,
+            credentials,
+            purpose: Purpose::Join,
+            registration: Registration::Pending,
+            format: 0,
+        };
+        identity::write(&self.config.sync_identity, &identity)?;
+        let registered =
+            fongo_sync_client::join_library_with(transport, &identity.credentials, now).await;
+        identity.registration = registration(registered)?;
+        self.install_identity(&mut held, &identity).await
     }
 
-    /// Stores the identity, then installs change capture; an install that fails takes the
-    /// identity back out, so the library is left as it was. The install is a first step that
-    /// records the rows already here, then steps that adopt them, each a transaction of its own
-    /// paced as a sync paces its own, so the rest of the app keeps using the database meanwhile.
-    /// Once the first step has committed the library syncs: a later step that fails leaves the
-    /// rest to the next sync, which carries on from there.
+    /// The credentials a create or join for `purpose` on `origin` stored and did not finish, as
+    /// when its answer was lost: registering them again registers nothing twice. Asked only
+    /// while sync is off.
+    fn unfinished(&self, origin: &Origin, purpose: Purpose) -> Result<Option<Credentials>> {
+        Ok(match identity::read(&self.config.sync_identity)? {
+            Stored::Found(stored) if stored.purpose == purpose && stored.origin == *origin => {
+                Some(stored.credentials)
+            }
+            _ => None,
+        })
+    }
+
+    /// Records that the server registered the identity, then installs change capture. The
+    /// install is a first step that records the rows already here, then steps that adopt them,
+    /// each a transaction of its own paced as a sync paces its own, so the rest of the app keeps
+    /// using the database meanwhile. Once the first step has committed the library syncs: a
+    /// later step that fails leaves the rest to the next sync, which carries on from there. An
+    /// install whose first step fails leaves sync off with the identity stored, so that the
+    /// create or join can be repeated without registering anything twice.
     async fn install_identity(&self, held: &mut Held, identity: &Identity) -> Result<()> {
         identity::write(&self.config.sync_identity, identity)?;
         let replica = replica()?;
@@ -463,19 +547,12 @@ impl Engine {
         {
             receiver.faults.pace = held.pace;
         }
-        let mut conn = match SyncConnection::open(self, held).await {
-            Ok(conn) => conn,
-            Err(e) => {
-                identity::remove(&self.config.sync_identity).ok();
-                return Err(e);
-            }
-        };
+        let mut conn = SyncConnection::open(self, held).await?;
         let began = std::time::Instant::now();
         let first = match install_step(conn.get(), &replica, Step::Install, held, &receiver).await {
             Ok(first) => first,
             Err(e) => {
                 conn.close().await;
-                identity::remove(&self.config.sync_identity).ok();
                 return Err(engine_error(e));
             }
         };
@@ -502,6 +579,7 @@ impl Engine {
             Stored::Found(identity) => Ok(RecoveryCode(Zeroizing::new(
                 identity.credentials.recovery_code(),
             ))),
+            Stored::Newer => Err(SyncError::SchemaMismatch.into()),
             Stored::Missing | Stored::Unreadable => Err(SyncError::NeedsCredentials.into()),
         }
     }
@@ -583,9 +661,16 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        let Stored::Found(identity) = identity::read(&self.config.sync_identity)? else {
-            return Err(SyncError::NeedsCredentials.into());
+        let identity = match identity::read(&self.config.sync_identity)? {
+            Stored::Found(identity) => identity,
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+            Stored::Missing | Stored::Unreadable => {
+                return Err(SyncError::NeedsCredentials.into());
+            }
         };
+        if identity.of_earlier_format() {
+            identity::write(&self.config.sync_identity, &identity)?;
+        }
         let transport = transport(identity.origin.clone())?;
         receiver.held = held.carried(&receiver.pace());
         held.last = None;
@@ -617,8 +702,15 @@ impl Engine {
     ) -> Result<SyncOutcome> {
         let replica = replica()?;
         let mut outcome = SyncOutcome::default();
-        let mut conflicts = Vec::new();
+        let mut conflicts = std::mem::take(
+            &mut *self
+                .sync
+                .unreported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let mut busy = 0;
+        let mut elsewhere = 0;
         let mut prepared_wrote = false;
         loop {
             let mut conn = SyncConnection::open(self, held).await?;
@@ -648,19 +740,21 @@ impl Engine {
             }
             .await;
             conn.close().await;
+            conflicts.push(std::mem::take(&mut receiver.conflicts));
             match round {
-                Ok(mut report) => {
-                    let more = report.more;
+                Ok(report) => {
+                    let again = report.more
+                        || (report.sending_elsewhere && elsewhere < SENDING_ELSEWHERE_ROUNDS);
+                    if report.sending_elsewhere {
+                        elsewhere += 1;
+                        tokio::time::sleep(BUSY_BACKOFF).await;
+                    }
                     receiver.held = report.held;
-                    conflicts.push(std::mem::take(&mut report.applied.conflicts));
                     add(&mut outcome, report);
                     busy = 0;
-                    if !more {
+                    if !again {
                         break;
                     }
-                }
-                Err(ClientError::ConnectionUnsound { .. }) => {
-                    return Err(SyncError::Interrupted.into());
                 }
                 Err(e) if busy < BUSY_RETRIES && is_busy(&e) => {
                     let backoff = BUSY_BACKOFF * 2u32.pow(busy);
@@ -679,7 +773,18 @@ impl Engine {
                         held.busy_retries += 1;
                     }
                 }
-                Err(e) => return Err(engine_error(e)),
+                Err(ClientError::ResolvedMeanwhile) if busy < BUSY_RETRIES => busy += 1,
+                Err(e) => {
+                    *self
+                        .sync
+                        .unreported
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = conflicts;
+                    return Err(match e {
+                        ClientError::ConnectionUnsound { .. } => SyncError::Interrupted.into(),
+                        e => engine_error(e),
+                    });
+                }
             }
         }
         outcome.received |= prepared_wrote;
@@ -705,18 +810,17 @@ impl Engine {
 }
 
 impl Engine {
-    /// The conflicts of every round of one [`Engine::sync_now`], merged as one sync merges those
-    /// of its applies: each looked up as the last round left it, and a local edit reported again
-    /// by a later round counted once, with the later remote change.
+    /// The conflicts of every apply of one [`Engine::sync_now`], and of failed syncs before it,
+    /// merged as one sync merges those of its applies: each looked up as the sync left it, and a
+    /// local edit reported again by a later apply counted once, with the later remote change.
     async fn conflicts_of(
         &self,
         replica: &Replica,
         rounds: Vec<Vec<Conflict>>,
     ) -> Result<Vec<SyncConflict>> {
         let mut merged = Applied::default();
-        let last = rounds.len().saturating_sub(1);
-        for (at, mut conflicts) in rounds.into_iter().enumerate() {
-            if at < last && !conflicts.is_empty() {
+        for mut conflicts in rounds {
+            if !conflicts.is_empty() {
                 let mut conn = self.storage.pool().acquire().await?;
                 for c in &mut conflicts {
                     if let Ok((gid, key)) = replica.group_of(&mut conn, &c.collection, c.gid).await
@@ -726,13 +830,9 @@ impl Engine {
                     }
                 }
             }
-            merge_applied(
-                &mut merged,
-                Applied {
-                    conflicts,
-                    ..Applied::default()
-                },
-            );
+            let mut one = Applied::default();
+            one.conflicts = conflicts;
+            merge_applied(&mut merged, one);
         }
         Ok(merged
             .conflicts
@@ -765,10 +865,7 @@ pub(super) async fn prepare(
     if !super::installed(&mut tx).await.map_err(app)? {
         return Err(app(SyncError::Off.into()));
     }
-    if !crate::storage::capture_installed(&mut tx)
-        .await
-        .map_err(app)?
-    {
+    if replica.suspended(&mut tx).await? {
         replica.resume(&mut tx, Resume::Send).await?;
         tx.commit().await?;
         return Ok(Collected::default());
@@ -866,6 +963,9 @@ fn add(outcome: &mut SyncOutcome, report: SyncReport) {
     outcome.received |= report.applied.accepted > 0 || !report.applied.touched.is_empty();
     outcome.sent |= report.sent > 0;
     outcome.blocked = report.blocked.is_some();
+    outcome.needs_update = report.newer.is_some();
+    outcome.copied_here |= report.applied.shared.iter().any(|s| s.here);
+    outcome.copied_elsewhere |= report.applied.shared.iter().any(|s| !s.here);
     outcome.held = report
         .applied
         .held
@@ -877,6 +977,24 @@ fn add(outcome: &mut SyncOutcome, report: SyncReport) {
             refused = report.refused_total,
             "sync skipped envelopes it could not open"
         );
+    }
+    if let Some(failed) = &report.files.failed {
+        tracing::warn!(%failed, "sync exchanged its rows, but its work on files stopped");
+    }
+}
+
+/// What a registration's answer says of the device: an error unless the server lists it. A
+/// listing with another wrap key or membership proof is a registration all the same: the device
+/// syncs, but cannot be sent a new library secret.
+fn registration(answer: std::result::Result<Registered, ClientError>) -> Result<Registration> {
+    match answer {
+        Ok(Registered {
+            wrap: WrapListing::Kept,
+            proof_kept: true,
+            ..
+        }) => Ok(Registration::Member),
+        Ok(_) | Err(ClientError::RegisteredOtherwise { .. }) => Ok(Registration::NotMember),
+        Err(e) => Err(engine_error(e)),
     }
 }
 
@@ -919,11 +1037,17 @@ fn db_error(e: sqlx::Error) -> EngineError {
 }
 
 fn kernel_error(e: fongo_sync_sqlite::Error) -> EngineError {
+    use fongo_sync_sqlite::Error as Kernel;
     match e {
         e if kernel_busy(&e) => SyncError::Interrupted.into(),
-        fongo_sync_sqlite::Error::Corrupt(what) if what.contains("layout") => {
-            SyncError::SchemaMismatch.into()
-        }
+        // Each refuses a database or registry of another version, on every call, until the app
+        // is updated, so retrying cannot help.
+        Kernel::NewerLayout { .. }
+        | Kernel::OlderLayout { .. }
+        | Kernel::UnknownLayout { .. }
+        | Kernel::FileKind { .. } => SyncError::SchemaMismatch.into(),
+        // Another process is part-way through updating the library with capture paused.
+        Kernel::Suspended => SyncError::Interrupted.into(),
         e => kernel(e),
     }
 }
@@ -946,15 +1070,28 @@ fn engine_error(e: ClientError) -> EngineError {
         }
         .into(),
         ClientError::ClockSkew => SyncError::ClockSkew.into(),
-        ClientError::NewerProtocol { .. } => SyncError::SchemaMismatch.into(),
-        e @ (ClientError::MalformedResponse(_)
-        | ClientError::ChangeTooLarge { .. }
-        | ClientError::MaxBatchTooSmall { .. }) => SyncError::ServerFault(e.to_string()).into(),
+        ClientError::NewerProtocol { .. } | ClientError::NewerClientTables { .. } => {
+            SyncError::SchemaMismatch.into()
+        }
+        ClientError::ChangeTooLarge {
+            collection,
+            field,
+            key,
+            ..
+        } => SyncError::ChangeTooLarge {
+            row: SyncRow { collection, key },
+            field,
+        }
+        .into(),
+        ClientError::LogFault(fault) => SyncError::ServerLogChanged { at: fault.seq() }.into(),
+        e @ (ClientError::MalformedResponse(_) | ClientError::MaxBatchTooSmall { .. }) => {
+            SyncError::ServerFault(e.to_string()).into()
+        }
         ClientError::RecoveryCode(_) => SyncError::CodeInvalid.into(),
         ClientError::Database(e) => kernel_error(e),
-        ClientError::TransactionEnded | ClientError::ConnectionUnsound { .. } => {
-            SyncError::Interrupted.into()
-        }
+        ClientError::TransactionEnded
+        | ClientError::ConnectionUnsound { .. }
+        | ClientError::ResolvedMeanwhile => SyncError::Interrupted.into(),
         e => EngineError::Other(format!("sync: {e}")),
     }
 }

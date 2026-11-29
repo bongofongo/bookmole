@@ -12,7 +12,9 @@ use std::path::Path;
 
 use fongo_sync_client::{Apply, Error as ClientError, Pace, merge_applied};
 use fongo_sync_sqlite::core::{Change, Strategy};
-use fongo_sync_sqlite::{Applied, Collected, Collection, LocalDefault, Registry, Replica};
+use fongo_sync_sqlite::{
+    Applied, Collected, Collection, Conflict, LocalDefault, Registry, Replica,
+};
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
@@ -282,6 +284,9 @@ pub(crate) struct Receiver {
     /// about once the sync is done. Only ever added to: an apply repeated after a rollback brings
     /// in the same rows again.
     pub(crate) arrived: Arrived,
+    /// The conflicts of every apply, taken as each commits rather than from the sync's report,
+    /// which a sync whose send fails never returns although its applies marked them reported.
+    pub(crate) conflicts: Vec<Conflict>,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -354,6 +359,7 @@ impl Apply for Receiver {
         let (applied, timing, arrived) =
             apply_and_repair(conn, replica, changes, false, vault).await?;
         self.arrived.extend(arrived);
+        self.conflicts.extend(applied.conflicts.iter().cloned());
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -410,6 +416,7 @@ impl Apply for Receiver {
         let (applied, _, arrived) =
             apply_and_repair(conn, replica, &[], true, self.vault.as_deref()).await?;
         self.arrived.extend(arrived);
+        self.conflicts.extend(applied.conflicts.iter().cloned());
         Ok(Some(applied))
     }
 
@@ -628,6 +635,14 @@ fn refused_notes(vault: &Path, notes: Vec<crate::storage::NoteFile>) -> Vec<i64>
 
 fn application(e: EngineError) -> ClientError {
     ClientError::Application(Box::new(e))
+}
+
+/// What a step's client error means, outside a sync.
+pub(crate) fn client_error(e: ClientError) -> EngineError {
+    unwrap_application(e).unwrap_or_else(|e| match e {
+        ClientError::Database(e) => kernel(e),
+        e => EngineError::Other(format!("sync: {e}")),
+    })
 }
 
 /// The engine's error inside a client error a step returned, or the client error as it is.

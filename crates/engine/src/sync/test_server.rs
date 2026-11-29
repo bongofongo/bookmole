@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fongo_sync_client::protocol::api::SignedWrapKey;
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, Capabilities, CreateLibrary, DeviceRecord, Devices, ErrorBody,
     ErrorCode, ReadBatches, Route, StoredBatch,
 };
 use fongo_sync_client::protocol::{
     DeviceId, HEADER_DEVICE, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP, LibraryId,
-    PROTOCOL_VERSION, RequestAuth, VerifyingKey, verify_request,
+    ListedMemberProof, MemberProof, PROTOCOL_VERSION, RequestAuth, VerifyingKey, verify_request,
 };
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
 
@@ -43,6 +44,12 @@ struct State {
     arrived: usize,
     /// Every request's endpoint, in the order they arrived.
     endpoints: Vec<&'static str>,
+    /// The request with this number, counted from 1, is carried out but its answer is lost.
+    lose_answer_at: Option<usize>,
+    /// Every append is refused with this code.
+    refuse_appends: Option<ErrorCode>,
+    /// The largest envelope the server says it accepts, in place of a mebibyte.
+    max_batch_bytes: Option<u64>,
 }
 
 /// Cheap to clone; every clone is the same server.
@@ -82,6 +89,40 @@ impl TestServer {
     /// The `n`-th request from now on, counted from 1, is never answered.
     pub fn hang_at(&self, n: Option<usize>) {
         self.with(|s| s.hang_at = n.map(|n| s.requests + n));
+    }
+
+    /// The `n`-th request from now on, counted from 1, is carried out, but its answer never comes.
+    pub fn lose_answer_at(&self, n: usize) {
+        self.with(|s| s.lose_answer_at = Some(s.requests + n));
+    }
+
+    /// Refuses every append with `code` from now on, or no longer.
+    pub fn refuse_appends(&self, code: Option<ErrorCode>) {
+        self.with(|s| s.refuse_appends = code);
+    }
+
+    /// Says from now on that it accepts envelopes of at most `bytes`.
+    pub fn max_batch_bytes(&self, bytes: u64) {
+        self.with(|s| s.max_batch_bytes = Some(bytes));
+    }
+
+    /// Keeps only the first `n` envelopes of every library's log, as a server restored from an
+    /// older backup would.
+    pub fn roll_back_to(&self, n: usize) {
+        self.with(|s| {
+            for library in s.libraries.values_mut() {
+                library.log.truncate(n);
+            }
+        });
+    }
+
+    /// Appends `envelope` as it is to every library's log.
+    pub fn append_raw(&self, envelope: &[u8]) {
+        self.with(|s| {
+            for library in s.libraries.values_mut() {
+                library.log.push(envelope.to_vec());
+            }
+        });
     }
 
     /// The `n`-th request to arrive from now on waits until [`TestServer::release`].
@@ -289,7 +330,11 @@ impl Transport for TestServer {
         let response = self.with(|s| {
             s.requests += 1;
             s.endpoints.push(endpoint(&request));
-            (s.hang_at != Some(s.requests)).then(|| s.handle(&request).unwrap_or_else(refusal))
+            let answer = s.handle_unless_hung(&request);
+            if s.lose_answer_at == Some(s.requests) {
+                return None;
+            }
+            answer
         });
         match response {
             Some(response) => Ok(response),
@@ -310,6 +355,22 @@ fn endpoint(request: &Request) -> &'static str {
         (Some(Route::Batches(_)), Method::Get) => "read",
         (Some(Route::Batches(_)), Method::Post) => "append",
         _ => "other",
+    }
+}
+
+/// A device's record as a server that keeps wrap keys and membership proofs lists it.
+fn record(
+    public_key: VerifyingKey,
+    wrap: Option<SignedWrapKey>,
+    member_proof: Option<MemberProof>,
+) -> DeviceRecord {
+    DeviceRecord {
+        public_key,
+        recovery: false,
+        wrap,
+        member_proof: member_proof.map(ListedMemberProof::from),
+        removed: false,
+        last_seen: None,
     }
 }
 
@@ -358,6 +419,10 @@ fn authenticate(request: &Request, key: &VerifyingKey) -> Result<(), ErrorCode> 
 }
 
 impl State {
+    fn handle_unless_hung(&mut self, request: &Request) -> Option<Response> {
+        (self.hang_at != Some(self.requests)).then(|| self.handle(request).unwrap_or_else(refusal))
+    }
+
     /// The record of the library's key that signed `request`.
     fn member(&self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
         let device = DeviceId::from_hex(header(request, HEADER_DEVICE)?)
@@ -385,11 +450,16 @@ impl State {
                     blobs: false,
                     notifications: false,
                     skew_secs: SKEW,
-                    max_batch_bytes: Some(1 << 20),
+                    max_batch_bytes: Some(self.max_batch_bytes.unwrap_or(1 << 20)),
                     max_library_bytes: None,
                     max_devices: Some(8),
                     max_page_batches: Some(PAGE_BATCHES),
                     max_page_bytes: None,
+                    max_blob_bytes: None,
+                    max_query_ids: None,
+                    blob_wait_days: None,
+                    blob_incomplete_days: None,
+                    device_removal: false,
                 },
             )),
             (Route::Libraries, Method::Post) => {
@@ -403,13 +473,10 @@ impl State {
                     return Err(ErrorCode::LibraryExists);
                 }
                 let devices = vec![
+                    record(create.device_key, create.wrap, create.member_proof),
                     DeviceRecord {
-                        public_key: create.device_key,
-                        recovery: false,
-                    },
-                    DeviceRecord {
-                        public_key: create.recovery_key,
                         recovery: true,
+                        ..record(create.recovery_key, None, None)
                     },
                 ];
                 self.libraries.insert(
@@ -431,12 +498,14 @@ impl State {
                 let add: AddDevice = serde_json::from_slice(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 let library = self.libraries.get_mut(&id).unwrap();
-                let record = DeviceRecord {
-                    public_key: add.device_key,
-                    recovery: false,
-                };
-                if !library.devices.contains(&record) {
-                    library.devices.push(record);
+                if !library
+                    .devices
+                    .iter()
+                    .any(|d| d.public_key == add.device_key)
+                {
+                    library
+                        .devices
+                        .push(record(add.device_key, add.wrap, add.member_proof));
                 }
                 let devices = library.devices.clone();
                 Ok(json(200, &Devices { devices }))
@@ -444,6 +513,9 @@ impl State {
             (Route::Batches(id), Method::Post) => {
                 if self.member(request, id)?.recovery {
                     return Err(ErrorCode::Forbidden);
+                }
+                if let Some(code) = self.refuse_appends {
+                    return Err(code);
                 }
                 let log = &mut self.libraries.get_mut(&id).unwrap().log;
                 log.push(request.body.clone());

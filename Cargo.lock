@@ -1102,12 +1102,13 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "fongo-sync-client"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=351a1ebd876ced9785003257f4c94a5403188f92#351a1ebd876ced9785003257f4c94a5403188f92"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=8d72ab1a722c12cd4d259d9534848242b65b4ac6#8d72ab1a722c12cd4d259d9534848242b65b4ac6"
 dependencies = [
  "fongo-sync-protocol",
  "fongo-sync-sqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "thiserror",
  "zeroize",
@@ -1116,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "fongo-sync-core"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=351a1ebd876ced9785003257f4c94a5403188f92#351a1ebd876ced9785003257f4c94a5403188f92"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=8d72ab1a722c12cd4d259d9534848242b65b4ac6#8d72ab1a722c12cd4d259d9534848242b65b4ac6"
 dependencies = [
  "sha2 0.10.9",
 ]
@@ -1124,13 +1125,15 @@ dependencies = [
 [[package]]
 name = "fongo-sync-protocol"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=351a1ebd876ced9785003257f4c94a5403188f92#351a1ebd876ced9785003257f4c94a5403188f92"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=8d72ab1a722c12cd4d259d9534848242b65b4ac6#8d72ab1a722c12cd4d259d9534848242b65b4ac6"
 dependencies = [
  "chacha20poly1305",
+ "curve25519-dalek",
  "ed25519-dalek",
  "fongo-sync-core",
  "getrandom 0.4.3",
  "hkdf",
+ "hmac",
  "serde",
  "sha2 0.10.9",
  "thiserror",
@@ -1140,9 +1143,10 @@ dependencies = [
 [[package]]
 name = "fongo-sync-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=351a1ebd876ced9785003257f4c94a5403188f92#351a1ebd876ced9785003257f4c94a5403188f92"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=8d72ab1a722c12cd4d259d9534848242b65b4ac6#8d72ab1a722c12cd4d259d9534848242b65b4ac6"
 dependencies = [
  "fongo-sync-core",
+ "fongo-sync-protocol",
  "libsqlite3-sys",
  "sqlx",
  "thiserror",
