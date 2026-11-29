@@ -3211,3 +3211,97 @@ async fn a_copied_data_directory_syncing_as_its_device_is_reported() {
     );
     converge(&[&a, &b], &server).await;
 }
+
+/// An identity file a newer version wrote is never overwritten or removed: creating, joining
+/// and leaving each ask for an update and leave it as it was.
+#[tokio::test]
+async fn an_identity_file_a_newer_version_wrote_is_left_as_it_was() {
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    let path = b.root.join(super::identity::FILE_NAME);
+    let mut later = std::fs::read(a.root.join(super::identity::FILE_NAME)).unwrap();
+    later[4] = 3;
+    std::fs::write(&path, &later).unwrap();
+    let needs_update =
+        |r: &crate::Result<()>| matches!(r, Err(EngineError::Sync(SyncError::SchemaMismatch)));
+    let created = b
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await
+        .map(drop);
+    assert!(needs_update(&created), "{created:?}");
+    let joined = b
+        .engine
+        .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server)
+        .await;
+    assert!(needs_update(&joined), "{joined:?}");
+    let left = b.engine.leave_sync_library().await;
+    assert!(needs_update(&left), "{left:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), later);
+    assert_eq!(server.devices(), 1);
+}
+
+/// A join the server answers by saying the device was removed drops the credentials it stored,
+/// since adding a removed key again restores it: the repeat joins as a new device.
+#[tokio::test]
+async fn a_join_told_its_device_was_removed_joins_again_as_a_new_device() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    server.refuse_adds(Some(RefusalCode::DeviceRemoved));
+    let removed = b
+        .engine
+        .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server)
+        .await;
+    assert!(
+        matches!(removed, Err(EngineError::Sync(SyncError::Refused { .. }))),
+        "{removed:?}"
+    );
+    assert!(!b.root.join(super::identity::FILE_NAME).exists());
+    server.refuse_adds(None);
+    join(&b, &server, &code).await;
+    assert_eq!(server.devices(), 2);
+}
+
+/// Conflicts an apply found are reported by the next sync when the sync that found them fails
+/// after its rounds, as when the outcome cannot be read.
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_that_failed_after_its_rounds_is_reported_by_the_next() {
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    a.engine
+        .storage()
+        .insert_note(
+            NewNoteMeta {
+                book_id: None,
+                reading_id: None,
+                highlight_id: None,
+                page: None,
+                location: None,
+                file_path: "Middlemarch/prelude.md",
+                title: "Prelude",
+                kind: "note",
+            },
+            "Who that cares much to know the history of man",
+            &[],
+        )
+        .await
+        .unwrap();
+    let code = create(&a, &server).await;
+    join(&b, &server, &code).await;
+    converge(&[&a, &b], &server).await;
+    raw_sql(&a, "UPDATE note_bodies SET body = 'Here and now'").await;
+    raw_sql(&b, "UPDATE note_bodies SET body = 'There and then'").await;
+    assert!(sync(&b, &server).await.sent);
+
+    let mut failing = Receiver::default();
+    failing.faults.fail_after_rounds = true;
+    assert!(sync_with(&a, &server, failing).await.is_err());
+    let got = sync(&a, &server).await;
+    assert_eq!(got.conflicts.len(), 1, "{got:?}");
+    assert_eq!(got.conflicts[0].field, "body");
+    assert!(sync(&a, &server).await.conflicts.is_empty());
+}

@@ -6772,8 +6772,7 @@ pub enum SyncStatusDto {
         /// How far into the server's log this library has read; 0 before the first sync.
         log_position: u64,
         /// What stopped the last sync in this process, until one succeeds; or what stops every
-        /// sync of this library until it is put right, such as `sync_server_log_changed`, which
-        /// survives a restart.
+        /// sync of this library for good, `sync_server_log_changed`, which survives a restart.
         last_problem: Option<ApiError>,
         /// This device will have to join again when the library's secret is changed: the server
         /// did not keep what it registered, or it joined with an earlier version. `null` from a

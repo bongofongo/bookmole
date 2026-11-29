@@ -48,6 +48,8 @@ struct State {
     lose_answer_at: Option<usize>,
     /// Every append is refused with this code.
     refuse_appends: Option<ErrorCode>,
+    /// Every device added is refused with this code.
+    refuse_adds: Option<ErrorCode>,
     /// The largest envelope the server says it accepts, in place of a mebibyte.
     max_batch_bytes: Option<u64>,
 }
@@ -99,6 +101,11 @@ impl TestServer {
     /// Refuses every append with `code` from now on, or no longer.
     pub fn refuse_appends(&self, code: Option<ErrorCode>) {
         self.with(|s| s.refuse_appends = code);
+    }
+
+    /// Refuses every device added with `code` from now on, or no longer.
+    pub fn refuse_adds(&self, code: Option<ErrorCode>) {
+        self.with(|s| s.refuse_adds = code);
     }
 
     /// Says from now on that it accepts envelopes of at most `bytes`.
@@ -497,6 +504,9 @@ impl State {
                 self.member(request, id)?;
                 let add: AddDevice = serde_json::from_slice(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
+                if let Some(code) = self.refuse_adds {
+                    return Err(code);
+                }
                 let library = self.libraries.get_mut(&id).unwrap();
                 if !library
                     .devices
