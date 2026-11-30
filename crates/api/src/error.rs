@@ -88,6 +88,38 @@ pub enum ErrorCode {
     /// The folder is not this library's book store yet: its marker is missing or another's, or
     /// it holds other files. `SetStoreLocation` with `adopt` takes it; nothing was written.
     StoreNeedsAdopting,
+    /// This device was removed from the synced library. Nothing here is lost: `RejoinSyncLibrary`
+    /// with the recovery code brings it back and the next sync sends what waited, or
+    /// `LeaveSyncLibrary` stops syncing here.
+    SyncDeviceRemoved,
+    /// The sync server does not list this device in the library: it lost the record, or the
+    /// library under this id is another. `RejoinSyncLibrary` with the recovery code adds it again.
+    SyncNotAMember,
+    /// The sync server holds no such library: the address is wrong, or the server deleted its
+    /// copy, as a hosted service may long after a subscription lapsed. Nothing here is lost.
+    SyncNoSuchLibrary,
+    /// The library's subscription lapsed: the server is read-only for it. What other devices sent
+    /// still arrives; edits here wait and are sent once it is renewed (`PresentSyncEntitlement`).
+    SyncLapsed,
+    /// The server could not confirm the entitlement given: missing, expired, for another library
+    /// or not one it can verify. Get a fresh one and try again; nothing was registered twice.
+    SyncEntitlementRefused,
+    /// The library reached the server's storage limit. Nothing is lost.
+    SyncLibraryFull,
+    /// The library's stored files are over its allowance. Nothing is lost.
+    SyncOverAllowance,
+    /// The server lists as many devices in the library as it allows: removing one
+    /// (`RemoveSyncDevice`) may free a place.
+    SyncDeviceLimit,
+    /// The sync server does not offer this: it cannot remove devices, or does not tell a
+    /// library's status nor take a renewal from a device.
+    SyncNotOffered,
+    /// This sync server creates a library only with an entitlement, and none was given:
+    /// `CreateSyncLibraryWithEntitlement` with one from its service.
+    SyncEntitlementNeeded,
+    /// The server lists this device as removed, so the create or join did not register it.
+    /// Nothing here is lost, and making the same request again registers it as a new device.
+    SyncRemovedBeforeRegistering,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -173,11 +205,16 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::CodeInvalid => ErrorCode::SyncCodeInvalid,
         SyncError::Unreachable => ErrorCode::SyncUnreachable,
         SyncError::Refused { code, .. } => match code.as_str() {
-            "unauthenticated" | "unknown_device" | "bad_signature" | "forbidden"
-            | "library_not_found" | "invalid_proof" | "device_removed" => ErrorCode::SyncRefused,
-            "device_limit" | "library_full" | "quota_exceeded" | "not_entitled" => {
-                ErrorCode::SyncLimitReached
+            "unauthenticated" | "bad_signature" | "forbidden" | "invalid_proof" => {
+                ErrorCode::SyncRefused
             }
+            "device_removed" => ErrorCode::SyncDeviceRemoved,
+            "unknown_device" => ErrorCode::SyncNotAMember,
+            "library_not_found" => ErrorCode::SyncNoSuchLibrary,
+            "not_entitled" => ErrorCode::SyncLapsed,
+            "library_full" => ErrorCode::SyncLibraryFull,
+            "quota_exceeded" => ErrorCode::SyncOverAllowance,
+            "device_limit" => ErrorCode::SyncDeviceLimit,
             "stale_request" => ErrorCode::SyncClockSkew,
             "replayed_request" => ErrorCode::SyncBusy,
             "internal" | "unknown" | "not_found" | "method_not_allowed" | "too_large" => {
@@ -192,6 +229,17 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::CannotPause(_) => ErrorCode::SyncCannotPause,
         SyncError::ServerLogChanged { .. } => ErrorCode::SyncServerLogChanged,
         SyncError::ChangeTooLarge { .. } => ErrorCode::SyncChangeTooLarge,
+        SyncError::DeviceRemoved => ErrorCode::SyncDeviceRemoved,
+        SyncError::NotAMember => ErrorCode::SyncNotAMember,
+        SyncError::NoSuchLibrary => ErrorCode::SyncNoSuchLibrary,
+        SyncError::Lapsed => ErrorCode::SyncLapsed,
+        SyncError::EntitlementRefused => ErrorCode::SyncEntitlementRefused,
+        SyncError::LibraryFull => ErrorCode::SyncLibraryFull,
+        SyncError::OverAllowance => ErrorCode::SyncOverAllowance,
+        SyncError::DeviceLimit => ErrorCode::SyncDeviceLimit,
+        SyncError::NotOffered(_) => ErrorCode::SyncNotOffered,
+        SyncError::EntitlementNeeded => ErrorCode::SyncEntitlementNeeded,
+        SyncError::RemovedBeforeRegistering => ErrorCode::SyncRemovedBeforeRegistering,
         _ => ErrorCode::Internal,
     }
 }
@@ -291,13 +339,13 @@ mod tests {
             ),
             (
                 refused("unknown_device"),
-                ErrorCode::SyncRefused,
-                "sync_refused",
+                ErrorCode::SyncNotAMember,
+                "sync_not_a_member",
             ),
             (
                 refused("library_not_found"),
-                ErrorCode::SyncRefused,
-                "sync_refused",
+                ErrorCode::SyncNoSuchLibrary,
+                "sync_no_such_library",
             ),
             (
                 refused("bad_signature"),
@@ -306,18 +354,18 @@ mod tests {
             ),
             (
                 refused("device_limit"),
-                ErrorCode::SyncLimitReached,
-                "sync_limit_reached",
+                ErrorCode::SyncDeviceLimit,
+                "sync_device_limit",
             ),
             (
                 refused("library_full"),
-                ErrorCode::SyncLimitReached,
-                "sync_limit_reached",
+                ErrorCode::SyncLibraryFull,
+                "sync_library_full",
             ),
             (
                 refused("not_entitled"),
-                ErrorCode::SyncLimitReached,
-                "sync_limit_reached",
+                ErrorCode::SyncLapsed,
+                "sync_lapsed",
             ),
             (
                 refused("stale_request"),
@@ -390,8 +438,8 @@ mod tests {
                     status: 401,
                     code: "device_removed".into(),
                 },
-                ErrorCode::SyncRefused,
-                "sync_refused",
+                ErrorCode::SyncDeviceRemoved,
+                "sync_device_removed",
             ),
             (
                 SyncError::ServerLogChanged { at: 7 },
@@ -419,6 +467,38 @@ mod tests {
         }
     }
 
+    /// Each refusal of a device's standing in its library has a code saying what to do.
+    #[test]
+    fn each_refusal_of_standing_has_its_own_code() {
+        let cases = [
+            (SyncError::DeviceRemoved, "sync_device_removed"),
+            (SyncError::NotAMember, "sync_not_a_member"),
+            (SyncError::NoSuchLibrary, "sync_no_such_library"),
+            (SyncError::Lapsed, "sync_lapsed"),
+            (SyncError::EntitlementRefused, "sync_entitlement_refused"),
+            (SyncError::EntitlementNeeded, "sync_entitlement_needed"),
+            (
+                SyncError::RemovedBeforeRegistering,
+                "sync_removed_before_registering",
+            ),
+            (SyncError::LibraryFull, "sync_library_full"),
+            (SyncError::OverAllowance, "sync_over_allowance"),
+            (SyncError::DeviceLimit, "sync_device_limit"),
+            (
+                SyncError::NotOffered(bookmole::SyncFeature::DeviceRemoval),
+                "sync_not_offered",
+            ),
+        ];
+        for (error, wire) in cases {
+            let api = ApiError::from(EngineError::Sync(error.clone()));
+            assert_eq!(
+                serde_json::to_value(api.code).unwrap(),
+                serde_json::json!(wire),
+                "{error:?}"
+            );
+        }
+    }
+
     /// Every refusal the sync protocol defines is decided here; a code added to the kernel does
     /// not compile until it is.
     #[test]
@@ -427,16 +507,16 @@ mod tests {
 
         for &refusal in R::ALL.iter().chain(&[R::Unknown]) {
             let want = match refusal {
-                R::Unauthenticated
-                | R::UnknownDevice
-                | R::BadSignature
-                | R::Forbidden
-                | R::LibraryNotFound
-                | R::InvalidProof
-                | R::DeviceRemoved => ErrorCode::SyncRefused,
-                R::DeviceLimit | R::LibraryFull | R::QuotaExceeded | R::NotEntitled => {
-                    ErrorCode::SyncLimitReached
+                R::Unauthenticated | R::BadSignature | R::Forbidden | R::InvalidProof => {
+                    ErrorCode::SyncRefused
                 }
+                R::DeviceRemoved => ErrorCode::SyncDeviceRemoved,
+                R::UnknownDevice => ErrorCode::SyncNotAMember,
+                R::LibraryNotFound => ErrorCode::SyncNoSuchLibrary,
+                R::NotEntitled => ErrorCode::SyncLapsed,
+                R::LibraryFull => ErrorCode::SyncLibraryFull,
+                R::QuotaExceeded => ErrorCode::SyncOverAllowance,
+                R::DeviceLimit => ErrorCode::SyncDeviceLimit,
                 R::StaleRequest => ErrorCode::SyncClockSkew,
                 R::ReplayedRequest => ErrorCode::SyncBusy,
                 R::Internal | R::Unknown | R::NotFound | R::MethodNotAllowed | R::TooLarge => {

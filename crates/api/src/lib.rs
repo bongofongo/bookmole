@@ -1221,6 +1221,57 @@ impl Api {
         Ok(self.engine.leave_sync_library().await?)
     }
 
+    pub async fn create_sync_library_with_entitlement(
+        &self,
+        server: &str,
+        device_label: &str,
+        entitlement: &EntitlementDto,
+    ) -> ApiResult<RecoveryCodeDto> {
+        Ok(self
+            .engine
+            .create_sync_library_with_entitlement(server, device_label, entitlement.expose())
+            .await?
+            .into())
+    }
+
+    pub async fn sync_library_status(&self) -> ApiResult<SyncLibraryStatusDto> {
+        Ok(self.engine.sync_library_status().await?.into())
+    }
+
+    pub async fn present_sync_entitlement(
+        &self,
+        entitlement: &EntitlementDto,
+    ) -> ApiResult<SyncStandingDto> {
+        Ok(self
+            .engine
+            .present_sync_entitlement(entitlement.expose())
+            .await?
+            .into())
+    }
+
+    pub async fn sync_devices(&self) -> ApiResult<SyncDevicesDto> {
+        Ok(self.engine.sync_devices().await?.into())
+    }
+
+    pub async fn rename_sync_device(&self, device: &str, name: &str) -> ApiResult<()> {
+        Ok(self.engine.rename_sync_device(device, name).await?)
+    }
+
+    pub async fn remove_sync_device(&self, device: &str) -> ApiResult<SyncRemovalDto> {
+        Ok(self.engine.remove_sync_device(device).await?.into())
+    }
+
+    pub async fn rejoin_sync_library(&self, recovery_code: &RecoveryCodeDto) -> ApiResult<()> {
+        Ok(self
+            .engine
+            .rejoin_sync_library(recovery_code.expose())
+            .await?)
+    }
+
+    pub fn default_sync_device_name(&self) -> String {
+        bookmole::default_device_name()
+    }
+
     pub async fn possible_duplicates(&self) -> ApiResult<PossibleDuplicatesDto> {
         Ok(self.engine.possible_duplicates().await?.into())
     }
@@ -2041,6 +2092,31 @@ impl Api {
                 self.leave_sync_library().await?;
                 Response::Unit
             }
+            R::CreateSyncLibraryWithEntitlement {
+                server,
+                device_label,
+                entitlement,
+            } => Response::RecoveryCode(
+                self.create_sync_library_with_entitlement(&server, &device_label, &entitlement)
+                    .await?,
+            ),
+            R::SyncLibraryStatus => Response::SyncLibraryStatus(self.sync_library_status().await?),
+            R::PresentSyncEntitlement { entitlement } => {
+                Response::SyncStanding(self.present_sync_entitlement(&entitlement).await?)
+            }
+            R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
+            R::RenameSyncDevice { device, name } => {
+                self.rename_sync_device(&device, &name).await?;
+                Response::Unit
+            }
+            R::RemoveSyncDevice { device } => {
+                Response::SyncRemoval(self.remove_sync_device(&device).await?)
+            }
+            R::RejoinSyncLibrary { recovery_code } => {
+                self.rejoin_sync_library(&recovery_code).await?;
+                Response::Unit
+            }
+            R::DefaultSyncDeviceName => Response::Text(self.default_sync_device_name()),
             R::PossibleDuplicates => {
                 Response::PossibleDuplicates(self.possible_duplicates().await?)
             }

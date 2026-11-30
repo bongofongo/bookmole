@@ -4,8 +4,9 @@
 use bookmole::test_server::{HttpServer, TestServer};
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
-    EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome, PossibleDuplicatesDto,
-    ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response, SyncStatusDto, TenureDto,
+    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome,
+    PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response,
+    SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto, TenureDto,
 };
 
 struct Device {
@@ -360,7 +361,7 @@ async fn a_sync_failure_arrives_as_a_code_a_frontend_can_act_on() {
         .join_sync_library(&here.url(), &code, "Reading chair")
         .await
         .unwrap_err();
-    assert_eq!(unknown.code, ErrorCode::SyncRefused);
+    assert_eq!(unknown.code, ErrorCode::SyncNoSuchLibrary);
     for named in [library_id.as_str(), code.expose(), "127.0.0.1"] {
         assert!(!unknown.message.contains(named), "{unknown:?}");
     }
@@ -1110,5 +1111,167 @@ async fn a_book_file_moves_between_libraries_through_the_api() {
     assert_eq!(
         code_of(wire(&b, Request::FetchStoredFile { file_id: 9_999 }).await),
         ErrorCode::NotFound
+    );
+}
+
+async fn devices_of(d: &Device) -> SyncDevicesDto {
+    match wire(d, Request::SyncDevices).await.unwrap() {
+        Response::SyncDevices(devices) => devices,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A library created with an entitlement, its devices listed by name, renamed from another
+/// device, and one removed: the removed device's syncs say so, and rejoining sends what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_library_created_with_an_entitlement_lists_names_and_removes_its_devices() {
+    let token = "bme1.a-token-the-operator-issued";
+    let server = TestServer::default();
+    server.require_entitlement(token);
+    server.offer_removal(true);
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (device().await, device().await);
+    save(&a, "Middlemarch", "9780141439549").await;
+
+    let create = |entitlement: &str| Request::CreateSyncLibraryWithEntitlement {
+        server: url.clone(),
+        device_label: "Study".into(),
+        entitlement: EntitlementDto::new(entitlement),
+    };
+    assert_eq!(
+        code_of(wire(&a, create("bme1.not-one")).await),
+        ErrorCode::SyncEntitlementRefused
+    );
+    let code = recovery_code(wire(&a, create(token)).await);
+    assert!(
+        !format!("{:?}", create(token)).contains(token),
+        "a request's Debug never shows the token"
+    );
+    assert_eq!(
+        wire(
+            &b,
+            Request::JoinSyncLibrary {
+                server: url.clone(),
+                recovery_code: code.clone(),
+                device_label: "Reading chair".into(),
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Unit
+    );
+    converge(&[&a, &b]).await;
+
+    let listed = devices_of(&a).await;
+    let chair = listed
+        .devices
+        .iter()
+        .find(|d| d.name.as_deref() == Some("Reading chair"))
+        .unwrap()
+        .clone();
+    assert!(!chair.this_device && !chair.removed);
+    assert_eq!(
+        wire(
+            &a,
+            Request::RenameSyncDevice {
+                device: chair.id.clone(),
+                name: "Armchair".into(),
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Unit
+    );
+    converge(&[&a, &b]).await;
+    let SyncStatusDto::On { device_label, .. } = b.api.sync_status().await.unwrap() else {
+        panic!("not on");
+    };
+    assert_eq!(device_label, "Armchair");
+
+    save(&b, "Romola", "9780140434705").await;
+    let Response::SyncRemoval(SyncRemovalDto::Other { devices }) = wire(
+        &a,
+        Request::RemoveSyncDevice {
+            device: chair.id.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("another device is removed");
+    };
+    assert!(
+        devices
+            .devices
+            .iter()
+            .any(|d| d.id == chair.id && d.removed)
+    );
+    assert_eq!(
+        code_of(wire(&b, Request::SyncNow).await),
+        ErrorCode::SyncDeviceRemoved
+    );
+    assert_eq!(
+        code_of(
+            wire(
+                &a,
+                Request::RemoveSyncDevice {
+                    device: "0123456789abcdef0123456789abcdef".into(),
+                },
+            )
+            .await
+        ),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        wire(
+            &b,
+            Request::RejoinSyncLibrary {
+                recovery_code: code.clone(),
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Unit
+    );
+    converge(&[&a, &b]).await;
+    assert_eq!(titles(&a).await, ["Middlemarch", "Romola"]);
+    let Response::Text(name) = wire(&a, Request::DefaultSyncDeviceName).await.unwrap() else {
+        panic!("a name");
+    };
+    assert!(!name.trim().is_empty());
+}
+
+/// A server that does not tell a library's status answers so, and takes no renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_status_says_so() {
+    let token = "bme1.a-token-the-operator-issued";
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let a = device().await;
+    recovery_code(
+        wire(
+            &a,
+            Request::CreateSyncLibrary {
+                server: http.url(),
+                device_label: "Study".into(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        wire(&a, Request::SyncLibraryStatus).await.unwrap(),
+        Response::SyncLibraryStatus(SyncLibraryStatusDto::NotOffered)
+    );
+    assert_eq!(
+        code_of(
+            wire(
+                &a,
+                Request::PresentSyncEntitlement {
+                    entitlement: EntitlementDto::new(token),
+                },
+            )
+            .await
+        ),
+        ErrorCode::SyncNotOffered
     );
 }

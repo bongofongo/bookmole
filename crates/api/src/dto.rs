@@ -31,9 +31,10 @@ use bookmole::{
     UnmatchedRow,
 };
 use bookmole::{
-    BookDuplicates, BooksAlike, CopyDuplicates, DuplicateKind, EngineError, GoodreadsMatch,
-    PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode, SyncConflict, SyncOutcome,
-    SyncRow, SyncState, SyncStatus,
+    BookDuplicates, BooksAlike, CopyDuplicates, DeviceProof, DuplicateKind, EngineError,
+    GoodreadsMatch, PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode,
+    SyncConflict, SyncDevice, SyncDevices, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
+    SyncStanding, SyncState, SyncStatus,
 };
 
 fn path_str(p: &Path) -> String {
@@ -7426,6 +7427,214 @@ pub enum SyncStatusDto {
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         rejoin_at_secret_change: Option<bool>,
     },
+}
+
+/// An entitlement token the sync service's operator issued for one library. A bearer secret: it
+/// crosses the wire only in `CreateSyncLibraryWithEntitlement` and `PresentSyncEntitlement`,
+/// nothing stores it, and `Debug` never shows it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntitlementDto(String);
+
+impl EntitlementDto {
+    pub fn new(token: impl Into<String>) -> Self {
+        EntitlementDto(token.into())
+    }
+
+    /// The token itself, to hand to the engine; never to log.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EntitlementDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EntitlementDto(..)")
+    }
+}
+
+/// What the server says of the library's standing.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStandingDto {
+    /// Whether the server takes new changes: false once the subscription lapsed. A lapsed
+    /// library is read-only on the server; edits here wait and are sent once it is renewed.
+    pub entitled: bool,
+    /// Bytes of files the server stores for the library; synced rows are not counted.
+    pub used_bytes: u64,
+    /// What `used_bytes` counts against; `null` when the server sets no allowance.
+    pub allowance_bytes: Option<u64>,
+}
+
+impl From<SyncStanding> for SyncStandingDto {
+    fn from(s: SyncStanding) -> Self {
+        let SyncStanding {
+            entitled,
+            used_bytes,
+            allowance_bytes,
+        } = s;
+        SyncStandingDto {
+            entitled,
+            used_bytes,
+            allowance_bytes,
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SyncLibraryStatusDto {
+    /// The server does not tell a library's status: show none.
+    NotOffered,
+    Known {
+        standing: SyncStandingDto,
+    },
+}
+
+impl From<SyncLibraryStatus> for SyncLibraryStatusDto {
+    fn from(s: SyncLibraryStatus) -> Self {
+        match s {
+            SyncLibraryStatus::NotOffered => SyncLibraryStatusDto::NotOffered,
+            SyncLibraryStatus::Known(standing) => SyncLibraryStatusDto::Known {
+                standing: standing.into(),
+            },
+        }
+    }
+}
+
+/// Whether a device showed, when it registered, that it held the library's secret.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceProofDto {
+    Valid,
+    /// No proof: an earlier version registered it, or the server keeps none. Not by itself a
+    /// reason to warn.
+    Absent,
+    /// A proof that does not check: something other than a device of the library may have added
+    /// this key. Warn the reader.
+    Invalid,
+}
+
+impl From<DeviceProof> for DeviceProofDto {
+    fn from(p: DeviceProof) -> Self {
+        match p {
+            DeviceProof::Valid => DeviceProofDto::Valid,
+            DeviceProof::Absent => DeviceProofDto::Absent,
+            DeviceProof::Invalid => DeviceProofDto::Invalid,
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDeviceDto {
+    /// 32 hex digits, as `RenameSyncDevice` and `RemoveSyncDevice` take.
+    pub id: String,
+    /// `null` when no device of the library named it yet.
+    pub name: Option<String>,
+    pub this_device: bool,
+    /// The server refuses all it asks; what it sent before stays.
+    pub removed: bool,
+    /// The start of the hour, unix seconds, of its last request the server served (for a removed
+    /// device, its last request at all); `null` when the server does not say.
+    pub last_seen: Option<u64>,
+    pub proof: DeviceProofDto,
+}
+
+impl From<SyncDevice> for SyncDeviceDto {
+    fn from(d: SyncDevice) -> Self {
+        let SyncDevice {
+            id,
+            name,
+            this_device,
+            removed,
+            last_seen,
+            proof,
+        } = d;
+        SyncDeviceDto {
+            id,
+            name,
+            this_device,
+            removed,
+            last_seen,
+            proof: proof.into(),
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDevicesDto {
+    /// In the order they were added, removed ones included.
+    pub devices: Vec<SyncDeviceDto>,
+    /// How many devices not removed the server allows; `null` when it does not say.
+    pub max_devices: Option<u32>,
+}
+
+impl From<SyncDevices> for SyncDevicesDto {
+    fn from(d: SyncDevices) -> Self {
+        let SyncDevices {
+            devices,
+            max_devices,
+        } = d;
+        SyncDevicesDto {
+            devices: devices.into_iter().map(Into::into).collect(),
+            max_devices,
+        }
+    }
+}
+
+/// What `RemoveSyncDevice` did.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "removed", rename_all = "snake_case")]
+pub enum SyncRemovalDto {
+    /// Another device is removed; the list as the server answered it.
+    Other { devices: SyncDevicesDto },
+    /// This device removed itself: its syncs are refused with `sync_device_removed` until it
+    /// rejoins (`RejoinSyncLibrary`) or leaves.
+    ThisDevice,
+}
+
+impl From<SyncRemoval> for SyncRemovalDto {
+    fn from(r: SyncRemoval) -> Self {
+        match r {
+            SyncRemoval::Removed(devices) => SyncRemovalDto::Other {
+                devices: devices.into(),
+            },
+            SyncRemoval::ThisDevice => SyncRemovalDto::ThisDevice,
+        }
+    }
 }
 
 impl From<SyncStatus> for SyncStatusDto {
