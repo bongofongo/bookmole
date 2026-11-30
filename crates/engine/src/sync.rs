@@ -13,7 +13,7 @@ use std::path::Path;
 use fongo_sync_client::{Apply, Error as ClientError, Pace, merge_applied};
 use fongo_sync_sqlite::core::{Change, Strategy};
 use fongo_sync_sqlite::{
-    Applied, Collected, Collection, Conflict, LocalDefault, Registry, Replica,
+    Applied, Collected, Collection, Conflict, Fetch, LocalDefault, Registry, Replica,
 };
 use sqlx::SqliteConnection;
 
@@ -214,6 +214,17 @@ pub(crate) fn registry() -> Result<Registry> {
             .identity(&["copy_a", "copy_b"])
             .identity(&["reading_a", "reading_b"])
             .identity(&["book_a", "book_b"]),
+        // A book file's bytes are fetched only when the reader asks for them on a device.
+        Collection::minted("store_files", "store_files", "id")
+            .reference("book_id", "books")
+            .field("format")
+            .field("sha256")
+            .field("size")
+            .field("original_name")
+            .field("added_at")
+            .file_fetched("content", Fetch::OnDemand)
+            .identity(&["book_id", "sha256"])
+            .local_dependent("store_file_places", "file_id"),
     ])
     .map_err(kernel)
 }
@@ -732,9 +743,16 @@ pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
     }
 }
 
+mod file_store;
+mod files;
 pub(crate) mod http;
 pub(crate) mod identity;
 mod session;
+
+pub use files::{
+    DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
+    FilesPaused, SyncedFile,
+};
 
 pub(crate) use session::Slot;
 pub use session::{
@@ -747,6 +765,8 @@ mod book_fold_tests;
 mod clash_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod file_tests;
 #[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]

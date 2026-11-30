@@ -20,11 +20,11 @@
 //! old-case author folder now sits beside a new-case one another book made.
 //!
 //! The store id is per database, so two devices of one synced library cannot share one folder as
-//! their store; sync moves files between devices instead.
+//! their store; sync moves files between devices instead (`sync::files`): `store_files` syncs, and
+//! a download lands here by the same rules as an add.
 //!
 //! The same bytes under two books are two files, each in its own book's folder: no hard links and
-//! no sharing. `store_files` points at books without a foreign key, and the sync registry does not
-//! name it; how it should follow two books folded into one is decided with the sync kernel.
+//! no sharing. `store_files` points at books without a foreign key.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +44,13 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// A temp file left in `.incoming/` by a run that stopped is removed once it has been still this
 /// long and no process holds its lock; a copy in progress holds the lock and keeps writing.
 const STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A download's partial file in `.incoming/` is kept across pauses so the download resumes; one
+/// still this long, and held by no process, is removed, and a download that wanted it starts over.
+const FETCH_STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The ending of a download's partial file, which a stopped add's sweep leaves alone.
+pub(crate) const FETCH_SUFFIX: &str = ".fetch";
 
 /// What the store's folder is like now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +415,20 @@ impl OpenStore {
         }
     }
 
-    fn check_still_there(&self) -> Result<()> {
+    /// The name a download of `sha256` assembles in, under `.incoming/`, for the partial `token`.
+    pub(crate) fn partial_name(&self, sha256: &str, token: &str) -> String {
+        let short = &sha256[..sha256.len().min(16)];
+        format!("{}{short}-{token}{FETCH_SUFFIX}", temp_prefix(&self.id))
+    }
+
+    /// `.incoming/`, made first when `create`.
+    pub(crate) fn incoming(&self, create: bool) -> Result<Dir> {
+        self.dir
+            .sub(INCOMING, create)
+            .map_err(|e| self.io(INCOMING, e))
+    }
+
+    pub(crate) fn check_still_there(&self) -> Result<()> {
         if self.still_there() {
             Ok(())
         } else {
@@ -477,6 +497,166 @@ pub(crate) async fn open_for_write(
         .store_id
         .ok_or_else(|| unavailable(&location.root, StoreState::NotThisStore))?;
     OpenStore::open(&location.root, &id)
+}
+
+/// Opens the store to read: it must carry this library's marker. Nothing is made or written.
+pub(crate) async fn open_for_read(
+    storage: &Storage,
+    location: &StoreLocation,
+) -> Result<OpenStore> {
+    let id = storage
+        .file_home()
+        .await?
+        .store_id
+        .ok_or_else(|| unavailable(&location.root, location.state))?;
+    OpenStore::open(&location.root, &id)
+}
+
+/// The bytes of a recorded file this device holds, opened through the store's folders: a regular
+/// file at its recorded path, of the recorded size, not being moved and not found damaged.
+pub(crate) fn open_recorded(store: &OpenStore, file: &StoreFile) -> Option<std::fs::File> {
+    let place = file
+        .place
+        .as_ref()
+        .filter(|p| p.pending_path.is_none() && p.damaged_at.is_none())?;
+    let (dir, name, stat) = store.file_at(&place.rel_path)?;
+    if stat.len as i64 != file.size {
+        return None;
+    }
+    let opened = dir.open_read(&name).ok()?;
+    let meta = opened.metadata().ok()?;
+    (meta.is_file() && meta.len() as i64 == file.size).then_some(opened)
+}
+
+/// Puts a download that was checked whole, the file `partial` in `.incoming/`, in the store as
+/// `file`'s copy, by the rules an add follows: at the path its book plans, never over another
+/// file. The path is recorded before the rename, so a stop between the two is finished by
+/// [`reconcile`]. Returns false, placing nothing, when this device already holds the book's
+/// file at its recorded path.
+pub(crate) async fn place_download(
+    storage: &Storage,
+    store: &OpenStore,
+    file: &StoreFile,
+    partial: &str,
+) -> Result<bool> {
+    let book_id = file.book_id.ok_or_else(|| {
+        EngineError::InvalidInput(format!("stored file id {} belongs to no book", file.id))
+    })?;
+    let book = storage
+        .get_book(book_id)
+        .await?
+        .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
+    let incoming = store.incoming(false)?;
+    if file.place.is_some() {
+        let arriving = Arriving {
+            book: &book,
+            incoming: &incoming,
+            name: partial,
+            format: &file.format,
+            sha256: &file.sha256,
+            size: file.size,
+            original_name: file.original_name.as_deref(),
+            copied_from: None,
+        };
+        let (outcome, _) = place_new(storage, store, &arriving).await?;
+        return Ok(outcome != AddOutcome::AlreadyHeld);
+    }
+    let tmp_rel = format!("{INCOMING}/{partial}");
+    for _ in 0..3 {
+        let dest = planned_path(
+            storage,
+            &store.root,
+            &book,
+            Some(file.id),
+            None,
+            &file.sha256,
+            &file.format,
+        )
+        .await?;
+        let recorded = storage
+            .insert_store_place(
+                file.id,
+                &Arrival {
+                    rel_path: &tmp_rel,
+                    pending_path: &dest,
+                    copied_from: None,
+                },
+            )
+            .await;
+        match recorded {
+            Ok(()) => {}
+            Err(EngineError::Db(sqlx::Error::Database(db))) if db.is_unique_violation() => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let placed = store
+            .check_still_there()
+            .and_then(|()| place_into(store, &incoming, partial, &dest));
+        if let Err(e) = placed {
+            storage.delete_store_place(file.id).await?;
+            return Err(e);
+        }
+        storage.finish_store_move(file.id).await?;
+        return Ok(true);
+    }
+    Err(EngineError::InvalidInput(format!(
+        "no free name in the book store for book id {book_id}"
+    )))
+}
+
+/// Deletes this device's copy of a recorded file and forgets where it was. Only the regular file
+/// at its recorded path whose bytes are the record's is deleted; anything else there is left, and
+/// the call fails.
+pub(crate) async fn drop_copy(
+    storage: &Storage,
+    location: &StoreLocation,
+    file: &StoreFile,
+) -> Result<()> {
+    let rel = file
+        .place
+        .as_ref()
+        .filter(|p| p.pending_path.is_none())
+        .map(|p| p.rel_path.clone())
+        .ok_or_else(|| {
+            EngineError::InvalidInput(format!(
+                "this device does not hold stored file id {}",
+                file.id
+            ))
+        })?;
+    let store = open_for_write(storage, location).await?;
+    let (dir, name, stat) = store.file_at(&rel).ok_or_else(|| {
+        EngineError::InvalidInput(format!(
+            "{} is not in the book store",
+            store.root.join(&rel).display()
+        ))
+    })?;
+    let (sha256, size) = (file.sha256.clone(), file.size);
+    let (dir, name, ours) = tokio::task::spawn_blocking(move || {
+        let ours = dir
+            .hash(&name)
+            .is_ok_and(|(sha, len)| sha == sha256 && len == size);
+        (dir, name, ours)
+    })
+    .await
+    .map_err(|e| EngineError::Other(format!("hash task: {e}")))?;
+    let refuse = || {
+        EngineError::InvalidInput(format!(
+            "{} is not the recorded file; it is left as it is",
+            store.root.join(&rel).display()
+        ))
+    };
+    if !ours {
+        return Err(refuse());
+    }
+    store.check_still_there()?;
+    if !store_fs::remove_listed(&dir, &name, stat.id).map_err(|e| store.io(&rel, e))? {
+        return Err(refuse());
+    }
+    dir.sync().ok();
+    storage.delete_store_place(file.id).await?;
+    remove_empty_folders(&store, &rel);
+    Ok(())
 }
 
 /// Makes `root` this library's store. An empty folder (system files aside) gets the marker, and a
@@ -1143,7 +1323,14 @@ async fn sweep(storage: &Storage, store: &OpenStore) {
     };
     let ours = temp_prefix(&store.id);
     for name in incoming.names().unwrap_or_default() {
-        if !name.ends_with(".part") || !name.starts_with(&ours) {
+        let after = if name.ends_with(".part") {
+            STRAY_AFTER
+        } else if name.ends_with(FETCH_SUFFIX) {
+            FETCH_STRAY_AFTER
+        } else {
+            continue;
+        };
+        if !name.starts_with(&ours) {
             continue;
         }
         let Ok(Some(stat)) = incoming.stat(&name) else {
@@ -1152,7 +1339,7 @@ async fn sweep(storage: &Storage, store: &OpenStore) {
         let still = stat
             .modified
             .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age >= STRAY_AFTER);
+            .is_some_and(|age| age >= after);
         if stat.kind != Kind::File || !still {
             continue;
         }

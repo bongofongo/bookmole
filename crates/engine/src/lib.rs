@@ -165,7 +165,9 @@ pub use storage::{FileHome, FileHomeRow};
 #[doc(hidden)]
 pub use sync::test_server;
 pub use sync::{
-    RecoveryCode, SyncConflict, SyncError, SyncOutcome, SyncRow, SyncState, SyncStatus,
+    DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
+    FilesPaused, RecoveryCode, SyncConflict, SyncError, SyncOutcome, SyncRow, SyncState,
+    SyncStatus, SyncedFile,
 };
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
