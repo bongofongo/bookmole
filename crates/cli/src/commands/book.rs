@@ -31,10 +31,18 @@ pub async fn add_isbn(engine: &Engine, isbn: &str, no_cover: bool) -> Result<()>
 
 pub async fn import_epub(engine: &Engine, path: &Path) -> Result<()> {
     let book = engine.import_epub(path).await?;
+    let mut stored = None;
     if let Some(id) = book.id {
-        engine.add_file_to_book(id, path).await?;
+        let report = engine.add_file_to_book(id, path).await?;
+        if let Some(e) = report.store_error {
+            eprintln!("not copied into the book store: {e}");
+        }
+        stored = report.store_file.and_then(|f| f.path);
     }
     println!("imported {}", render::book_line(&book));
+    if let Some(at) = stored {
+        println!("kept in the book store at {}", at.display());
+    }
     if book.page_count.is_none() {
         println!("note: no page count found — set one with `progress` math in mind");
     }

@@ -480,10 +480,12 @@ async fn store_location_of(storage: &Storage, default_root: &Path) -> Result<Sto
         .map(PathBuf::from)
         .unwrap_or_else(|| default_root.to_path_buf());
     let state = book_store::state_of(&root, is_default, home.store_id.as_deref());
+    let cloud = cloud_folder::cloud_folder(&root);
     Ok(StoreLocation {
         root,
         is_default,
         state,
+        cloud,
     })
 }
 
@@ -1620,7 +1622,28 @@ impl Engine {
         path: &Path,
         opts: files::ImportOptions,
     ) -> Result<FileImportReport> {
-        files::import(self, path, opts).await
+        let mut report = files::import(self, path, opts).await?;
+        self.copy_in_when_home(&mut report, path).await?;
+        Ok(report)
+    }
+
+    /// When Bookmole is the home of files, a file added to a book is also copied into the book
+    /// store; the original stays where it was. A store that cannot take it now is said in the
+    /// report, never an error that would undo the import.
+    async fn copy_in_when_home(&self, report: &mut FileImportReport, path: &Path) -> Result<()> {
+        let Some(book_id) = report.book_id else {
+            return Ok(());
+        };
+        if report.outcome == FileOutcome::Unmatched
+            || self.storage.file_home().await?.home != FileHome::Bookmole
+        {
+            return Ok(());
+        }
+        match self.add_stored_file(book_id, path).await {
+            Ok(added) => report.store_file = Some(added.file),
+            Err(e) => report.store_error = Some(e.to_string()),
+        }
+        Ok(())
     }
 
     /// Attaches a file to a book the caller already chose; no matching, no creation.
@@ -1628,7 +1651,10 @@ impl Engine {
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
-        files::attach(&self.storage, &self.config.files_dir, book_id, path).await
+        let mut report =
+            files::attach(&self.storage, &self.config.files_dir, book_id, path).await?;
+        self.copy_in_when_home(&mut report, path).await?;
+        Ok(report)
     }
 
     pub async fn identify_file(&self, path: &Path) -> Result<FileIdentity> {
@@ -1785,7 +1811,7 @@ impl Engine {
     }
 
     /// The book store's folder and what it is like now, by metadata only: nothing is written into
-    /// it.
+    /// it. `cloud` says when another program syncs the folder too.
     pub async fn store_location(&self) -> Result<StoreLocation> {
         store_location_of(&self.storage, &self.config.books_dir).await
     }
@@ -1795,7 +1821,8 @@ impl Engine {
     /// moved it points here at its new place and every file is found again, since paths are kept
     /// relative); it then carries the marker that names it this library's store, the one file
     /// choosing writes. It may not be inside the vault or the data directory (other than the
-    /// default `books` folder), nor hold either.
+    /// default `books` folder), nor hold either. A folder another program syncs is allowed;
+    /// `cloud` says so.
     pub async fn set_store_location(&self, root: Option<&Path>) -> Result<StoreLocation> {
         if let Some(root) = root {
             if !root.is_absolute() {
@@ -2791,7 +2818,20 @@ impl Engine {
         &self,
         opts: &calibre::ImportOptions,
     ) -> Result<CalibreReport> {
-        calibre::import(self, opts).await
+        let mut report = calibre::import(self, opts).await?;
+        if !opts.dry_run && self.storage.file_home().await?.home == FileHome::Bookmole {
+            let mut books: Vec<i64> = report.books.iter().filter_map(|b| b.book_id).collect();
+            books.sort_unstable();
+            books.dedup();
+            let location = self.store_location().await?;
+            match book_store::copy_calibre_files(&self.storage, &location, false, Some(&books))
+                .await
+            {
+                Ok(entries) => report.store_copy = entries,
+                Err(e) => report.store_copy_error = Some(e.to_string()),
+            }
+        }
+        Ok(report)
     }
 
     /// Records that a calibre book is that book of ours.
@@ -3219,17 +3259,47 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))
     }
 
-    /// Stores this copy's file in `database/files/` and attaches a `store` place; explicit, never by
-    /// import.
+    /// Keeps this copy's file on this computer; explicit, never by import. When Bookmole is the
+    /// home of files the file goes into the book store under its book's folder; otherwise into
+    /// `database/files/` with a `store` place attached.
     pub async fn keep_copy_here(&self, copy_id: i64) -> Result<KeptCopy> {
-        files::keep_copy_here(&self.storage, &self.config.files_dir, copy_id).await
+        if self.storage.file_home().await?.home != FileHome::Bookmole {
+            return files::keep_copy_here(&self.storage, &self.config.files_dir, copy_id).await;
+        }
+        let copy = self
+            .storage
+            .get_copy(copy_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("copy id {copy_id}")))?;
+        let src = files::copy_file_here(&copy).ok_or_else(|| {
+            EngineError::InvalidInput("this copy has no file on this computer to keep".into())
+        })?;
+        let added = self.add_stored_file(copy.book_id, &src).await?;
+        Ok(KeptCopy {
+            sha256: added.file.sha256,
+            stored_path: added.file.path.unwrap_or_default(),
+            already_present: added.outcome == AddOutcome::AlreadyHeld,
+            attached: None,
+        })
     }
 
     /// Derived facts about a copy a frontend must not guess: format, whether *Keep a copy here* works,
     /// and the paired reader name for each `reader` place.
     pub async fn copy_facts(&self, copy: &Copy) -> Result<CopyFacts> {
         let has = |k: PlaceKind| copy.places.iter().any(|p| p.kind == k);
+        let in_book_store = self
+            .storage
+            .store_files_for_book(copy.book_id)
+            .await?
+            .iter()
+            .any(|f| {
+                f.place.is_some()
+                    && copy.places.iter().any(|p| {
+                        p.kind == PlaceKind::Path && p.last_hash.as_deref() == Some(&f.sha256)
+                    })
+            });
         let can_keep_here = !has(PlaceKind::Store)
+            && !in_book_store
             && copy.places.iter().any(|p| {
                 p.kind == PlaceKind::Path
                     && p.missing_since.is_none()

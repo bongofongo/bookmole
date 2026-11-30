@@ -78,6 +78,27 @@ pub async fn import(
         println!("{}", book_line(b, &report));
     }
 
+    for e in &report.store_copy {
+        let what = match &e.outcome {
+            bookmole::CalibreCopyOutcome::Copied => "copied in".to_string(),
+            bookmole::CalibreCopyOutcome::AlreadyHeld => continue,
+            bookmole::CalibreCopyOutcome::SourceMissing => "not on disk".to_string(),
+            bookmole::CalibreCopyOutcome::NotRecorded => "no file recorded".to_string(),
+            bookmole::CalibreCopyOutcome::WouldCopy => "would copy in".to_string(),
+            bookmole::CalibreCopyOutcome::Failed(why) => format!("not copied ({why})"),
+        };
+        let source = e
+            .source
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        println!("book store: {what:<15} #{:<5} {source}", e.book_id);
+    }
+    if let Some(e) = &report.store_copy_error {
+        eprintln!("the book store could not take these files now: {e}");
+        eprintln!("what was copied is kept; carry on with: bookmole files copy-from-calibre --yes");
+    }
+
     for u in &report.unmatched {
         println!(
             "unmatched: {} — {}",

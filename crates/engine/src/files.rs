@@ -81,6 +81,10 @@ pub struct FileImportReport {
     /// `AlreadyOwned`.
     pub stored_path: Option<PathBuf>,
     pub candidates: Vec<MatchCandidate>,
+    /// When Bookmole is the home of files: the file as the book store now holds it.
+    pub store_file: Option<crate::book_store::StoredFile>,
+    /// When Bookmole is the home and the book store could not take the file now.
+    pub store_error: Option<String>,
 }
 
 /// `<files_dir>/<first two hex>/<sha>.<ext>`.
@@ -390,6 +394,8 @@ fn report_for(
         sha256: id.sha256.clone(),
         stored_path: Some(at),
         candidates: Vec::new(),
+        store_file: None,
+        store_error: None,
     }
 }
 
@@ -549,7 +555,17 @@ pub struct KeptCopy {
     pub sha256: String,
     pub stored_path: PathBuf,
     pub already_present: bool,
-    pub attached: PlaceAttach,
+    /// The `store` place attached; `None` when the file went into the book store instead.
+    pub attached: Option<PlaceAttach>,
+}
+
+/// The first `path` place of `copy` whose file is on this computer.
+pub(crate) fn copy_file_here(copy: &crate::copies::Copy) -> Option<PathBuf> {
+    copy.places
+        .iter()
+        .filter(|p| p.kind == PlaceKind::Path && p.missing_since.is_none())
+        .map(|p| PathBuf::from(&p.reference))
+        .find(|p| p.is_file())
 }
 
 /// Stores a copy's file in the content store and attaches a `store` place; the only way bytes enter
@@ -561,15 +577,9 @@ pub async fn keep_copy_here(storage: &Storage, files_dir: &Path, copy_id: i64) -
         .get_copy(copy_id)
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("copy id {copy_id}")))?;
-    let src = copy
-        .places
-        .iter()
-        .filter(|p| p.kind == PlaceKind::Path && p.missing_since.is_none())
-        .map(|p| PathBuf::from(&p.reference))
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            EngineError::InvalidInput("this copy has no file on this computer to keep".into())
-        })?;
+    let src = copy_file_here(&copy).ok_or_else(|| {
+        EngineError::InvalidInput("this copy has no file on this computer to keep".into())
+    })?;
     let stored = store(files_dir, &src)?;
     storage
         .add_book_file(&BookFile {
@@ -588,7 +598,7 @@ pub async fn keep_copy_here(storage: &Storage, files_dir: &Path, copy_id: i64) -
         sha256: stored.sha256,
         stored_path: stored.path,
         already_present: stored.already_present,
-        attached,
+        attached: Some(attached),
     })
 }
 
@@ -621,6 +631,8 @@ pub async fn import(
             sha256: id.sha256,
             stored_path: None,
             candidates: id.candidates,
+            store_file: None,
+            store_error: None,
         });
     }
 

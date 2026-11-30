@@ -203,7 +203,7 @@ fn print_copy(report: &CalibreCopyReport) {
             CalibreCopyOutcome::AlreadyHeld => "already held".to_string(),
             CalibreCopyOutcome::SourceMissing => "not on disk".to_string(),
             CalibreCopyOutcome::NotRecorded => {
-                "not recorded (bookmole calibre import records it)".to_string()
+                "not recorded (bookmole calibre import records and copies it)".to_string()
             }
             CalibreCopyOutcome::Failed(why) => format!("failed ({why})"),
         };
@@ -292,7 +292,15 @@ fn location_line(l: &StoreLocation) -> String {
         StoreState::NotCreated => " — set up when the first file is added".into(),
         other => format!(" — {other}"),
     };
-    format!("{}{default}{state}", l.root.display())
+    let cloud = match &l.cloud {
+        Some(c) => format!(
+            "\nwarning: another program also syncs this folder ({}). Bookmole compares each \
+             file's size whenever it lists it; `bookmole files verify` checks its content.",
+            c.root.display()
+        ),
+        None => String::new(),
+    };
+    format!("{}{default}{state}{cloud}", l.root.display())
 }
 
 fn size(bytes: i64) -> String {
