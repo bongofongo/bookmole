@@ -197,15 +197,30 @@ pub struct StoreMove {
     pub outcome: MoveOutcome,
 }
 
+/// The shape of every store id the engine makes: 32 lowercase hex characters (16 random bytes).
+/// Anything else, from a marker file or the database, is never taken as an id.
+pub(crate) fn is_store_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Bytes of a marker file read at most: an id and a line ending, with room to spare.
+const MARKER_MAX: usize = 256;
+
+/// What the marker in `dir` holds: `None` when there is no marker, `Some(None)` when something is
+/// there that is not a marker this engine wrote (not a regular file, too long, not an id).
+fn marker_of(dir: &Dir) -> Option<Option<String>> {
+    dir.stat(MARKER).ok()??;
+    let bytes = dir.read_small(MARKER, MARKER_MAX).ok().flatten();
+    Some(
+        bytes
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_store_id(s)),
+    )
+}
+
 fn marker_in(root: &Path) -> Option<String> {
-    let path = root.join(MARKER);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > 256 {
-        return None;
-    }
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
+    marker_of(&Dir::open_root(root).ok()?).flatten()
 }
 
 /// Files operating systems and sync programs leave in any folder, which do not make it someone's:
@@ -240,6 +255,9 @@ pub enum AdoptRefusal {
     /// Its marker names a store these records have never had: they may be restored from an
     /// older database.
     RecordsRestored,
+    /// Something named as the marker is there that this engine did not write: not a regular file,
+    /// too long, or not an id.
+    MarkerUnreadable,
 }
 
 impl std::fmt::Display for AdoptRefusal {
@@ -255,6 +273,9 @@ impl std::fmt::Display for AdoptRefusal {
             AdoptRefusal::OtherLibrary => {
                 "this folder is marked as another library's book store, or as this library's from \
                  before its records were restored"
+            }
+            AdoptRefusal::MarkerUnreadable => {
+                "this folder holds a store marker that is not one Bookmole writes"
             }
             AdoptRefusal::RecordsRestored => {
                 "this folder is marked as a book store these records do not know; they may be \
@@ -352,21 +373,18 @@ pub(crate) struct OpenStore {
 /// only names that start with it, so another library's temp files in a folder taken over from it
 /// are never touched.
 fn temp_prefix(store_id: &str) -> String {
-    format!("{}-", &store_id[..store_id.len().min(16)])
+    if is_store_id(store_id) {
+        format!("{}-", &store_id[..16])
+    } else {
+        "unknown-store-".to_string()
+    }
 }
 
 impl OpenStore {
     fn open(root: &Path, store_id: &str) -> Result<OpenStore> {
         let dir = Dir::open_root(root).map_err(|_| unavailable(root, StoreState::Missing))?;
-        let marked = dir
-            .open_read(MARKER)
-            .ok()
-            .and_then(|mut f| {
-                use std::io::Read;
-                let mut s = String::new();
-                f.read_to_string(&mut s).ok().map(|_| s)
-            })
-            .is_some_and(|s| s.trim() == store_id);
+        let marked =
+            is_store_id(store_id) && marker_of(&dir).flatten().as_deref() == Some(store_id);
         if !marked {
             return Err(unavailable(root, StoreState::NotThisStore));
         }
@@ -474,14 +492,12 @@ pub(crate) async fn adopt(
     let dir = Dir::open_root(root)?;
     let names = dir.names()?;
     let ours = storage.file_home().await?.store_id;
-    let theirs = names
-        .iter()
-        .any(|n| n == MARKER)
-        .then(|| marker_in(root).unwrap_or_default());
+    let theirs = marker_of(&dir);
     let refusal = match (&theirs, &ours) {
-        (Some(t), Some(o)) if t == o => return Ok(None),
-        (Some(_), Some(_)) => Some(AdoptRefusal::OtherLibrary),
-        (Some(_), None) => Some(AdoptRefusal::RecordsRestored),
+        (Some(Some(t)), Some(o)) if t == o => return Ok(None),
+        (Some(Some(_)), Some(_)) => Some(AdoptRefusal::OtherLibrary),
+        (Some(Some(_)), None) => Some(AdoptRefusal::RecordsRestored),
+        (Some(None), _) => Some(AdoptRefusal::MarkerUnreadable),
         (None, _) if is_empty_folder(&names) => None,
         (None, _) if recorded.is_some_and(|r| r == root) => Some(AdoptRefusal::MarkerMissing),
         (None, _) => Some(AdoptRefusal::OtherFiles),
@@ -496,14 +512,13 @@ pub(crate) async fn adopt(
     }
     let found = if refusal.is_some() {
         let mut found = survey(storage, root).await?;
-        found.other_library = refusal == Some(AdoptRefusal::OtherLibrary)
-            && theirs.as_deref().is_some_and(|t| !t.is_empty());
+        found.other_library = refusal == Some(AdoptRefusal::OtherLibrary);
         Some(found)
     } else {
         None
     };
-    let id = match (theirs, ours) {
-        (Some(t), None) if !t.is_empty() => {
+    let id = match (theirs.flatten(), ours) {
+        (Some(t), None) => {
             storage.set_store_id(&t).await?;
             return Ok(found);
         }
@@ -518,9 +533,16 @@ pub(crate) async fn adopt(
     use std::io::Write;
     let part = format!("{MARKER}.{}.part", std::process::id());
     let mut marker = dir.create_new(&part)?;
-    marker.write_all(id.as_bytes())?;
-    marker.sync_all()?;
-    dir.rename(&part, &dir, MARKER)?;
+    let written = marker
+        .write_all(id.as_bytes())
+        .and_then(|()| marker.sync_all())
+        .and_then(|()| dir.rename(&part, &dir, MARKER));
+    if let Err(e) = written {
+        if let Ok(Some(stat)) = dir.stat(&part) {
+            store_fs::remove_listed(&dir, &part, stat.id).ok();
+        }
+        return Err(e.into());
+    }
     dir.sync()?;
     storage.set_store_id(&id).await?;
     Ok(found)
@@ -1407,7 +1429,7 @@ pub(crate) async fn copy_calibre_files(
 mod tests {
     use super::*;
 
-    const ID: &str = "0123456789abcdef";
+    const ID: &str = "0123456789abcdef0123456789abcdef";
 
     fn location(root: &Path) -> StoreLocation {
         StoreLocation {
@@ -1586,7 +1608,7 @@ mod tests {
         std::fs::create_dir_all(&incoming).unwrap();
         let stray = incoming.join(format!("{}1-1.part", temp_prefix(ID)));
         let fresh = incoming.join(format!("{}1-2.part", temp_prefix(ID)));
-        let theirs = incoming.join("fedcba9876543210-1-1.part");
+        let theirs = incoming.join("fedcba9876543210-1-1-00000000.part");
         std::fs::write(&theirs, b"another library's").unwrap();
         age(&theirs);
         std::fs::write(&stray, b"half").unwrap();
@@ -1723,6 +1745,90 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_crafted_marker_is_never_taken_as_an_id_and_nothing_panics() {
+        let pipe = |p: &Path| {
+            let made = std::process::Command::new("mkfifo").arg(p).status();
+            assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+        };
+        type Make = Box<dyn Fn(&Path)>;
+        let cases: Vec<(&str, Make)> = vec![
+            (
+                "multi-byte at the cut",
+                Box::new(|p| std::fs::write(p, "0123456789abcde\u{e9}x").unwrap()),
+            ),
+            (
+                "a separator",
+                Box::new(|p| std::fs::write(p, "01234567/9abcdef0123456789abcdef").unwrap()),
+            ),
+            (
+                "dot dot",
+                Box::new(|p| std::fs::write(p, "../../0123456789abcdef0123456789").unwrap()),
+            ),
+            (
+                "a NUL",
+                Box::new(|p| std::fs::write(p, "0123456789abcdef\u{0}123456789abcde").unwrap()),
+            ),
+            ("empty", Box::new(|p| std::fs::write(p, "").unwrap())),
+            (
+                "10 MB",
+                Box::new(|p| std::fs::write(p, vec![b'a'; 10 << 20]).unwrap()),
+            ),
+            ("a folder", Box::new(|p| std::fs::create_dir(p).unwrap())),
+            ("a pipe", Box::new(move |p| pipe(p))),
+            (
+                "upper case",
+                Box::new(|p| std::fs::write(p, "0123456789ABCDEF0123456789ABCDEF").unwrap()),
+            ),
+        ];
+        for (what, make) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("store");
+            std::fs::create_dir(&root).unwrap();
+            make(&root.join(MARKER));
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            assert_eq!(
+                state_of(&root, false, Some(ID)),
+                StoreState::NotThisStore,
+                "{what}"
+            );
+            assert!(marker_in(&root).is_none(), "{what}");
+            assert!(OpenStore::open(&root, ID).is_err(), "{what}");
+            let refused = adopt(&s, &root, false, None).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(EngineError::StoreNeedsAdopting {
+                        reason: AdoptRefusal::MarkerUnreadable,
+                        ..
+                    })
+                ),
+                "{what}: {refused:?}"
+            );
+            assert_eq!(s.file_home().await.unwrap().store_id, None, "{what}");
+            let _ = adopt(&s, &root, true, None).await;
+            if let Some(id) = s.file_home().await.unwrap().store_id {
+                assert!(is_store_id(&id), "{what}: {id:?}");
+                assert_eq!(marker_in(&root), Some(id), "{what}");
+            }
+            let mut there: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            there.sort();
+            assert_eq!(there, ["store"], "{what}: nothing beside the store");
+        }
+    }
+
+    #[test]
+    fn a_temp_prefix_comes_only_from_a_well_formed_id() {
+        assert_eq!(temp_prefix(ID), "0123456789abcdef-");
+        for bad in ["0123456789abcde\u{e9}x", "../..", "", "a/b", "\u{0}"] {
+            assert_eq!(temp_prefix(bad), "unknown-store-", "{bad:?}");
+        }
     }
 
     #[test]

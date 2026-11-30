@@ -123,7 +123,9 @@ impl Storage {
             root: row.try_get("root")?,
             calibre_copy_owed_since: row.try_get("calibre_copy_owed_since")?,
             calibre_copy_done_at: row.try_get("calibre_copy_done_at")?,
-            store_id: row.try_get("store_id")?,
+            store_id: row
+                .try_get::<Option<String>, _>("store_id")?
+                .filter(|id| crate::book_store::is_store_id(id)),
         })
     }
 
@@ -171,6 +173,11 @@ impl Storage {
     }
 
     pub(crate) async fn set_store_id(&self, id: &str) -> Result<()> {
+        if !crate::book_store::is_store_id(id) {
+            return Err(EngineError::InvalidInput(format!(
+                "{id:?} is not a store id"
+            )));
+        }
         sqlx::query(
             "INSERT INTO file_home (id, home, store_id, updated_at) VALUES (1, 'calibre', ?1, ?2)
              ON CONFLICT (id) DO UPDATE SET store_id = ?1, updated_at = ?2",

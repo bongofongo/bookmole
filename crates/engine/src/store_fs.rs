@@ -179,6 +179,25 @@ mod imp {
             fsync(&self.fd)?;
             Ok(())
         }
+
+        /// `name`'s bytes when it is a regular file of at most `max` bytes; `None` for anything
+        /// else, a link, a folder or a pipe included. Never blocks on a pipe.
+        pub(crate) fn read_small(&self, name: &str, max: usize) -> io::Result<Option<Vec<u8>>> {
+            use std::io::Read;
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+            let fd = match openat(&self.fd, name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(_) => return Ok(None),
+            };
+            let file = File::from(fd);
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() > max as u64 {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            file.take(max as u64 + 1).read_to_end(&mut out)?;
+            Ok((out.len() <= max).then_some(out))
+        }
     }
 
     /// Locks `file` unless another process holds it while writing a copy (see [`hold`]): `Err`
@@ -349,6 +368,20 @@ mod imp {
 
         pub(crate) fn sync(&self) -> io::Result<()> {
             Ok(())
+        }
+
+        pub(crate) fn read_small(&self, name: &str, max: usize) -> io::Result<Option<Vec<u8>>> {
+            use std::io::Read;
+            let path = self.path.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() <= max as u64 => {}
+                _ => return Ok(None),
+            }
+            let mut out = Vec::new();
+            File::open(path)?
+                .take(max as u64 + 1)
+                .read_to_end(&mut out)?;
+            Ok((out.len() <= max).then_some(out))
         }
     }
 
