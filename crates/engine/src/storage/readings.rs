@@ -331,6 +331,22 @@ pub fn ko_datetime_to_unix(s: &str) -> Option<i64> {
         .map(|dt| dt.assume_utc().unix_timestamp())
 }
 
+/// What [`Storage::merge_readings`] writes to the reading that remains: `started_at`,
+/// `finished_at`, `status`, `put_down_at`, `source`, `current_page`, `ko_status`, `ko_percent`,
+/// `ko_rating`, `card_highlight_id`.
+type Folded = (
+    Option<i64>,
+    Option<i64>,
+    String,
+    Option<i64>,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<f64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 impl Storage {
     pub(crate) async fn active_reading(&self, book_id: i64) -> Result<Option<Reading>> {
         let sql = format!(
@@ -858,30 +874,24 @@ impl Storage {
         .bind(goes)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE readings SET
-                    started_at = CASE WHEN o.started_at IS NULL THEN k.started_at
-                                      WHEN k.started_at IS NULL THEN o.started_at
-                                      ELSE min(k.started_at, o.started_at) END,
-                    finished_at = k.finished_at,
-                    status = k.status,
-                    put_down_at = k.put_down_at,
-                    source = k.source,
-                    current_page = COALESCE(k.current_page, o.current_page),
-                    ko_status = COALESCE(k.ko_status, o.ko_status),
-                    ko_percent = COALESCE(k.ko_percent, o.ko_percent),
-                    ko_rating = COALESCE(k.ko_rating, o.ko_rating),
-                    card_highlight_id = COALESCE(k.card_highlight_id, o.card_highlight_id),
-                    last_modified = ?4
+        // Read before the fold: once declared one, the remaining row shows each field's latest
+        // write of either reading until these are written over it.
+        let folded: Folded = sqlx::query_as(
+            "SELECT CASE WHEN o.started_at IS NULL THEN k.started_at
+                         WHEN k.started_at IS NULL THEN o.started_at
+                         ELSE min(k.started_at, o.started_at) END,
+                    k.finished_at, k.status, k.put_down_at, k.source,
+                    COALESCE(k.current_page, o.current_page),
+                    COALESCE(k.ko_status, o.ko_status),
+                    COALESCE(k.ko_percent, o.ko_percent),
+                    COALESCE(k.ko_rating, o.ko_rating),
+                    COALESCE(k.card_highlight_id, o.card_highlight_id)
                FROM (SELECT * FROM readings WHERE id = ?1) AS k,
-                    (SELECT * FROM readings WHERE id = ?2) AS o
-              WHERE readings.id = ?3",
+                    (SELECT * FROM readings WHERE id = ?2) AS o",
         )
         .bind(keep)
         .bind(other)
-        .bind(stays)
-        .bind(now_unix())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
         for table in ["notes", "highlights", "reading_events"] {
             sqlx::query(&format!(
@@ -893,10 +903,39 @@ impl Storage {
             .await?;
         }
         super::duplicates::carry_marks(&mut tx, DuplicateKind::Readings, goes, stays).await?;
-        sqlx::query("DELETE FROM readings WHERE id = ?")
-            .bind(goes)
-            .execute(&mut *tx)
-            .await?;
+        super::fold_away(&mut tx, "readings", stays, goes).await?;
+        let (
+            started,
+            finished,
+            status,
+            put_down,
+            source,
+            page,
+            ko_status,
+            ko_percent,
+            ko_rating,
+            card,
+        ) = folded;
+        sqlx::query(
+            "UPDATE readings SET started_at = ?, finished_at = ?, status = ?, put_down_at = ?,
+                    source = ?, current_page = ?, ko_status = ?, ko_percent = ?, ko_rating = ?,
+                    card_highlight_id = ?, last_modified = ?
+              WHERE id = ?",
+        )
+        .bind(started)
+        .bind(finished)
+        .bind(status)
+        .bind(put_down)
+        .bind(source)
+        .bind(page)
+        .bind(ko_status)
+        .bind(ko_percent)
+        .bind(ko_rating)
+        .bind(card)
+        .bind(now_unix())
+        .bind(stays)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(stays)
     }

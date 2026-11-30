@@ -810,9 +810,9 @@ async fn two_devices_folding_the_same_two_books_the_same_way_round_keep_one() {
     }
 }
 
-/// While one device folds, the other edits both books and marks a passage in each. Its edit to
-/// the book whose row remains survives, and so does the passage it marked there; its edit to the
-/// row removed, and the passage marked in it, go with that row on both devices.
+/// While one device folds, the other, not yet synced, sets the page count of the book folded
+/// away and marks a passage in each book. All of it stays, on the one book, on both devices,
+/// which shows the details the fold kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
     let server = TestServer::default();
@@ -823,27 +823,24 @@ async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
         felix_on(&a, "the one").await,
     )
     .await;
-    let rows = [
-        (felix_on(&b, "the one").await, 400),
-        (felix_on(&b, "the other").await, 500),
-    ];
-    for (id, pages) in rows {
-        set_pages_of(&b, id, pages).await;
+    set_pages_of(&b, felix_on(&b, "the other").await, 500).await;
+    for description in ["the one", "the other"] {
         b.api
-            .create_highlight(id, &format!("Marked at {pages} pages."), None, None)
+            .create_highlight(
+                felix_on(&b, description).await,
+                &format!("Marked later in {description}."),
+                None,
+                None,
+            )
             .await
             .unwrap();
     }
     converge(&[&a, &b]).await;
-    let remains = b.api.resolve_books("Felix Holt").await.unwrap()[0]
-        .id
-        .unwrap();
-    let (_, pages) = rows.into_iter().find(|(id, _)| *id == remains).unwrap();
     for d in [&a, &b] {
         let books = d.api.resolve_books("Felix Holt").await.unwrap();
         assert_eq!(books.len(), 1, "{books:?}");
         assert_eq!(books[0].description.as_deref(), Some("the one"));
-        assert_eq!(books[0].page_count, Some(pages));
+        assert_eq!(books[0].page_count, Some(500));
         let mut marked: Vec<String> = d
             .api
             .list_highlights(books[0].id.unwrap())
@@ -851,10 +848,13 @@ async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
             .unwrap()
             .into_iter()
             .map(|h| h.text)
-            .filter(|t| t.starts_with("Marked at"))
+            .filter(|t| t.starts_with("Marked later"))
             .collect();
         marked.sort();
-        assert_eq!(marked, [format!("Marked at {pages} pages.")]);
+        assert_eq!(
+            marked,
+            ["Marked later in the one.", "Marked later in the other."]
+        );
     }
 }
 
