@@ -46,8 +46,9 @@ pub enum SyncError {
     ServerFault(String),
     #[error("this device's clock is too far from the sync server's")]
     ClockSkew,
-    /// The server speaks a newer protocol, or the database's sync tables are of a layout this
-    /// version does not know.
+    /// The server speaks a newer protocol, the database's sync tables are of a layout this
+    /// version does not know, or a newer version synced this library with fields this one does
+    /// not declare. Nothing is changed, and what that version wrote is kept for it.
     #[error("this version of the app cannot sync with this server or library; it needs an update")]
     SchemaMismatch,
     /// Stopped part-way, for instance by another writer holding the database. Whatever was
@@ -1098,12 +1099,6 @@ fn kernel_error(e: fongo_sync_sqlite::Error) -> EngineError {
     use fongo_sync_sqlite::Error as Kernel;
     match e {
         e if kernel_busy(&e) => SyncError::Interrupted.into(),
-        // Each refuses a database or registry of another version, on every call, until the app
-        // is updated, so retrying cannot help.
-        Kernel::NewerLayout { .. }
-        | Kernel::OlderLayout { .. }
-        | Kernel::UnknownLayout { .. }
-        | Kernel::FileKind { .. } => SyncError::SchemaMismatch.into(),
         // Another process is part-way through updating the library with capture paused.
         Kernel::Suspended => SyncError::Interrupted.into(),
         e => kernel(e),

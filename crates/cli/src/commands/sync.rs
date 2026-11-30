@@ -619,6 +619,13 @@ mod tests {
 
     use super::*;
 
+    /// A library or server of a newer version, a newer registry among them, asks for an update.
+    #[test]
+    fn a_library_a_newer_version_used_asks_for_an_update() {
+        let said = explain(EngineError::Sync(SyncError::SchemaMismatch)).to_string();
+        assert!(said.ends_with("update bookmole, then try again"), "{said}");
+    }
+
     #[test]
     fn a_sync_that_moved_nothing_says_so_and_never_counts() {
         let quiet = summary(&SyncOutcome::default());

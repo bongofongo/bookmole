@@ -2320,7 +2320,7 @@ async fn a_library_of_the_earlier_sync_layout_is_upgraded_and_keeps_its_outbox()
     let a = reopen(a).await;
     assert_eq!(
         scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        5
+        6
     );
     let got = sync(&a, &server).await;
     assert!(got.sent, "{got:?}");
@@ -2872,6 +2872,83 @@ async fn sync_tables_a_newer_version_wrote_ask_for_an_update_and_never_reach_the
     }
 }
 
+/// The registry of a later version that declares one more field of books.
+fn newer_replica() -> fongo_sync_sqlite::Replica {
+    let mut collections = super::registry().unwrap().collections().to_vec();
+    let books = collections.iter_mut().find(|c| c.name == "books").unwrap();
+    *books = books.clone().field("shelf_mark");
+    fongo_sync_sqlite::Replica::new(fongo_sync_sqlite::Registry::new(collections).unwrap())
+}
+
+/// A library a newer version opened with a field this version does not declare is refused,
+/// never adopted under this registry: it opens, every sync asks for an update without reaching
+/// the server, and the field, what it holds and the kernel's record of it stay for the newer
+/// version, which opens it as it left it and sends what this one wrote meanwhile.
+#[tokio::test]
+async fn a_library_a_newer_version_used_with_more_fields_asks_for_an_update_and_keeps_them() {
+    let server = TestServer::default();
+    let (a, _b) = synced_pair(&server).await;
+    let newer = newer_replica();
+    let mut conn = raw(&a).await;
+    sqlx::raw_sql("ALTER TABLE books ADD COLUMN shelf_mark TEXT")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    newer.install(&mut conn).await.unwrap();
+    sqlx::query("UPDATE books SET shelf_mark = 'B3'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let refused = super::replica().unwrap().install(&mut conn).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(fongo_sync_sqlite::Error::NewerRegistry { collection, field })
+                if collection == "books" && field == "shelf_mark"
+        ),
+        "{refused:?}"
+    );
+    conn.close().await.unwrap();
+
+    let a = reopen(a).await;
+    add_book(&a, "Felix Holt").await;
+    let before = server.requests();
+    for _ in 0..3 {
+        let refused = sync_with(&a, &server, Receiver::default()).await;
+        assert!(
+            matches!(refused, Err(EngineError::Sync(SyncError::SchemaMismatch))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(server.requests(), before);
+    let Ok(SyncStatus::On(state)) = a.engine.sync_status().await else {
+        panic!("sync is on");
+    };
+    assert_eq!(state.last_problem, Some(SyncError::SchemaMismatch));
+    assert_eq!(
+        rows(
+            &a,
+            "SELECT shelf_mark FROM books WHERE shelf_mark IS NOT NULL"
+        )
+        .await,
+        ["B3"]
+    );
+
+    let mut conn = raw(&a).await;
+    newer.install(&mut conn).await.unwrap();
+    newer.collect(&mut conn).await.unwrap();
+    let outbox = newer.outbox(&mut conn, 1_000).await.unwrap();
+    let carries = |value: &str| {
+        outbox
+            .changes
+            .iter()
+            .any(|c| c.value == fongo_sync_sqlite::core::Value::Text(value.into()))
+    };
+    assert!(carries("Felix Holt"), "{:?}", outbox.changes);
+    assert!(carries("B3"), "{:?}", outbox.changes);
+    conn.close().await.unwrap();
+}
+
 /// An envelope of a format a newer version writes stops what this device reads at it; what it
 /// writes is still sent, and the sync ends.
 #[tokio::test]
@@ -3172,7 +3249,7 @@ async fn an_open_brings_older_kernel_tables_up_to_date_before_any_sync() {
     let a = reopen(a).await;
     assert_eq!(
         scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        5
+        6
     );
     a.engine
         .merge_books(twice, book(&a, "Middlemarch").await)
