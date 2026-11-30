@@ -196,20 +196,6 @@ fn copy_and_hash(src: &Path, tmp: &Path) -> Result<(String, i64)> {
     copy_and_hash_to(src, writer)
 }
 
-/// [`copy_and_hash`] into a file that must not exist yet. `create_new` is `O_CREAT | O_EXCL`,
-/// which refuses a symbolic link at `dest` instead of following it.
-pub(crate) fn copy_and_hash_into_new(src: &Path, dest: &Path) -> Result<(String, i64)> {
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)?;
-    let copied = copy_and_hash_to(src, writer);
-    if copied.is_err() {
-        std::fs::remove_file(dest).ok();
-    }
-    copied
-}
-
 fn copy_and_hash_to(src: &Path, mut writer: std::fs::File) -> Result<(String, i64)> {
     let mut reader = std::fs::File::open(src)?;
     let mut hasher = Sha256::new();
@@ -791,30 +777,6 @@ mod tests {
             .filter(|p| p.is_file())
             .collect();
         assert!(strays.is_empty(), "left behind: {strays:?}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_copy_refuses_a_link_where_its_file_goes() {
-        let tmp = tmpdir();
-        let outside = write(tmp.path(), "outside.epub", b"keep me");
-        let src = write(tmp.path(), "src.epub", b"new bytes");
-        let link = tmp.path().join("planted.part");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let err = copy_and_hash_into_new(&src, &link).unwrap_err();
-        assert!(matches!(err, EngineError::Io(_)), "{err:?}");
-        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-
-        let dangling = tmp.path().join("dangling.part");
-        std::os::unix::fs::symlink(tmp.path().join("made-through-link"), &dangling).unwrap();
-        assert!(copy_and_hash_into_new(&src, &dangling).is_err());
-        assert!(!tmp.path().join("made-through-link").exists());
     }
 
     #[test]

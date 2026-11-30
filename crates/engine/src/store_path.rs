@@ -125,11 +125,10 @@ pub fn resolve(root: &Path, rel_path: &str) -> Result<PathBuf, Refusal> {
 fn clean(raw: &str, budget: usize) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut space = false;
-    for c in raw.nfc() {
+    let visible: String = raw.chars().filter(|c| !invisible(*c)).collect();
+    for c in visible.nfc() {
         let c = if forbidden(c) {
             if c.is_control() { ' ' } else { '_' }
-        } else if invisible(c) {
-            continue;
         } else {
             c
         };
@@ -170,18 +169,28 @@ fn forbidden(c: char) -> bool {
     c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
-/// Zero-width and direction-changing characters, which make two names look the same or one name
-/// read backwards.
+/// Characters that show nothing or change how the rest reads: every format character (Unicode
+/// category Cf: zero-width, direction marks, tags, interlinear annotation, invisible operators),
+/// the rest of the default-ignorable code points, which are listed by hand here, and the blank
+/// Braille pattern. Dropped before composing, so what is left composes as it will be read.
 fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::Format
+        || matches!(
+            c,
+            '\u{034F}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{2065}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
 /// Windows reserves these in every folder, in any case, with any extension and before trailing
@@ -303,6 +312,29 @@ mod tests {
     }
 
     #[test]
+    fn invisible_characters_go_before_composing_so_names_stay_composed() {
+        let got = component("CON\u{200B}\u{301}", "x");
+        assert_eq!(got, "CO\u{143}");
+        assert_eq!(got, got.nfc().collect::<String>());
+        assert_eq!(component(&got, "x"), got);
+        for s in [
+            "a\u{061C}b",
+            "a\u{180E}b",
+            "a\u{E0041}b",
+            "a\u{FFF9}b",
+            "a\u{206A}b",
+            "a\u{1D173}b",
+            "a\u{034F}b",
+            "a\u{3164}b",
+            "a\u{115F}b",
+            "a\u{1160}b",
+            "a\u{2800}b",
+        ] {
+            assert_eq!(component(s, "x"), "ab", "{s:?}");
+        }
+    }
+
+    #[test]
     fn unicode_is_stored_composed() {
         let decomposed = "Cafe\u{301}";
         assert_eq!(component(decomposed, "x"), "Café");
@@ -413,6 +445,52 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
+        const AWKWARD: &[&str] = &[
+            "CON",
+            "con",
+            "Nul",
+            "COM1",
+            "lpt\u{b2}",
+            "CONIN$",
+            ".",
+            "..",
+            " ",
+            "  ",
+            "\t",
+            "\u{301}",
+            "e\u{301}",
+            "\u{e9}",
+            "\u{df}",
+            "\u{1e9e}",
+            "\u{130}",
+            "\u{131}",
+            "\u{3c2}",
+            "\u{3a3}",
+            "\u{4e2d}",
+            "\u{1F600}",
+            "\u{200B}",
+            "\u{202E}",
+            "\u{FEFF}",
+            ":",
+            "/",
+            "\\",
+            "\u{0}",
+            "\u{7F}",
+            "x",
+            "A",
+            "~",
+            "$",
+            "&",
+            "(",
+            ")",
+            "\u{627}\u{644}",
+            "\u{FDFD}",
+            "\u{1F469}\u{200D}\u{1F4BB}",
+            "\u{E0041}",
+            "\u{3164}",
+            "\u{2800}",
+        ];
+
         proptest! {
             #[test]
             fn any_text_makes_a_name_every_platform_holds(raw in ".{0,300}") {
@@ -437,6 +515,28 @@ mod tests {
                 let resolved = resolve(Path::new("/store"), &rel).unwrap();
                 prop_assert!(resolved.starts_with("/store"));
                 prop_assert_eq!(resolved.components().count(), 5);
+            }
+
+            #[test]
+            fn awkward_pieces_still_make_plain_composed_names(
+                raw in prop::collection::vec(prop::sample::select(AWKWARD), 0..120)
+                    .prop_map(|v| v.concat()),
+                suffix in prop::sample::select(vec!["", " (12)", " (999999999)"]),
+                format in prop::sample::select(vec!["epub", "pdf", "abcdefghijklmnop"]),
+            ) {
+                for name in [
+                    component(&raw, UNTITLED),
+                    component_with_suffix(&raw, UNTITLED, suffix),
+                    file_name(Some(&raw), " (0123abcd)", format),
+                    file_name(Some(&raw), "", format),
+                ] {
+                    plain_everywhere(&name);
+                    prop_assert_eq!(component(&name, UNTITLED), name.clone());
+                }
+                let named = file_name(Some(&raw), " (0123abcd)", format);
+                let tail = format!(" (0123abcd).{format}");
+                prop_assert!(named.ends_with(&tail), "{named:?}");
+                prop_assert!(named.len() > tail.len(), "no stem: {named:?}");
             }
 
             #[test]

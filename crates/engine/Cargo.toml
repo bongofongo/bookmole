@@ -72,6 +72,9 @@ unicode-normalization = "0.1.24"
 # case-insensitive file system takes for one name must get one key. MIT; it depends only on
 # unicode-normalization, which is already here.
 caseless = "0.2"
+# The book store drops format characters (Unicode category Cf) from names made from titles.
+# Already in `Cargo.lock` through `stringprep`; MIT/Apache-2.0.
+unicode-properties = "0.1.3"
 csv.workspace = true
 tracing.workspace = true
 # The offline index ships as one gzip (`data/wellknown.tsv.gz`) and is read
@@ -113,7 +116,9 @@ zeroize = "1"
 # the `net` feature pulls in), and its `getifaddrs` is a safe wrapper, so the
 # engine still contains no `unsafe`.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["net"] }
+# `fs` and `dir`: the book store creates, renames and deletes through handles on folders held
+# open (`openat`, `renameat`, `unlinkat`), so a folder swapped for a link cannot redirect them.
+nix = { version = "0.31", default-features = false, features = ["net", "fs", "dir"] }
 
 [dev-dependencies]
 # A package depending on itself, which cargo permits for dev-dependencies and

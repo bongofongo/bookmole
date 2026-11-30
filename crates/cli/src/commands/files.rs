@@ -71,7 +71,10 @@ pub async fn location(engine: &Engine, path: Option<&Path>, default: bool) -> Re
     };
     println!("{}", location_line(&location));
     if path.is_some() || default {
-        eprintln!("no file was moved: a folder you moved yourself is found again here.");
+        eprintln!(
+            "no file was moved: a folder you moved yourself is found again here. A new folder \
+             must be empty; it gets one small marker file naming it this library's store."
+        );
     }
     Ok(())
 }
@@ -221,13 +224,10 @@ fn print_copy(report: &CalibreCopyReport) {
         let verb = if report.dry_run { "would take" } else { "took" };
         println!("{verb} {} more disk", size(bytes));
     }
-    if report
-        .entries
-        .iter()
-        .any(|e| matches!(e.outcome, CalibreCopyOutcome::Failed(_)))
-    {
+    if !report.dry_run && report.done_at.is_none() && !report.entries.is_empty() {
         println!(
-            "the copy is not finished; run it again to carry on: bookmole files copy-from-calibre --yes"
+            "the copy is not finished until every file is in; run it again any time to carry \
+             on: bookmole files copy-from-calibre --yes"
         );
     }
 }
@@ -286,6 +286,10 @@ fn location_line(l: &StoreLocation) -> String {
         StoreState::Missing => {
             " — missing; if it is on a drive, connect it. No file is taken for gone.".into()
         }
+        StoreState::NotThisStore => " — not this library's book store (an empty mount point, or \
+            another folder). Connect the drive, or point at the store: bookmole files location PATH"
+            .into(),
+        StoreState::NotCreated => " — set up when the first file is added".into(),
         other => format!(" — {other}"),
     };
     format!("{}{default}{state}", l.root.display())

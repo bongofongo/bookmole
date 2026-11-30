@@ -6685,9 +6685,11 @@ wire_enum! {
 
 wire_enum! {
     /// `missing` covers a folder moved away and a drive not mounted; neither means files are gone.
+    /// `not_this_store` is a folder without this library's marker, such as the empty mount point of
+    /// a drive that is not connected; nothing is written into it.
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     StoreStateDto <=> bookmole::StoreState {
-        Ready, NotCreated, Missing, NotAFolder, ReadOnly, Unreadable
+        Ready, NotCreated, Missing, NotAFolder, ReadOnly, Unreadable, NotThisStore
     }
 }
 
@@ -6728,6 +6730,7 @@ impl From<bookmole::FileHomeRow> for FileHomeStateDto {
             root: _,
             calibre_copy_owed_since,
             calibre_copy_done_at,
+            store_id: _,
         } = r;
         FileHomeStateDto {
             home: home.into(),
