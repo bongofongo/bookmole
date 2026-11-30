@@ -25,6 +25,7 @@ mod readings;
 mod search_cache;
 mod settings;
 mod sidecar_seen;
+mod store_files;
 pub(crate) mod synced;
 
 pub use annotation_alternatives::AnnotationAlternative;
@@ -55,11 +56,11 @@ pub use imported_highlights::imported_identity_hash;
 pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub use note_rows::{LinkEdge, NoteRowFacts, NoteRowFilter, NoteStamp};
-pub(crate) use notes::file_owners;
 pub use notes::{
     NewNoteMeta, NoteCitations, NoteFile, NoteRecord, NoteScope, OutgoingLink, RESURFACE_REST_DAYS,
     ResurfaceReason, Resurfaced, ResurfacedPassage, parse_local_date,
 };
+pub(crate) use notes::{file_owners, path_key};
 pub use paired_devices::PairedDevice;
 pub use provenance::BookTag;
 pub use query::{
@@ -80,6 +81,7 @@ pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};
 pub use settings::{SETTING_KEY_MAX, Setting, is_setting_key};
 pub use sidecar_seen::SidecarFacts;
+pub use store_files::{CalibreFileRow, FileHome, FileHomeRow, StoreFile, StorePlace};
 
 use std::str::FromStr;
 

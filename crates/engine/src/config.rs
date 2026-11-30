@@ -9,6 +9,9 @@ pub struct EngineConfig {
     /// Content-addressed: `<files_dir>/<ab>/<sha256>.<ext>`. Not beside the vault, which is the
     /// user's to edit and sync.
     pub files_dir: PathBuf,
+    /// The book store's folder when the reader has chosen none: beside the vault, as readable
+    /// folders. Made when the first file is added, never on open.
+    pub books_dir: PathBuf,
     /// Under the data root, not `$XDG_STATE_HOME`, so a sandbox run with `--data-dir` logs into the
     /// sandbox.
     pub log_dir: PathBuf,
@@ -44,6 +47,7 @@ impl EngineConfig {
             images_dir: root.join("database/images"),
             files_dir: root.join("database/files"),
             vault_dir: root.join("vault"),
+            books_dir: root.join("books"),
             log_dir: root.join("logs"),
             exports_dir: root.join("exports"),
             sync_identity: root.join(crate::sync::identity::FILE_NAME),

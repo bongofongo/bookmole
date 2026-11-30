@@ -65,6 +65,13 @@ pub enum EngineError {
     WirelessRefused(#[from] crate::wireless::WirelessRefusal),
     #[error(transparent)]
     Sync(#[from] crate::sync::SyncError),
+    /// The book store's folder cannot be written now: missing (perhaps a drive not mounted),
+    /// read-only, or not a folder. Nothing was written and no file is taken for gone.
+    #[error("the book store's folder {} is {state}", .root.display())]
+    StoreUnavailable {
+        root: std::path::PathBuf,
+        state: crate::book_store::StoreState,
+    },
     #[error("{0}")]
     Other(String),
 }

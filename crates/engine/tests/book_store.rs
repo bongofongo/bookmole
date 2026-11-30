@@ -1,0 +1,751 @@
+//! The book store: Bookmole holding a library's files in readable folders, on one device.
+
+use std::path::{Path, PathBuf};
+
+use bookmole::{
+    AddOutcome, Book, CalibreCopyOutcome, CopyForm, Engine, EngineConfig, EngineError, FileHome,
+    LearnedFrom, MoveOutcome, NewCopy, NewPlace, PlaceFile, PlaceKind, Presence, Source,
+    StoreState, Tenure,
+};
+
+mod common;
+use common::{engine, write_isbnless_epub_by};
+
+async fn book(engine: &Engine, title: &str, author: &str) -> i64 {
+    engine
+        .save_book(&Book {
+            title: Some(title.into()),
+            authors: vec![author.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap()
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+fn files_under(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.push(
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+async fn store_root(engine: &Engine, tmp: &Path) -> PathBuf {
+    let root = tmp.join("chosen books");
+    std::fs::create_dir_all(&root).unwrap();
+    engine.set_store_location(Some(&root)).await.unwrap();
+    root
+}
+
+#[tokio::test]
+async fn a_new_library_keeps_calibre_as_home_and_a_default_folder_beside_the_vault() {
+    let (tmp, engine) = engine().await;
+    let home = engine.file_home().await.unwrap();
+    assert_eq!(home.home, FileHome::Calibre);
+    let location = engine.store_location().await.unwrap();
+    assert!(location.is_default);
+    assert_eq!(location.root, tmp.path().join("books"));
+    assert_eq!(
+        location.root.parent(),
+        engine.vault_dir().parent(),
+        "beside the vault"
+    );
+    assert_eq!(location.state, StoreState::NotCreated);
+    assert!(!location.root.exists(), "opening makes no folder");
+}
+
+#[tokio::test]
+async fn an_added_file_sits_in_a_readable_folder_with_its_hash_and_size() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let src = write(
+        &tmp.path().join("in"),
+        "download (3).epub",
+        b"middlemarch bytes",
+    );
+
+    let added = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(added.outcome, AddOutcome::Added);
+    let file = added.file;
+    assert_eq!(
+        file.rel_path.as_deref(),
+        Some("George Eliot/Middlemarch/Middlemarch.epub")
+    );
+    assert_eq!(file.size, 17);
+    assert_eq!(file.sha256, bookmole::files::sha256_of(&src).unwrap());
+    assert_eq!(file.format, "epub");
+    assert_eq!(file.original_name.as_deref(), Some("download (3).epub"));
+    assert_eq!(file.presence, Presence::Present);
+    assert_eq!(file.planned_path, None);
+
+    let root = tmp.path().join("books");
+    assert_eq!(
+        files_under(&root),
+        ["George Eliot/Middlemarch/Middlemarch.epub"],
+        "the default folder was made, and nothing is left in .incoming"
+    );
+    assert_eq!(
+        std::fs::read(&src).unwrap(),
+        b"middlemarch bytes",
+        "the source is left"
+    );
+}
+
+#[tokio::test]
+async fn adding_the_same_bytes_to_the_same_book_again_writes_nothing() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let src = write(&tmp.path().join("in"), "a.epub", b"same");
+    let first = engine.add_stored_file(id, &src).await.unwrap();
+    let second = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(second.outcome, AddOutcome::AlreadyHeld);
+    assert_eq!(second.file.id, first.file.id);
+    assert_eq!(engine.stored_files(id).await.unwrap().len(), 1);
+    assert_eq!(files_under(&tmp.path().join("books")).len(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_file_is_put_back_by_adding_it_again() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let src = write(&tmp.path().join("in"), "a.epub", b"same");
+    let first = engine.add_stored_file(id, &src).await.unwrap();
+    std::fs::remove_file(first.file.path.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Missing
+    );
+    let again = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(again.outcome, AddOutcome::Restored);
+    assert_eq!(again.file.id, first.file.id);
+    assert_eq!(again.file.rel_path, first.file.rel_path);
+    assert_eq!(again.file.presence, Presence::Present);
+}
+
+#[tokio::test]
+async fn the_same_bytes_under_two_books_are_two_files() {
+    let (tmp, engine) = engine().await;
+    let a = book(&engine, "Middlemarch", "George Eliot").await;
+    let b = book(&engine, "Romola", "George Eliot").await;
+    let src = write(&tmp.path().join("in"), "a.epub", b"one set of bytes");
+    let fa = engine.add_stored_file(a, &src).await.unwrap().file;
+    let fb = engine.add_stored_file(b, &src).await.unwrap().file;
+    assert_ne!(fa.id, fb.id);
+    assert_eq!(fa.sha256, fb.sha256);
+    assert_eq!(
+        files_under(&tmp.path().join("books")),
+        [
+            "George Eliot/Middlemarch/Middlemarch.epub",
+            "George Eliot/Romola/Romola.epub"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn two_books_whose_folders_differ_only_by_case_never_share_one() {
+    let (tmp, engine) = engine().await;
+    let a = book(&engine, "Middlemarch", "George Eliot").await;
+    let b = book(&engine, "MIDDLEMARCH", "george eliot").await;
+    let fa = engine
+        .add_stored_file(a, &write(&tmp.path().join("in"), "a.epub", b"first"))
+        .await
+        .unwrap()
+        .file;
+    let fb = engine
+        .add_stored_file(b, &write(&tmp.path().join("in"), "b.epub", b"second"))
+        .await
+        .unwrap()
+        .file;
+    assert_eq!(
+        fa.rel_path.as_deref(),
+        Some("George Eliot/Middlemarch/Middlemarch.epub")
+    );
+    assert_eq!(
+        fb.rel_path,
+        Some(format!("george eliot/MIDDLEMARCH ({b})/MIDDLEMARCH.epub")),
+        "the later book's folder takes its id"
+    );
+    assert_eq!(std::fs::read(fa.path.unwrap()).unwrap(), b"first");
+    assert_eq!(std::fs::read(fb.path.unwrap()).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn two_formats_share_the_book_folder_and_two_editions_take_their_hash() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let dir = tmp.path().join("in");
+    engine
+        .add_stored_file(id, &write(&dir, "m.epub", b"epub one"))
+        .await
+        .unwrap();
+    engine
+        .add_stored_file(id, &write(&dir, "m.pdf", b"pdf"))
+        .await
+        .unwrap();
+    let second = engine
+        .add_stored_file(id, &write(&dir, "m2.epub", b"epub two"))
+        .await
+        .unwrap()
+        .file;
+    let short = &second.sha256[..8];
+    assert_eq!(
+        second.rel_path,
+        Some(format!(
+            "George Eliot/Middlemarch/Middlemarch ({short}).epub"
+        ))
+    );
+    assert_eq!(files_under(&tmp.path().join("books")).len(), 3);
+}
+
+#[tokio::test]
+async fn a_reader_renaming_a_book_moves_its_folder() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let dir = tmp.path().join("in");
+    engine
+        .add_stored_file(id, &write(&dir, "m.epub", b"epub"))
+        .await
+        .unwrap();
+    engine
+        .add_stored_file(id, &write(&dir, "m.pdf", b"pdf"))
+        .await
+        .unwrap();
+
+    engine
+        .set_book_fields(
+            id,
+            &Book {
+                title: Some("Middlemarch: A Study of Provincial Life".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let root = tmp.path().join("books");
+    assert_eq!(
+        files_under(&root),
+        [
+            "George Eliot/Middlemarch_ A Study of Provincial Life/Middlemarch_ A Study of Provincial Life.epub",
+            "George Eliot/Middlemarch_ A Study of Provincial Life/Middlemarch_ A Study of Provincial Life.pdf",
+        ]
+    );
+    assert!(
+        !root.join("George Eliot/Middlemarch").exists(),
+        "the emptied folder is gone"
+    );
+    for f in engine.stored_files(id).await.unwrap() {
+        assert_eq!(f.presence, Presence::Present);
+        assert_eq!(f.planned_path, None);
+    }
+}
+
+#[tokio::test]
+async fn a_change_the_reader_did_not_make_moves_nothing_until_they_tidy() {
+    let (tmp, engine) = engine().await;
+    let id = engine
+        .save_book(&Book {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    engine
+        .storage()
+        .enrich_book(
+            id,
+            &Book {
+                authors: vec!["George Eliot".into()],
+                ..Default::default()
+            },
+            Some(Source::OpenLibrary),
+        )
+        .await
+        .unwrap();
+    let file = engine.stored_files(id).await.unwrap().remove(0);
+    assert_eq!(
+        file.rel_path.as_deref(),
+        Some("Unknown Author/Middlemarch/Middlemarch.epub"),
+        "a provider's change leaves the folder"
+    );
+    assert_eq!(
+        file.planned_path.as_deref(),
+        Some("George Eliot/Middlemarch/Middlemarch.epub")
+    );
+
+    let preview = engine.tidy_stored_files(true).await.unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].outcome, MoveOutcome::WouldMove);
+    assert!(
+        tmp.path()
+            .join("books/Unknown Author/Middlemarch/Middlemarch.epub")
+            .is_file()
+    );
+
+    let moved = engine.tidy_stored_files(false).await.unwrap();
+    assert_eq!(moved[0].outcome, MoveOutcome::Moved);
+    assert_eq!(
+        files_under(&tmp.path().join("books")),
+        ["George Eliot/Middlemarch/Middlemarch.epub"]
+    );
+    assert!(!tmp.path().join("books/Unknown Author").exists());
+    assert!(engine.tidy_stored_files(false).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_chosen_folder_that_is_missing_is_reported_never_created_and_never_taken_for_deletion() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+
+    let unplugged = tmp.path().join("unplugged");
+    std::fs::rename(&root, &unplugged).unwrap();
+    let location = engine.store_location().await.unwrap();
+    assert_eq!(location.state, StoreState::Missing);
+    assert!(!location.is_default);
+    let listed = engine.stored_files(id).await.unwrap();
+    assert_eq!(listed[0].presence, Presence::Unavailable);
+    assert_eq!(
+        engine.verify_stored_files(None).await.unwrap()[0].presence,
+        Presence::Unavailable
+    );
+    let err = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "n.pdf", b"pdf"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::StoreUnavailable {
+                state: StoreState::Missing,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!root.exists(), "a missing chosen folder is never made");
+
+    std::fs::rename(&unplugged, &root).unwrap();
+    assert_eq!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Present,
+        "back when the drive is"
+    );
+}
+
+#[tokio::test]
+async fn a_moved_folder_is_found_again_when_the_reader_points_at_it() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    let moved = tmp.path().join("elsewhere");
+    std::fs::rename(&root, &moved).unwrap();
+    let location = engine.set_store_location(Some(&moved)).await.unwrap();
+    assert_eq!(location.state, StoreState::Ready);
+    let f = &engine.stored_files(id).await.unwrap()[0];
+    assert_eq!(f.presence, Presence::Present);
+    assert_eq!(
+        f.path.as_deref(),
+        Some(
+            moved
+                .join("George Eliot/Middlemarch/Middlemarch.epub")
+                .as_path()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_location_must_be_absolute_and_apart_from_the_vault() {
+    let (_tmp, engine) = engine().await;
+    assert!(matches!(
+        engine.set_store_location(Some(Path::new("books"))).await,
+        Err(EngineError::InvalidInput(_))
+    ));
+    let inside = engine.vault_dir().join("books");
+    assert!(matches!(
+        engine.set_store_location(Some(&inside)).await,
+        Err(EngineError::InvalidInput(_))
+    ));
+    let location = engine.set_store_location(None).await.unwrap();
+    assert!(location.is_default);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_folder_takes_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let err = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(
+            err,
+            Err(EngineError::StoreUnavailable {
+                state: StoreState::ReadOnly,
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert!(engine.stored_files(id).await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_inside_the_store_is_never_followed_out_of_it() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("George Eliot")).unwrap();
+
+    let err = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidInput(_)), "{err:?}");
+    assert!(
+        std::fs::read_dir(&outside).unwrap().next().is_none(),
+        "nothing was written through the link"
+    );
+    assert!(engine.stored_files(id).await.unwrap().is_empty());
+    assert!(
+        files_under(&root.join(".incoming")).is_empty(),
+        "the copy was not left behind"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_book_leaves_its_file_and_lists_it_as_unreferenced() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let file = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap()
+        .file;
+    engine.delete_book(id).await.unwrap();
+    assert!(file.path.as_ref().unwrap().is_file(), "nothing is deleted");
+    let orphans = engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].id, file.id);
+    assert_eq!(orphans[0].book_id, None);
+    assert!(orphans[0].unreferenced_since.is_some());
+    assert_eq!(orphans[0].presence, Presence::Present);
+}
+
+#[tokio::test]
+async fn verify_finds_changed_bytes_and_clears_once_they_match_again() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let file = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"good"))
+        .await
+        .unwrap()
+        .file;
+    let path = file.path.unwrap();
+    assert_eq!(file.verified_at, None, "adding does not count as verifying");
+
+    std::fs::write(&path, b"evil").unwrap();
+    assert_eq!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Present,
+        "listing does not hash"
+    );
+    let checked = engine.verify_stored_files(Some(id)).await.unwrap();
+    assert_eq!(checked[0].presence, Presence::Damaged);
+    assert!(checked[0].verified_at.is_some());
+    assert!(checked[0].damaged_at.is_some());
+
+    std::fs::write(&path, b"good").unwrap();
+    let checked = engine.verify_stored_files(None).await.unwrap();
+    assert_eq!(checked[0].presence, Presence::Present);
+    assert_eq!(checked[0].damaged_at, None);
+}
+
+#[tokio::test]
+async fn a_book_is_read_from_the_store_when_bookmole_is_the_home_and_still_when_calibre_is() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let src = tmp.path().join("in/m.epub");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    write_isbnless_epub_by(&src, "Middlemarch", "George Eliot");
+    let file = engine.add_stored_file(id, &src).await.unwrap().file;
+    std::fs::remove_file(&src).unwrap();
+
+    engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    let toc = engine
+        .table_of_contents(id)
+        .await
+        .unwrap()
+        .expect("read from the store");
+    assert_eq!(toc.sha256, file.sha256);
+
+    engine.set_file_home(FileHome::Calibre).await.unwrap();
+    let toc = engine
+        .table_of_contents(id)
+        .await
+        .unwrap()
+        .expect("still found");
+    assert_eq!(toc.sha256, file.sha256);
+
+    std::fs::remove_file(file.path.unwrap()).unwrap();
+    assert!(engine.table_of_contents(id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn folding_two_books_keeps_both_files_under_the_book_that_remains() {
+    let (tmp, engine) = engine().await;
+    let a = book(&engine, "Middlemarch", "George Eliot").await;
+    let b = book(&engine, "Middlemarch (Penguin)", "George Eliot").await;
+    let dir = tmp.path().join("in");
+    engine
+        .add_stored_file(a, &write(&dir, "a.epub", b"one"))
+        .await
+        .unwrap();
+    engine
+        .add_stored_file(b, &write(&dir, "b.pdf", b"two"))
+        .await
+        .unwrap();
+    let report = engine.merge_books(b, a).await.unwrap();
+    let files = engine.stored_files(report.remains).await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| f.presence == Presence::Present));
+    let folders: std::collections::BTreeSet<_> = files
+        .iter()
+        .map(|f| {
+            f.rel_path
+                .clone()
+                .unwrap()
+                .rsplit_once('/')
+                .unwrap()
+                .0
+                .to_string()
+        })
+        .collect();
+    assert_eq!(folders.len(), 1, "one book, one folder: {folders:?}");
+    assert!(engine.unreferenced_stored_files().await.unwrap().is_empty());
+}
+
+async fn calibre_book(engine: &Engine, title: &str, uuid: &str, files: &[(&str, PathBuf)]) -> i64 {
+    let id = book(engine, title, "George Eliot").await;
+    let s = engine.storage();
+    let copy = s
+        .create_copy(&NewCopy::new(
+            id,
+            Some(CopyForm::File),
+            Tenure::Own,
+            LearnedFrom::Calibre,
+        ))
+        .await
+        .unwrap();
+    s.attach_place(copy.id, &NewPlace::new(PlaceKind::Calibre, uuid))
+        .await
+        .unwrap();
+    let recorded: Vec<PlaceFile> = files
+        .iter()
+        .map(|(format, path)| PlaceFile {
+            format: (*format).into(),
+            path: path.clone(),
+        })
+        .collect();
+    if !recorded.is_empty() {
+        s.set_place_files(PlaceKind::Calibre, uuid, &recorded)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+#[tokio::test]
+async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes() {
+    let (tmp, engine) = engine().await;
+    let cal = tmp.path().join("Calibre Library");
+    let m = write(
+        &cal.join("George Eliot/Middlemarch (1)"),
+        "Middlemarch - George Eliot.epub",
+        b"m",
+    );
+    let r = write(
+        &cal.join("George Eliot/Romola (2)"),
+        "Romola - George Eliot.epub",
+        b"r",
+    );
+    let gone = cal.join("George Eliot/Adam Bede (3)/Adam Bede - George Eliot.epub");
+    let mid = calibre_book(&engine, "Middlemarch", "uuid-m", &[("epub", m.clone())]).await;
+    let rom = calibre_book(&engine, "Romola", "uuid-r", &[("epub", r.clone())]).await;
+    calibre_book(&engine, "Adam Bede", "uuid-a", &[("epub", gone)]).await;
+    let silas = calibre_book(&engine, "Silas Marner", "uuid-s", &[]).await;
+
+    assert!(matches!(
+        engine.copy_from_calibre(false).await,
+        Err(EngineError::InvalidInput(_))
+    ));
+
+    let home = engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    assert!(home.calibre_copy_owed_since.is_some());
+
+    let preview = engine.copy_from_calibre(true).await.unwrap();
+    assert!(preview.dry_run && preview.done_at.is_none());
+    let outcome = |book: i64, r: &bookmole::CalibreCopyReport| {
+        r.entries
+            .iter()
+            .find(|e| e.book_id == book)
+            .map(|e| e.outcome.clone())
+            .unwrap()
+    };
+    assert_eq!(outcome(mid, &preview), CalibreCopyOutcome::WouldCopy);
+    assert_eq!(outcome(silas, &preview), CalibreCopyOutcome::NotRecorded);
+    assert!(
+        !tmp.path().join("books").exists(),
+        "a preview writes nothing"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let stopped = engine.copy_from_calibre(false).await.unwrap();
+        std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if std::fs::File::open(&r).is_ok()
+            && matches!(outcome(rom, &stopped), CalibreCopyOutcome::Failed(_))
+        {
+            assert_eq!(stopped.done_at, None, "a failed file keeps the copy owed");
+            assert_eq!(outcome(mid, &stopped), CalibreCopyOutcome::Copied);
+            assert!(
+                files_under(&tmp.path().join("books/.incoming")).is_empty(),
+                "no half-written file is left"
+            );
+        }
+    }
+
+    let done = engine.copy_from_calibre(false).await.unwrap();
+    assert!(done.done_at.is_some());
+    assert!(matches!(
+        outcome(mid, &done),
+        CalibreCopyOutcome::Copied | CalibreCopyOutcome::AlreadyHeld
+    ));
+    assert_eq!(outcome(rom, &done), CalibreCopyOutcome::Copied);
+    assert!(
+        done.entries
+            .iter()
+            .any(|e| e.outcome == CalibreCopyOutcome::SourceMissing)
+    );
+    assert_eq!(
+        files_under(&tmp.path().join("books")),
+        [
+            "George Eliot/Middlemarch/Middlemarch.epub",
+            "George Eliot/Romola/Romola.epub"
+        ]
+    );
+    assert_eq!(std::fs::read(&m).unwrap(), b"m", "calibre's files stay");
+    assert_eq!(std::fs::read(&r).unwrap(), b"r");
+
+    std::fs::write(&m, b"changed in calibre").unwrap();
+    let after = engine.copy_from_calibre(false).await.unwrap();
+    assert!(
+        after.entries.is_empty(),
+        "calibre is not followed once the copy is done"
+    );
+    assert_eq!(after.done_at, done.done_at);
+    let held = &engine.stored_files(mid).await.unwrap()[0];
+    assert_eq!(std::fs::read(held.path.as_ref().unwrap()).unwrap(), b"m");
+
+    let back = engine.set_file_home(FileHome::Calibre).await.unwrap();
+    assert_eq!(back.home, FileHome::Calibre);
+    assert_eq!(
+        engine.stored_files(mid).await.unwrap()[0].presence,
+        Presence::Present,
+        "the store's copies stay and are listed"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_move_is_finished_when_the_library_opens_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut c = EngineConfig::rooted_at(tmp.path());
+        c.google_api_key = None;
+        c
+    };
+    let engine = Engine::open(config()).await.unwrap();
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let file = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap()
+        .file;
+    let old = file.path.clone().unwrap();
+    let new_rel = "George Eliot/Middlemarch Renamed/Middlemarch Renamed.epub";
+    engine
+        .storage()
+        .enrich_book(
+            id,
+            &Book {
+                title: Some("Middlemarch Renamed".into()),
+                ..Default::default()
+            },
+            Some(Source::User),
+        )
+        .await
+        .unwrap();
+    // As if the process stopped after recording the move and before renaming.
+    engine
+        .storage()
+        .set_store_pending(file.id, Some(new_rel))
+        .await
+        .unwrap();
+    drop(engine);
+
+    let engine = Engine::open(config()).await.unwrap();
+    let f = &engine.stored_files(id).await.unwrap()[0];
+    assert_eq!(f.rel_path.as_deref(), Some(new_rel));
+    assert_eq!(f.presence, Presence::Present);
+    assert!(!old.exists());
+}
