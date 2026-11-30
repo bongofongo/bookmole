@@ -184,14 +184,14 @@ async fn two_books_on_two_devices(a: Side<'_>, b: Side<'_>) -> ((i64, i64), (i64
         a.1.upsert_book(&felix("from the one", None), None)
             .await
             .unwrap();
+    a.1.set_book_created_at(one, OCT_4).await.unwrap();
+    // A row's fields are dated by its last write before it is sent.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let two =
         b.1.upsert_book(&felix("from the other", Some(ISBN)), None)
             .await
             .unwrap();
-    for (s, id) in [(a.1, one), (b.1, two)] {
-        s.set_book_created_at(id, OCT_4).await.unwrap();
-    }
+    b.1.set_book_created_at(two, OCT_4).await.unwrap();
     a.1.create_list("Eliot", None).await.unwrap();
     exchange(a, b).await;
     furnish(a.1, one, "one", 1).await;
@@ -586,12 +586,12 @@ async fn an_edit_elsewhere_to_the_book_kept(before: bool) -> Vec<String> {
         .upsert_book(&felix("from the one", None), None)
         .await
         .unwrap();
+    a.set_book_created_at(one, OCT_4).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let two = a
         .upsert_book(&felix("from the other", None), None)
         .await
         .unwrap();
-    a.set_book_created_at(one, OCT_4).await.unwrap();
     a.set_book_created_at(two, OCT_4 + 1).await.unwrap();
     exchange((&ra, &a), (&rb, &b)).await;
     let one_b = same_row((&ra, &a), (&rb, &b), "books", one).await;
