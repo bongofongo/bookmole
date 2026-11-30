@@ -66,8 +66,8 @@ pub use apple_books::{
 };
 pub use book::{Book, ReadingState, isbn10_to_13, normalize_isbn, series_index_text};
 pub use book_store::{
-    AddOutcome, AddedFile, CalibreCopyEntry, CalibreCopyOutcome, CalibreCopyReport, MoveOutcome,
-    Presence, StoreLocation, StoreMove, StoreState, StoredFile,
+    AddOutcome, AddedFile, AdoptRefusal, Adoption, CalibreCopyEntry, CalibreCopyOutcome,
+    CalibreCopyReport, MoveOutcome, Presence, StoreLocation, StoreMove, StoreState, StoredFile,
 };
 pub use calibre::{
     Calibre, CalibreBook, CalibreBookReport, CalibreMatch, CalibreReport, CalibreRowState,
@@ -486,6 +486,7 @@ async fn store_location_of(storage: &Storage, default_root: &Path) -> Result<Sto
         is_default,
         state,
         cloud,
+        adoption: None,
     })
 }
 
@@ -1823,7 +1824,19 @@ impl Engine {
     /// choosing writes. It may not be inside the vault or the data directory (other than the
     /// default `books` folder), nor hold either. A folder another program syncs is allowed;
     /// `cloud` says so.
-    pub async fn set_store_location(&self, root: Option<&Path>) -> Result<StoreLocation> {
+    ///
+    /// Any other folder, including the store's own folder after its marker was lost, is refused
+    /// with [`EngineError::StoreNeedsAdopting`] and nothing is written. With `adopt`, the reader's
+    /// word, it is checked against the records, marked as this library's store, and the location's
+    /// `adoption` says what it held. `adopt` with `None` takes back the default folder.
+    pub async fn set_store_location(
+        &self,
+        root: Option<&Path>,
+        adopt: bool,
+    ) -> Result<StoreLocation> {
+        let before = self.store_location().await?;
+        let recorded = normalized(&before.root);
+        let mut adoption = None;
         if let Some(root) = root {
             if !root.is_absolute() {
                 return Err(EngineError::InvalidInput(format!(
@@ -1853,13 +1866,20 @@ impl Engine {
                     root.display()
                 )));
             }
-            book_store::adopt(&self.storage, &chosen).await?;
+            adoption = book_store::adopt(&self.storage, &chosen, adopt, Some(&recorded)).await?;
             let text = lexical(root).display().to_string();
             self.storage.set_store_root(Some(&text)).await?;
         } else {
+            let books = &self.config.books_dir;
+            if adopt && books.is_dir() {
+                let default = normalized(books);
+                let recorded = before.is_default.then_some(default.as_path());
+                adoption = book_store::adopt(&self.storage, &default, true, recorded).await?;
+            }
             self.storage.set_store_root(None).await?;
         }
-        let location = self.store_location().await?;
+        let mut location = self.store_location().await?;
+        location.adoption = adoption;
         if let Err(e) = book_store::reconcile(&self.storage, &location).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
         }
@@ -2827,7 +2847,7 @@ impl Engine {
             match book_store::copy_calibre_files(&self.storage, &location, false, Some(&books))
                 .await
             {
-                Ok(entries) => report.store_copy = entries,
+                Ok(entries) => report.store_copy = Some(entries),
                 Err(e) => report.store_copy_error = Some(e.to_string()),
             }
         }

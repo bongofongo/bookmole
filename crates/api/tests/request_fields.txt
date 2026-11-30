@@ -213,7 +213,7 @@ MarkedNotDuplicates
 FileHome
 SetFileHome home
 StoreLocation
-SetStoreLocation path
+SetStoreLocation path adopt
 AddStoredFile book_id path
 StoredFiles book_id
 VerifyStoredFiles book_id

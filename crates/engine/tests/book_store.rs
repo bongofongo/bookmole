@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use bookmole::book_store::MARKER;
 use bookmole::{
-    AddOutcome, Book, CalibreCopyOutcome, CopyForm, Engine, EngineConfig, EngineError, FileHome,
-    LearnedFrom, MoveOutcome, NewCopy, NewPlace, PlaceFile, PlaceKind, Presence, Source,
-    StoreState, Tenure,
+    AddOutcome, AdoptRefusal, Adoption, Book, CalibreCopyOutcome, CopyForm, Engine, EngineConfig,
+    EngineError, FileHome, LearnedFrom, MoveOutcome, NewCopy, NewPlace, PlaceFile, PlaceKind,
+    Presence, Source, StoreState, Tenure,
 };
 
 mod common;
@@ -69,7 +69,7 @@ fn files_under(root: &Path) -> Vec<String> {
 async fn store_root(engine: &Engine, tmp: &Path) -> PathBuf {
     let root = tmp.join("chosen books");
     std::fs::create_dir_all(&root).unwrap();
-    engine.set_store_location(Some(&root)).await.unwrap();
+    engine.set_store_location(Some(&root), false).await.unwrap();
     root
 }
 
@@ -390,7 +390,10 @@ async fn a_moved_folder_is_found_again_when_the_reader_points_at_it() {
         .unwrap();
     let moved = tmp.path().join("elsewhere");
     std::fs::rename(&root, &moved).unwrap();
-    let location = engine.set_store_location(Some(&moved)).await.unwrap();
+    let location = engine
+        .set_store_location(Some(&moved), false)
+        .await
+        .unwrap();
     assert_eq!(location.state, StoreState::Ready);
     let f = &engine.stored_files(id).await.unwrap()[0];
     assert_eq!(f.presence, Presence::Present);
@@ -408,15 +411,17 @@ async fn a_moved_folder_is_found_again_when_the_reader_points_at_it() {
 async fn a_location_must_be_absolute_and_apart_from_the_vault() {
     let (_tmp, engine) = engine().await;
     assert!(matches!(
-        engine.set_store_location(Some(Path::new("books"))).await,
+        engine
+            .set_store_location(Some(Path::new("books")), false)
+            .await,
         Err(EngineError::InvalidInput(_))
     ));
     let inside = engine.vault_dir().join("books");
     assert!(matches!(
-        engine.set_store_location(Some(&inside)).await,
+        engine.set_store_location(Some(&inside), false).await,
         Err(EngineError::InvalidInput(_))
     ));
-    let location = engine.set_store_location(None).await.unwrap();
+    let location = engine.set_store_location(None, false).await.unwrap();
     assert!(location.is_default);
 }
 
@@ -943,27 +948,39 @@ async fn a_folder_left_empty_where_the_store_was_is_never_written_to() {
     );
 }
 
+fn needs_adopting(r: bookmole::Result<bookmole::StoreLocation>) -> AdoptRefusal {
+    match r {
+        Err(EngineError::StoreNeedsAdopting { reason, .. }) => reason,
+        other => panic!("expected a refusal that needs adopting, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn only_an_empty_folder_or_this_librarys_store_can_be_chosen() {
+async fn only_an_empty_folder_or_this_librarys_store_can_be_chosen_without_adopting() {
     let (tmp, engine) = engine().await;
     let busy = tmp.path().join("Documents");
     write(&busy, "letter.txt", b"dear reader");
-    assert!(matches!(
-        engine.set_store_location(Some(&busy)).await,
-        Err(EngineError::InvalidInput(_))
-    ));
+    assert_eq!(
+        needs_adopting(engine.set_store_location(Some(&busy), false).await),
+        AdoptRefusal::OtherFiles
+    );
     assert!(!busy.join(MARKER).exists());
 
     let theirs = tmp.path().join("Another Library");
     write(&theirs, MARKER, b"someone else's id");
-    assert!(matches!(
-        engine.set_store_location(Some(&theirs)).await,
-        Err(EngineError::InvalidInput(_))
-    ));
+    assert_eq!(
+        needs_adopting(engine.set_store_location(Some(&theirs), false).await),
+        AdoptRefusal::RecordsRestored
+    );
+    assert_eq!(
+        engine.file_home().await.unwrap().store_id,
+        None,
+        "a refused call wrote nothing to the database"
+    );
 
     assert!(matches!(
         engine
-            .set_store_location(Some(&tmp.path().join("not yet")))
+            .set_store_location(Some(&tmp.path().join("not yet")), false)
             .await,
         Err(EngineError::InvalidInput(_))
     ));
@@ -973,14 +990,158 @@ async fn only_an_empty_folder_or_this_librarys_store_can_be_chosen() {
     );
 
     let empty = tmp.path().join("Books");
-    std::fs::create_dir(&empty).unwrap();
-    let location = engine.set_store_location(Some(&empty)).await.unwrap();
-    assert_eq!(location.state, StoreState::Ready);
+    for system in [
+        ".DS_Store",
+        "desktop.ini",
+        "Thumbs.db",
+        "Icon\r",
+        ".localized",
+    ] {
+        write(&empty, system, b"");
+    }
+    let location = engine
+        .set_store_location(Some(&empty), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        location.state,
+        StoreState::Ready,
+        "system files do not count"
+    );
+    assert!(location.adoption.is_none());
     assert!(
         empty.join(MARKER).is_file(),
         "choosing writes the marker, and only that"
     );
-    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 6);
+    assert_eq!(
+        needs_adopting(engine.set_store_location(Some(&theirs), false).await),
+        AdoptRefusal::OtherLibrary
+    );
+}
+
+#[tokio::test]
+async fn a_lost_marker_is_taken_back_only_on_the_readers_word_and_says_what_it_found() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    let store_id = engine.file_home().await.unwrap().store_id;
+    std::fs::rename(
+        root.join(MARKER),
+        root.join(".bookmole-store (conflicted copy)"),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.store_location().await.unwrap().state,
+        StoreState::NotThisStore
+    );
+
+    assert_eq!(
+        needs_adopting(engine.set_store_location(Some(&root), false).await),
+        AdoptRefusal::MarkerMissing
+    );
+    assert!(!root.join(MARKER).exists(), "a refusal writes nothing");
+    assert_eq!(engine.file_home().await.unwrap().store_id, store_id);
+
+    let location = engine.set_store_location(Some(&root), true).await.unwrap();
+    assert_eq!(location.state, StoreState::Ready);
+    assert_eq!(
+        location.adoption,
+        Some(Adoption {
+            present: 1,
+            missing: 0,
+            unknown: 1,
+        }),
+        "the conflicted copy of the marker is a file the records do not know"
+    );
+    assert_eq!(engine.file_home().await.unwrap().store_id, store_id);
+    assert_eq!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Present
+    );
+}
+
+#[tokio::test]
+async fn the_default_folder_is_taken_back_the_same_way() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    let root = tmp.path().join("data/books");
+    std::fs::remove_file(root.join(MARKER)).unwrap();
+    assert_eq!(
+        engine.store_location().await.unwrap().state,
+        StoreState::NotThisStore
+    );
+    let location = engine.set_store_location(None, true).await.unwrap();
+    assert_eq!(location.state, StoreState::Ready);
+    assert_eq!(location.adoption.map(|a| a.present), Some(1));
+}
+
+#[tokio::test]
+async fn records_restored_without_the_store_adopt_it_and_see_what_they_do_not_know() {
+    let (tmp, first) = engine().await;
+    let id = book(&first, "Middlemarch", "George Eliot").await;
+    let root = store_root(&first, tmp.path()).await;
+    first
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    let marker = std::fs::read_to_string(root.join(MARKER)).unwrap();
+
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = Engine::open(EngineConfig::in_memory(restored_dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        needs_adopting(restored.set_store_location(Some(&root), false).await),
+        AdoptRefusal::RecordsRestored
+    );
+    assert_eq!(restored.file_home().await.unwrap().store_id, None);
+
+    let location = restored
+        .set_store_location(Some(&root), true)
+        .await
+        .unwrap();
+    assert_eq!(location.state, StoreState::Ready);
+    assert_eq!(
+        location.adoption,
+        Some(Adoption {
+            present: 0,
+            missing: 0,
+            unknown: 1,
+        })
+    );
+    assert_eq!(
+        restored.file_home().await.unwrap().store_id.as_deref(),
+        Some(marker.as_str()),
+        "the folder keeps its marker"
+    );
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Engine::open(EngineConfig::in_memory(other_dir.path()))
+        .await
+        .unwrap();
+    let own = tmp.path().join("Other Books");
+    std::fs::create_dir(&own).unwrap();
+    other.set_store_location(Some(&own), false).await.unwrap();
+    assert_eq!(
+        needs_adopting(other.set_store_location(Some(&root), false).await),
+        AdoptRefusal::OtherLibrary
+    );
+    assert_eq!(std::fs::read_to_string(root.join(MARKER)).unwrap(), marker);
+    other.set_store_location(Some(&root), true).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(MARKER)).unwrap(),
+        other.file_home().await.unwrap().store_id.unwrap(),
+        "adopting marks the folder as this library's"
+    );
 }
 
 #[tokio::test]
@@ -1004,7 +1165,7 @@ async fn a_location_inside_the_librarys_own_folders_is_refused_however_it_is_spe
     ] {
         assert!(
             matches!(
-                engine.set_store_location(Some(&p)).await,
+                engine.set_store_location(Some(&p), false).await,
                 Err(EngineError::InvalidInput(_))
             ),
             "{} was accepted",
@@ -1013,7 +1174,7 @@ async fn a_location_inside_the_librarys_own_folders_is_refused_however_it_is_spe
     }
     std::fs::create_dir_all(tmp.path().join("data/books")).unwrap();
     let location = engine
-        .set_store_location(Some(&tmp.path().join("data/books")))
+        .set_store_location(Some(&tmp.path().join("data/books")), false)
         .await
         .unwrap();
     assert_eq!(location.state, StoreState::Ready);
@@ -1028,7 +1189,10 @@ async fn a_drive_ejected_during_an_add_is_never_recreated() {
     let id = book(&engine, "Middlemarch", "George Eliot").await;
     let drive = tmp.path().join("Volumes/Books");
     std::fs::create_dir_all(&drive).unwrap();
-    engine.set_store_location(Some(&drive)).await.unwrap();
+    engine
+        .set_store_location(Some(&drive), false)
+        .await
+        .unwrap();
     let src = tmp.path().join("big.epub");
     {
         use std::io::Write;
@@ -1152,6 +1316,33 @@ async fn a_store_inside_a_synced_folder_is_allowed() {
         .path()
         .join("Library/Mobile Documents/com~apple~CloudDocs/Books");
     std::fs::create_dir_all(&icloud).unwrap();
-    let location = engine.set_store_location(Some(&icloud)).await.unwrap();
+    let location = engine
+        .set_store_location(Some(&icloud), false)
+        .await
+        .unwrap();
     assert_eq!(location.state, StoreState::Ready, "allowed, with a warning");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_folder_left_in_its_old_case_is_found_and_tidied_on_a_disk_that_heeds_case() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let file = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap()
+        .file;
+    let root = tmp.path().join("data/books");
+    std::fs::rename(root.join("George Eliot"), root.join("george eliot")).unwrap();
+    assert_eq!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Missing
+    );
+    let moves = engine.tidy_stored_files(false).await.unwrap();
+    assert_eq!(moves.len(), 1, "{moves:?}");
+    assert_eq!(moves[0].outcome, MoveOutcome::Moved);
+    let now = &engine.stored_files(id).await.unwrap()[0];
+    assert_eq!(now.rel_path, file.rel_path);
+    assert_eq!(now.presence, Presence::Present);
 }

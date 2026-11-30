@@ -85,6 +85,9 @@ pub enum ErrorCode {
     /// The book store's folder cannot be written now (missing, perhaps a drive not mounted;
     /// read-only; not a folder). Nothing was written; `StoreLocation` says which.
     StoreUnavailable,
+    /// The folder is not this library's book store yet: its marker is missing or another's, or
+    /// it holds other files. `SetStoreLocation` with `adopt` takes it; nothing was written.
+    StoreNeedsAdopting,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -158,6 +161,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::Url(_) | EngineError::Format(_) | EngineError::Other(_) => ErrorCode::Internal,
         EngineError::Sync(e) => sync_code(e),
         EngineError::StoreUnavailable { .. } => ErrorCode::StoreUnavailable,
+        EngineError::StoreNeedsAdopting { .. } => ErrorCode::StoreNeedsAdopting,
     }
 }
 

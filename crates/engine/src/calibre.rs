@@ -444,7 +444,8 @@ pub struct CalibreReport {
     pub unmatched: Vec<UnmatchedCalibreBook>,
     pub warnings: Vec<Diagnostic>,
     /// When Bookmole is the home of files: the files of these books copied into the book store.
-    pub store_copy: Vec<crate::book_store::CalibreCopyEntry>,
+    /// `None` when calibre is the home, or for a dry run.
+    pub store_copy: Option<Vec<crate::book_store::CalibreCopyEntry>>,
     /// Why the book store could not take them now; what was copied is kept.
     pub store_copy_error: Option<String>,
 }

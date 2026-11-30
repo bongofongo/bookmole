@@ -78,7 +78,7 @@ pub async fn import(
         println!("{}", book_line(b, &report));
     }
 
-    for e in &report.store_copy {
+    for e in report.store_copy.iter().flatten() {
         let what = match &e.outcome {
             bookmole::CalibreCopyOutcome::Copied => "copied in".to_string(),
             bookmole::CalibreCopyOutcome::AlreadyHeld => continue,

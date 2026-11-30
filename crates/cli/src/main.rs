@@ -326,6 +326,10 @@ enum GoodreadsCmd {
 #[derive(Subcommand)]
 enum FilesCmd {
     /// The home of files and the book store's folder
+    ///
+    /// On a disk that ignores case, a change of only the case of a book's title leaves its folder's
+    /// old case on disk; moved to a disk that heeds case, those files show as missing until
+    /// `bookmole files tidy --yes` moves them to the recorded spelling.
     Status,
     /// Show or set the home of files: calibre | bookmole. Making Bookmole the home previews the
     /// copy from calibre; --yes makes it and copies
@@ -340,6 +344,10 @@ enum FilesCmd {
         /// Back to the folder beside the vault
         #[arg(long, conflicts_with = "path")]
         default: bool,
+        /// Take the folder as this library's store although it is not marked as one (its marker
+        /// was lost, it holds other files, or the records were restored); says what it holds first
+        #[arg(long)]
+        adopt: bool,
     },
     /// Copy a file into the book store for a book
     Add { book: String, path: PathBuf },
@@ -684,9 +692,11 @@ async fn main() -> Result<()> {
             FilesCmd::Home { home, yes } => {
                 commands::files::home(&engine, home.as_deref(), yes).await?
             }
-            FilesCmd::Location { path, default } => {
-                commands::files::location(&engine, path.as_deref(), default).await?
-            }
+            FilesCmd::Location {
+                path,
+                default,
+                adopt,
+            } => commands::files::location(&engine, path.as_deref(), default, adopt).await?,
             FilesCmd::Add { book, path } => commands::files::add(&engine, &book, &path).await?,
             FilesCmd::List { book } => commands::files::list(&engine, &book).await?,
             FilesCmd::Verify { book } => commands::files::verify(&engine, book.as_deref()).await?,

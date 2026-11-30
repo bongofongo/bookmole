@@ -72,6 +72,13 @@ pub enum EngineError {
         root: std::path::PathBuf,
         state: crate::book_store::StoreState,
     },
+    /// The folder can become this library's book store only if the reader says to adopt it.
+    /// Nothing was written.
+    #[error("{}: {reason}", .root.display())]
+    StoreNeedsAdopting {
+        root: std::path::PathBuf,
+        reason: crate::book_store::AdoptRefusal,
+    },
     #[error("{0}")]
     Other(String),
 }
