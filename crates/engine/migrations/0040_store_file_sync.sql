@@ -7,10 +7,11 @@
 -- integer. It says nothing `sha256` and `size` do not; it is there because the
 -- kernel finds the files a library refers to by that column alone.
 --
--- NULL means the row names no file to sync: a file left at its path when the
--- book's good copy was stored beside it (it belongs to no book), a row whose
--- book was removed before this version, or a hash not in the shape the engine
--- writes. Such a file stays on the device that holds it and is never sent.
+-- NULL means the row names no file: a file left at its path when the book's
+-- good copy was stored beside it (it belongs to no book), a row whose book was
+-- removed before this version, or a hash not in the shape the engine writes.
+-- The row still syncs as any row does; the file's bytes stay on the device that
+-- holds them and are never sent.
 --
 -- Back-filled for every row of a book whose hash is 64 lowercase hex digits,
 -- from that row's own `sha256` and `size`.
@@ -51,3 +52,15 @@ UPDATE store_files
 
 -- A device asks for its copy of a file by content alone.
 CREATE INDEX idx_store_files_sha ON store_files(sha256);
+
+-- ---------------------------------------------------------------------------
+-- `store_file_asks`: files the reader asked for on this device that have not
+-- arrived. A download is placed only as a record asked for here, never as
+-- another book's record of the same bytes. Never synced. A row goes with its
+-- record, once the record's file is on this device, and once its book is
+-- removed.
+-- ---------------------------------------------------------------------------
+CREATE TABLE store_file_asks (
+    file_id  INTEGER PRIMARY KEY REFERENCES store_files(id) ON DELETE CASCADE,
+    asked_at INTEGER NOT NULL
+);

@@ -61,6 +61,8 @@ struct State {
     hang_at: Option<usize>,
     /// The request with this number to arrive waits for a release before it is answered.
     hold_at: Option<usize>,
+    /// The next request to this endpoint waits for a release before it is answered.
+    hold_on: Option<&'static str>,
     /// Requests that have arrived, answered or not.
     arrived: usize,
     /// Every request's endpoint, in the order they arrived.
@@ -210,6 +212,11 @@ impl TestServer {
     /// The `n`-th request to arrive from now on waits until [`TestServer::release`].
     pub fn hold_at(&self, n: usize) {
         self.with(|s| s.hold_at = Some(s.arrived + n));
+    }
+
+    /// The next request to `endpoint` waits until [`TestServer::release`].
+    pub fn hold_on(&self, endpoint: &'static str) {
+        self.with(|s| s.hold_on = Some(endpoint));
     }
 
     /// Returns once the held request has arrived.
@@ -402,6 +409,10 @@ impl Transport for TestServer {
         let released = self.1.released.notified();
         let hold = self.with(|s| {
             s.arrived += 1;
+            if s.hold_on.is_some() && s.hold_on == Some(endpoint(&request)) {
+                s.hold_on = None;
+                s.hold_at = Some(s.arrived);
+            }
             s.hold_at == Some(s.arrived)
         });
         if hold {

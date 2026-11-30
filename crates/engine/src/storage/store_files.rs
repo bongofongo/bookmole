@@ -333,6 +333,75 @@ impl Storage {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Records that the reader asked for `file_id`'s file on this device; asking again keeps the
+    /// first time.
+    pub(crate) async fn ask_store_file(&self, file_id: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO store_file_asks (file_id, asked_at) VALUES (?, ?)
+             ON CONFLICT (file_id) DO NOTHING",
+        )
+        .bind(file_id)
+        .bind(now_unix())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_store_file_ask(&self, file_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM store_file_asks WHERE file_id = ?")
+            .bind(file_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The records asked for on this device, first asked first.
+    pub(crate) async fn asked_store_files(&self) -> Result<Vec<StoreFile>> {
+        let rows = sqlx::query(&format!(
+            "{SELECT} JOIN store_file_asks a ON a.file_id = f.id ORDER BY a.asked_at, f.id"
+        ))
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    /// This device no longer holds the file only where its place is still the arrival at
+    /// `rel_path` on its way to `pending`, which this caller recorded.
+    pub(crate) async fn delete_store_arrival(
+        &self,
+        file_id: i64,
+        rel_path: &str,
+        pending: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM store_file_places
+              WHERE file_id = ? AND rel_path = ? AND pending_path IS ?",
+        )
+        .bind(file_id)
+        .bind(rel_path)
+        .bind(pending)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Records a file arriving on this device for a record whose earlier place, if any, it
+    /// replaces.
+    pub(crate) async fn replace_store_place(
+        &self,
+        file_id: i64,
+        arrival: &Arrival<'_>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+        insert_place(&mut tx, file_id, arrival).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// This device no longer holds the file.
     pub(crate) async fn delete_store_place(&self, file_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
@@ -423,18 +492,6 @@ impl Storage {
         insert_place(&mut tx, id, arrival).await?;
         tx.commit().await?;
         Ok(id)
-    }
-
-    /// Records a file arriving on this device for a record it did not hold.
-    pub(crate) async fn insert_store_place(
-        &self,
-        file_id: i64,
-        arrival: &Arrival<'_>,
-    ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
-        insert_place(&mut tx, file_id, arrival).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Records that `file_id` is moving to `pending`, without moving it.
