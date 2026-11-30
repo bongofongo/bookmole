@@ -25,6 +25,12 @@
 //!
 //! The same bytes under two books are two files, each in its own book's folder: no hard links and
 //! no sharing. `store_files` points at books without a foreign key.
+//!
+//! A download is placed as the record the reader asked for. Where no record still asks for the
+//! bytes when they arrive (its book was removed, or folded into another), they are kept rather
+//! than thrown away: under a book's record of those bytes, in that book's folder, since the book
+//! that now holds the record is where the reader would look; or, where no book has one, in
+//! [`BOOKLESS`] at the store's top, listed among files that belong to no book.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -529,7 +535,8 @@ pub(crate) fn open_recorded(store: &OpenStore, file: &StoreFile) -> Option<std::
 }
 
 /// Puts a file that was checked whole, `partial` in `.incoming/`, in the store as `file`'s copy,
-/// by the rules an add follows: at the path its book plans, never over another file. The arrival
+/// by the rules an add follows: at the path its book plans, or in [`BOOKLESS`] for a record of no
+/// book, never over another file. The arrival
 /// is recorded before the rename, so a stop between the two is finished by [`reconcile`]. A file
 /// of other bytes at the record's earlier path is left there and recorded as left behind.
 /// Returns false, placing nothing, when this device already holds the record's bytes at its
@@ -540,13 +547,15 @@ pub(crate) async fn place_download(
     file: &StoreFile,
     partial: &str,
 ) -> Result<bool> {
-    let book_id = file.book_id.ok_or_else(|| {
-        EngineError::InvalidInput(format!("stored file id {} belongs to no book", file.id))
-    })?;
-    let book = storage
-        .get_book(book_id)
-        .await?
-        .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
+    let book = match file.book_id {
+        Some(id) => Some(
+            storage
+                .get_book(id)
+                .await?
+                .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))?,
+        ),
+        None => None,
+    };
     let incoming = store.incoming(false)?;
     store.check_still_there()?;
     let current = file
@@ -566,17 +575,23 @@ pub(crate) async fn place_download(
         .and_then(|c| store.parent_of(c, false).ok())
         .is_some_and(|(dir, name)| dir.stat(name).ok().flatten().is_some());
     let tmp_rel = format!("{INCOMING}/{partial}");
+    let keep = current.as_deref().filter(|_| !occupied);
     for _ in 0..3 {
-        let dest = planned_path(
-            storage,
-            &store.root,
-            &book,
-            Some(file.id),
-            current.as_deref().filter(|_| !occupied),
-            &file.sha256,
-            &file.format,
-        )
-        .await?;
+        let dest = match &book {
+            Some(book) => {
+                planned_path(
+                    storage,
+                    &store.root,
+                    book,
+                    Some(file.id),
+                    keep,
+                    &file.sha256,
+                    &file.format,
+                )
+                .await?
+            }
+            None => bookless_path(storage, &store.root, file, keep).await?,
+        };
         let recorded = storage
             .replace_store_place(
                 file.id,
@@ -612,7 +627,46 @@ pub(crate) async fn place_download(
         return Ok(true);
     }
     Err(EngineError::InvalidInput(format!(
-        "no free name in the book store for book id {book_id}"
+        "no free name in the book store for stored file id {}",
+        file.id
+    )))
+}
+
+/// The folder a file of no book is put in when it arrives on this device.
+pub const BOOKLESS: &str = "Files of no book";
+
+/// Where a file of no book goes: [`BOOKLESS`], named by the first sixteen digits of its hash,
+/// or by the whole hash where that is taken. A file already at one of these keeps its place.
+async fn bookless_path(
+    storage: &Storage,
+    root: &Path,
+    file: &StoreFile,
+    current: Option<&str>,
+) -> Result<String> {
+    let name = |stem: &str| {
+        if file.format.is_empty() {
+            format!("{BOOKLESS}/{stem}")
+        } else {
+            format!("{BOOKLESS}/{stem}.{}", file.format)
+        }
+    };
+    let short = &file.sha256[..file.sha256.len().min(16)];
+    for rel in [name(short), name(&file.sha256)] {
+        if current == Some(rel.as_str()) {
+            return Ok(rel);
+        }
+        let taken = storage
+            .store_path_taken(&store_path::key(&rel), Some(file.id))
+            .await?
+            || store_path::resolve(root, &rel)
+                .map_or(true, |path| std::fs::symlink_metadata(path).is_ok());
+        if !taken {
+            return Ok(rel);
+        }
+    }
+    Err(EngineError::InvalidInput(format!(
+        "no free name in the book store for stored file id {}",
+        file.id
     )))
 }
 
@@ -640,11 +694,12 @@ pub(crate) async fn copy_held(
             drop(held);
             placed.map(|_| true)
         }
-        Ok(_) => {
+        Ok((held, _, _)) => {
+            drop(held);
             storage
                 .set_store_verified(from.id, now_unix(), true)
-                .await?;
-            Ok(false)
+                .await
+                .map(|()| false)
         }
         Err(e) => Err(e),
     };
