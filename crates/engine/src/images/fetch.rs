@@ -193,6 +193,20 @@ impl CoverClient {
         CoverClient::build(Arc::new(system_lookup), Allowance::default())
     }
 
+    /// A client for tests that reaches every host at loopback, over plain HTTP.
+    #[cfg(test)]
+    pub(crate) fn loopback() -> CoverClient {
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        CoverClient::build(
+            Arc::new(move |_: &str| Ok(vec![loopback])),
+            Allowance {
+                http: true,
+                addresses: vec![loopback],
+            },
+        )
+        .unwrap()
+    }
+
     fn build(lookup: Arc<Lookup>, allowance: Allowance) -> Result<CoverClient> {
         let hops = allowance.clone();
         let redirects = reqwest::redirect::Policy::custom(move |attempt| {

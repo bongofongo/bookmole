@@ -42,8 +42,9 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("series_index")
             .field("created_at")
             .field_with("last_modified", Strategy::Max)
-            // A cover no provider can give back; every device fetches it unasked.
-            .file_fetched("cover_file", Fetch::Automatic)
+            // Covers no provider can give back; every device fetches them unasked.
+            .file_fetched("reader_cover", Fetch::Automatic)
+            .file_fetched("file_cover", Fetch::Automatic)
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])

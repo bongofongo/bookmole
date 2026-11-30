@@ -55,10 +55,11 @@ const WATCH_COVERS: &[&str] = &[
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_cover_file_before (
         id INTEGER PRIMARY KEY, cover_file BLOB)",
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_cover_file_moved
-     BEFORE UPDATE OF cover_file ON main.books
-     WHEN old.cover_file IS NOT new.cover_file
+     BEFORE UPDATE OF reader_cover, file_cover ON main.books
+     WHEN old.reader_cover IS NOT new.reader_cover OR old.file_cover IS NOT new.file_cover
      BEGIN
-        INSERT OR IGNORE INTO bookmole_cover_file_before VALUES (old.id, old.cover_file);
+        INSERT OR IGNORE INTO bookmole_cover_file_before
+            VALUES (old.id, COALESCE(old.reader_cover, old.file_cover));
      END",
 ];
 
@@ -193,8 +194,8 @@ async fn covers_before(conn: &mut SqliteConnection) -> Result<HashMap<i64, (bool
         .collect()
 }
 
-/// The cover sync carried for each book whose `cover_file` the apply changed, as it was before,
-/// after which nothing more is recorded.
+/// The cover sync carried that each book showed before the apply changed its covers, after which
+/// nothing more is recorded.
 async fn cover_files_before(conn: &mut SqliteConnection) -> Result<HashMap<i64, Option<Vec<u8>>>> {
     let rows: Vec<(i64, Option<Vec<u8>>)> =
         sqlx::query_as("SELECT id, cover_file FROM temp.bookmole_cover_file_before")
@@ -393,11 +394,13 @@ async fn synced_cover_dropped(
     let Some(Some(was)) = files_before.get(&id) else {
         return Ok(false);
     };
-    let (now, path): (Option<Vec<u8>>, Option<String>) =
-        sqlx::query_as("SELECT cover_file, cover_path FROM books WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
+    let (now, path): (Option<Vec<u8>>, Option<String>) = sqlx::query_as(&format!(
+        "SELECT {}, cover_path FROM books WHERE id = ?",
+        super::books::SHOWN_COVER
+    ))
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(now.is_none() && shows(path.as_deref(), was))
 }
 

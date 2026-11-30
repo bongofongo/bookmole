@@ -884,3 +884,179 @@ async fn a_download_asked_for_a_book_folded_away_goes_to_the_book_it_was_folded_
     };
     assert_eq!(std::fs::read(here.path.as_ref().unwrap()).unwrap(), bytes);
 }
+
+/// The reader on `d` makes a small image Middlemarch's cover, so that `d` has cover work.
+async fn a_cover_to_send(d: &Device) {
+    let src = d.root.join("chosen.png");
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(4, 6, |x, y| image::Rgb([9, (x * 50) as u8, (y * 30) as u8]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&src, out.into_inner()).unwrap();
+    d.engine
+        .set_book_cover(book_on(d).await, &src)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_upload_queued_while_the_store_is_away_is_sent_by_the_first_sync_after_it_is_back() {
+    let (server, a, _b) = pair().await;
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, bytes_of(300)).unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    let (store, away) = (a.root.join("books"), a.root.join("books-away"));
+    std::fs::rename(&store, &away).unwrap();
+    a_cover_to_send(&a).await;
+
+    let out = sync(&a, &server).await;
+    assert!(out.covers.unwrap().sent, "covers move all the same");
+    let files = out.files.unwrap();
+    assert!(!files.sent && files.waiting, "{files:?}");
+    let on_a = only_file(&a, book).await;
+    assert_eq!(
+        transfer_of(&a, on_a.id).await,
+        FileTransfer::ToSend { refused: None },
+        "the row is left as it was"
+    );
+
+    std::fs::rename(&away, &store).unwrap();
+    let files = sync(&a, &server).await.files.unwrap();
+    assert!(files.sent && !files.waiting, "{files:?}");
+}
+
+#[tokio::test]
+async fn a_fetch_asked_for_before_the_store_went_away_is_carried_on_once_it_is_back() {
+    let (server, a, b) = pair().await;
+    let bytes = bytes_of(TWO_CHUNKS);
+    let (book, file) = shared(&server, &a, &b, &bytes).await;
+    // A folder the reader chose: gone, it is missing, not merely not made yet.
+    let shelf = tempfile::tempdir().unwrap();
+    let store = shelf.path().join("Books");
+    std::fs::create_dir(&store).unwrap();
+    b.engine
+        .set_store_location(Some(&store), false)
+        .await
+        .unwrap();
+    server.drop_at("chunk down", 1);
+    assert!(matches!(
+        fetch(&b, &server, file).await,
+        FetchOutcome::Waiting { .. }
+    ));
+    let away = shelf.path().join("Books-away");
+    std::fs::rename(&store, &away).unwrap();
+    a_cover_to_send(&b).await;
+
+    let out = sync(&b, &server).await;
+    assert!(out.covers.unwrap().sent, "covers move all the same");
+    assert!(
+        matches!(
+            transfer_of(&b, file).await,
+            FileTransfer::ToFetch { refused: None, .. }
+        ),
+        "the row is left as it was: {:?}",
+        transfer_of(&b, file).await
+    );
+
+    std::fs::rename(&away, &store).unwrap();
+    let files = sync(&b, &server).await.files.unwrap();
+    assert!(files.fetched, "{files:?}");
+    let here = only_file(&b, book).await;
+    assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn files_queued_while_calibre_was_the_home_are_sent_once_bookmole_is_again() {
+    let (server, a, _b) = pair().await;
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, bytes_of(300)).unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    a.engine.set_file_home(FileHome::Calibre).await.unwrap();
+    a_cover_to_send(&a).await;
+
+    let out = sync(&a, &server).await;
+    assert!(out.covers.unwrap().sent);
+    assert_eq!(out.files, None);
+    let on_a = only_file(&a, book).await;
+    assert_eq!(
+        transfer_of(&a, on_a.id).await,
+        FileTransfer::ToSend { refused: None }
+    );
+
+    a.engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    let files = sync(&a, &server).await.files.unwrap();
+    assert!(files.sent && !files.waiting, "{files:?}");
+}
+
+#[tokio::test]
+async fn bytes_that_are_both_a_book_file_and_a_cover_land_in_both_places() {
+    let (server, a, b) = pair().await;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(4, 6, image::Rgb([30, 60, 90]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let image = out.into_inner();
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.png");
+    std::fs::write(&src, &image).unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    a.engine.set_book_cover(book, &src).await.unwrap();
+    sync(&a, &server).await;
+
+    sync(&b, &server).await;
+    let on_b = book_on(&b).await;
+    let shown = b
+        .engine
+        .storage()
+        .get_book(on_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .cover_path
+        .expect("the cover is shown");
+    assert_eq!(std::fs::read(shown).unwrap(), image);
+    let record = only_file(&b, on_b).await;
+    assert_eq!(
+        record.presence,
+        Presence::Present,
+        "and the book's file is held"
+    );
+}
+
+#[tokio::test]
+async fn bytes_held_only_as_a_cover_are_still_fetched_for_a_book_file_naming_them() {
+    let (server, a, b) = pair().await;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(4, 6, image::Rgb([90, 60, 30]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let image = out.into_inner();
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.png");
+    std::fs::write(&src, &image).unwrap();
+    a.engine.set_book_cover(book, &src).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    let on_b = book_on(&b).await;
+    let record = only_file(&b, on_b).await;
+    // The ask is kept when the fetch is cut; a sync carries it on through the store of every kind.
+    server.drop_at("chunk down", 1);
+    assert!(matches!(
+        fetch(&b, &server, record.id).await,
+        FetchOutcome::Waiting { .. }
+    ));
+    sync(&b, &server).await;
+    let here = only_file(&b, on_b).await;
+    assert_eq!(
+        here.presence,
+        Presence::Present,
+        "a copy as a cover is not the book's file"
+    );
+    assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), image);
+}

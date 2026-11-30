@@ -53,7 +53,8 @@ const STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60)
 
 /// A download's partial file in `.incoming/` is kept across pauses so the download resumes; one
 /// still this long, and held by no process, is removed, and a download that wanted it starts over.
-const FETCH_STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const FETCH_STRAY_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The ending of a download's partial file, which a stopped add's sweep leaves alone.
 pub(crate) const FETCH_SUFFIX: &str = ".fetch";

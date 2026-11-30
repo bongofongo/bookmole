@@ -816,7 +816,7 @@ async fn preview(
                 .await?
                 .and_then(|b| b.cover_path)
                 .is_some()
-                || storage.cover_file_of(id).await?.is_some();
+                || storage.shown_cover_of(id).await?.is_some();
             (
                 cb.tags
                     .iter()
@@ -892,7 +892,7 @@ async fn apply(
                 .await?
                 .and_then(|b| b.cover_path)
                 .is_some()
-                || storage.cover_file_of(id).await?.is_some()
+                || storage.shown_cover_of(id).await?.is_some()
         }
         None => false,
     };
@@ -942,7 +942,7 @@ async fn apply(
             == Some(copied.path.display().to_string().as_str())
     {
         let reference = match reference {
-            Some(reference) => crate::storage::CoverRef::Set(reference),
+            Some(reference) => crate::storage::CoverRef::File(reference),
             None => crate::storage::CoverRef::Keep,
         };
         storage
@@ -1026,6 +1026,88 @@ fn tail(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calibre's cover fills an empty cover and is named as the file's, but never one sync
+    /// carries whose bytes have not arrived: that book's cover is not empty, only not here yet.
+    #[tokio::test]
+    async fn calibres_cover_never_fills_a_cover_sync_carries_that_has_not_arrived() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(crate::config::EngineConfig::rooted_at(dir.path()))
+            .await
+            .unwrap();
+        let png = |seed: u8| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(3, 5, image::Rgb([seed, 40, 90]))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let cover = dir.path().join("cover.jpg");
+        std::fs::write(&cover, png(1)).unwrap();
+        let cb = CalibreBook {
+            calibre_id: 1,
+            uuid: Some("0f3c-middlemarch".into()),
+            title: Some("Middlemarch".into()),
+            isbn_13: Some("9780141439549".into()),
+            cover: Some(cover),
+            ..Default::default()
+        };
+        let book = Book {
+            title: Some("Middlemarch".into()),
+            isbn_13: Some("9780141439549".into()),
+            ..Default::default()
+        };
+        let id = engine.storage.upsert_book(&book, None).await.unwrap();
+        let elsewhere = crate::images::reference(&png(2)).unwrap();
+        sqlx::query("UPDATE books SET reader_cover = ? WHERE id = ?")
+            .bind(&elsewhere)
+            .bind(id)
+            .execute(engine.storage.pool())
+            .await
+            .unwrap();
+        let covers = async || -> (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>) {
+            sqlx::query_as("SELECT cover_path, reader_cover, file_cover FROM books WHERE id = ?")
+                .bind(id)
+                .fetch_one(engine.storage.pool())
+                .await
+                .unwrap()
+        };
+        let mut warnings = Vec::new();
+        let report = apply(
+            &engine,
+            &cb,
+            Some(id),
+            CalibreMatch::Isbn,
+            &[],
+            "/calibre",
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert!(!report.cover);
+        assert_eq!(covers().await, (None, Some(elsewhere), None));
+
+        sqlx::query("UPDATE books SET reader_cover = NULL")
+            .execute(engine.storage.pool())
+            .await
+            .unwrap();
+        let report = apply(
+            &engine,
+            &cb,
+            Some(id),
+            CalibreMatch::Isbn,
+            &[],
+            "/calibre",
+            &mut warnings,
+        )
+        .await
+        .unwrap();
+        assert!(report.cover);
+        let (path, reader, file) = covers().await;
+        assert!(path.is_some());
+        assert_eq!(reader, None, "an import never writes the reader's cover");
+        assert_eq!(file, crate::images::reference(&png(1)));
+    }
 
     /// Recorded from real calibre output, not written by hand.
     const RECORDED: &str = include_str!("../tests/fixtures/calibre/recorded/library.json");

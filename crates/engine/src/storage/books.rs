@@ -59,17 +59,54 @@ pub struct MergeReport {
 /// The `books` columns plus the reading-state projections of the current reading and the cover
 /// metrics.
 /// Every column is qualified because `readings` has its own `id`, `created_at` and `last_modified`.
-/// What a cover write does to `cover_file`, the reference of a cover sync carries.
+/// What a cover write does to the references of covers sync carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CoverRef<'a> {
     Keep,
-    /// The cover is one every device can download from its URL.
-    Clear,
-    /// The cover is these bytes, which no provider gives back: the kernel's reference to them.
-    Set(&'a [u8]),
+    /// The reader asked for the URL's cover: both references go, as every device downloads it
+    /// again.
+    Provider,
+    /// The reader chose these bytes; the kernel's reference to them.
+    Reader(&'a [u8]),
+    /// The bytes were taken from the book's own file or from calibre.
+    File(&'a [u8]),
 }
 
-/// A book whose cover sync carries, as this device stands.
+/// A book's reader's and file's covers sync carries.
+type CoverPair = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// For each reference of a cover sync carries, `dst`'s wins and `src`'s fills a gap, as
+/// `cover_path` merges.
+async fn merged_covers(conn: &mut SqliteConnection, dst: i64, src: i64) -> Result<CoverPair> {
+    let mut of = async |id: i64| -> Result<CoverPair> {
+        Ok(
+            sqlx::query_as("SELECT reader_cover, file_cover FROM books WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?,
+        )
+    };
+    let (kept, other) = (of(dst).await?, of(src).await?);
+    Ok((kept.0.or(other.0), kept.1.or(other.1)))
+}
+
+async fn write_covers(conn: &mut SqliteConnection, id: i64, covers: &CoverPair) -> Result<()> {
+    sqlx::query(
+        "UPDATE books SET reader_cover = ?1, file_cover = ?2
+          WHERE id = ?3 AND (reader_cover IS NOT ?1 OR file_cover IS NOT ?2)",
+    )
+    .bind(&covers.0)
+    .bind(&covers.1)
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The reference of the cover sync carries that a book shows: the reader's, else the file's.
+pub(crate) const SHOWN_COVER: &str = "COALESCE(reader_cover, file_cover)";
+
+/// A book that shows a cover sync carries, as this device stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncedCover {
     pub book_id: i64,
@@ -1054,19 +1091,7 @@ impl Storage {
 
         let (stays, goes) = super::survivor(&mut tx, "books", dst, src).await?;
         report.remains = stays;
-        let cover_file_of = async |tx: &mut SqliteConnection, id: i64| -> Result<Option<Vec<u8>>> {
-            Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
-                "SELECT cover_file FROM books WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(tx)
-            .await?)
-        };
-        // `dst`'s cover sync carries wins, and `src`'s fills a gap, as `cover_path` merges.
-        let cover_file = match cover_file_of(&mut tx, dst).await? {
-            Some(file) => Some(file),
-            None => cover_file_of(&mut tx, src).await?,
-        };
+        let covers = merged_covers(&mut tx, dst, src).await?;
         move_dependents(&mut tx, goes, stays, &mut report).await?;
 
         // Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and
@@ -1160,11 +1185,7 @@ impl Storage {
             }
         }
 
-        sqlx::query("UPDATE books SET cover_file = ?1 WHERE id = ?2 AND cover_file IS NOT ?1")
-            .bind(&cover_file)
-            .bind(stays)
-            .execute(&mut *tx)
-            .await?;
+        write_covers(&mut tx, stays, &covers).await?;
 
         // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
         refresh_sort_keys(&mut tx, stays).await?;
@@ -1197,8 +1218,9 @@ impl Storage {
             .await
     }
 
-    /// [`Storage::set_cover`], also saying what `cover_file` becomes in the same statement: the
-    /// only writer of `cover_file` besides a sync and a fold of two books.
+    /// [`Storage::set_cover`], also saying what the references of covers sync carries become in
+    /// the same statement: with a sync and a fold of two books, the only writer of
+    /// `reader_cover` and `file_cover`.
     pub(crate) async fn set_cover_as(
         &self,
         book_id: i64,
@@ -1207,16 +1229,20 @@ impl Storage {
         reference: CoverRef<'_>,
     ) -> Result<()> {
         let metrics = cover.metrics;
-        let (keep, file) = match reference {
-            CoverRef::Keep => (true, None),
-            CoverRef::Clear => (false, None),
-            CoverRef::Set(file) => (false, Some(file)),
+        let (which, file) = match reference {
+            CoverRef::Keep => ("keep", None),
+            CoverRef::Provider => ("provider", None),
+            CoverRef::Reader(file) => ("reader", Some(file)),
+            CoverRef::File(file) => ("file", Some(file)),
         };
         let mut tx = self.pool().begin().await?;
         sqlx::query(
             "UPDATE books SET cover_path = ?1, cover_thumb_path = ?2, cover_width = ?3,
                     cover_height = ?4, cover_accent = ?5, last_modified = ?6,
-                    cover_file = CASE WHEN ?8 THEN cover_file ELSE ?9 END
+                    reader_cover = CASE ?8 WHEN 'provider' THEN NULL WHEN 'reader' THEN ?9
+                                   ELSE reader_cover END,
+                    file_cover = CASE ?8 WHEN 'provider' THEN NULL WHEN 'file' THEN ?9
+                                 ELSE file_cover END
              WHERE id = ?7",
         )
         .bind(cover.path.display().to_string())
@@ -1226,7 +1252,7 @@ impl Storage {
         .bind(metrics.map(|m| m.accent))
         .bind(now_unix())
         .bind(book_id)
-        .bind(keep)
+        .bind(which)
         .bind(file)
         .execute(&mut *tx)
         .await?;
@@ -1237,6 +1263,37 @@ impl Storage {
         Ok(())
     }
 
+    /// Lets go of the cover the reader chose for a book, so that it shows the cover taken from
+    /// its file, if any, else its URL's. The reference sync carries it shows afterwards.
+    pub(crate) async fn clear_reader_cover(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE books SET reader_cover = NULL, last_modified = ?1
+              WHERE id = ?2 AND reader_cover IS NOT NULL",
+        )
+        .bind(now_unix())
+        .bind(book_id)
+        .execute(&mut *tx)
+        .await?;
+        let shown: Option<Vec<u8>> =
+            sqlx::query_scalar(&format!("SELECT {SHOWN_COVER} FROM books WHERE id = ?"))
+                .bind(book_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if shown.is_none() {
+            sqlx::query(
+                "UPDATE books SET cover_path = NULL, cover_thumb_path = NULL, cover_width = NULL,
+                        cover_height = NULL, cover_accent = NULL
+                  WHERE id = ?",
+            )
+            .bind(book_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(shown)
+    }
+
     /// Books with a cover URL and no cover file here, most recently changed first, at most
     /// `limit`: what a sync hands back to fetch. Failed fetches are not remembered, so a URL that
     /// cannot be fetched keeps a place in this list; the limit bounds what that costs.
@@ -1245,7 +1302,8 @@ impl Storage {
     pub(crate) async fn covers_to_fetch(&self, limit: i64) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT id FROM books
-              WHERE cover_url IS NOT NULL AND cover_path IS NULL AND cover_file IS NULL
+              WHERE cover_url IS NOT NULL AND cover_path IS NULL
+                AND reader_cover IS NULL AND file_cover IS NULL
               ORDER BY last_modified DESC, id DESC LIMIT ?",
         )
         .bind(limit)
@@ -1253,13 +1311,15 @@ impl Storage {
         .await?)
     }
 
-    /// The books whose cover sync carries, one cover's or every cover's.
+    /// The books that show a cover sync carries, with the reference shown: one cover's or
+    /// every cover's.
     pub(crate) async fn synced_covers(&self, reference: Option<&[u8]>) -> Result<Vec<SyncedCover>> {
-        let rows: Vec<(i64, Vec<u8>, Option<String>)> = sqlx::query_as(
-            "SELECT id, cover_file, cover_path FROM books
-              WHERE cover_file IS NOT NULL AND (?1 IS NULL OR cover_file = ?1)
-              ORDER BY id",
-        )
+        let rows: Vec<(i64, Vec<u8>, Option<String>)> = sqlx::query_as(&format!(
+            "SELECT id, {SHOWN_COVER}, cover_path FROM books
+              WHERE (?1 IS NULL AND (reader_cover IS NOT NULL OR file_cover IS NOT NULL))
+                 OR reader_cover = ?1 OR (reader_cover IS NULL AND file_cover = ?1)
+              ORDER BY id"
+        ))
         .bind(reference)
         .fetch_all(self.pool())
         .await?;
@@ -1273,34 +1333,52 @@ impl Storage {
             .collect())
     }
 
-    /// Every cover path whose file name says it holds the bytes of SHA-256 `sha256` (hex), as
-    /// the covers folder names them.
-    pub(crate) async fn cover_paths_named(&self, sha256: &str) -> Result<Vec<String>> {
-        let paths: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT cover_path FROM books WHERE instr(cover_path, ?) > 0 ORDER BY 1",
+    /// Every reference of a cover sync carries that some book names, shown or not.
+    pub(crate) async fn named_covers(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(sqlx::query_scalar(
+            "SELECT reader_cover FROM books WHERE reader_cover IS NOT NULL
+             UNION SELECT file_cover FROM books WHERE file_cover IS NOT NULL",
         )
-        .bind(sha256)
         .fetch_all(self.pool())
-        .await?;
-        Ok(paths
-            .into_iter()
-            .filter(|p| crate::images::named_hash(std::path::Path::new(p)) == Some(sha256))
-            .collect())
+        .await?)
     }
 
-    /// The reference of the cover sync carries for a book, if any.
-    pub(crate) async fn cover_file_of(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
-        Ok(
-            sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT cover_file FROM books WHERE id = ?")
-                .bind(book_id)
-                .fetch_optional(self.pool())
-                .await?
-                .flatten(),
+    /// Whether a book names `reference` as a cover sync carries, shown or not.
+    pub(crate) async fn cover_named(&self, reference: &[u8]) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM books WHERE reader_cover = ?1
+             UNION ALL SELECT 1 FROM books WHERE file_cover = ?1 LIMIT 1",
         )
+        .bind(reference)
+        .fetch_optional(self.pool())
+        .await?
+        .is_some())
+    }
+
+    /// The cover paths of the books that name `reference` as a cover sync carries.
+    pub(crate) async fn paths_naming(&self, reference: &[u8]) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT cover_path FROM books WHERE reader_cover = ?1 AND cover_path IS NOT NULL
+             UNION SELECT cover_path FROM books WHERE file_cover = ?1 AND cover_path IS NOT NULL",
+        )
+        .bind(reference)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// The reference of the cover sync carries that a book shows, if any.
+    pub(crate) async fn shown_cover_of(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(&format!(
+            "SELECT {SHOWN_COVER} FROM books WHERE id = ?"
+        ))
+        .bind(book_id)
+        .fetch_optional(self.pool())
+        .await?
+        .flatten())
     }
 
     /// Points a book whose cover sync carries at a file here holding its bytes, with what was
-    /// measured of it, if it still names `reference`. Only this device's columns: what it shows
+    /// measured of it, if it still shows `reference`. Only this device's columns: what it shows
     /// is not a change to the book.
     pub(crate) async fn show_synced_cover(
         &self,
@@ -1309,11 +1387,11 @@ impl Storage {
         cover: &crate::images::CoverFile,
     ) -> Result<bool> {
         let metrics = cover.metrics;
-        let shown = sqlx::query(
+        let shown = sqlx::query(&format!(
             "UPDATE books SET cover_path = ?1, cover_thumb_path = ?2, cover_width = ?3,
                     cover_height = ?4, cover_accent = ?5
-              WHERE id = ?6 AND cover_file = ?7",
-        )
+              WHERE id = ?6 AND {SHOWN_COVER} = ?7"
+        ))
         .bind(cover.path.display().to_string())
         .bind(cover.thumb_path.as_ref().map(|p| p.display().to_string()))
         .bind(metrics.map(|m| m.width))
@@ -1327,7 +1405,7 @@ impl Storage {
         Ok(shown == 1)
     }
 
-    /// Records that the cover of SHA-256 `sha256` was refused here, for good.
+    /// Records that the cover of SHA-256 `sha256` was refused here.
     pub(crate) async fn decline_cover(&self, sha256: &[u8]) -> Result<()> {
         sqlx::query(
             "INSERT INTO declined_covers (sha256, declined_at) VALUES (?, ?)
@@ -1340,12 +1418,32 @@ impl Storage {
         Ok(())
     }
 
-    /// The SHA-256s of every cover refused here.
-    pub(crate) async fn declined_covers(&self) -> Result<std::collections::HashSet<Vec<u8>>> {
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM declined_covers")
-            .fetch_all(self.pool())
-            .await?;
+    /// The SHA-256s of every cover refused here, and whether a sync has said so of each.
+    pub(crate) async fn declined_covers(&self) -> Result<HashMap<Vec<u8>, bool>> {
+        let rows: Vec<(Vec<u8>, bool)> =
+            sqlx::query_as("SELECT sha256, reported FROM declined_covers")
+                .fetch_all(self.pool())
+                .await?;
         Ok(rows.into_iter().collect())
+    }
+
+    /// Forgets refusals of covers no book names any more, and records that the rest were said.
+    pub(crate) async fn settle_declined_covers(&self, named: &[Vec<u8>]) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        let declined: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM declined_covers")
+            .fetch_all(&mut *tx)
+            .await?;
+        for sha256 in declined {
+            let still = named.iter().any(|n| n.as_slice() == sha256.as_slice());
+            let sql = if still {
+                "UPDATE declined_covers SET reported = 1 WHERE sha256 = ?"
+            } else {
+                "DELETE FROM declined_covers WHERE sha256 = ?"
+            };
+            sqlx::query(sql).bind(&sha256).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Whether the cover of SHA-256 `sha256` was refused here.
@@ -1360,57 +1458,58 @@ impl Storage {
     }
 
     /// The books whose cover this device held before covers synced and has not yet named, with
-    /// their cover's path.
-    pub(crate) async fn covers_to_name(&self) -> Result<Vec<(i64, Option<String>)>> {
+    /// their cover's path and whether it is the reader's own.
+    pub(crate) async fn covers_to_name(&self) -> Result<Vec<(i64, Option<String>, bool)>> {
         Ok(sqlx::query_as(
-            "SELECT b.id, b.cover_path FROM cover_backfill c JOIN books b ON b.id = c.book_id
+            "SELECT b.id, b.cover_path, c.kind = 'reader'
+               FROM cover_backfill c JOIN books b ON b.id = c.book_id
               ORDER BY b.id",
         )
         .fetch_all(self.pool())
         .await?)
     }
 
-    /// Names a book's cover as the one sync carries, only if nothing named one meanwhile, and
-    /// forgets the book's place in [`Storage::covers_to_name`] either way.
-    /// `named` is the cover's path as it was read, the same bytes stored under their content's
-    /// name where that path was not already that, and their reference.
+    /// Names a book's cover as the reader's (`reader`) or as its file's, only where that
+    /// reference is still empty and the cover is as it was read, and forgets the book's place in
+    /// [`Storage::covers_to_name`] either way. `named` is the cover's path as it was read, the
+    /// same bytes stored under their content's name where that path was not already that, and
+    /// their reference.
     pub(crate) async fn name_held_cover(
         &self,
         book_id: i64,
+        reader: bool,
         named: Option<(&str, Option<&crate::images::CoverFile>, &[u8])>,
     ) -> Result<()> {
+        let column = if reader { "reader_cover" } else { "file_cover" };
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        match named {
-            Some((was, Some(cover), reference)) => {
+        if let Some((was, moved, reference)) = named {
+            let named = sqlx::query(&format!(
+                "UPDATE books SET {column} = ?1 WHERE id = ?2 AND {column} IS NULL AND cover_path = ?3"
+            ))
+            .bind(reference)
+            .bind(book_id)
+            .bind(was)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if named == 1
+                && let Some(cover) = moved
+            {
                 let metrics = cover.metrics;
                 sqlx::query(
-                    "UPDATE books SET cover_file = ?1, cover_path = ?2, cover_thumb_path = ?3,
-                            cover_width = ?4, cover_height = ?5, cover_accent = ?6
-                      WHERE id = ?7 AND cover_file IS NULL AND cover_path = ?8",
+                    "UPDATE books SET cover_path = ?1, cover_thumb_path = ?2, cover_width = ?3,
+                            cover_height = ?4, cover_accent = ?5
+                      WHERE id = ?6",
                 )
-                .bind(reference)
                 .bind(cover.path.display().to_string())
                 .bind(cover.thumb_path.as_ref().map(|p| p.display().to_string()))
                 .bind(metrics.map(|m| m.width))
                 .bind(metrics.map(|m| m.height))
                 .bind(metrics.map(|m| m.accent))
                 .bind(book_id)
-                .bind(was)
                 .execute(&mut *tx)
                 .await?;
             }
-            Some((was, None, reference)) => {
-                sqlx::query(
-                    "UPDATE books SET cover_file = ?1
-                      WHERE id = ?2 AND cover_file IS NULL AND cover_path = ?3",
-                )
-                .bind(reference)
-                .bind(book_id)
-                .bind(was)
-                .execute(&mut *tx)
-                .await?;
-            }
-            None => {}
         }
         sqlx::query("DELETE FROM cover_backfill WHERE book_id = ?")
             .bind(book_id)
