@@ -165,9 +165,10 @@ pub use storage::{FileHome, FileHomeRow};
 #[doc(hidden)]
 pub use sync::test_server;
 pub use sync::{
-    DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
-    FilesPaused, RecoveryCode, SyncConflict, SyncError, SyncOutcome, SyncRow, SyncState,
-    SyncStatus, SyncedFile,
+    DeviceProof, DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure,
+    FilesOutcome, FilesPaused, RecoveryCode, SyncConflict, SyncDevice, SyncDevices, SyncError,
+    SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncStanding, SyncState,
+    SyncStatus, SyncedFile, default_device_name,
 };
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,

@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::ErrorCode;
 use fongo_sync_client::{
-    Apply, Credentials, Error as ClientError, Registered, SyncReport, Transport, WrapListing,
-    merge_applied,
+    Apply, Credentials, Error as ClientError, Feature, Registered, Standing, SyncReport, Transport,
+    WrapListing, merge_applied,
 };
 use fongo_sync_sqlite::{Applied, Collected, Conflict, Replica, Resume};
 use sqlx::sqlite::SqliteConnection;
@@ -83,6 +83,75 @@ pub enum SyncError {
         collection = .row.collection
     )]
     ChangeTooLarge { row: SyncRow, field: String },
+    /// Another device removed this one from the library, or it removed itself. The server
+    /// refuses everything it asks; what was written here stays, unsent, and is sent once the
+    /// device rejoins with the recovery code.
+    #[error(
+        "this device was removed from the synced library; nothing here is lost, and rejoining \
+         with the recovery code sends what was not sent"
+    )]
+    DeviceRemoved,
+    /// The server does not list this device in the library: it lost the record, or the library
+    /// under this id is another one.
+    #[error("the sync server does not list this device in the library")]
+    NotAMember,
+    /// The server holds no such library: the address is wrong, or the server deleted its copy,
+    /// as a hosted service may after a subscription lapsed.
+    #[error("the sync server holds no such library")]
+    NoSuchLibrary,
+    /// The library's subscription lapsed: the server still serves what it holds and takes
+    /// nothing new. What is written here waits and is sent once it is renewed.
+    #[error(
+        "the synced library's subscription has lapsed, so the sync server takes no new changes \
+         until it is renewed; what is written here waits and is sent then"
+    )]
+    Lapsed,
+    /// The server could not confirm the entitlement given to create the library or presented to
+    /// renew it: expired, for another library, or not one it can verify.
+    #[error("the sync server did not accept that entitlement for this library")]
+    EntitlementRefused,
+    /// The server creates a library only with an entitlement, and none was given.
+    #[error("this sync server creates a library only with an entitlement from its service")]
+    EntitlementNeeded,
+    /// A create or join was answered that the server lists this device as removed. Its stored
+    /// identity was forgotten, since registering it again would restore the removed device, so
+    /// running the same create or join again registers a new device.
+    #[error(
+        "the sync server lists this device as removed from the library, so it was not \
+         registered; running the same command again registers it as a new device"
+    )]
+    RemovedBeforeRegistering,
+    /// The library reached the server's storage limit. Nothing is lost.
+    #[error("the synced library has reached the sync server's storage limit")]
+    LibraryFull,
+    /// The library's stored files are over its allowance. Nothing is lost.
+    #[error("the synced library's file storage is over its allowance")]
+    OverAllowance,
+    /// The server lists as many devices in the library as it allows.
+    #[error("the synced library has as many devices as the sync server allows")]
+    DeviceLimit,
+    /// The server does not offer what was asked.
+    #[error("this sync server cannot {0}")]
+    NotOffered(SyncFeature),
+}
+
+/// What a sync server may not offer, carried by [`SyncError::NotOffered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncFeature {
+    /// Removing a device from the library.
+    DeviceRemoval,
+    /// Telling a library's status, and taking a renewal from a device.
+    LibraryStatus,
+}
+
+impl fmt::Display for SyncFeature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SyncFeature::DeviceRemoval => "remove devices",
+            SyncFeature::LibraryStatus => "tell a library's status or take a renewal from a device",
+        })
+    }
 }
 
 impl SyncError {
@@ -99,6 +168,13 @@ impl SyncError {
                 | SyncError::Interrupted
                 | SyncError::ServerLogChanged { .. }
                 | SyncError::ChangeTooLarge { .. }
+                | SyncError::DeviceRemoved
+                | SyncError::NotAMember
+                | SyncError::NoSuchLibrary
+                | SyncError::Lapsed
+                | SyncError::LibraryFull
+                | SyncError::OverAllowance
+                | SyncError::DeviceLimit
         )
     }
 }
@@ -340,7 +416,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Rounds one sync runs again after another sync on the same database held its changes back.
 const SENDING_ELSEWHERE_ROUNDS: u32 = 2;
 
-const LABEL_MAX: usize = 64;
+pub(super) const LABEL_MAX: usize = 64;
 
 pub(super) fn now() -> u64 {
     SystemTime::now()
@@ -348,7 +424,7 @@ pub(super) fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn label(device_label: &str) -> Result<String> {
+pub(super) fn label(device_label: &str) -> Result<String> {
     let label = device_label.trim();
     if label.is_empty() || label.chars().count() > LABEL_MAX || label.chars().any(char::is_control)
     {
@@ -369,7 +445,7 @@ impl Engine {
         super::installed(&mut conn).await
     }
 
-    fn sync_lock(&self) -> Result<SyncLock> {
+    pub(super) fn sync_lock(&self) -> Result<SyncLock> {
         SyncLock::take(self.data_dir())
     }
 
@@ -418,10 +494,15 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         };
+        let named: Option<String> =
+            sqlx::query_scalar("SELECT name FROM device_names WHERE device_id = ?")
+                .bind(identity.credentials.device_id().to_hex())
+                .fetch_optional(&mut *conn)
+                .await?;
         Ok(SyncStatus::On(SyncState {
             library_id: library.to_hex(),
             server: identity.origin.as_str().to_owned(),
-            device_label: identity.device_label.clone(),
+            device_label: named.unwrap_or_else(|| identity.device_label.clone()),
             log_position,
             last_problem,
             rejoin_at_secret_change: identity.registration != Registration::Member,
@@ -448,6 +529,37 @@ impl Engine {
         device_label: &str,
         transport: &T,
     ) -> Result<RecoveryCode> {
+        self.create_entitled_via(origin, device_label, None, transport)
+            .await
+    }
+
+    /// [`Engine::create_sync_library`] on a server that requires an entitlement to create a
+    /// library: `entitlement` is the token its operator issued, sent with this request alone and
+    /// never stored or logged. A server that requires none ignores it.
+    ///
+    /// The device's credentials are stored before the server is asked, so a create whose answer
+    /// was lost, or whose token was refused, is repeated by calling again, with the same token or
+    /// a fresh one: it registers nothing twice. [`SyncError::EntitlementRefused`] when the server
+    /// could not confirm the token.
+    pub async fn create_sync_library_with_entitlement(
+        &self,
+        server_url: &str,
+        device_label: &str,
+        entitlement: &str,
+    ) -> Result<RecoveryCode> {
+        let origin = Origin::parse(server_url)?;
+        let transport = HttpTransport::new(origin.clone())?;
+        self.create_entitled_via(origin, device_label, Some(entitlement), &transport)
+            .await
+    }
+
+    pub(crate) async fn create_entitled_via<T: Transport>(
+        &self,
+        origin: Origin,
+        device_label: &str,
+        entitlement: Option<&str>,
+        transport: &T,
+    ) -> Result<RecoveryCode> {
         self.refuse_in_memory()?;
         let device_label = label(device_label)?;
         let mut held = self.sync.held.lock().await;
@@ -469,10 +581,32 @@ impl Engine {
             format: 0,
         };
         identity::write(&self.config.sync_identity, &identity)?;
-        let registered =
-            fongo_sync_client::create_library_with(transport, &identity.credentials, now).await;
+        let registered = match entitlement {
+            Some(token) => {
+                fongo_sync_client::create_library_with_entitlement(
+                    transport,
+                    &identity.credentials,
+                    token,
+                    now,
+                )
+                .await
+            }
+            None => {
+                fongo_sync_client::create_library_with(transport, &identity.credentials, now).await
+            }
+        };
+        let registered = match registered {
+            Err(e) if e.standing() == Some(Standing::NotEntitled) => {
+                return Err(match entitlement {
+                    Some(_) => entitlement_error(e),
+                    None => SyncError::EntitlementNeeded.into(),
+                });
+            }
+            answer => answer,
+        };
         identity.registration = self.registration(registered)?;
         self.install_identity(&mut held, &identity).await?;
+        self.name_this_device(&identity).await;
         Ok(code)
     }
 
@@ -522,7 +656,9 @@ impl Engine {
         let registered =
             fongo_sync_client::join_library_with(transport, &identity.credentials, now).await;
         identity.registration = self.registration(registered)?;
-        self.install_identity(&mut held, &identity).await
+        self.install_identity(&mut held, &identity).await?;
+        self.name_this_device(&identity).await;
+        Ok(())
     }
 
     /// The credentials a create or join for `purpose` on `origin` stored and did not finish, as
@@ -555,14 +691,12 @@ impl Engine {
                 ..
             }) => Ok(Registration::Member),
             Ok(_) | Err(ClientError::RegisteredOtherwise { .. }) => Ok(Registration::NotMember),
-            Err(
-                e @ ClientError::Server {
-                    code: ErrorCode::DeviceRemoved,
-                    ..
-                },
-            ) => {
+            Err(ClientError::Server {
+                code: ErrorCode::DeviceRemoved,
+                ..
+            }) => {
                 identity::remove(&self.config.sync_identity)?;
-                Err(engine_error(e))
+                Err(SyncError::RemovedBeforeRegistering.into())
             }
             Err(e) => Err(engine_error(e)),
         }
@@ -634,9 +768,10 @@ impl Engine {
     ///
     /// It waits for a sync, create or join running in this engine, and a few seconds for one in
     /// another engine on the data directory, then gives up with [`SyncError::Busy`], having
-    /// changed nothing. It needs no server and tells none: the protocol has no request that
-    /// removes a device, so the server goes on listing this one. Leaving a library that does
-    /// not sync removes any identity left in the data directory and is otherwise nothing.
+    /// changed nothing. It needs no server and tells none, so the server goes on listing this
+    /// device; [`Engine::remove_sync_device`] naming this device, first, removes it there. The
+    /// names of the library's devices go with it. Leaving a library that does not sync removes
+    /// any identity left in the data directory and is otherwise nothing.
     pub async fn leave_sync_library(&self) -> Result<()> {
         let mut held = self.sync.held.lock().await;
         let _files = self.sync.files.lock().await;
@@ -657,12 +792,35 @@ impl Engine {
             return Err(SyncError::Interrupted.into());
         }
         self.uninstall().await?;
+        sqlx::query("DELETE FROM device_names")
+            .execute(self.storage.pool())
+            .await?;
         *self
             .sync
             .problem
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
+    }
+
+    pub(super) fn set_problem(&self, problem: SyncError) {
+        *self
+            .sync
+            .problem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(problem);
+    }
+
+    /// Forgets the last sync's problem if `solved` says this put it right.
+    pub(super) fn clear_problem(&self, solved: impl Fn(&SyncError) -> bool) {
+        let mut problem = self
+            .sync
+            .problem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if problem.as_ref().is_some_and(solved) {
+            *problem = None;
+        }
     }
 
     async fn sync_lock_within(&self, wait: Duration) -> Result<SyncLock> {
@@ -733,6 +891,7 @@ impl Engine {
             identity::write(&self.config.sync_identity, &identity)?;
         }
         let transport = transport(identity.origin.clone())?;
+        self.name_this_device(&identity).await;
         receiver.held = held.carried(&receiver.pace());
         held.last = None;
         let result = self
@@ -1139,8 +1298,18 @@ pub(super) fn engine_error(e: ClientError) -> EngineError {
         Ok(engine) => return engine,
         Err(e) => e,
     };
+    if let Some(standing) = e.standing()
+        && let Some(error) = standing_error(standing)
+    {
+        return error.into();
+    }
     match e {
         ClientError::Transport(_) => SyncError::Unreachable.into(),
+        ClientError::NotOffered(feature) => match feature {
+            Feature::DeviceRemoval => SyncError::NotOffered(SyncFeature::DeviceRemoval).into(),
+            Feature::LibraryStatus => SyncError::NotOffered(SyncFeature::LibraryStatus).into(),
+            other => EngineError::Other(format!("sync: the server does not offer {other:?}")),
+        },
         ClientError::Server { status, code } => SyncError::Refused {
             status,
             code: code.as_str().to_owned(),
@@ -1173,9 +1342,68 @@ pub(super) fn engine_error(e: ClientError) -> EngineError {
     }
 }
 
+/// What a refusal of this device's standing in the library means to a reader. A refusal for want
+/// of an entitlement reads as a lapse here; where it answers a create or a renewal, the caller
+/// reads it as [`SyncError::EntitlementRefused`].
+fn standing_error(standing: Standing) -> Option<SyncError> {
+    Some(match standing {
+        Standing::DeviceRemoved => SyncError::DeviceRemoved,
+        Standing::NotAMember => SyncError::NotAMember,
+        Standing::NoSuchLibrary => SyncError::NoSuchLibrary,
+        Standing::NotEntitled => SyncError::Lapsed,
+        Standing::LibraryFull => SyncError::LibraryFull,
+        Standing::OverAllowance => SyncError::OverAllowance,
+        Standing::DeviceLimit => SyncError::DeviceLimit,
+        _ => return None,
+    })
+}
+
+/// [`engine_error`] for an answer to a create or to presenting an entitlement, where a refusal
+/// for want of one says the token was not taken rather than that the library lapsed.
+pub(super) fn entitlement_error(e: ClientError) -> EngineError {
+    if e.standing() == Some(Standing::NotEntitled) {
+        SyncError::EntitlementRefused.into()
+    } else {
+        engine_error(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each refusal of a device's standing reads as its own error, and a create or renewal
+    /// refused for want of an entitlement reads as a refused token, not a lapse.
+    #[test]
+    fn each_refusal_of_standing_is_its_own_error() {
+        let refused = |code: ErrorCode| ClientError::Server {
+            status: code.status(),
+            code,
+        };
+        let cases = [
+            (ErrorCode::DeviceRemoved, SyncError::DeviceRemoved),
+            (ErrorCode::UnknownDevice, SyncError::NotAMember),
+            (ErrorCode::LibraryNotFound, SyncError::NoSuchLibrary),
+            (ErrorCode::NotEntitled, SyncError::Lapsed),
+            (ErrorCode::LibraryFull, SyncError::LibraryFull),
+            (ErrorCode::QuotaExceeded, SyncError::OverAllowance),
+            (ErrorCode::DeviceLimit, SyncError::DeviceLimit),
+        ];
+        for (code, want) in cases {
+            match engine_error(refused(code)) {
+                EngineError::Sync(got) => assert_eq!(got, want, "{code:?}"),
+                other => panic!("{code:?}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            entitlement_error(refused(ErrorCode::NotEntitled)),
+            EngineError::Sync(SyncError::EntitlementRefused)
+        ));
+        assert!(matches!(
+            entitlement_error(refused(ErrorCode::LibraryFull)),
+            EngineError::Sync(SyncError::LibraryFull)
+        ));
+    }
 
     /// A sync whose applies or steps wrote rows here, though none of what they received was
     /// taken in, reports something received.

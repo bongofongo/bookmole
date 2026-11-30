@@ -14,13 +14,13 @@ use crate::lists::{EntryShow, EntrySort};
 use crate::storage::{NewHighlight, NewNoteMeta, SearchSource};
 use crate::{Book, Engine, RecoveryCode, SyncError, SyncOutcome, SyncStatus};
 
-struct Device {
+pub(super) struct Device {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    engine: Engine,
+    pub(super) root: PathBuf,
+    pub(super) engine: Engine,
 }
 
-async fn device() -> Device {
+pub(super) async fn device() -> Device {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();
@@ -31,25 +31,25 @@ async fn device() -> Device {
     }
 }
 
-fn origin() -> Origin {
+pub(super) fn origin() -> Origin {
     Origin::parse("https://sync.example.test").unwrap()
 }
 
-async fn create(d: &Device, server: &TestServer) -> RecoveryCode {
+pub(super) async fn create(d: &Device, server: &TestServer) -> RecoveryCode {
     d.engine
         .create_sync_library_via(origin(), "Study", server)
         .await
         .unwrap()
 }
 
-async fn join(d: &Device, server: &TestServer, code: &RecoveryCode) {
+pub(super) async fn join(d: &Device, server: &TestServer, code: &RecoveryCode) {
     d.engine
         .join_sync_library_via(origin(), code.as_str(), "Reading chair", server)
         .await
         .unwrap();
 }
 
-async fn sync_with(
+pub(super) async fn sync_with(
     d: &Device,
     server: &TestServer,
     receiver: Receiver,
@@ -59,12 +59,12 @@ async fn sync_with(
         .await
 }
 
-async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
+pub(super) async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
     sync_with(d, server, Receiver::default()).await.unwrap()
 }
 
 /// Every device syncs in turn until a whole round moves nothing; what is held is then empty.
-async fn converge(devices: &[&Device], server: &TestServer) {
+pub(super) async fn converge(devices: &[&Device], server: &TestServer) {
     for _ in 0..6 {
         let mut moved = false;
         for d in devices {
@@ -89,7 +89,7 @@ where
         .unwrap()
 }
 
-async fn rows(d: &Device, sql: &str) -> Vec<String> {
+pub(super) async fn rows(d: &Device, sql: &str) -> Vec<String> {
     sqlx::query_scalar(sql)
         .fetch_all(d.engine.storage().pool())
         .await
@@ -104,7 +104,7 @@ async fn book(d: &Device, title: &str) -> i64 {
         .unwrap()
 }
 
-async fn add_book(d: &Device, title: &str) -> i64 {
+pub(super) async fn add_book(d: &Device, title: &str) -> i64 {
     let book = Book {
         title: Some(title.into()),
         authors: vec!["George Eliot".into()],
@@ -2000,7 +2000,7 @@ async fn a_large_first_sync_sends_while_the_reader_works() {
 }
 
 /// What `d` sent through `server`, with what differs between two runs renamed: gids in order of
-/// first appearance and clocks by rank.
+/// first appearance, clocks by rank, and this device's id.
 fn sent(d: &Device, server: &TestServer) -> Vec<String> {
     use std::collections::BTreeMap;
 
@@ -2012,6 +2012,7 @@ fn sent(d: &Device, server: &TestServer) -> Vec<String> {
         panic!("no identity");
     };
     let key = identity.credentials.device().verifying_key();
+    let this_device = identity.credentials.device_id().to_hex();
     let changes: Vec<_> = server
         .envelopes()
         .iter()
@@ -2038,6 +2039,7 @@ fn sent(d: &Device, server: &TestServer) -> Vec<String> {
                 other => format!("{other:?}"),
             };
             let rank = clocks.binary_search(&c.clock).unwrap();
+            let value = value.replace(&this_device, "this device");
             format!("{} {gid} {} {value} at {rank}", c.collection, c.field)
         })
         .collect()
@@ -2089,7 +2091,8 @@ async fn sync_turned_on_over_a_library_adopts_it_in_steps_and_lets_writes_throug
     assert!(waiting[0] > 0, "{waiting:?}");
     let steps = a.engine.sync.held.lock().await.install_steps.len();
     assert!(steps >= 3, "{steps} steps");
-    assert_eq!(uncollected(&a).await, 1);
+    // The list, and this device's name, written once sync was on.
+    assert_eq!(uncollected(&a).await, 2);
 
     join(&b, &server, &code).await;
     converge(&[&a, &b], &server).await;
@@ -2789,7 +2792,7 @@ async fn raw_sql(d: &Device, sql: &str) {
     conn.close().await.unwrap();
 }
 
-async fn synced_pair(server: &TestServer) -> (Device, Device) {
+pub(super) async fn synced_pair(server: &TestServer) -> (Device, Device) {
     let (a, b) = (device().await, device().await);
     add_book(&a, "Middlemarch").await;
     let code = create(&a, server).await;
@@ -3167,7 +3170,7 @@ async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() 
     server.refuse_appends(Some(RefusalCode::NotEntitled));
     let refused = sync_with(&a, &server, Receiver::default()).await;
     assert!(
-        matches!(refused, Err(EngineError::Sync(SyncError::Refused { .. }))),
+        matches!(refused, Err(EngineError::Sync(SyncError::Lapsed))),
         "{refused:?}"
     );
     server.refuse_appends(None);
@@ -3334,7 +3337,10 @@ async fn a_join_told_its_device_was_removed_joins_again_as_a_new_device() {
         .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server)
         .await;
     assert!(
-        matches!(removed, Err(EngineError::Sync(SyncError::Refused { .. }))),
+        matches!(
+            removed,
+            Err(EngineError::Sync(SyncError::RemovedBeforeRegistering))
+        ),
         "{removed:?}"
     );
     assert!(!b.root.join(super::identity::FILE_NAME).exists());
