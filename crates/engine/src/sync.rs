@@ -226,6 +226,9 @@ pub(crate) fn registry() -> Result<Registry> {
             .identity(&["book_id", "sha256"])
             .local_dependent("store_file_places", "file_id")
             .local_dependent("store_file_asks", "file_id"),
+        Collection::natural("device_names", "device_names", &["device_id"])
+            .field("device_id")
+            .field("name"),
     ])
     .map_err(kernel)
 }
@@ -744,6 +747,7 @@ pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
     }
 }
 
+mod devices;
 mod file_store;
 mod files;
 pub(crate) mod http;
@@ -755,15 +759,21 @@ pub use files::{
     FilesPaused, SyncedFile,
 };
 
+pub use devices::{
+    DeviceProof, SyncDevice, SyncDevices, SyncLibraryStatus, SyncRemoval, SyncStanding,
+    default_device_name,
+};
 pub(crate) use session::Slot;
 pub use session::{
-    RecoveryCode, SyncConflict, SyncError, SyncOutcome, SyncRow, SyncState, SyncStatus,
+    RecoveryCode, SyncConflict, SyncError, SyncFeature, SyncOutcome, SyncRow, SyncState, SyncStatus,
 };
 
 #[cfg(test)]
 mod book_fold_tests;
 #[cfg(test)]
 mod clash_tests;
+#[cfg(test)]
+mod devices_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]

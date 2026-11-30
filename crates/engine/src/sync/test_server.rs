@@ -1,10 +1,11 @@
 //! A sync server in memory, enough of the protocol to carry real engines' syncs: capabilities,
-//! creating a library, adding a device, appending an envelope and reading pages of the log, and,
-//! once [`TestServer::offer_files`] is on, storing and serving files' chunks.
+//! creating a library (with an entitlement where one is required), adding, listing and removing
+//! devices, appending an envelope and reading pages of the log, and, once
+//! [`TestServer::offer_files`] is on, storing and serving files' chunks and a library's status.
 //! [`TestServer::serve`] puts it on a loopback port, for tests that reach it over HTTP as a
 //! shipped engine does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fongo_sync_client::protocol::api::SignedWrapKey;
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
-    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, ErrorBody,
-    ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, Route, StoredBatch,
+    ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, Entitlement,
+    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RemoveDevice, Route,
+    StoredBatch,
 };
 use fongo_sync_client::protocol::{BlobId, SEALED_CHUNK_LEN};
 use fongo_sync_client::protocol::{
@@ -32,6 +34,8 @@ struct Library {
     devices: Vec<DeviceRecord>,
     log: Vec<Vec<u8>>,
     blobs: HashMap<BlobId, Blob>,
+    /// The library's entitlement lapsed: it takes no new envelopes until a token renews it.
+    lapsed: bool,
 }
 
 /// A file's stored chunks, complete or still being uploaded.
@@ -52,6 +56,10 @@ impl Library {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switches one server behaviour on alone"
+)]
 struct State {
     libraries: HashMap<LibraryId, Library>,
     requests: usize,
@@ -85,6 +93,16 @@ struct State {
     tamper_chunks: bool,
     /// Every request to a file's route is refused with this status and code.
     refuse_files: Option<(u16, &'static str)>,
+    /// Most devices not removed a library may list.
+    max_devices: Option<u32>,
+    /// Offers removing a device.
+    offers_removal: bool,
+    /// Creating a library needs one of `tokens`.
+    requires_entitlement: bool,
+    /// The entitlement tokens the server takes, for any library.
+    tokens: HashSet<String>,
+    /// A removal is answered with a list that lacks the device named, and removes nothing.
+    loses_removals: bool,
 }
 
 /// Cheap to clone; every clone is the same server.
@@ -139,6 +157,41 @@ impl TestServer {
     /// Refuses every device added with `code` from now on, or no longer.
     pub fn refuse_adds(&self, code: Option<ErrorCode>) {
         self.with(|s| s.refuse_adds = code);
+    }
+
+    /// Offers from now on removing a device, or no longer.
+    pub fn offer_removal(&self, offered: bool) {
+        self.with(|s| s.offers_removal = offered);
+    }
+
+    /// From now on a library is created only with an entitlement, and `token` is one the server
+    /// takes, for any library; a token presented renews a lapsed library.
+    pub fn require_entitlement(&self, token: &str) {
+        self.with(|s| {
+            s.requires_entitlement = true;
+            s.tokens.insert(token.to_owned());
+        });
+    }
+
+    /// Every library's entitlement lapses: appends are refused `not_entitled` and reads served,
+    /// until a token is presented.
+    pub fn lapse(&self) {
+        self.with(|s| {
+            for library in s.libraries.values_mut() {
+                library.lapsed = true;
+            }
+        });
+    }
+
+    /// Allows at most `n` devices not removed in a library from now on.
+    pub fn max_devices(&self, n: u32) {
+        self.with(|s| s.max_devices = Some(n));
+    }
+
+    /// Answers each removal from now on with a list that lacks the device named, removing
+    /// nothing, as a server that misbehaves would; or no longer.
+    pub fn lose_removals(&self, lose: bool) {
+        self.with(|s| s.loses_removals = lose);
     }
 
     /// Takes files from now on, or no longer.
@@ -464,6 +517,8 @@ fn endpoint(request: &Request) -> &'static str {
         (Some(Route::BlobsRetire(_)), _) => "retire",
         (Some(Route::Settled(_)), _) => "settled",
         (Some(Route::Status(_)), _) => "status",
+        (Some(Route::Entitlement(_)), _) => "entitlement",
+        (Some(Route::RemoveDevice(_)), _) => "remove device",
         _ => "other",
     }
 }
@@ -510,6 +565,7 @@ fn file_route(route: &Route) -> bool {
             | Route::BlobsRetire(_)
             | Route::Settled(_)
             | Route::Status(_)
+            | Route::Entitlement(_)
     )
 }
 
@@ -741,7 +797,7 @@ impl State {
             .collect()
     }
 
-    fn device(&self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
+    fn device(&mut self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
         let record = self.member(request, id)?;
         if record.recovery {
             return Err(ErrorCode::Forbidden);
@@ -755,6 +811,9 @@ impl State {
                 self.device(request, id)?;
                 if let Some(code) = self.refuse_appends {
                     return Err(code);
+                }
+                if self.libraries[&id].lapsed {
+                    return Err(ErrorCode::NotEntitled);
                 }
                 let claiming = ClaimingAppend::decode(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
@@ -820,7 +879,26 @@ impl State {
                 Ok(json(
                     200,
                     &LibraryStatus {
-                        entitled: true,
+                        entitled: !self.libraries[&id].lapsed,
+                        used_bytes: self.libraries[&id].used(),
+                        allowance_bytes: self.allowance,
+                    },
+                ))
+            }
+            (Route::Entitlement(id), Method::Post) => {
+                self.device(request, id)?;
+                let presented: Entitlement = serde_json::from_slice(&request.body)
+                    .map_err(|_| ErrorCode::MalformedRequest)?;
+                if self.requires_entitlement {
+                    if !self.tokens.contains(&presented.entitlement) {
+                        return Err(ErrorCode::NotEntitled);
+                    }
+                    self.libraries.get_mut(&id).unwrap().lapsed = false;
+                }
+                Ok(json(
+                    200,
+                    &LibraryStatus {
+                        entitled: !self.libraries[&id].lapsed,
                         used_bytes: self.libraries[&id].used(),
                         allowance_bytes: self.allowance,
                     },
@@ -830,21 +908,77 @@ impl State {
         }
     }
 
-    /// The record of the library's key that signed `request`.
-    fn member(&self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
+    /// Removes a device, as a server that offers removal does.
+    fn remove_device(&mut self, request: &Request, id: LibraryId) -> Result<Response, ErrorCode> {
+        if !self.offers_removal {
+            return Err(ErrorCode::NotFound);
+        }
+        self.device(request, id)?;
+        let remove: RemoveDevice =
+            serde_json::from_slice(&request.body).map_err(|_| ErrorCode::MalformedRequest)?;
+        let library = self.libraries.get_mut(&id).unwrap();
+        let mut devices = Devices {
+            devices: library.devices.clone(),
+        };
+        if self.loses_removals {
+            devices
+                .devices
+                .retain(|d| DeviceId::of(&d.public_key) != remove.device);
+            return Ok(json(200, &devices));
+        }
+        devices.remove(remove.device)?;
+        library.devices = devices.devices.clone();
+        Ok(json(200, &devices))
+    }
+
+    /// Adds a device, restoring a removed one, within the limit on devices not removed.
+    fn add_device(&mut self, add: AddDevice, id: LibraryId) -> Result<Response, ErrorCode> {
+        let max = self.max_devices.unwrap_or(8) as usize;
+        let library = self.libraries.get_mut(&id).unwrap();
+        let live = library
+            .devices
+            .iter()
+            .filter(|d| !d.recovery && !d.removed)
+            .count();
+        match library
+            .devices
+            .iter_mut()
+            .find(|d| d.public_key == add.device_key)
+        {
+            Some(listed) if !listed.removed => {}
+            _ if live >= max => return Err(ErrorCode::DeviceLimit),
+            Some(listed) => *listed = record(add.device_key, add.wrap, add.member_proof),
+            None => library
+                .devices
+                .push(record(add.device_key, add.wrap, add.member_proof)),
+        }
+        let devices = library.devices.clone();
+        Ok(json(200, &Devices { devices }))
+    }
+
+    /// The record of the library's key that signed `request`, refused once that key was
+    /// removed. A request served moves the key's `last_seen` to the start of the hour.
+    fn member(&mut self, request: &Request, id: LibraryId) -> Result<DeviceRecord, ErrorCode> {
         let device = DeviceId::from_hex(header(request, HEADER_DEVICE)?)
             .ok_or(ErrorCode::Unauthenticated)?;
         let record = self
             .libraries
-            .get(&id)
+            .get_mut(&id)
             .ok_or(ErrorCode::LibraryNotFound)?
             .devices
-            .iter()
+            .iter_mut()
             .find(|d| DeviceId::of(&d.public_key) == device)
-            .cloned()
             .ok_or(ErrorCode::UnknownDevice)?;
         authenticate(request, &record.public_key)?;
-        Ok(record)
+        if record.removed {
+            return Err(ErrorCode::DeviceRemoved);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        record.last_seen = Some(now - now % 3600);
+        Ok(record.clone())
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -855,14 +989,14 @@ impl State {
             skew_secs: SKEW,
             max_batch_bytes: Some(self.max_batch_bytes.unwrap_or(1 << 20)),
             max_library_bytes: None,
-            max_devices: Some(8),
+            max_devices: Some(self.max_devices.unwrap_or(8)),
             max_page_batches: Some(PAGE_BATCHES),
             max_page_bytes: None,
             max_blob_bytes: None,
             max_query_ids: Some(64),
             blob_wait_days: None,
             blob_incomplete_days: None,
-            device_removal: false,
+            device_removal: self.offers_removal,
         }
     }
 
@@ -880,6 +1014,14 @@ impl State {
                 if self.libraries.contains_key(&create.library) {
                     return Err(ErrorCode::LibraryExists);
                 }
+                if self.requires_entitlement
+                    && !create
+                        .entitlement
+                        .as_ref()
+                        .is_some_and(|t| self.tokens.contains(t))
+                {
+                    return Err(ErrorCode::NotEntitled);
+                }
                 let devices = vec![
                     record(create.device_key, create.wrap, create.member_proof),
                     DeviceRecord {
@@ -893,6 +1035,7 @@ impl State {
                         devices: devices.clone(),
                         log: Vec::new(),
                         blobs: HashMap::new(),
+                        lapsed: false,
                     },
                 );
                 Ok(json(201, &Devices { devices }))
@@ -909,18 +1052,7 @@ impl State {
                 if let Some(code) = self.refuse_adds {
                     return Err(code);
                 }
-                let library = self.libraries.get_mut(&id).unwrap();
-                if !library
-                    .devices
-                    .iter()
-                    .any(|d| d.public_key == add.device_key)
-                {
-                    library
-                        .devices
-                        .push(record(add.device_key, add.wrap, add.member_proof));
-                }
-                let devices = library.devices.clone();
-                Ok(json(200, &Devices { devices }))
+                self.add_device(add, id)
             }
             (Route::Batches(id), Method::Post) => {
                 if self.member(request, id)?.recovery {
@@ -928,6 +1060,9 @@ impl State {
                 }
                 if let Some(code) = self.refuse_appends {
                     return Err(code);
+                }
+                if self.libraries[&id].lapsed {
+                    return Err(ErrorCode::NotEntitled);
                 }
                 let log = &mut self.libraries.get_mut(&id).unwrap().log;
                 log.push(request.body.clone());
@@ -967,6 +1102,7 @@ impl State {
                     body: page.encode(),
                 })
             }
+            (Route::RemoveDevice(id), Method::Post) => self.remove_device(request, id),
             (route, _) if file_route(&route) => {
                 if !self.blobs {
                     return Err(ErrorCode::NotFound);

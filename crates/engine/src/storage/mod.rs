@@ -859,7 +859,7 @@ mod tests {
             .unwrap()
             .collections()
             .iter()
-            .filter(|c| c.name != "store_files")
+            .filter(|c| !matches!(c.name.as_str(), "store_files" | "device_names"))
             .cloned()
             .collect();
         let replica =

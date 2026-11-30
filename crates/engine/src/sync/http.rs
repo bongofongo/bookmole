@@ -164,6 +164,9 @@ fn endpoint(target: &str) -> &'static str {
         Some((Route::Devices(_), _)) => "devices",
         Some((Route::Batches(_), _)) => "batches",
         Some((Route::Notifications(_), _)) => "notifications",
+        Some((Route::RemoveDevice(_), _)) => "remove device",
+        Some((Route::Status(_), _)) => "status",
+        Some((Route::Entitlement(_), _)) => "entitlement",
         Some(_) => "other",
         None => "unknown",
     }
