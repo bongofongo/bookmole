@@ -3134,13 +3134,8 @@ async fn a_server_restored_from_an_older_backup_stops_sync_and_the_status_says_s
     assert_eq!(server.requests(), before);
 }
 
-/// A conflict an apply found is reported although the sync's send then failed: by the next
-/// sync, since the kernel reports each conflict once.
-#[tokio::test]
-async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() {
-    use super::test_server::RefusalCode;
-
-    let server = TestServer::default();
+/// Two devices whose note's body was edited on both, `b`'s edit sent and `a`'s not.
+async fn a_note_edited_on_both(server: &TestServer) -> (Device, Device) {
     let (a, b) = (device().await, device().await);
     a.engine
         .storage()
@@ -3160,12 +3155,23 @@ async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() 
         )
         .await
         .unwrap();
-    let code = create(&a, &server).await;
-    join(&b, &server, &code).await;
-    converge(&[&a, &b], &server).await;
+    let code = create(&a, server).await;
+    join(&b, server, &code).await;
+    converge(&[&a, &b], server).await;
     raw_sql(&a, "UPDATE note_bodies SET body = 'Here and now'").await;
     raw_sql(&b, "UPDATE note_bodies SET body = 'There and then'").await;
-    assert!(sync(&b, &server).await.sent);
+    assert!(sync(&b, server).await.sent);
+    (a, b)
+}
+
+/// A conflict an apply found is reported although the sync's send then failed: by the next
+/// sync, which the kernel tells of every conflict a failed sync kept.
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, _b) = a_note_edited_on_both(&server).await;
 
     server.refuse_appends(Some(RefusalCode::NotEntitled));
     let refused = sync_with(&a, &server, Receiver::default()).await;
@@ -3179,6 +3185,55 @@ async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_by_the_next() 
     assert_eq!(got.conflicts[0].row.collection, "note_bodies");
     assert_eq!(got.conflicts[0].field, "body");
     assert!(sync(&a, &server).await.conflicts.is_empty());
+}
+
+/// The conflict a sync whose send failed found is kept in the library, so the next sync reports
+/// it after a restart too.
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_whose_send_failed_is_reported_after_a_restart() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, _b) = a_note_edited_on_both(&server).await;
+
+    server.refuse_appends(Some(RefusalCode::NotEntitled));
+    assert!(sync_with(&a, &server, Receiver::default()).await.is_err());
+    server.refuse_appends(None);
+    let a = reopen(a).await;
+    let got = sync(&a, &server).await;
+    assert_eq!(got.conflicts.len(), 1, "{got:?}");
+    assert_eq!(got.conflicts[0].row.collection, "note_bodies");
+    assert_eq!(got.conflicts[0].field, "body");
+    assert!(sync(&a, &server).await.conflicts.is_empty());
+}
+
+/// A server over one of its limits on requests asks the device to try again later: the sync
+/// stops as one stopped part-way, the status says so, and the next sync sends everything.
+#[tokio::test]
+async fn a_rate_limited_sync_reads_as_try_again_later_and_the_next_sends() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    add_book(&a, "Felix Holt").await;
+    server.refuse_appends(Some(RefusalCode::RateLimited));
+    let refused = sync_with(&a, &server, Receiver::default()).await;
+    assert!(
+        matches!(refused, Err(EngineError::Sync(SyncError::Interrupted))),
+        "{refused:?}"
+    );
+    let SyncStatus::On(state) = a.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert_eq!(state.last_problem, Some(SyncError::Interrupted));
+    server.refuse_appends(None);
+    assert!(sync(&a, &server).await.sent);
+    converge(&[&a, &b], &server).await;
+    let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+        .fetch_all(b.engine.storage().pool())
+        .await
+        .unwrap();
+    assert!(titles.contains(&"Felix Holt".to_owned()), "{titles:?}");
 }
 
 /// Two engines on one data directory asked to sync at once: one syncs, the other gives way busy
@@ -3354,31 +3409,7 @@ async fn a_join_told_its_device_was_removed_joins_again_as_a_new_device() {
 #[tokio::test]
 async fn a_conflict_found_by_a_sync_that_failed_after_its_rounds_is_reported_by_the_next() {
     let server = TestServer::default();
-    let (a, b) = (device().await, device().await);
-    a.engine
-        .storage()
-        .insert_note(
-            NewNoteMeta {
-                book_id: None,
-                reading_id: None,
-                highlight_id: None,
-                page: None,
-                location: None,
-                file_path: "Middlemarch/prelude.md",
-                title: "Prelude",
-                kind: "note",
-            },
-            "Who that cares much to know the history of man",
-            &[],
-        )
-        .await
-        .unwrap();
-    let code = create(&a, &server).await;
-    join(&b, &server, &code).await;
-    converge(&[&a, &b], &server).await;
-    raw_sql(&a, "UPDATE note_bodies SET body = 'Here and now'").await;
-    raw_sql(&b, "UPDATE note_bodies SET body = 'There and then'").await;
-    assert!(sync(&b, &server).await.sent);
+    let (a, _b) = a_note_edited_on_both(&server).await;
 
     let mut failing = Receiver::default();
     failing.faults.fail_after_rounds = true;
