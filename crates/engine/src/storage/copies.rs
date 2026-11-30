@@ -382,6 +382,8 @@ impl Storage {
     /// `other`'s, and returns the copy that remains. Which row remains is [`super::survivor`]'s
     /// choice, the same on every device, so the same fold made on two devices with the copies
     /// named either way round removes the same row. Errors if they belong to different books.
+    /// Each field the fold changes is written as new: it beats an edit to that field that another
+    /// device made before hearing of the fold; an edit made after it stands.
     pub async fn merge_copies(&self, keep: i64, other: i64) -> Result<i64> {
         if keep == other {
             return Err(EngineError::InvalidInput(
