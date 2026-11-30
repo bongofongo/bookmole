@@ -3245,6 +3245,41 @@ async fn a_rate_limited_sync_reads_as_try_again_later_and_the_next_sends() {
     assert!(titles.contains(&"Felix Holt".to_owned()), "{titles:?}");
 }
 
+/// A conflict the kernel returned to a sync that then failed after its rounds is kept in the
+/// data directory, so the next sync reports it after a restart too.
+#[tokio::test]
+async fn a_conflict_found_by_a_sync_that_failed_after_its_rounds_is_reported_after_a_restart() {
+    let server = TestServer::default();
+    let (a, _b) = a_note_edited_on_both(&server).await;
+    let mut failing = Receiver::default();
+    failing.faults.fail_after_rounds = true;
+    assert!(sync_with(&a, &server, failing).await.is_err());
+    let a = reopen(a).await;
+    let got = sync(&a, &server).await;
+    assert_eq!(got.conflicts.len(), 1, "{got:?}");
+    assert_eq!(got.conflicts[0].field, "body");
+    assert!(sync(&a, &server).await.conflicts.is_empty());
+}
+
+/// A conflict kept from a failed sync of a library this device left is never reported by a
+/// library it joins afterwards.
+#[tokio::test]
+async fn a_library_joined_after_leaving_reports_none_of_the_old_librarys_conflicts() {
+    let server = TestServer::default();
+    let (a, _b) = a_note_edited_on_both(&server).await;
+    let mut failing = Receiver::default();
+    failing.faults.fail_after_rounds = true;
+    assert!(sync_with(&a, &server, failing).await.is_err());
+    a.engine.leave_sync_library().await.unwrap();
+
+    let other = TestServer::default();
+    let c = device().await;
+    let code = create(&c, &other).await;
+    join(&a, &other, &code).await;
+    let got = sync(&a, &other).await;
+    assert!(got.conflicts.is_empty(), "{got:?}");
+}
+
 /// Two engines on one data directory asked to sync at once: one syncs, the other gives way busy
 /// without reaching the server, and the next sync of either finds nothing left to send.
 #[tokio::test]
@@ -3549,4 +3584,37 @@ async fn notes_too_long_found_at_create_and_join_are_held_and_the_first_syncs_se
     let mut titles = rows(&a, "SELECT title FROM books").await;
     titles.sort();
     assert_eq!(titles, ["Middlemarch", "Romola"]);
+}
+
+/// A row held back for its size is still listed after a sync of several rounds, which a long
+/// pull makes.
+#[tokio::test]
+async fn a_note_held_for_its_size_is_listed_after_a_sync_of_several_rounds() {
+    let server = TestServer::default();
+    server.max_batch_bytes(8 << 10);
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    sync(&a, &server).await;
+    sqlx::query(
+        "INSERT INTO dismissed_shelves (source, tag, dismissed_at) VALUES ('goodreads', 'to-read', 1)",
+    )
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    sync(&a, &server).await;
+    server.repeat_last(2_100);
+    let book = add_book(&b, "Middlemarch").await;
+    add_note(&b, Some(book), "Middlemarch/prelude.md", &too_long()).await;
+    join(&b, &server, &code).await;
+
+    let rounds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut receiver = Receiver::default();
+    receiver.faults.paces = Some(rounds.clone());
+    let got = sync_with(&b, &server, receiver).await.unwrap();
+    assert!(rounds.lock().unwrap().len() >= 2, "one round only");
+    assert_eq!(got.too_large.len(), 1, "{got:?}");
+    assert_eq!(got.too_large[0].field, "body");
+    let listed = b.engine.sync_rows_too_large().await.unwrap();
+    assert_eq!(listed, got.too_large);
+    assert_eq!(listed[0].place.book.as_ref().map(|t| t.id), Some(book));
 }

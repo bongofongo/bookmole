@@ -29,12 +29,7 @@ version = 2
 #
 # Re-read this list whenever a dependency moves, and delete an entry the day
 # `cargo deny` reports it "not encountered" rather than renewing it.
-ignore = [
-    # `paste` is a macro-only crate pulled in by ratatui. It expands to token
-    # concatenation at compile time and is absent from the shipped binary; it
-    # clears when ratatui drops it.
-    { id = "RUSTSEC-2024-0436", reason = "paste, via ratatui; proc-macro only, not in the shipped binary" },
-]
+ignore = []
 
 [licenses]
 version = 2
