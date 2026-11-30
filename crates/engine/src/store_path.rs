@@ -343,7 +343,7 @@ mod tests {
         let long = "x".repeat(1000);
         let rel = format!(
             "{}/{}",
-            book_folder(&[long.clone()], Some(&long), " (999999999)"),
+            book_folder(std::slice::from_ref(&long), Some(&long), " (999999999)"),
             file_name(Some(&long), " (ab12cd34)", "epub")
         );
         assert!(rel.len() <= REL_PATH_MAX, "{}", rel.len());

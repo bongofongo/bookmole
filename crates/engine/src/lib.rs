@@ -1633,7 +1633,7 @@ impl Engine {
     }
 
     async fn store_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
-        let location = self.store_location().await?;
+        let location = self.store_location_unprobed().await?;
         for file in self.storage.store_files_for_book(book_id).await? {
             if file.format != format
                 || book_store::presence(&location.root, location.state, &file) != Presence::Present
@@ -1734,6 +1734,16 @@ impl Engine {
     /// The book store's folder and what it is like now. Writes a probe file inside it and removes
     /// it, to tell a read-only folder from a writable one.
     pub async fn store_location(&self) -> Result<StoreLocation> {
+        let mut location = self.store_location_unprobed().await?;
+        if location.state == StoreState::Ready {
+            location.state = book_store::probed_state_of(&location.root, location.is_default);
+        }
+        Ok(location)
+    }
+
+    /// [`Engine::store_location`] by metadata only, for reading and listing: a read-only folder
+    /// shows as ready.
+    async fn store_location_unprobed(&self) -> Result<StoreLocation> {
         let chosen = self.storage.file_home().await?.root;
         let is_default = chosen.is_none();
         let root = chosen
@@ -1776,7 +1786,9 @@ impl Engine {
         let text = root.map(|r| r.display().to_string());
         self.storage.set_store_root(text.as_deref()).await?;
         let location = self.store_location().await?;
-        if let Err(e) = book_store::reconcile(&self.storage, &location.root).await {
+        if location.state == StoreState::Ready
+            && let Err(e) = book_store::reconcile(&self.storage, &location.root).await
+        {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
         }
         Ok(location)
@@ -1820,7 +1832,7 @@ impl Engine {
             }
             None => self.storage.placed_store_files().await?,
         };
-        let location = self.store_location().await?;
+        let location = self.store_location_unprobed().await?;
         book_store::verify(&self.storage, &location.root, location.state, files.clone()).await?;
         let mut fresh = Vec::with_capacity(files.len());
         for f in files {
@@ -1869,6 +1881,9 @@ impl Engine {
     /// the edit; a folder that cannot move now shows its planned path until the reader tidies.
     async fn follow_book_in_store(&self, book_id: i64) {
         let moved = async {
+            if self.storage.store_files_for_book(book_id).await?.is_empty() {
+                return Ok(Vec::new());
+            }
             let location = self.store_location().await?;
             if location.state != StoreState::Ready {
                 return Ok(Vec::new());
@@ -1902,7 +1917,7 @@ impl Engine {
     }
 
     async fn describe_all(&self, files: Vec<storage::StoreFile>) -> Result<Vec<StoredFile>> {
-        let location = self.store_location().await?;
+        let location = self.store_location_unprobed().await?;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             out.push(book_store::describe(&self.storage, &location.root, location.state, f).await?);

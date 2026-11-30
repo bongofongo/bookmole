@@ -26,6 +26,7 @@ mod search_cache;
 mod settings;
 mod sidecar_seen;
 mod store_files;
+pub(crate) use store_files::{Arrival, NewStoreFile};
 pub(crate) mod synced;
 
 pub use annotation_alternatives::AnnotationAlternative;
