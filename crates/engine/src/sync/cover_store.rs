@@ -75,6 +75,46 @@ fn sync_dir(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The files in the covers folder named for a content, by its SHA-256 in hex, from one listing.
+fn named_files(images_dir: &Path) -> std::collections::HashMap<String, Vec<PathBuf>> {
+    let mut index: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
+    let Ok(entries) = std::fs::read_dir(images_dir) else {
+        return index;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(hash) = crate::images::named_hash(&path) {
+            index.entry(hash.to_owned()).or_default().push(path);
+        }
+    }
+    index
+}
+
+/// Removes downloads' partial files in the covers folder's `.incoming/` that have been still for
+/// as long as the book store keeps its own and that no process holds, and the folder once empty.
+pub(crate) fn sweep_partials(images_dir: &Path) {
+    let Ok(incoming) = crate::store_fs::Dir::open_root(&images_dir.join(INCOMING)) else {
+        return;
+    };
+    for name in incoming.names().unwrap_or_default() {
+        if !name.ends_with(".part") {
+            continue;
+        }
+        let Ok(Some(stat)) = incoming.stat(&name) else {
+            continue;
+        };
+        let still = stat
+            .modified
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= crate::book_store::FETCH_STRAY_AFTER);
+        if stat.kind == crate::store_fs::Kind::File && still {
+            crate::store_fs::remove_listed(&incoming, &name, stat.id).ok();
+        }
+    }
+    drop(incoming);
+    std::fs::remove_dir(images_dir.join(INCOMING)).ok();
+}
+
 /// Places the checked bytes at `partial` in `dir` under the first of their names that is free or
 /// already holds them, and never over a file holding other bytes; where it landed.
 fn place(dir: &Path, partial: &Path, file: &FileRef) -> std::io::Result<PathBuf> {
@@ -88,6 +128,7 @@ fn place(dir: &Path, partial: &Path, file: &FileRef) -> std::io::Result<PathBuf>
     let sha256 = sha256_hex(&file.hash);
     for name in names(&sha256, crate::images::extension_of(&head)) {
         let target = dir.join(&name);
+        // A link never replaces a file; a disk that cannot link is not given the cover.
         match std::fs::hard_link(partial, &target) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -95,8 +136,7 @@ fn place(dir: &Path, partial: &Path, file: &FileRef) -> std::io::Result<PathBuf>
                     continue;
                 }
             }
-            Err(_) if !target.exists() => std::fs::rename(partial, &target)?,
-            Err(_) => continue,
+            Err(e) => return Err(e),
         }
         if partial.exists() {
             std::fs::remove_file(partial)?;
@@ -130,13 +170,40 @@ impl CoverFiles {
         self.partial_path(file, token).is_file()
     }
 
-    /// Whether a book here names `file` as the cover sync carries.
+    /// Whether a book here names `file` as a cover sync carries, shown or not.
     pub(crate) async fn names(&self, file: &FileRef) -> Result<bool> {
-        Ok(!self
-            .storage
-            .synced_covers(Some(&file.encode()))
-            .await?
-            .is_empty())
+        self.storage.cover_named(&file.encode()).await
+    }
+
+    /// Whether any cover in `named` has no file in the covers folder named for it: work for the
+    /// kernel's runs, from one listing.
+    pub(crate) fn lacks_any(&self, named: &[FileRef]) -> bool {
+        let index = named_files(&self.images_dir);
+        named
+            .iter()
+            .any(|f| !index.contains_key(&sha256_hex(&f.hash)))
+    }
+
+    /// Takes the bytes of `file`, held in another store as `source`, as the cover of the books
+    /// that name it, through the same check and placing as a download.
+    pub(crate) async fn take_from(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+        source: std::fs::File,
+    ) -> std::result::Result<(), StoreError> {
+        let path = self.partial_path(file, token);
+        blocking(move || {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut source = source;
+            let mut out = std::fs::File::create(&path)?;
+            std::io::copy(&mut source, &mut out)?;
+            out.sync_all()
+        })
+        .await?;
+        self.accept(file, token).await
     }
 
     /// Whether `file` may be a cover here at all: not larger than a cover may be, and not
@@ -154,20 +221,17 @@ impl CoverFiles {
         let sha256 = sha256_hex(&file.hash);
         let mut candidates: Vec<PathBuf> = self
             .storage
-            .synced_covers(Some(&file.encode()))
+            .paths_naming(&file.encode())
             .await?
             .into_iter()
-            .filter_map(|c| c.cover_path.map(PathBuf::from))
+            .map(PathBuf::from)
             .collect();
-        candidates.extend(
-            self.storage
-                .cover_paths_named(&sha256)
-                .await?
-                .into_iter()
-                .map(PathBuf::from),
-        );
         for ext in extensions() {
-            candidates.extend(names(&sha256, ext).map(|n| self.images_dir.join(n)));
+            candidates.push(self.images_dir.join(format!("{sha256}.{ext}")));
+            candidates.push(
+                self.images_dir
+                    .join(format!("{}{sha256}.{ext}", crate::images::DOWNLOADED)),
+            );
         }
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|p| seen.insert(p.clone()));
@@ -212,22 +276,40 @@ impl CoverFiles {
     }
 
     /// Shows each cover sync carries whose bytes are here as its book's cover, where the book
-    /// shows another. Whether any cover changed.
+    /// shows another: one query for what books show, one listing of the covers folder, and a
+    /// check of only the files named for a cover not yet shown. Whether any cover changed.
     pub(crate) async fn show_all(&self) -> Result<bool> {
-        let mut seen = std::collections::HashSet::new();
+        let mut waiting: Vec<Vec<u8>> = self
+            .storage
+            .synced_covers(None)
+            .await?
+            .into_iter()
+            .filter(|c| !shows(c.cover_path.as_deref(), &c.reference))
+            .map(|c| c.reference)
+            .collect();
+        waiting.sort_unstable();
+        waiting.dedup();
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        let dir = self.images_dir.clone();
+        let found = blocking(move || {
+            let index = named_files(&dir);
+            Ok(waiting
+                .into_iter()
+                .filter_map(|r| FileRef::decode(&r).ok())
+                .filter_map(|file| {
+                    let paths = index.get(&sha256_hex(&file.hash))?;
+                    let path = paths.iter().find(|p| holds(p, &file))?;
+                    Some((file, path.clone()))
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|e| crate::error::EngineError::Other(e.to_string()))?;
         let mut changed = false;
-        for cover in self.storage.synced_covers(None).await? {
-            if shows(cover.cover_path.as_deref(), &cover.reference)
-                || !seen.insert(cover.reference.clone())
-            {
-                continue;
-            }
-            let Ok(file) = FileRef::decode(&cover.reference) else {
-                continue;
-            };
-            if let Some(path) = self.held(&file).await? {
-                changed |= self.show(&file, &path).await?;
-            }
+        for (file, path) in found {
+            changed |= self.show(&file, &path).await?;
         }
         Ok(changed)
     }

@@ -172,6 +172,10 @@ impl Api {
             .into())
     }
 
+    pub async fn clear_book_cover(&self, book_id: i64) -> ApiResult<BookDto> {
+        Ok(self.engine.clear_book_cover(book_id).await?.into())
+    }
+
     pub async fn fetch_cover(&self, book_id: i64) -> ApiResult<Option<String>> {
         Ok(self
             .engine
@@ -1411,6 +1415,9 @@ impl Api {
             R::FetchCover { book_id } => Response::MaybePath(self.fetch_cover(book_id).await?),
             R::SetBookCover { book_id, path } => {
                 Response::Book(Some(self.set_book_cover(book_id, &path).await?))
+            }
+            R::ClearBookCover { book_id } => {
+                Response::Book(Some(self.clear_book_cover(book_id).await?))
             }
             R::MergeBooks { src, dst } => Response::MergeReport(self.merge_books(src, dst).await?),
 

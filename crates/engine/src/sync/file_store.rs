@@ -140,10 +140,12 @@ enum Route {
 
 /// The one store the kernel takes, over every kind of file sync carries: book files in the book
 /// store (where this device keeps them there and its folder can be used now) and covers in the
-/// covers folder. A file is held if either holds it. A download goes where a partial file of its
-/// token already is, so that a resumed download stays in one place; otherwise to the book store
-/// when a book's file record names it, else to the covers folder when a cover names it, and
-/// otherwise nowhere.
+/// covers folder. A content is held once every store whose records name it holds it: one a
+/// book's file record and a cover both name is held only when it is in both places. A download
+/// goes where a partial file of its token already is, so that a resumed download stays in one
+/// place; otherwise to the book store when a book's file record names it, else to the covers
+/// folder when a cover names it, and otherwise nowhere. Accepted in the book store, a content a
+/// cover also names is copied to the covers folder through the covers' own checks.
 pub(crate) struct LibraryFiles {
     pub(crate) books: Option<BookFiles>,
     pub(crate) covers: super::cover_store::CoverFiles,
@@ -182,12 +184,21 @@ impl FileStore for LibraryFiles {
     type Partial = Partial;
 
     async fn open(&self, file: &FileRef) -> std::result::Result<Option<Reader>, StoreError> {
-        if let Some(books) = &self.books
-            && let Some(reader) = books.open(file).await?
-        {
-            return Ok(Some(reader));
+        let Some(books) = &self.books else {
+            return self.covers.open(file).await;
+        };
+        let as_book = books.open(file).await?;
+        if !self.covers.names(file).await.map_err(store_error)? {
+            return match as_book {
+                Some(reader) => Ok(Some(reader)),
+                None => self.covers.open(file).await,
+            };
         }
-        self.covers.open(file).await
+        let as_cover = self.covers.open(file).await?;
+        if !books.names(file).await.map_err(store_error)? {
+            return Ok(as_cover.or(as_book));
+        }
+        Ok(as_book.and(as_cover))
     }
 
     async fn partial(
@@ -212,7 +223,17 @@ impl FileStore for LibraryFiles {
             Err(e) => return Err(e),
         };
         match route {
-            Route::Books => self.books()?.accept(file, token).await,
+            Route::Books => {
+                let books = self.books()?;
+                books.accept(file, token).await?;
+                if self.covers.names(file).await.map_err(store_error)?
+                    && self.covers.held(file).await.map_err(store_error)?.is_none()
+                    && let Some(source) = books.held(file).await.map_err(store_error)?
+                {
+                    self.covers.take_from(file, token, source).await?;
+                }
+                Ok(())
+            }
             Route::Covers => self.covers.accept(file, token).await,
         }
     }

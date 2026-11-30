@@ -107,10 +107,10 @@ async fn shown(d: &Device) -> Option<Vec<u8>> {
     book.cover_path.map(|p| std::fs::read(p).unwrap())
 }
 
-async fn cover_file(d: &Device) -> Option<Vec<u8>> {
+async fn shown_cover(d: &Device) -> Option<Vec<u8>> {
     d.engine
         .storage()
-        .cover_file_of(book_on(d).await)
+        .shown_cover_of(book_on(d).await)
         .await
         .unwrap()
 }
@@ -157,7 +157,7 @@ async fn a_readers_cover_set_on_one_device_shows_on_another_unasked() {
     assert!(covers.fetched && !covers.waiting, "{covers:?}");
     assert_eq!(covers.failed, None);
     assert_eq!(shown(&b).await, Some(cover.clone()), "no request was made");
-    assert_eq!(cover_file(&b).await, cover_file(&a).await);
+    assert_eq!(shown_cover(&b).await, shown_cover(&a).await);
     assert!(
         !got.covers_to_fetch.contains(&book_on(&b).await),
         "its URL's cover would replace the reader's"
@@ -244,8 +244,8 @@ async fn over_its_allowance_a_library_syncs_the_cover_row_and_sends_no_cover() {
 
     let got = sync(&b, &server).await;
     assert_eq!(
-        cover_file(&b).await,
-        cover_file(&a).await,
+        shown_cover(&b).await,
+        shown_cover(&a).await,
         "the row arrived"
     );
     assert_eq!(shown(&b).await, None);
@@ -343,7 +343,7 @@ async fn a_cover_from_a_url_is_never_sent_and_a_cover_let_go_elsewhere_is_fetche
     .unwrap();
     a.engine
         .storage()
-        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Clear)
+        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Provider)
         .await
         .unwrap();
     let files = server.files();
@@ -351,7 +351,7 @@ async fn a_cover_from_a_url_is_never_sent_and_a_cover_let_go_elsewhere_is_fetche
     assert_eq!(server.files(), files, "a cover from a URL is not sent");
 
     let got = sync(&b, &server).await;
-    assert_eq!(cover_file(&b).await, None);
+    assert_eq!(shown_cover(&b).await, None);
     assert_eq!(shown(&b).await, None, "the cover let go of is not shown");
     assert_eq!(got.covers_to_fetch, [book_on(&b).await]);
 }
@@ -389,7 +389,7 @@ async fn a_cover_held_before_covers_synced_travels_but_never_replaces_one_named_
         .await
         .unwrap();
     for (d, id) in [(&a, on_a), (&b, on_b)] {
-        sqlx::query("INSERT INTO cover_backfill (book_id) VALUES (?)")
+        sqlx::query("INSERT INTO cover_backfill (book_id, kind) VALUES (?, 'file')")
             .bind(id)
             .execute(d.engine.storage().pool())
             .await
@@ -398,7 +398,7 @@ async fn a_cover_held_before_covers_synced_travels_but_never_replaces_one_named_
 
     sync(&a, &server).await;
     sync(&a, &server).await;
-    assert!(cover_file(&a).await.is_some(), "the held cover is named");
+    assert!(shown_cover(&a).await.is_some(), "the held cover is named");
     sync(&b, &server).await;
     sync(&b, &server).await;
     sync(&a, &server).await;
@@ -408,7 +408,7 @@ async fn a_cover_held_before_covers_synced_travels_but_never_replaces_one_named_
         Some(held),
         "b's older cover replaced nothing"
     );
-    assert_eq!(cover_file(&a).await, cover_file(&b).await);
+    assert_eq!(shown_cover(&a).await, shown_cover(&b).await);
 }
 
 #[tokio::test]
@@ -467,7 +467,7 @@ async fn a_cover_of_this_devices_own_is_kept_when_another_lets_go_of_a_cover_it_
     set_cover(&a, &png(1)).await;
     sync(&a, &server).await;
     sync(&b, &server).await;
-    assert!(cover_file(&b).await.is_some());
+    assert!(shown_cover(&b).await.is_some());
     assert_eq!(
         shown(&b).await,
         Some(png(7)),
@@ -483,12 +483,12 @@ async fn a_cover_of_this_devices_own_is_kept_when_another_lets_go_of_a_cover_it_
     .unwrap();
     a.engine
         .storage()
-        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Clear)
+        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Provider)
         .await
         .unwrap();
     sync(&a, &server).await;
     sync(&b, &server).await;
-    assert_eq!(cover_file(&b).await, None);
+    assert_eq!(shown_cover(&b).await, None);
     assert_eq!(
         shown(&b).await,
         Some(png(7)),
@@ -511,11 +511,11 @@ async fn folding_two_books_keeps_the_cover_sync_carries() {
     let src = d.root.join("chosen.png");
     std::fs::write(&src, png(1)).unwrap();
     d.engine.set_book_cover(ids[1], &src).await.unwrap();
-    let named = s.cover_file_of(ids[1]).await.unwrap();
+    let named = s.shown_cover_of(ids[1]).await.unwrap();
     assert!(named.is_some());
 
     let report = s.merge_books(ids[1], ids[0]).await.unwrap();
-    assert_eq!(s.cover_file_of(report.remains).await.unwrap(), named);
+    assert_eq!(s.shown_cover_of(report.remains).await.unwrap(), named);
 }
 
 /// Another build's device naming `bytes` as Middlemarch's cover on `a`, with no check of what
@@ -523,7 +523,7 @@ async fn folding_two_books_keeps_the_cover_sync_carries() {
 async fn planted(server: &TestServer, a: &Device, bytes: &[u8]) {
     use fongo_sync_client::protocol::FileRef;
     let file = FileRef::of(bytes);
-    sqlx::query("UPDATE books SET cover_file = ? WHERE id = ?")
+    sqlx::query("UPDATE books SET reader_cover = ? WHERE id = ?")
         .bind(file.encode())
         .bind(book_on(a).await)
         .execute(a.engine.storage().pool())
@@ -657,7 +657,7 @@ async fn a_cover_larger_than_a_cover_may_be_is_never_downloaded() {
     refused_on(&b, &got).await;
     let again = sync(&b, &server).await;
     assert_eq!(server.count("chunk down"), before);
-    assert!(again.covers.unwrap().declined);
+    assert!(!again.covers.unwrap().declined, "said once");
 }
 
 #[tokio::test]
@@ -672,8 +672,24 @@ async fn bytes_that_are_not_a_cover_are_thrown_away_reported_and_not_fetched_aga
         assert!(fetched > 0, "these were looked at");
         let again = sync(&b, &server).await;
         assert_eq!(server.count("chunk down"), fetched, "and not fetched again");
-        assert!(again.covers.unwrap().declined);
+        assert!(!again.covers.unwrap().declined, "said once");
+        assert_eq!(refusals(&b).await, 1);
+
+        sqlx::query("UPDATE books SET reader_cover = NULL")
+            .execute(a.engine.storage().pool())
+            .await
+            .unwrap();
+        sync(&a, &server).await;
+        sync(&b, &server).await;
+        assert_eq!(refusals(&b).await, 0, "no book names it any more");
     }
+}
+
+async fn refusals(d: &Device) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM declined_covers")
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -687,7 +703,278 @@ async fn a_cover_another_device_would_refuse_is_not_sent() {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("pixels"), "{refused}");
-    assert_eq!(cover_file(&a).await, None);
+    assert_eq!(shown_cover(&a).await, None);
     sync(&a, &server).await;
     assert_eq!(server.files(), 0);
+}
+
+/// Middlemarch's cover taken from its book file on `d`, as an import fills an empty cover.
+async fn file_cover_on(d: &Device, bytes: &[u8]) {
+    let images = d.engine.images_dir().to_path_buf();
+    let held = bytes.to_vec();
+    let cover = tokio::task::spawn_blocking(move || crate::images::store_cover(&held, &images))
+        .await
+        .unwrap()
+        .unwrap();
+    let reference = crate::images::reference(bytes).unwrap();
+    d.engine
+        .storage()
+        .set_cover_as(
+            book_on(d).await,
+            &cover,
+            Some(crate::storage::Source::Epub),
+            CoverRef::File(&reference),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_cover_a_reader_chose_elsewhere_wins_over_one_an_import_fills_here() {
+    let (server, a, b) = pair().await;
+    let chosen = png(1);
+    set_cover(&a, &chosen).await;
+    sync(&a, &server).await;
+    // `b` has not synced since: its import fills what it sees as an empty cover.
+    let from_file = png(8);
+    file_cover_on(&b, &from_file).await;
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert_eq!(shown(&a).await, Some(chosen.clone()));
+    assert_eq!(shown(&b).await, Some(chosen));
+
+    // Letting go of the reader's cover shows the file's, on both.
+    a.engine.clear_book_cover(book_on(&a).await).await.unwrap();
+    assert_eq!(shown(&a).await, Some(from_file.clone()));
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert_eq!(shown(&b).await, Some(from_file));
+}
+
+/// A device whose cover downloads reach a local server serving `bytes`, and the URL that serves
+/// them.
+async fn serving(d: &mut Device, bytes: Vec<u8>) -> (wiremock::MockServer, String) {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let origin = MockServer::start().await;
+    Mock::given(path("/cover.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&origin)
+        .await;
+    d.engine.covers = crate::images::CoverClient::loopback();
+    let url = format!(
+        "http://covers.example.test:{}/cover.png",
+        origin.address().port()
+    );
+    (origin, url)
+}
+
+#[tokio::test]
+async fn adding_a_book_again_by_isbn_keeps_its_cover_and_only_fetch_cover_replaces_it() {
+    let mut d = device(FileHome::Calibre).await;
+    let (_origin, url) = serving(&mut d, png(9)).await;
+    let book = Book {
+        title: Some("Middlemarch".into()),
+        isbn_13: Some("9780141439549".into()),
+        cover_url: Some(url.clone()),
+        ..Default::default()
+    };
+    d.engine.storage().upsert_book(&book, None).await.unwrap();
+    let chosen = png(1);
+    set_cover(&d, &chosen).await;
+
+    // What adding by ISBN and adding a search result do: download the cover, then save.
+    let mut found = book.clone();
+    let downloaded = d.engine.download_cover(&mut found).await.unwrap();
+    assert_eq!(downloaded, None, "the reader's cover is kept");
+    d.engine
+        .save_search_result_unrecorded(&found, &[])
+        .await
+        .unwrap();
+    assert_eq!(shown(&d).await, Some(chosen));
+    assert!(shown_cover(&d).await.is_some());
+
+    d.engine.fetch_cover(book_on(&d).await).await.unwrap();
+    assert_eq!(
+        shown(&d).await,
+        Some(png(9)),
+        "asked for, the URL's cover replaces it"
+    );
+    assert_eq!(shown_cover(&d).await, None);
+}
+
+#[tokio::test]
+async fn enrichment_never_fetches_a_cover_over_one_sync_carries_that_has_not_arrived() {
+    let mut d = device(FileHome::Calibre).await;
+    let (origin, url) = serving(&mut d, png(9)).await;
+    *d.engine.providers.write().unwrap() = std::sync::Arc::new(Vec::new());
+    let book = Book {
+        title: Some("Middlemarch".into()),
+        isbn_13: Some("9780141439549".into()),
+        cover_url: Some(url),
+        ..Default::default()
+    };
+    let id = d.engine.storage().upsert_book(&book, None).await.unwrap();
+    name_unarrived(&d, id).await;
+
+    d.engine.enrich_book_from_providers(id).await.unwrap();
+    assert_eq!(shown(&d).await, None);
+    assert!(origin.received_requests().await.unwrap().is_empty());
+}
+
+/// Names, as Middlemarch's reader's cover, bytes this device does not hold.
+async fn name_unarrived(d: &Device, id: i64) {
+    let elsewhere = crate::images::reference(&png(2)).unwrap();
+    sqlx::query("UPDATE books SET reader_cover = ? WHERE id = ?")
+        .bind(elsewhere)
+        .bind(id)
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+}
+
+/// An EPUB of Middlemarch, with its ISBN and `cover` as its cover image.
+fn epub_with_cover(dir: &Path, cover: &[u8]) -> PathBuf {
+    use std::io::Write;
+    let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:isbn:9780141439549</dc:identifier><dc:title>Middlemarch</dc:title><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="img" href="c.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="ch1"/></spine></package>"#;
+    let path = dir.join("Middlemarch.epub");
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for (entry, bytes) in [
+        ("mimetype", &b"application/epub+zip"[..]),
+        ("META-INF/container.xml", container.as_bytes()),
+        ("OEBPS/content.opf", opf.as_bytes()),
+        ("OEBPS/ch1.xhtml", b"<html/>"),
+        ("OEBPS/c.png", cover),
+    ] {
+        w.start_file(entry, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    }
+    w.finish().unwrap();
+    path
+}
+
+#[tokio::test]
+async fn an_epub_import_never_fills_a_cover_over_one_sync_carries_that_has_not_arrived() {
+    let d = device(FileHome::Calibre).await;
+    *d.engine.providers.write().unwrap() = std::sync::Arc::new(Vec::new());
+    let book = Book {
+        title: Some("Middlemarch".into()),
+        isbn_13: Some("9780141439549".into()),
+        ..Default::default()
+    };
+    let id = d.engine.storage().upsert_book(&book, None).await.unwrap();
+    name_unarrived(&d, id).await;
+    let before = shown_cover(&d).await;
+
+    let epub = epub_with_cover(&d.root, &png(8));
+    let imported = d.engine.import_epub(&epub).await.unwrap();
+    assert_eq!(imported.id, Some(id), "the same book");
+    assert_eq!(shown(&d).await, None);
+    assert_eq!(shown_cover(&d).await, before);
+    let file_cover: Option<Vec<u8>> = sqlx::query_scalar("SELECT file_cover FROM books")
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(file_cover, None);
+
+    // Where nothing is named, the same import fills the cover and names it as the file's.
+    sqlx::query("UPDATE books SET reader_cover = NULL")
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+    d.engine.import_epub(&epub).await.unwrap();
+    assert_eq!(shown(&d).await, Some(png(8)));
+    let (reader, file): (Option<Vec<u8>>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT reader_cover, file_cover FROM books")
+            .fetch_one(d.engine.storage().pool())
+            .await
+            .unwrap();
+    assert_eq!(reader, None, "an import never writes the reader's cover");
+    assert_eq!(file, crate::images::reference(&png(8)));
+}
+
+#[tokio::test]
+async fn a_cover_is_set_only_from_a_regular_file() {
+    let d = device(FileHome::Calibre).await;
+    d.engine
+        .storage()
+        .upsert_book(
+            &Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let fifo = d.root.join("cover.fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let set = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        d.engine.set_book_cover(book_on(&d).await, &fifo),
+    )
+    .await;
+    let Ok(set) = set else {
+        // Lets the read that waits on the pipe end, so that the test fails rather than hangs.
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&fifo)
+            .ok();
+        panic!("a read waited on the pipe");
+    };
+    let refused = set.unwrap_err();
+    assert!(refused.to_string().contains("not one"), "{refused}");
+}
+
+#[test]
+fn a_still_partial_no_process_holds_is_swept_and_one_being_written_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let incoming = dir.path().join(".incoming");
+    std::fs::create_dir_all(&incoming).unwrap();
+    let old = std::time::SystemTime::now()
+        - crate::book_store::FETCH_STRAY_AFTER
+        - std::time::Duration::from_secs(60);
+    let age = |p: &Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    let stray = incoming.join(format!("{}.{}.part", "0f".repeat(32), "00".repeat(16)));
+    let held = incoming.join(format!("{}.{}.part", "0e".repeat(32), "00".repeat(16)));
+    let fresh = incoming.join(format!("{}.{}.part", "0d".repeat(32), "00".repeat(16)));
+    for p in [&stray, &held, &fresh] {
+        std::fs::write(p, b"half").unwrap();
+    }
+    age(&stray);
+    age(&held);
+    let _writing = crate::store_fs::hold(std::fs::File::options().write(true).open(&held).unwrap());
+    super::cover_store::sweep_partials(dir.path());
+    assert!(!stray.exists());
+    assert!(held.exists() && fresh.exists());
+}
+
+#[tokio::test]
+async fn a_device_with_no_cover_work_and_no_book_store_makes_no_transfer_run() {
+    let (server, a, b) = pair().await;
+    let runs = || server.count("capabilities");
+    let before = runs();
+    sync(&b, &server).await;
+    let idle = runs() - before;
+
+    set_cover(&a, &png(1)).await;
+    sync(&a, &server).await;
+    let before = runs();
+    sync(&b, &server).await;
+    assert!(runs() - before > idle, "a cover to fetch makes runs");
+    let before = runs();
+    sync(&b, &server).await;
+    assert_eq!(runs() - before, idle, "nothing left to move makes none");
 }

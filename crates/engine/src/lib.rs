@@ -1138,30 +1138,49 @@ impl Engine {
         Ok(())
     }
 
+    /// Downloads the cover at the book's URL and makes it the cover of the stored book, adding
+    /// the book by its ISBN where it has no id. A book already showing a cover sync carries keeps
+    /// it, and `None` is returned: only [`Engine::fetch_cover`] replaces that.
     pub async fn download_cover(&self, book: &mut Book) -> Result<Option<PathBuf>> {
+        self.download_cover_as(book, false).await
+    }
+
+    async fn download_cover_as(
+        &self,
+        book: &mut Book,
+        replace_synced: bool,
+    ) -> Result<Option<PathBuf>> {
         let Some(url) = book.cover_url.clone() else {
             return Ok(None);
         };
         let cover = self.download_cover_file(&url).await?;
-        write_cover_onto(book, &cover);
-        // The URL's cover replaces any cover sync carried: every device downloads it again.
-        let provider = storage::CoverRef::Clear;
-        match book.id {
-            // Not `upsert_book`: with no ISBN it inserts a duplicate row, ignoring `Book::id`.
-            // Not `enrich_book` either: its no-clobber merge would keep the old file. `set_cover` replaces.
-            Some(id) => {
-                self.storage
-                    .set_cover_as(id, &cover, None, provider)
-                    .await?
-            }
+        let id = match book.id {
+            Some(id) => Some(id),
+            // Not `upsert_book` for a known id: with no ISBN it inserts a duplicate row, ignoring
+            // `Book::id`. Not `enrich_book` either: its no-clobber merge would keep the old file.
+            // `set_cover` replaces.
             None if book.isbn_10.is_some() || book.isbn_13.is_some() => {
-                let id = self.storage.upsert_book(book, None).await?;
-                self.storage
-                    .set_cover_as(id, &cover, None, provider)
-                    .await?;
+                Some(self.storage.upsert_book(book, None).await?)
             }
-            None => {}
+            None => None,
+        };
+        if let Some(id) = id {
+            let synced = self.storage.shown_cover_of(id).await?.is_some();
+            if synced && !replace_synced {
+                return Ok(None);
+            }
+            // Asked for, the URL's cover replaces the covers sync carried: every device
+            // downloads it again.
+            let reference = if replace_synced {
+                storage::CoverRef::Provider
+            } else {
+                storage::CoverRef::Keep
+            };
+            self.storage
+                .set_cover_as(id, &cover, None, reference)
+                .await?;
         }
+        write_cover_onto(book, &cover);
         Ok(Some(cover.path))
     }
 
@@ -1209,7 +1228,7 @@ impl Engine {
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
         if book.cover_path.is_none()
-            && self.storage.cover_file_of(book_id).await?.is_none()
+            && self.storage.shown_cover_of(book_id).await?.is_none()
             && let Some(url) = book.cover_url.as_deref()
         {
             match self.download_cover_file(url).await {
@@ -1255,7 +1274,22 @@ impl Engine {
             .get_book(book_id)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
-        self.download_cover(&mut book).await
+        self.download_cover_as(&mut book, true).await
+    }
+
+    /// Lets go of the cover the reader chose for a book, on every device: it shows the cover
+    /// taken from its file, if any, else the one its URL gives.
+    pub async fn clear_book_cover(&self, book_id: i64) -> Result<Book> {
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        if self.storage.clear_reader_cover(book_id).await?.is_some() {
+            self.show_covers().await?;
+        }
+        self.storage
+            .get_book(book_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
     }
 
     /// Makes the image at `path` the book's cover, as the reader's own: a copy is kept in the
@@ -1269,14 +1303,31 @@ impl Engine {
         let path = path.to_owned();
         let images_dir = self.config.images_dir.clone();
         let (cover, reference) = tokio::task::spawn_blocking(move || {
-            let len = std::fs::metadata(&path)?.len();
-            if len > images::COVER_LIMIT as u64 {
-                return Err(EngineError::InvalidInput(format!(
+            let too_large = || {
+                EngineError::InvalidInput(format!(
                     "a cover is at most {} MB; this file is larger",
                     images::COVER_LIMIT >> 20
-                )));
+                ))
+            };
+            let meta = std::fs::metadata(&path)?;
+            if !meta.is_file() {
+                return Err(EngineError::InvalidInput(
+                    "a cover is read from a file, and this is not one".into(),
+                ));
             }
-            let bytes = std::fs::read(&path)?;
+            if meta.len() > images::COVER_LIMIT as u64 {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::new();
+            {
+                use std::io::Read;
+                std::fs::File::open(&path)?
+                    .take(images::COVER_LIMIT as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+            }
+            if bytes.len() > images::COVER_LIMIT {
+                return Err(too_large());
+            }
             let Some(size) = images::dimensions(&bytes) else {
                 return Err(EngineError::InvalidInput(
                     "this file is not an image Bookmole reads".into(),
@@ -1297,7 +1348,7 @@ impl Engine {
                 book_id,
                 &cover,
                 Some(Source::User),
-                storage::CoverRef::Set(&reference),
+                storage::CoverRef::Reader(&reference),
             )
             .await?;
         self.storage
@@ -1646,7 +1697,7 @@ impl Engine {
         }
 
         let id = self.storage.upsert_book(&seed, None).await?;
-        if self.storage.cover_file_of(id).await?.is_some() {
+        if self.storage.shown_cover_of(id).await?.is_some() {
             // The book's cover is one sync carries, which may not have arrived yet.
             from_epub.cover_path = None;
         }
@@ -1661,7 +1712,7 @@ impl Engine {
             && stored.cover_path.as_deref() == Some(cover.path.display().to_string().as_str())
         {
             let reference = match reference {
-                Some(reference) => storage::CoverRef::Set(reference),
+                Some(reference) => storage::CoverRef::File(reference),
                 None => storage::CoverRef::Keep,
             };
             self.storage

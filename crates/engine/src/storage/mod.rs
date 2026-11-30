@@ -994,11 +994,13 @@ mod tests {
         );
     }
 
-    /// A library synced before covers did gets them on its update: a cover it held from a file
-    /// waits to be named, one downloaded from its URL does not, and a cover named afterwards is
-    /// sent.
+    /// A library held before covers synced gets them on its update, by the origin each cover's
+    /// path records, in rows shaped as the first release wrote them: a cover from the book's
+    /// file or calibre waits to be named as the file's, one the reader set as the reader's, and
+    /// one a provider gave, or with no recorded origin (a download before downloads were named
+    /// apart), stays this device's own. A cover named afterwards is sent.
     #[tokio::test]
-    async fn an_update_queues_the_covers_a_library_held_and_sends_those_named() {
+    async fn an_update_queues_the_covers_a_library_held_by_their_origin() {
         use sqlx::Connection;
         use sqlx::migrate::Migrate;
 
@@ -1018,12 +1020,16 @@ mod tests {
         for m in MIGRATOR.iter().filter(|m| m.version < covers) {
             conn.apply(m).await.unwrap();
         }
-        let hash = "0f".repeat(32);
+        let named = |n: u8| format!("/data/images/{}.jpg", format!("{n:02x}").repeat(32));
         let mut ids = Vec::new();
-        for (title, path) in [
-            ("Middlemarch", Some(format!("/data/images/{hash}.jpg"))),
-            ("Romola", Some(format!("/data/images/url-{hash}.jpg"))),
-            ("Adam Bede", None),
+        for (title, path, origin) in [
+            ("Middlemarch", Some(named(1)), Some("epub")),
+            ("Romola", Some(named(2)), Some("calibre")),
+            ("Felix Holt", Some(named(3)), Some("user")),
+            ("Adam Bede", Some(named(4)), Some("openlibrary")),
+            ("Silas Marner", Some(named(5)), Some("googlebooks")),
+            ("Daniel Deronda", Some(named(6)), None),
+            ("Scenes of Clerical Life", None, Some("epub")),
         ] {
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO books (title, cover_path, created_at, last_modified)
@@ -1034,6 +1040,17 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap();
+            if let Some(origin) = origin {
+                sqlx::query(
+                    "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+                     VALUES (?, 'cover_path', ?, 0)",
+                )
+                .bind(id)
+                .bind(origin)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
             ids.push(id);
         }
         let earlier = crate::sync::registry().unwrap().collections().to_vec();
@@ -1045,14 +1062,14 @@ mod tests {
         conn.close().await.unwrap();
 
         let s = Storage::connect(&url).await.unwrap();
-        let queued: Vec<i64> = s
+        let queued: Vec<(i64, bool)> = s
             .covers_to_name()
             .await
             .unwrap()
             .into_iter()
-            .map(|(id, _)| id)
+            .map(|(id, _, reader)| (id, reader))
             .collect();
-        assert_eq!(queued, [ids[0]]);
+        assert_eq!(queued, [(ids[0], false), (ids[1], false), (ids[2], true)]);
         let replica = crate::sync::replica().unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
         while replica.install_step(&mut conn, 100).await.unwrap().more {}
@@ -1062,25 +1079,35 @@ mod tests {
         drop(conn);
 
         let file = fongo_sync_client::protocol::FileRef::of(b"a cover");
-        s.name_held_cover(
-            ids[0],
-            Some((&format!("/data/images/{hash}.jpg"), None, &file.encode())),
-        )
-        .await
-        .unwrap();
-        assert!(s.covers_to_name().await.unwrap().is_empty());
+        s.name_held_cover(ids[0], false, Some((&named(1), None, &file.encode())))
+            .await
+            .unwrap();
+        let reader = fongo_sync_client::protocol::FileRef::of(b"the reader's");
+        s.name_held_cover(ids[2], true, Some((&named(3), None, &reader.encode())))
+            .await
+            .unwrap();
+        assert_eq!(s.covers_to_name().await.unwrap().len(), 1);
         let mut conn = s.pool().acquire().await.unwrap();
         replica.collect(&mut conn).await.unwrap();
         let out = replica.outbox(&mut conn, 10_000).await.unwrap();
-        let named: Vec<&fongo_sync_sqlite::core::Value> = out
+        let sent: Vec<(&str, &fongo_sync_sqlite::core::Value)> = out
             .changes
             .iter()
-            .filter(|c| c.collection == "books" && c.field == "cover_file")
-            .map(|c| &c.value)
+            .filter(|c| c.collection == "books" && c.field.ends_with("_cover"))
+            .map(|c| (c.field.as_str(), &c.value))
             .collect();
         assert_eq!(
-            named,
-            [&fongo_sync_sqlite::core::Value::Blob(file.encode())],
+            sent,
+            [
+                (
+                    "file_cover",
+                    &fongo_sync_sqlite::core::Value::Blob(file.encode())
+                ),
+                (
+                    "reader_cover",
+                    &fongo_sync_sqlite::core::Value::Blob(reader.encode())
+                ),
+            ],
             "{:?}",
             out.changes
         );

@@ -1235,6 +1235,11 @@ pub enum Request {
         book_id: i64,
         path: String,
     },
+    /// Lets go of the cover the reader chose for a book, on every device: it shows the cover
+    /// taken from its file, if any, else the one its URL gives. Answered with `Book`.
+    ClearBookCover {
+        book_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
