@@ -991,3 +991,124 @@ async fn copies_marked_as_not_duplicates_stay_out_of_the_listing_on_every_device
         assert!(is_empty(&marked(d).await));
     }
 }
+
+/// A book's file across the seam: it goes up with a sync, arrives only when asked for, and a copy
+/// is let go only where the server holds it. A server asking to wait arrives as `rate_limited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_file_moves_between_libraries_through_the_api() {
+    use bookmole_api::{
+        DropOutcomeDto, FileHomeDto, FileTransferKindDto, FilesPausedDto, PresenceDto,
+    };
+
+    let server = TestServer::default();
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (device().await, device().await);
+    let Ok(Response::FileSync(off)) = wire(&a, Request::StoredFileSync { book_id: None }).await
+    else {
+        panic!("a file listing");
+    };
+    assert_eq!(off.paused, Some(FilesPausedDto::SyncOff));
+    let book = save(&a, "Middlemarch", "9780141439549").await;
+    for d in [&a, &b] {
+        wire(
+            d,
+            Request::SetFileHome {
+                home: FileHomeDto::Bookmole,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let code = recovery_code(
+        wire(
+            &a,
+            Request::CreateSyncLibrary {
+                server: url.clone(),
+                device_label: "Study".into(),
+            },
+        )
+        .await,
+    );
+    wire(
+        &b,
+        Request::JoinSyncLibrary {
+            server: url.clone(),
+            recovery_code: code,
+            device_label: "Reading chair".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("Middlemarch.epub");
+    std::fs::write(&src, b"Middlemarch").unwrap();
+    wire(
+        &a,
+        Request::AddStoredFile {
+            book_id: book,
+            path: src.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    server.refuse_files(Some((429, "rate_limited")));
+    let Ok(Response::SyncOutcome(waited)) = wire(&a, Request::SyncNow).await else {
+        panic!("a sync outcome");
+    };
+    let files = waited.files.expect("files move here");
+    assert_eq!(
+        files.failed.map(|e| e.code),
+        Some(ErrorCode::RateLimited),
+        "a request to wait is temporary"
+    );
+    assert_eq!(files.stopped, None);
+    server.refuse_files(None);
+    let Ok(Response::SyncOutcome(sent)) = wire(&a, Request::SyncNow).await else {
+        panic!("a sync outcome");
+    };
+    assert!(sent.files.unwrap().sent);
+
+    wire(&b, Request::SyncNow).await.unwrap();
+    let Ok(Response::FileSync(listed)) = wire(&b, Request::StoredFileSync { book_id: None }).await
+    else {
+        panic!("a file listing");
+    };
+    assert_eq!(listed.paused, None);
+    let [elsewhere] = listed.files.as_slice() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(elsewhere.file.presence, PresenceDto::NotHere);
+    assert_eq!(elsewhere.transfer.kind, FileTransferKindDto::Idle);
+
+    let Ok(Response::FetchedFile(fetched)) = wire(
+        &b,
+        Request::FetchStoredFile {
+            file_id: elsewhere.file.id,
+        },
+    )
+    .await
+    else {
+        panic!("a fetch");
+    };
+    let here = fetched.file.expect("fetched now");
+    assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), b"Middlemarch");
+
+    let Ok(Response::DroppedCopy(dropped)) = wire(
+        &b,
+        Request::DropStoredFileCopy {
+            file_id: elsewhere.file.id,
+        },
+    )
+    .await
+    else {
+        panic!("a drop");
+    };
+    assert_eq!(dropped, DropOutcomeDto::Dropped);
+    assert_eq!(
+        code_of(wire(&b, Request::FetchStoredFile { file_id: 9_999 }).await),
+        ErrorCode::NotFound
+    );
+}

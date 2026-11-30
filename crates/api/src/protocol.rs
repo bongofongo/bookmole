@@ -1143,6 +1143,27 @@ pub enum Request {
     TidyStoredFiles {
         dry_run: bool,
     },
+    /// The book files sync carries (one book's, or all with `null`): whether this device holds
+    /// each, and what waits to be sent or fetched and why. `not_found` for an unknown book.
+    /// Answered with `FileSync`.
+    StoredFileSync {
+        #[serde(default)]
+        book_id: Option<i64>,
+    },
+    /// Fetches a book's file that only other devices hold, now; a file this device holds under
+    /// another book is copied from there. The request is kept when it cannot finish, and later
+    /// syncs carry it on. `invalid_input` while the library's files live in calibre on this
+    /// device. Answered with `FetchedFile`.
+    FetchStoredFile {
+        file_id: i64,
+    },
+    /// Deletes this device's copy of a book's file, only where sync can promise it back: the
+    /// server holds it whole and nothing written here naming it is unsent. Otherwise the copy is
+    /// kept and the answer says so. The record stays; `FetchStoredFile` brings the file back.
+    /// Answered with `DroppedCopy`.
+    DropStoredFileCopy {
+        file_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1317,6 +1338,9 @@ pub enum Response {
     StoredFiles(Vec<StoredFileDto>),
     CalibreCopy(CalibreCopyReportDto),
     StoreMoves(Vec<StoreMoveDto>),
+    FileSync(FileSyncDto),
+    FetchedFile(FetchedFileDto),
+    DroppedCopy(DropOutcomeDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

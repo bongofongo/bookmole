@@ -6913,6 +6913,234 @@ impl From<bookmole::StoredFile> for StoredFileDto {
     }
 }
 
+wire_enum! {
+    /// Why a book's file waits to move between devices, as the last attempt found.
+    /// `over_allowance`: the library stores no more files on the server, and rows still sync.
+    /// `not_entitled`: files are not sent, and fetching goes on. `not_on_server`: the device that
+    /// holds the file has not sent it yet. `damaged`: what the server sent failed its check and
+    /// was thrown away. `not_held`: this device lacks the bytes its record names. `try_later`: a
+    /// refusal this build does not know, tried again later.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    FileRefusalDto <=> bookmole::FileRefusal {
+        NotOffered, NotEntitled, OverAllowance, LibraryFull, TooLarge, NotOnServer, Damaged,
+        NotHeld, TryLater
+    }
+}
+
+wire_enum! {
+    /// Why no file moves between this device and the others.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    FilesPausedDto <=> bookmole::FilesPaused { SyncOff, CalibreHome }
+}
+
+wire_enum! {
+    /// `kept`: sync cannot yet promise the file can be had again (it is not on the server yet,
+    /// or something written here is not sent), so the copy stays.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    DropOutcomeDto <=> bookmole::DropOutcome { Dropped, Kept }
+}
+
+/// Where a book's file stands between this device and the others.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferKindDto {
+    /// Nothing waits: the file is here, or is elsewhere and was not asked for here.
+    Idle,
+    /// Waiting to be sent from here.
+    ToSend,
+    /// Asked for here and not arrived.
+    ToFetch,
+    /// Another run on this device is fetching it now.
+    Fetching,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferDto {
+    pub kind: FileTransferKindDto,
+    /// What refused it last, for `to_send` and `to_fetch`.
+    #[serde(default)]
+    pub refused: Option<FileRefusalDto>,
+    /// Chunks written so far of `chunks`, for `to_fetch` and `fetching`.
+    #[serde(default)]
+    pub chunks_done: Option<u64>,
+    #[serde(default)]
+    pub chunks: Option<u64>,
+}
+
+impl From<bookmole::FileTransfer> for FileTransferDto {
+    fn from(t: bookmole::FileTransfer) -> Self {
+        use bookmole::FileTransfer as T;
+        let (kind, refused, progress) = match t {
+            T::Idle => (FileTransferKindDto::Idle, None, None),
+            T::ToSend { refused } => (FileTransferKindDto::ToSend, refused, None),
+            T::ToFetch {
+                chunks_done,
+                chunks,
+                refused,
+            } => (
+                FileTransferKindDto::ToFetch,
+                refused,
+                Some((chunks_done, chunks)),
+            ),
+            T::Fetching {
+                chunks_done,
+                chunks,
+            } => (
+                FileTransferKindDto::Fetching,
+                None,
+                Some((chunks_done, chunks)),
+            ),
+        };
+        FileTransferDto {
+            kind,
+            refused: refused.map(Into::into),
+            chunks_done: progress.map(|(done, _)| done),
+            chunks: progress.map(|(_, all)| all),
+        }
+    }
+}
+
+/// A book's file sync carries, with where it stands.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedFileDto {
+    /// `presence` says whether this device holds it: `not_here` is a file only other devices hold.
+    pub file: StoredFileDto,
+    pub transfer: FileTransferDto,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSyncDto {
+    /// Why no file moves on this device, if none does.
+    #[serde(default)]
+    pub paused: Option<FilesPausedDto>,
+    pub files: Vec<SyncedFileDto>,
+}
+
+impl From<bookmole::FileSync> for FileSyncDto {
+    fn from(s: bookmole::FileSync) -> Self {
+        let bookmole::FileSync { paused, files } = s;
+        FileSyncDto {
+            paused: paused.map(Into::into),
+            files: files
+                .into_iter()
+                .map(|f| SyncedFileDto {
+                    file: f.file.into(),
+                    transfer: f.transfer.into(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Why the work on files stopped short: `rate_limited` when the server asked this device to wait
+/// or refused in a way this build does not know (a later sync carries on), `store_unavailable`,
+/// or a sync error.
+fn files_failure(f: bookmole::FilesFailure) -> ApiError {
+    use crate::error::ErrorCode;
+    let message = f.to_string();
+    match f {
+        bookmole::FilesFailure::TryLater => ApiError::new(ErrorCode::RateLimited, message),
+        bookmole::FilesFailure::StoreUnavailable(_) => {
+            ApiError::new(ErrorCode::StoreUnavailable, message)
+        }
+        bookmole::FilesFailure::Sync(e) => ApiError::from(EngineError::from(e)),
+        bookmole::FilesFailure::Other(_) => ApiError::new(ErrorCode::Internal, message),
+    }
+}
+
+/// What one sync did with book files: whether things happened, never how many.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesOutcomeDto {
+    /// Files of this device's are on the server now.
+    pub sent: bool,
+    /// Files asked for here arrived.
+    pub fetched: bool,
+    /// Sending stopped for the whole library.
+    #[serde(default)]
+    pub stopped: Option<FileRefusalDto>,
+    /// Some file still waits to be sent or fetched; later syncs carry on.
+    pub waiting: bool,
+    #[serde(default)]
+    pub failed: Option<ApiError>,
+}
+
+impl From<bookmole::FilesOutcome> for FilesOutcomeDto {
+    fn from(o: bookmole::FilesOutcome) -> Self {
+        let bookmole::FilesOutcome {
+            sent,
+            fetched,
+            stopped,
+            waiting,
+            failed,
+        } = o;
+        FilesOutcomeDto {
+            sent,
+            fetched,
+            stopped: stopped.map(Into::into),
+            waiting,
+            failed: failed.map(files_failure),
+        }
+    }
+}
+
+/// What asking for a book's file did. `file` is set once the file is on this device; otherwise
+/// the request is kept, later syncs carry it on, and `transfer` and `failed` say where it stands.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedFileDto {
+    #[serde(default)]
+    pub file: Option<StoredFileDto>,
+    pub transfer: FileTransferDto,
+    #[serde(default)]
+    pub failed: Option<ApiError>,
+}
+
+impl From<bookmole::FetchOutcome> for FetchedFileDto {
+    fn from(o: bookmole::FetchOutcome) -> Self {
+        match o {
+            bookmole::FetchOutcome::Here(file) => FetchedFileDto {
+                file: Some(file.into()),
+                transfer: bookmole::FileTransfer::Idle.into(),
+                failed: None,
+            },
+            bookmole::FetchOutcome::Waiting { transfer, failed } => FetchedFileDto {
+                file: None,
+                transfer: transfer.into(),
+                failed: failed.map(files_failure),
+            },
+        }
+    }
+}
+
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -7320,6 +7548,13 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub copied_other_device: Option<bool>,
+    /// What happened to book files once the rows were synced: sent from here, or fetched where
+    /// asked for. A failure here never fails the sync. `null` where files do not move on this
+    /// device (sync off, or the library's files live in calibre), or from a build that does not
+    /// say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub files: Option<FilesOutcomeDto>,
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -7336,6 +7571,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             needs_update,
             copied_here,
             copied_elsewhere,
+            files,
         } = o;
         SyncOutcomeDto {
             received,
@@ -7349,6 +7585,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             needs_update: Some(needs_update),
             copied_device: Some(copied_here),
             copied_other_device: Some(copied_elsewhere),
+            files: files.map(Into::into),
         }
     }
 }

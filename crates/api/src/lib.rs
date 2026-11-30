@@ -2078,6 +2078,15 @@ impl Api {
             R::CopyFromCalibre { dry_run } => {
                 Response::CalibreCopy(self.copy_from_calibre(dry_run).await?)
             }
+            R::StoredFileSync { book_id } => {
+                Response::FileSync(self.stored_file_sync(book_id).await?)
+            }
+            R::FetchStoredFile { file_id } => {
+                Response::FetchedFile(self.fetch_stored_file(file_id).await?)
+            }
+            R::DropStoredFileCopy { file_id } => {
+                Response::DroppedCopy(self.drop_stored_file_copy(file_id).await?)
+            }
             R::TidyStoredFiles { dry_run } => {
                 Response::StoreMoves(self.tidy_stored_files(dry_run).await?)
             }
@@ -2547,6 +2556,18 @@ impl Api {
 
     pub async fn tidy_stored_files(&self, dry_run: bool) -> ApiResult<Vec<StoreMoveDto>> {
         Ok(map(self.engine.tidy_stored_files(dry_run).await?))
+    }
+
+    pub async fn stored_file_sync(&self, book_id: Option<i64>) -> ApiResult<FileSyncDto> {
+        Ok(self.engine.stored_file_sync(book_id).await?.into())
+    }
+
+    pub async fn fetch_stored_file(&self, file_id: i64) -> ApiResult<FetchedFileDto> {
+        Ok(self.engine.fetch_stored_file(file_id).await?.into())
+    }
+
+    pub async fn drop_stored_file_copy(&self, file_id: i64) -> ApiResult<DropOutcomeDto> {
+        Ok(self.engine.drop_stored_file_copy(file_id).await?.into())
     }
 
     pub async fn relocate_copy_file(&self, copy_id: i64, path: &str) -> ApiResult<CopyDto> {
