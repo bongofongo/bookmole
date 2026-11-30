@@ -320,6 +320,14 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             ids.join(", ")
         ));
     }
+    if let Some(files) = &o.files {
+        if files.sent {
+            lines.push("sent this computer's book files that the server lacked.".to_string());
+        }
+        if files.fetched {
+            lines.push("fetched the book files asked for here.".to_string());
+        }
+    }
     if o.duplicates_arrived == Some(true) {
         lines.push(
             "some of what came in may already have been here; `bookmole sync duplicates` \
@@ -331,36 +339,62 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
 }
 
 /// What a sync left for later, for stderr.
-fn warnings(o: &SyncOutcome) -> Vec<&'static str> {
-    let mut lines = Vec::new();
+fn warnings(o: &SyncOutcome) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(files) = &o.files {
+        if let Some(stopped) = files.stopped {
+            lines.push(format!(
+                "book files were not sent: {}.",
+                super::files::refusal_words(stopped)
+            ));
+        }
+        if let Some(failed) = &files.failed {
+            lines.push(format!(
+                "work on book files stopped ({failed}); the books, notes and highlights synced \
+                 all the same, and the next sync carries on."
+            ));
+        }
+        if files.waiting {
+            lines.push(
+                "some book files still wait to be sent or fetched; `bookmole files transfers` \
+                 says which and why."
+                    .to_string(),
+            );
+        }
+    }
     if !o.held.is_empty() {
         lines.push(
             "some changes from other devices wait on others that have not arrived; the next \
-             sync tries them again.",
+             sync tries them again."
+                .to_string(),
         );
     }
     if o.blocked {
         lines.push(
             "reading stopped at a change from a device the server does not list yet; the next \
-             sync tries again.",
+             sync tries again."
+                .into(),
         );
     }
     if o.needs_update {
         lines.push(
             "reading stopped at a change a newer version of bookmole wrote; update bookmole to \
-             bring in the rest. what changed here was still sent.",
+             bring in the rest. what changed here was still sent."
+                .into(),
         );
     }
     if o.copied_here {
         lines.push(
             "another copy of this library, such as a copied data directory or a restored backup, \
-             syncs as this device; on one of the two, `bookmole sync leave`, then join again.",
+             syncs as this device; on one of the two, `bookmole sync leave`, then join again."
+                .into(),
         );
     }
     if o.copied_elsewhere {
         lines.push(
             "two copies of another device's library sync as that one device; on one of the two, \
-             leave and join again.",
+             leave and join again."
+                .into(),
         );
     }
     lines

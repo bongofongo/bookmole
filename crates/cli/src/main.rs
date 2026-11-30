@@ -367,6 +367,18 @@ enum FilesCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// The book files sync carries (one book's, or all): which this computer holds, which only
+    /// other devices hold, and what waits to be sent or fetched and why
+    Transfers { book: Option<String> },
+    /// Fetch a book's files that only other devices hold, now
+    Fetch { book: String },
+    /// Let go of this computer's copy of a book's files, where the sync server holds them whole;
+    /// the records stay and `bookmole files fetch` brings them back. Previews unless --yes
+    Drop {
+        book: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -703,6 +715,13 @@ async fn main() -> Result<()> {
             FilesCmd::Unreferenced => commands::files::unreferenced(&engine).await?,
             FilesCmd::CopyFromCalibre { yes } => commands::files::copy(&engine, yes).await?,
             FilesCmd::Tidy { yes } => commands::files::tidy(&engine, yes).await?,
+            FilesCmd::Transfers { book } => {
+                commands::files::transfers(&engine, book.as_deref()).await?
+            }
+            FilesCmd::Fetch { book } => commands::files::fetch(&engine, &book).await?,
+            FilesCmd::Drop { book, yes } => {
+                commands::files::drop_copies(&engine, &book, yes).await?
+            }
         },
         Cmd::Ko { cmd } => match cmd {
             KoCmd::Import { path, dry_run } => {

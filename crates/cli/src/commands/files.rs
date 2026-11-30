@@ -4,8 +4,9 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use bookmole::{
-    AddOutcome, CalibreCopyOutcome, CalibreCopyReport, Engine, EngineError, FileHome, MoveOutcome,
-    Presence, StoreLocation, StoreState, StoredFile,
+    AddOutcome, CalibreCopyOutcome, CalibreCopyReport, DropOutcome, Engine, EngineError,
+    FetchOutcome, FileHome, FileRefusal, FileTransfer, FilesPaused, MoveOutcome, Presence,
+    StoreLocation, StoreState, StoredFile, SyncedFile,
 };
 
 use super::resolve_one;
@@ -234,6 +235,159 @@ pub async fn tidy(engine: &Engine, yes: bool) -> Result<()> {
         println!("move them: bookmole files tidy --yes");
     }
     Ok(())
+}
+
+pub async fn transfers(engine: &Engine, book: Option<&str>) -> Result<()> {
+    let id = match book {
+        Some(b) => resolve_one(engine, b).await?.id,
+        None => None,
+    };
+    let sync = engine.stored_file_sync(id).await?;
+    if sync.files.is_empty() {
+        println!("sync carries no book file yet: bookmole files add BOOK PATH");
+    }
+    for f in &sync.files {
+        println!("{}", synced_line(f));
+    }
+    match sync.paused {
+        Some(FilesPaused::SyncOff) => eprintln!(
+            "this library does not sync, so no file moves: bookmole sync create SERVER, or \
+             bookmole sync join SERVER"
+        ),
+        Some(FilesPaused::CalibreHome) => eprintln!(
+            "this library's files live in calibre on this computer, so none is sent or fetched \
+             here: bookmole files home bookmole"
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
+pub async fn fetch(engine: &Engine, book: &str) -> Result<()> {
+    let book = resolve_one(engine, book).await?;
+    let id = book.id.expect("a stored book has an id");
+    let files = engine.stored_file_sync(Some(id)).await?.files;
+    let wanted: Vec<&SyncedFile> = files
+        .iter()
+        .filter(|f| f.file.presence != Presence::Present)
+        .collect();
+    if files.is_empty() {
+        println!("sync carries no file of this book: bookmole files add BOOK PATH");
+        return Ok(());
+    }
+    if wanted.is_empty() {
+        println!("this computer holds every file of this book.");
+        return Ok(());
+    }
+    for f in wanted {
+        match engine.fetch_stored_file(f.file.id).await {
+            Ok(FetchOutcome::Here(file)) => println!("fetched      {}", file_line(&file)),
+            Ok(FetchOutcome::Waiting { transfer, failed }) => {
+                println!(
+                    "not here yet {}  {}",
+                    file_line(&f.file),
+                    transfer_words(transfer)
+                );
+                if let Some(failed) = failed {
+                    eprintln!("{failed}; `bookmole sync now` carries the request on.");
+                }
+            }
+            Err(e @ EngineError::StoreUnavailable { .. }) => {
+                bail!("{e}. Nothing was fetched. Point at the folder: bookmole files location PATH")
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+pub async fn drop_copies(engine: &Engine, book: &str, yes: bool) -> Result<()> {
+    let book = resolve_one(engine, book).await?;
+    let id = book.id.expect("a stored book has an id");
+    let here: Vec<SyncedFile> = engine
+        .stored_file_sync(Some(id))
+        .await?
+        .files
+        .into_iter()
+        .filter(|f| f.file.presence == Presence::Present)
+        .collect();
+    if here.is_empty() {
+        println!("this computer holds no file of this book that sync carries.");
+        return Ok(());
+    }
+    if !yes {
+        for f in &here {
+            println!("would let go {}", file_line(&f.file));
+        }
+        println!(
+            "a copy is let go only once the sync server holds the file whole; the record stays, \
+             and `bookmole files fetch BOOK` brings the file back."
+        );
+        println!("let go: bookmole files drop BOOK --yes");
+        return Ok(());
+    }
+    for f in &here {
+        match engine.drop_stored_file_copy(f.file.id).await? {
+            DropOutcome::Dropped => println!("let go       {}", file_line(&f.file)),
+            DropOutcome::Kept => println!(
+                "kept         {}  (not on the sync server yet, or something written here is not \
+                 sent: bookmole sync now, then try again)",
+                file_line(&f.file)
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn synced_line(f: &SyncedFile) -> String {
+    let line = format!("#{:<5} {}", f.file.id, file_line(&f.file));
+    match f.transfer {
+        FileTransfer::Idle => line,
+        t => format!("{line}\n              {}", transfer_words(t)),
+    }
+}
+
+fn transfer_words(t: FileTransfer) -> String {
+    match t {
+        FileTransfer::Idle => "nothing waits".into(),
+        FileTransfer::ToSend { refused: None } => "waiting to be sent".into(),
+        FileTransfer::ToSend { refused: Some(r) } => {
+            format!("waiting to be sent: {}", refusal_words(r))
+        }
+        FileTransfer::ToFetch {
+            chunks_done,
+            chunks,
+            refused: None,
+        } => format!("asked for here; {chunks_done} of {chunks} parts have arrived"),
+        FileTransfer::ToFetch {
+            refused: Some(r), ..
+        } => format!("asked for here: {}", refusal_words(r)),
+        FileTransfer::Fetching {
+            chunks_done,
+            chunks,
+        } => format!("being fetched; {chunks_done} of {chunks} parts have arrived"),
+    }
+}
+
+/// Why a file waits, as the reader is told it.
+pub(crate) fn refusal_words(r: FileRefusal) -> &'static str {
+    match r {
+        FileRefusal::NotOffered => "the sync server does not take files",
+        FileRefusal::NotEntitled => {
+            "the library may not store files on the sync server now; fetching still works"
+        }
+        FileRefusal::OverAllowance => {
+            "the library is over its allowance of stored files; books and notes still sync"
+        }
+        FileRefusal::LibraryFull => "the sync server has no room for another file of this library",
+        FileRefusal::TooLarge => "the file is larger than the sync server takes",
+        FileRefusal::NotOnServer => "the device that holds it has not sent it yet",
+        FileRefusal::Damaged => {
+            "what the sync server sent failed its check and was thrown away; it is tried again"
+        }
+        FileRefusal::NotHeld => "this computer does not hold the bytes its record names",
+        FileRefusal::TryLater => "the sync server refused it for now; it is tried again",
+    }
 }
 
 fn print_copy(report: &CalibreCopyReport) {
