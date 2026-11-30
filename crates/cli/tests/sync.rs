@@ -307,6 +307,66 @@ fn two_processes_sync_a_library_and_one_leaves_and_joins_again() {
 /// The code is read only from stdin or a prompt, and no refusal repeats it or what was typed
 /// as a server address.
 #[test]
+fn a_book_file_goes_up_with_a_sync_and_comes_down_only_when_asked() {
+    let server = TestServer::default();
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (Device::new(), Device::new());
+    a.add("Middlemarch", "9780141439549");
+    for d in [&a, &b] {
+        d.run(&["files", "home", "bookmole", "--yes"]);
+    }
+    let code = the_code(&a.run(&["sync", "create", &url, "--label", "Study"]));
+    let joined = b.try_run_with_stdin(
+        &["sync", "join", &url, "--label", "Reading chair"],
+        &format!("{code}\n"),
+    );
+    assert!(joined.ok, "{}", joined.text());
+    let bytes = b"Middlemarch, a study of provincial life";
+    let epub = a.root.path().join("Middlemarch.epub");
+    std::fs::write(&epub, bytes).unwrap();
+    a.run(&["files", "add", "Middlemarch", epub.to_str().unwrap()]);
+
+    let sent = a.run(&["sync", "now"]);
+    assert!(
+        sent.stdout.contains("sent this computer's book files"),
+        "{}",
+        sent.text()
+    );
+    b.run(&["sync", "now"]);
+    let listed = b.run(&["files", "transfers"]);
+    assert!(listed.stdout.contains("elsewhere"), "{}", listed.text());
+    let stored = b
+        .data_dir()
+        .join("books/George Eliot/Middlemarch/Middlemarch.epub");
+    assert!(!stored.exists(), "nothing is fetched unasked");
+
+    let fetched = b.run(&["files", "fetch", "Middlemarch"]);
+    assert!(fetched.stdout.starts_with("fetched"), "{}", fetched.text());
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    let again = b.run(&["files", "fetch", "Middlemarch"]);
+    assert!(
+        again.stdout.contains("holds every file"),
+        "{}",
+        again.text()
+    );
+
+    let preview = b.run(&["files", "drop", "Middlemarch"]);
+    assert!(
+        preview.stdout.contains("would let go") && preview.stdout.contains("--yes"),
+        "{}",
+        preview.text()
+    );
+    assert!(stored.exists(), "a preview deletes nothing");
+    let dropped = b.run(&["files", "drop", "Middlemarch", "--yes"]);
+    assert!(dropped.stdout.starts_with("let go"), "{}", dropped.text());
+    assert!(!stored.exists());
+    let listed = b.run(&["files", "transfers", "Middlemarch"]);
+    assert!(listed.stdout.contains("elsewhere"), "{}", listed.text());
+}
+
+#[test]
 fn the_recovery_code_never_goes_where_it_could_be_kept() {
     let server = TestServer::default();
     let http = server.serve().unwrap();
