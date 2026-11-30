@@ -4,6 +4,7 @@
 
 pub mod apple_books;
 pub mod book;
+pub mod book_store;
 pub mod calibre;
 pub mod cloud_folder;
 pub mod config;
@@ -46,6 +47,7 @@ pub mod search;
 pub mod sort;
 pub mod spreadsheet;
 pub mod storage;
+pub mod store_path;
 pub(crate) mod sync;
 pub(crate) mod volumes;
 pub mod watch;
@@ -62,6 +64,10 @@ pub use apple_books::{
     link_apple_books_asset,
 };
 pub use book::{Book, ReadingState, isbn10_to_13, normalize_isbn, series_index_text};
+pub use book_store::{
+    AddOutcome, AddedFile, CalibreCopyEntry, CalibreCopyOutcome, CalibreCopyReport, MoveOutcome,
+    Presence, StoreLocation, StoreMove, StoreState, StoredFile,
+};
 pub use calibre::{
     Calibre, CalibreBook, CalibreBookReport, CalibreMatch, CalibreReport, CalibreRowState,
     ImportOptions as CalibreImportOptions, UnmatchedCalibreBook,
@@ -153,6 +159,7 @@ pub use storage::{
     ReadingsAlike, RefillReport, ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit,
     SearchSource, Setting, Source, StatusFilter, Storage, parse_local_date,
 };
+pub use storage::{FileHome, FileHomeRow};
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_server;
@@ -452,6 +459,22 @@ fn existing_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn reconcile_book_store(storage: &Storage, default_root: &Path) {
+    let root = match storage.file_home().await {
+        Ok(home) => home
+            .root
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_root.to_path_buf()),
+        Err(e) => {
+            tracing::warn!(class = ?ErrorClass::from(&e), "could not read the home of files");
+            return;
+        }
+    };
+    if let Err(e) = book_store::reconcile(storage, &root).await {
+        tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
+    }
+}
+
 pub(crate) struct ReadableFile {
     pub path: PathBuf,
     pub sha256: String,
@@ -474,6 +497,7 @@ impl Engine {
             .build()?;
         let storage = Storage::open_with_vault(&config.db_url, Some(&config.vault_dir)).await?;
         reroot_covers(&storage, &config.images_dir).await;
+        reconcile_book_store(&storage, &config.books_dir).await;
         if let Err(e) = storage.purge_search_cache(storage::now_unix()).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not purge kept searches");
         }
@@ -1038,8 +1062,9 @@ impl Engine {
         Ok(inside.then_some(book))
     }
 
-    /// Deletes a book, its cover and the ebook files it owned.
+    /// Deletes a book, its cover and the ebook files it owned in the content store.
     /// Files are listed before the delete; a cover is removed only when no other book references it.
+    /// A file in the book store stays on disk, recorded as unreferenced.
     pub async fn delete_book(&self, id: i64) -> Result<()> {
         let files = self.storage.book_files(id).await?;
         if let Some(cover) = self.storage.delete_book(id).await? {
@@ -1141,6 +1166,9 @@ impl Engine {
         self.storage
             .enrich_book(book_id, fields, Some(Source::User))
             .await?;
+        if fields.title.is_some() || !fields.authors.is_empty() {
+            self.follow_book_in_store(book_id).await;
+        }
         self.storage
             .get_book(book_id)
             .await?
@@ -1580,13 +1608,53 @@ impl Engine {
         }))
     }
 
-    /// A readable file of one format: a kept store file first, else the first `path` place whose
-    /// file is on disk and whose copy is not `unreadable`. A gone file is skipped, never an error.
+    /// The one way a book's file is found to be read. When Bookmole is the home of files, the book
+    /// store's file comes first; then a file kept in the content store, then the first `path`
+    /// place whose file is on disk and whose copy is not `unreadable`, then (when calibre is the
+    /// home) the book store's. A gone file is skipped, never an error.
     pub(crate) async fn readable_file(
         &self,
         book_id: i64,
         format: &str,
     ) -> Result<Option<ReadableFile>> {
+        let home = self.storage.file_home().await?.home;
+        if home == FileHome::Bookmole
+            && let Some(file) = self.store_readable(book_id, format).await?
+        {
+            return Ok(Some(file));
+        }
+        if let Some(file) = self.other_readable(book_id, format).await? {
+            return Ok(Some(file));
+        }
+        if home == FileHome::Calibre {
+            return self.store_readable(book_id, format).await;
+        }
+        Ok(None)
+    }
+
+    async fn store_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
+        let location = self.store_location().await?;
+        for file in self.storage.store_files_for_book(book_id).await? {
+            if file.format != format
+                || book_store::presence(&location.root, location.state, &file) != Presence::Present
+            {
+                continue;
+            }
+            if let Some(path) = file
+                .place
+                .as_ref()
+                .and_then(|p| store_path::resolve(&location.root, &p.rel_path).ok())
+            {
+                return Ok(Some(ReadableFile {
+                    path,
+                    sha256: file.sha256,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn other_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
         if let Some(file) = self
             .storage
             .book_files(book_id)
@@ -1648,6 +1716,198 @@ impl Engine {
         self.storage.delete_place(PlaceKind::Store, sha256).await?;
         std::fs::remove_file(self.file_path(&file)).ok();
         Ok(true)
+    }
+
+    /// Where this library's ebook files live, on this device.
+    pub async fn file_home(&self) -> Result<FileHomeRow> {
+        self.storage.file_home().await
+    }
+
+    /// Records the home of files. Making Bookmole the home copies nothing by itself: the one copy
+    /// from calibre is [`Engine::copy_from_calibre`]. Making calibre the home again leaves the book
+    /// store's files where they are, still listed, and reading goes to calibre's first. Safe to
+    /// repeat.
+    pub async fn set_file_home(&self, home: FileHome) -> Result<FileHomeRow> {
+        self.storage.set_file_home(home).await
+    }
+
+    /// The book store's folder and what it is like now. Writes a probe file inside it and removes
+    /// it, to tell a read-only folder from a writable one.
+    pub async fn store_location(&self) -> Result<StoreLocation> {
+        let chosen = self.storage.file_home().await?.root;
+        let is_default = chosen.is_none();
+        let root = chosen
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.books_dir.clone());
+        let state = book_store::state_of(&root, is_default);
+        Ok(StoreLocation {
+            root,
+            is_default,
+            state,
+        })
+    }
+
+    /// Points the book store at another folder (`None`: the default beside the vault). Moves no
+    /// file: a reader who moved the folder points here at its new place and every file is found
+    /// again, since paths are kept relative. The folder need not exist yet; it must be absolute
+    /// and outside the vault and the data directory's own folders.
+    pub async fn set_store_location(&self, root: Option<&Path>) -> Result<StoreLocation> {
+        if let Some(root) = root {
+            if !root.is_absolute() {
+                return Err(EngineError::InvalidInput(format!(
+                    "{} is not an absolute path",
+                    root.display()
+                )));
+            }
+            let inside = |dir: &Path| {
+                let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+                root.starts_with(&dir) || dir.starts_with(root)
+            };
+            if inside(&self.config.vault_dir)
+                || inside(&self.config.images_dir)
+                || inside(&self.config.files_dir)
+            {
+                return Err(EngineError::InvalidInput(format!(
+                    "{} overlaps the notes vault or the library's own folders",
+                    root.display()
+                )));
+            }
+        }
+        let text = root.map(|r| r.display().to_string());
+        self.storage.set_store_root(text.as_deref()).await?;
+        let location = self.store_location().await?;
+        if let Err(e) = book_store::reconcile(&self.storage, &location.root).await {
+            tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
+        }
+        Ok(location)
+    }
+
+    /// Copies a file into the book store for `book_id`, at `Author/Title/Title.ext`. The same bytes
+    /// for the same book again write nothing; if this device had lost the file, it is put back.
+    pub async fn add_stored_file(&self, book_id: i64, path: &Path) -> Result<AddedFile> {
+        let location = self.store_location().await?;
+        let root = book_store::writable(&location)?.to_path_buf();
+        let (outcome, id) = book_store::add(&self.storage, &root, book_id, path, None).await?;
+        let file = self.describe_stored(id).await?;
+        Ok(AddedFile { outcome, file })
+    }
+
+    /// A book's files in the book store, with whether this device holds each. An unknown book is
+    /// `NotFound`.
+    pub async fn stored_files(&self, book_id: i64) -> Result<Vec<StoredFile>> {
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        let files = self.storage.store_files_for_book(book_id).await?;
+        self.describe_all(files).await
+    }
+
+    /// Files whose book was removed. They stay on disk until the reader removes them.
+    pub async fn unreferenced_stored_files(&self) -> Result<Vec<StoredFile>> {
+        let files = self.storage.unreferenced_store_files().await?;
+        self.describe_all(files).await
+    }
+
+    /// Hashes the files this device holds (one book's, or all) and records any that no longer
+    /// match, then lists them. Reads every byte, so only on the reader's word.
+    pub async fn verify_stored_files(&self, book_id: Option<i64>) -> Result<Vec<StoredFile>> {
+        let files = match book_id {
+            Some(id) => {
+                if self.storage.get_book(id).await?.is_none() {
+                    return Err(EngineError::NotFound(format!("book id {id}")));
+                }
+                self.storage.store_files_for_book(id).await?
+            }
+            None => self.storage.placed_store_files().await?,
+        };
+        let location = self.store_location().await?;
+        book_store::verify(&self.storage, &location.root, location.state, files.clone()).await?;
+        let mut fresh = Vec::with_capacity(files.len());
+        for f in files {
+            if let Some(f) = self.storage.store_file(f.id).await? {
+                fresh.push(f);
+            }
+        }
+        self.describe_all(fresh).await
+    }
+
+    /// The one copy of calibre's files into the book store, owed since Bookmole became the home.
+    /// Copies each file at most once and leaves calibre's library untouched; stopping part-way and
+    /// running again carries on. Once done it copies nothing more: later changes in calibre are
+    /// not followed.
+    pub async fn copy_from_calibre(&self, dry_run: bool) -> Result<CalibreCopyReport> {
+        let location = self.store_location().await?;
+        book_store::copy_from_calibre(&self.storage, &location, dry_run).await
+    }
+
+    /// Moves every book's files to where its title and authors now put them; a change the reader
+    /// did not make through [`Engine::set_book_fields`] moves nothing until this is run.
+    pub async fn tidy_stored_files(&self, dry_run: bool) -> Result<Vec<StoreMove>> {
+        let location = self.store_location().await?;
+        let root = if dry_run {
+            location.root.clone()
+        } else {
+            book_store::writable(&location)?.to_path_buf()
+        };
+        let mut books: Vec<i64> = self
+            .storage
+            .placed_store_files()
+            .await?
+            .into_iter()
+            .filter_map(|f| f.book_id)
+            .collect();
+        books.sort_unstable();
+        books.dedup();
+        let mut moves = Vec::new();
+        for book_id in books {
+            moves.extend(book_store::relocate(&self.storage, &root, book_id, dry_run).await?);
+        }
+        Ok(moves)
+    }
+
+    /// The reader renamed a book or folded two: its folder in the book store follows. Never fails
+    /// the edit; a folder that cannot move now shows its planned path until the reader tidies.
+    async fn follow_book_in_store(&self, book_id: i64) {
+        let moved = async {
+            let location = self.store_location().await?;
+            if location.state != StoreState::Ready {
+                return Ok(Vec::new());
+            }
+            book_store::relocate(&self.storage, &location.root, book_id, false).await
+        }
+        .await;
+        match moved {
+            Ok(moves) => {
+                for m in moves {
+                    if let MoveOutcome::Failed(e) = m.outcome {
+                        tracing::warn!(file_id = m.file_id, error = %e, "a book's file did not follow its new title");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(class = ?ErrorClass::from(&e), "a book's files did not follow its new title");
+            }
+        }
+    }
+
+    async fn describe_stored(&self, id: i64) -> Result<StoredFile> {
+        let file = self
+            .storage
+            .store_file(id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("stored file id {id}")))?;
+        let mut all = self.describe_all(vec![file]).await?;
+        all.pop()
+            .ok_or_else(|| EngineError::Other("a described file".into()))
+    }
+
+    async fn describe_all(&self, files: Vec<storage::StoreFile>) -> Result<Vec<StoredFile>> {
+        let location = self.store_location().await?;
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            out.push(book_store::describe(&self.storage, &location.root, location.state, f).await?);
+        }
+        Ok(out)
     }
 
     #[tracing::instrument(skip(self), fields(path = %path.display()))]
@@ -1946,6 +2206,7 @@ impl Engine {
 
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         let report = self.storage.merge_books(src, dst).await?;
+        self.follow_book_in_store(report.remains).await;
         if let Some(cover) = &report.orphaned_cover {
             let cover = PathBuf::from(cover);
             std::fs::remove_file(images::thumb_path_of(&cover)).ok();

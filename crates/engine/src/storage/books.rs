@@ -1409,6 +1409,14 @@ async fn move_dependents(
         .await?
         .rows_affected() as usize;
 
+    // `store_files` has no foreign key: a row left on `goes` (the remaining book holds the same
+    // bytes) becomes unreferenced when `goes` is deleted, and its file stays.
+    sqlx::query("UPDATE OR IGNORE store_files SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+
     // `external_ids`, `book_tags` and `reading_events` cascade on `books`; losing `external_ids`
     // would make the next Goodreads import recreate the duplicate. `UPDATE OR IGNORE` where a key
     // names the book: both books on one shelf is ordinary, and a day logged for both from one

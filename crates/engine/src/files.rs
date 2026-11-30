@@ -191,7 +191,7 @@ pub fn store(files_dir: &Path, src: &Path) -> Result<Stored> {
     })
 }
 
-fn copy_and_hash(src: &Path, tmp: &Path) -> Result<(String, i64)> {
+pub(crate) fn copy_and_hash(src: &Path, tmp: &Path) -> Result<(String, i64)> {
     let mut reader = std::fs::File::open(src)?;
     let mut writer = std::fs::File::create(tmp)?;
     let mut hasher = Sha256::new();
