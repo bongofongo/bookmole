@@ -1400,6 +1400,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_store_ejected_mid_add_is_never_made_again_at_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Volumes/Books");
+        mark(&root);
+        let store = OpenStore::open(&root, ID).unwrap();
+        let (incoming, name, held) = new_temp(&store).unwrap();
+        drop(held);
+        std::fs::rename(&root, tmp.path().join("ejected")).unwrap();
+
+        let err = place_into(
+            &store,
+            &incoming,
+            &name,
+            "George Eliot/Middlemarch/M.epub",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::StoreUnavailable {
+                    state: StoreState::Missing,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!root.exists(), "the chosen folder was made again");
+        assert!(new_temp(&store).is_ok_and(|_| !root.exists()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_read_only_folder_says_so() {
