@@ -620,7 +620,10 @@ impl State {
                 file_route(&r) && !matches!(r, Route::BatchesClaiming(_) | Route::Settled(_))
             })
         {
-            return Some(json(status, &serde_json::json!({ "code": code })));
+            return Some(json(
+                status,
+                &serde_json::json!({ "code": code, "message": "refused" }),
+            ));
         }
         Some(self.handle(request).unwrap_or_else(refusal))
     }

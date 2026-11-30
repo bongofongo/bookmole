@@ -335,7 +335,7 @@ fn too_large_lines(rows: &[SyncRowTooLarge]) -> Vec<String> {
     rows.iter()
         .map(|t| {
             format!(
-                "`{}` of {} is too long to sync; shorten it and the next sync sends it. \
+                "`{}` of {} is too long to sync; shorten it and the next sync sends it; \
                  everything else syncs.",
                 t.field,
                 row_words(&t.row, &t.place)

@@ -57,6 +57,18 @@ pub(super) struct Kept {
     pub(super) succeeded_at: Option<i64>,
     #[serde(default)]
     pub(super) too_large: Vec<KeptRow>,
+    /// Conflicts the kernel returned to a sync that then failed, and so forgot: the next sync
+    /// that succeeds reports them, first.
+    #[serde(default)]
+    pub(super) conflicts: Vec<KeptConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct KeptConflict {
+    pub(super) collection: String,
+    pub(super) key: Option<String>,
+    pub(super) field: String,
+    pub(super) remote_won: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

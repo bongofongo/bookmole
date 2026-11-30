@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use super::http::{HttpTransport, Origin};
 use super::identity::{self, Identity, Purpose, Registration, Stored};
-use super::report::{self, Kept, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
+use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -302,9 +302,6 @@ pub struct SyncConflict {
 pub(crate) struct Slot {
     pub(crate) held: tokio::sync::Mutex<Held>,
     problem: std::sync::Mutex<Option<SyncError>>,
-    /// Conflicts the kernel returned to a round of a sync that then failed, and so forgot: the
-    /// next sync reports them. Those of a round that failed the kernel keeps itself.
-    returned: std::sync::Mutex<Vec<Vec<Conflict>>>,
     /// The turn of the one run of file transfers at a time; taken after `held` where both are.
     pub(crate) files: tokio::sync::Mutex<()>,
 }
@@ -985,13 +982,8 @@ impl Engine {
     ) -> Result<SyncOutcome> {
         let replica = replica()?;
         let mut outcome = SyncOutcome::default();
-        let mut conflicts = std::mem::take(
-            &mut *self
-                .sync
-                .returned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let carried = report::read(self.data_dir()).conflicts;
+        let mut conflicts: Vec<Vec<Conflict>> = Vec::new();
         let mut busy = 0;
         let mut elsewhere = 0;
         let mut prepared_wrote = false;
@@ -1088,14 +1080,16 @@ impl Engine {
                 None
             }
         };
-        let (reported, after, too_large) =
-            match self.finish(&replica, receiver, &conflicts, too_large).await {
-                Ok(finished) => finished,
-                Err(e) => {
-                    self.keep_returned(conflicts);
-                    return Err(e);
-                }
-            };
+        let (reported, after, too_large) = match self
+            .finish(&replica, receiver, &carried, &conflicts, too_large)
+            .await
+        {
+            Ok(finished) => finished,
+            Err(e) => {
+                self.keep_returned(conflicts);
+                return Err(e);
+            }
+        };
         outcome.conflicts = reported;
         outcome.too_large = too_large;
         outcome.covers_to_fetch = after.covers_to_fetch;
@@ -1109,6 +1103,7 @@ impl Engine {
         &self,
         replica: &Replica,
         receiver: &mut Receiver,
+        carried: &[KeptConflict],
         conflicts: &[Vec<Conflict>],
         too_large: Vec<TooLarge>,
     ) -> Result<(Vec<SyncConflict>, super::After, Vec<SyncRowTooLarge>)> {
@@ -1118,7 +1113,28 @@ impl Engine {
         }
         #[cfg(not(test))]
         let _ = receiver;
-        let reported = self.conflicts_of(replica, conflicts.to_vec()).await?;
+        let fresh = self.conflicts_of(replica, conflicts.to_vec()).await?;
+        let mut reported = Vec::with_capacity(carried.len() + fresh.len());
+        if !carried.is_empty() {
+            let mut conn = self.storage.pool().acquire().await?;
+            for c in carried {
+                if fresh.iter().any(|f| {
+                    (&f.row.collection, &f.row.key, &f.field) == (&c.collection, &c.key, &c.field)
+                }) {
+                    continue;
+                }
+                reported.push(SyncConflict {
+                    row: SyncRow {
+                        collection: c.collection.clone(),
+                        key: c.key.clone(),
+                    },
+                    field: c.field.clone(),
+                    remote_won: c.remote_won,
+                    place: report::place_of(&mut conn, &c.collection, c.key.as_deref()).await?,
+                });
+            }
+        }
+        reported.extend(fresh);
         let after = super::after_sync(
             &self.storage,
             &self.config.images_dir,
@@ -1151,6 +1167,7 @@ impl Engine {
         kept.succeeded = outcome.is_some();
         if let Some(outcome) = outcome {
             kept.succeeded_at = Some(at);
+            kept.conflicts.clear();
             kept.too_large = outcome
                 .too_large
                 .iter()
@@ -1170,12 +1187,28 @@ impl Engine {
 
     /// Keeps the conflicts the kernel returned to a sync that then failed, for the next sync to
     /// report: the kernel forgets a conflict once a sync has returned it.
+    /// They are kept in the data directory, so a restart loses none; those carried from failed
+    /// syncs before stay first.
     fn keep_returned(&self, conflicts: Vec<Vec<Conflict>>) {
-        *self
-            .sync
-            .returned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = conflicts;
+        if conflicts.iter().all(Vec::is_empty) {
+            return;
+        }
+        let dir = self.data_dir();
+        let mut kept = report::read(dir);
+        for c in conflicts.into_iter().flatten() {
+            let c = KeptConflict {
+                collection: c.collection,
+                key: c.key,
+                field: c.field,
+                remote_won: c.remote_won,
+            };
+            kept.conflicts
+                .retain(|k| (&k.collection, &k.key, &k.field) != (&c.collection, &c.key, &c.field));
+            kept.conflicts.push(c);
+        }
+        if let Err(error) = report::write(dir, &kept) {
+            tracing::warn!(%error, "could not keep the conflicts of a sync that failed");
+        }
     }
 }
 
