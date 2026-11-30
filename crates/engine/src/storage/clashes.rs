@@ -225,6 +225,8 @@ async fn open_readings(
         }
     }
     if let Some((age, Some(id))) = held {
+        // Counted once, as the held entity every device compares, or it could lose to itself.
+        open.retain(|(_, row)| *row != id);
         open.push((age, id));
     }
     let Some(newest) = open
@@ -323,4 +325,58 @@ async fn default_scale(
             id,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Book;
+    use crate::storage::Storage;
+
+    /// A held reading whose row here is also among the book's open readings, under the id and
+    /// date its row shows here, older than the held entity's: it is one reading, not two, and
+    /// nothing is put down.
+    #[tokio::test]
+    async fn a_held_reading_found_on_its_book_is_counted_once() {
+        let s = Storage::open("sqlite::memory:").await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        replica
+            .install(&mut s.pool().acquire().await.unwrap())
+            .await
+            .unwrap();
+        let book = s
+            .upsert_book(
+                &Book {
+                    title: Some("Middlemarch".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let reading = s
+            .record_reading(book, None, None, "reading", "manual")
+            .await
+            .unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let made: i64 = sqlx::query_scalar("SELECT created_at FROM readings WHERE id = ?")
+            .bind(reading)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let other = gid_of(&mut conn, &replica, "books", book)
+            .await
+            .unwrap()
+            .unwrap();
+        let losers = open_readings(
+            &mut conn,
+            &replica,
+            &BTreeSet::from([book]),
+            Some(((made + 1, other), Some(reading))),
+        )
+        .await
+        .unwrap();
+        assert!(losers.is_empty());
+    }
 }

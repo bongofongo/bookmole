@@ -712,9 +712,8 @@ async fn made_at(s: &Storage, reading: i64, at: i64) {
         .unwrap();
 }
 
-/// The fault this guards against: an older reading opened elsewhere on the book folded away, or
-/// on the book kept while the open one was on the book folded away, waited on both devices for
-/// ever, and the book's two rows with it.
+/// An older reading opened elsewhere on the book folded away, or on the book kept while the open
+/// one is on the book folded away, is put down on both devices, and the fold completes.
 #[tokio::test]
 async fn an_older_reading_opened_elsewhere_on_either_book_of_a_fold_is_put_down() {
     open_readings_meeting_in_a_fold(true, 2_000, 1_000).await;
