@@ -666,6 +666,14 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             lines.push("fetched the book files asked for here.".to_string());
         }
     }
+    if let Some(covers) = &o.covers {
+        if covers.sent {
+            lines.push("sent covers chosen or taken from files here.".to_string());
+        }
+        if covers.fetched {
+            lines.push("brought in covers chosen on other devices.".to_string());
+        }
+    }
     if o.duplicates_arrived == Some(true) {
         lines.push(
             "some of what came in may already have been here; `bookmole sync duplicates` \
@@ -701,6 +709,25 @@ fn warnings(o: &SyncOutcome) -> Vec<String> {
         }
     }
     lines.extend(too_large_lines(&o.too_large));
+    if let Some(covers) = &o.covers {
+        if let Some(stopped) = covers.stopped {
+            lines.push(format!(
+                "covers were not sent: {}.",
+                super::files::refusal_words(stopped)
+            ));
+        }
+        if let Some(failed) = &covers.failed {
+            lines.push(format!(
+                "work on covers stopped ({failed}); the books, notes and highlights synced all \
+                 the same, and the next sync carries on."
+            ));
+        }
+        if covers.waiting {
+            lines.push(
+                "some covers still wait to be sent or to arrive; later syncs carry on.".to_string(),
+            );
+        }
+    }
     if !o.held.is_empty() {
         lines.push(
             "some changes from other devices wait on others that have not arrived; the next \

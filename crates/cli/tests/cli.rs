@@ -592,6 +592,40 @@ fn set_writes_the_series_pair_and_refuses_half_of_it() {
 }
 
 #[test]
+fn set_makes_an_image_the_books_cover_and_refuses_what_is_not_one() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let id = cli.run(&["list"]).book_id();
+
+    let text = cli.root.path().join("notes.txt");
+    std::fs::write(&text, "not a picture").unwrap();
+    let refused = cli.try_run(&["set", &id, "--cover", text.to_str().unwrap()]);
+    assert!(!refused.ok, "text is not a cover");
+    assert!(
+        refused.stderr.contains("not an image"),
+        "{}",
+        refused.stderr
+    );
+
+    let png = cli.root.path().join("cover.png");
+    std::fs::write(
+        &png,
+        [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+    cli.run(&["set", &id, "--cover", png.to_str().unwrap()])
+        .has("the cover is yours now");
+}
+
+#[test]
 fn the_cover_back_fill_is_reachable_from_the_binary() {
     let cli = Cli::new();
     let device = cli.root.path().join("device");

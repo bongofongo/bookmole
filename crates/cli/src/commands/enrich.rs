@@ -206,6 +206,9 @@ pub struct SetArgs {
     /// Fractional is fine. Refused when the book is in no series and `--series` is not given.
     #[arg(long = "series-index")]
     pub series_index: Option<f64>,
+    /// An image to make the book's cover, as yours; sync carries it to your other devices
+    #[arg(long)]
+    pub cover: Option<std::path::PathBuf>,
 }
 
 /// Fields written here are stamped `user` and are never overwritten by provider merges.
@@ -237,7 +240,7 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         }
     }
 
-    if is_empty(&fields) {
+    if is_empty(&fields) && args.cover.is_none() {
         bail!("nothing to set — name at least one field (--help lists them)");
     }
     if let Some(orphan) = orphan_index(&fields, &book) {
@@ -248,6 +251,16 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         );
     }
 
+    if let Some(image) = &args.cover {
+        let after = engine.set_book_cover(id, image).await?;
+        println!(
+            "{} — the cover is yours now; the next sync carries it to your other devices.",
+            after.display_title()
+        );
+        if is_empty(&fields) {
+            return Ok(());
+        }
+    }
     let after = engine.set_book_fields(id, &fields).await?;
     println!("{} — set, and recorded as yours:", after.display_title());
     for (field, value) in changed(&fields) {
