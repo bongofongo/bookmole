@@ -727,6 +727,13 @@ fn warnings(o: &SyncOutcome) -> Vec<String> {
                 "some covers still wait to be sent or to arrive; later syncs carry on.".to_string(),
             );
         }
+        if covers.declined {
+            lines.push(
+                "a cover another device named was refused here and is not shown: it is larger \
+                 than a cover may be, or not an image bookmole reads."
+                    .to_string(),
+            );
+        }
     }
     if !o.held.is_empty() {
         lines.push(
