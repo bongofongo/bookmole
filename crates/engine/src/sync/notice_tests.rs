@@ -516,30 +516,17 @@ async fn one_fold_made_on_two_devices_either_way_round_keeps_one_reading() {
     }
 }
 
-/// While one device folds two readings, the other attaches a highlight and a reflection to the
-/// row the fold removes. Those arrive pointing at a reading that is gone: they are kept, attached
-/// to the book and to no reading, as any highlight or note of a deleted reading is.
+/// While one device folds two readings, the other, not yet synced, attaches a highlight and a
+/// note to the row the fold removes. They stay attached to the one reading left, on both devices.
 #[tokio::test]
-async fn what_another_device_attaches_to_the_removed_reading_is_kept_on_no_reading() {
+async fn what_another_device_attaches_to_the_removed_reading_follows_the_reading_kept() {
     let ((ra, a), (rb, b), [one, two]) = folded_pair().await;
+    let on_b = [
+        same_row((&ra, &a), (&rb, &b), "readings", one).await,
+        same_row((&ra, &a), (&rb, &b), "readings", two).await,
+    ];
     let stays = a.merge_readings(one, two).await.unwrap();
-    let goes = if stays == one { two } else { one };
-    let gid = ra
-        .gid_of(&mut a.pool().acquire().await.unwrap(), "readings", goes)
-        .await
-        .unwrap();
-    assert!(gid.is_some());
-    let goes_on_b: i64 = rb
-        .key_for_gid(
-            &mut b.pool().acquire().await.unwrap(),
-            "readings",
-            gid.unwrap(),
-        )
-        .await
-        .unwrap()
-        .and_then(|k| serde_json::from_str::<Vec<i64>>(&k).ok())
-        .and_then(|k| k.first().copied())
-        .unwrap();
+    let goes_on_b = if stays == one { on_b[1] } else { on_b[0] };
     let book = book_on(&b).await;
     let h = b
         .insert_highlight(book, &passage("A third passage, marked late."))
@@ -571,24 +558,84 @@ async fn what_another_device_attaches_to_the_removed_reading_is_kept_on_no_readi
     exchange((&ra, &a), (&rb, &b)).await;
     for s in [&a, &b] {
         assert_eq!(count(s, "SELECT count(*) FROM readings").await, 1);
-        assert_eq!(count(s, "SELECT count(*) FROM highlights").await, 3);
         assert_eq!(
             count(
                 s,
-                "SELECT count(*) FROM highlights WHERE reading_id IS NULL"
+                "SELECT count(*) FROM highlights WHERE reading_id = (SELECT id FROM readings)"
             )
             .await,
-            1
+            3
         );
         assert_eq!(
             count(
                 s,
-                "SELECT count(*) FROM notes WHERE file_path = 'Romola/late.md' AND reading_id IS NULL"
+                "SELECT count(*) FROM notes WHERE file_path = 'Romola/late.md'
+                    AND reading_id = (SELECT id FROM readings)"
             )
             .await,
             1
         );
     }
+}
+
+/// While one device folds two copies, the other, not yet synced, marks a passage in the copy the
+/// fold removes and records where that copy's file lies on it, which no other device is told.
+/// Both follow the copy kept.
+#[tokio::test]
+async fn what_another_device_adds_to_the_removed_copy_follows_the_copy_kept() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    let one = print_copy(&a, book, CopyForm::Print).await;
+    let two = print_copy(&a, book, CopyForm::Print).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let on_b = [
+        same_row((&ra, &a), (&rb, &b), "copies", one).await,
+        same_row((&ra, &a), (&rb, &b), "copies", two).await,
+    ];
+    let stays = a.merge_copies(one, two).await.unwrap();
+    let goes_b = if stays == one { on_b[1] } else { on_b[0] };
+    let h = b
+        .insert_highlight(
+            book_on(&b).await,
+            &passage("Marked in the copy folded away."),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE highlights SET copy_id = ? WHERE id = ?")
+        .bind(goes_b)
+        .bind(h)
+        .execute(b.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO copy_places (copy_id, kind, ref, last_seen_at) VALUES (?, 'path', ?, 1)",
+    )
+    .bind(goes_b)
+    .bind("/books/Romola.epub")
+    .execute(b.pool())
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM copies").await, 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM highlights WHERE copy_id = (SELECT id FROM copies)"
+            )
+            .await,
+            1
+        );
+    }
+    assert_eq!(
+        count(
+            &b,
+            "SELECT count(*) FROM copy_places WHERE copy_id = (SELECT id FROM copies)"
+        )
+        .await,
+        1
+    );
 }
 
 /// The row on `to` that is the row `id` of `from`.

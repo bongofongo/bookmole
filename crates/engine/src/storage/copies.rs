@@ -161,6 +161,10 @@ async fn fold_copies(
     } else {
         k.tenure
     };
+    super::duplicates::carry_marks(conn, DuplicateKind::Copies, goes, stays).await?;
+    // After, not before: once declared one, the remaining row shows each field's latest write of
+    // either copy until these are written over it.
+    super::fold_away(conn, "copies", stays, goes).await?;
     sqlx::query(
         "UPDATE copies SET form = ?, tenure = ?, have_now = ?, from_whom = ?, app = ?,
                 location = ?, started_at = ?, due_at = ?, ended_at = ?, lent_to = ?,
@@ -183,11 +187,6 @@ async fn fold_copies(
     .bind(stays)
     .execute(&mut *conn)
     .await?;
-    super::duplicates::carry_marks(conn, DuplicateKind::Copies, goes, stays).await?;
-    sqlx::query("DELETE FROM copies WHERE id = ?")
-        .bind(goes)
-        .execute(&mut *conn)
-        .await?;
     Ok(())
 }
 

@@ -982,11 +982,15 @@ impl Storage {
     /// nothing, but is not found: no stored state tells that from a wrong id, so the error names
     /// `src` as the book that remains if the two were folded already.
     ///
-    /// Across devices, as long as it is a delete of one row and edits to the other: another
-    /// device that has not made the same fold loses the removed book's local file and device
-    /// links; two devices folding overlapping but different pairs of books before they sync can
-    /// still lose one book's dependents; and anything added under the removed book on a device
-    /// that has not synced yet goes with it.
+    /// In a library that syncs, the two books are declared one record ([`super::fold_away`]), so
+    /// every device folds them: its local files and device links of either follow the book that
+    /// remains there, folds of overlapping pairs made on two devices join all the books, and what
+    /// a device that has not synced yet adds under either book stays. Where sync refuses, as for
+    /// two books with different ISBNs, and in a library that does not sync, the fold is a delete
+    /// of one row and edits to the other: another device that has not made the same fold loses
+    /// the removed book's local file and device links; two devices folding overlapping but
+    /// different pairs of books before they sync can still lose one book's dependents; and
+    /// anything added under the removed book on a device that has not synced yet goes with it.
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         let mut report = MergeReport {
             remains: dst,
@@ -1043,28 +1047,30 @@ impl Storage {
 
         // `goes` before the remaining row's details: isbn_10 and isbn_13 are UNIQUE, so the
         // remaining row cannot take an ISBN `goes` still holds.
-        sqlx::query("DELETE FROM books WHERE id = ?")
-            .bind(goes)
-            .execute(&mut *tx)
-            .await?;
+        let declared = super::fold_away(&mut tx, "books", stays, goes).await?;
 
         // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
-        // off; both books are ours.
-        let (winner, incoming) = if stays == dst {
-            (Winner::Stored, &other)
+        // off; both books are ours. Once declared one, the remaining row shows each field's latest
+        // write of either book, so `dst`'s values are written over it before `src` fills the gaps.
+        let writes: &[(Winner, &Book)] = if declared {
+            &[(Winner::Incoming, &keep), (Winner::Stored, &other)]
+        } else if stays == dst {
+            &[(Winner::Stored, &other)]
         } else {
-            (Winner::Incoming, &keep)
+            &[(Winner::Incoming, &keep)]
         };
         let (modified, id_param) = tail_params();
-        let write = format!(
-            "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
-            merge_set(winner, false, |i, _| format!("?{}", i + 1))
-        );
-        bind_merge_columns(sqlx::query(&write), incoming)?
-            .bind(now_unix())
-            .bind(stays)
-            .execute(&mut *tx)
-            .await?;
+        for &(winner, incoming) in writes {
+            let write = format!(
+                "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
+                merge_set(winner, false, |i, _| format!("?{}", i + 1))
+            );
+            bind_merge_columns(sqlx::query(&write), incoming)?
+                .bind(now_unix())
+                .bind(stays)
+                .execute(&mut *tx)
+                .await?;
+        }
         if stays != dst {
             // Kept only where `dst`'s claim on it came along; otherwise re-derived below.
             sqlx::query("UPDATE books SET sort_title = ? WHERE id = ?")

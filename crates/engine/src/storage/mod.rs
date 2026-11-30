@@ -626,6 +626,96 @@ impl Survivors {
 /// `(created_at, no sync id, sync id, local id)`.
 pub(crate) type Rank = (i64, bool, Option<fongo_sync_sqlite::core::Gid>, i64);
 
+/// Ends a fold of the row `goes` of `table` into `stays`, once everything that names `goes` has
+/// been moved to `stays`. In a library that syncs, the two are declared one record, so every
+/// device folds them, what another device adds under `goes` before it hears of this included;
+/// the row `goes` is removed here without a delete being sent. Otherwise, and wherever the sync
+/// kernel refuses (two books with different ISBNs, a row it holds back or does not show), `goes`
+/// is deleted, as a library that does not sync always does. True when declared.
+pub(crate) async fn fold_away(
+    conn: &mut SqliteConnection,
+    table: &str,
+    stays: i64,
+    goes: i64,
+) -> Result<bool> {
+    if crate::sync::installed(&mut *conn).await? && declare_same(conn, table, stays, goes).await? {
+        return Ok(true);
+    }
+    sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    Ok(false)
+}
+
+/// [`fold_away`]'s declaration, inside a savepoint that is rolled back unless it leaves `stays`
+/// and only `stays`.
+async fn declare_same(
+    conn: &mut SqliteConnection,
+    table: &str,
+    stays: i64,
+    goes: i64,
+) -> Result<bool> {
+    sqlx::query("SAVEPOINT bookmole_declare")
+        .execute(&mut *conn)
+        .await?;
+    let declared = declare_in(conn, table, stays, goes).await;
+    let keep = matches!(declared, Ok(true));
+    if !keep {
+        sqlx::query("ROLLBACK TO bookmole_declare")
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("RELEASE bookmole_declare")
+        .execute(&mut *conn)
+        .await?;
+    declared
+}
+
+async fn declare_in(
+    conn: &mut SqliteConnection,
+    table: &str,
+    stays: i64,
+    goes: i64,
+) -> Result<bool> {
+    // What the delete would have done to rows still naming `goes`; the kernel would otherwise
+    // move them to `stays`, where a unique index may hold them back.
+    let children: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT m.name, f.\"from\", f.on_delete
+           FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+          WHERE m.type = 'table' AND f.\"table\" = ?",
+    )
+    .bind(table)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (child, column, on_delete) in children {
+        let sql = match on_delete.as_str() {
+            "CASCADE" => format!("DELETE FROM {child} WHERE {column} = ?"),
+            "SET NULL" => format!("UPDATE {child} SET {column} = NULL WHERE {column} = ?"),
+            _ => continue,
+        };
+        sqlx::query(&sql).bind(goes).execute(&mut *conn).await?;
+    }
+    let replica = crate::sync::replica()?;
+    let (keep, fold) = (format!("[{stays}]"), format!("[{goes}]"));
+    match replica.declare_same(&mut *conn, table, &keep, &fold).await {
+        Ok(_) => {}
+        Err(fongo_sync_sqlite::Error::Refused(refusal)) => {
+            tracing::debug!(table, %refusal, "not declared one; folding by delete");
+            return Ok(false);
+        }
+        Err(e) => return Err(crate::sync::kernel(e)),
+    }
+    let left: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT id FROM {table} WHERE id IN (?1, ?2) ORDER BY id"
+    ))
+    .bind(stays)
+    .bind(goes)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(left == [stays])
+}
+
 pub(crate) fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }

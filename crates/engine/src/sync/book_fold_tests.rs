@@ -247,9 +247,9 @@ async fn everything_once(s: &Storage) {
 }
 
 /// The fault this guards against: each device removed the row the other kept, and both books went
-/// with everything they carried. Which row remains is the same on both; whose details it shows is
-/// decided field by field among what the two devices wrote, and here only the device that kept
-/// the other book's details wrote any, so those are what both show.
+/// with everything they carried. Each device keeps the row it chose, and the two are one book. Each
+/// device wrote the details its reader kept where the one book showed others, so both show the
+/// later of those writes.
 #[tokio::test]
 async fn one_fold_of_books_made_on_two_devices_either_way_round_keeps_one_book_with_everything() {
     let ((ra, a), (rb, b)) = installed_pair().await;
@@ -261,12 +261,8 @@ async fn one_fold_of_books_made_on_two_devices_either_way_round_keeps_one_book_w
         on_b.remains,
         "both devices keep the same row"
     );
-    let removed_details = if on_a.remains == one {
-        "from the other"
-    } else {
-        "from the one"
-    };
     exchange((&ra, &a), (&rb, &b)).await;
+    let mut shown = Vec::new();
     for s in [&a, &b] {
         everything_once(s).await;
         let (isbn, description): (Option<String>, Option<String>) =
@@ -275,8 +271,10 @@ async fn one_fold_of_books_made_on_two_devices_either_way_round_keeps_one_book_w
                 .await
                 .unwrap();
         assert_eq!(isbn.as_deref(), Some(ISBN));
-        assert_eq!(description.as_deref(), Some(removed_details));
+        shown.push(description.unwrap());
     }
+    assert_eq!(shown[0], shown[1]);
+    assert!(["from the one", "from the other"].contains(&shown[0].as_str()));
     assert_eq!(seen(&a).await, seen(&b).await);
 }
 
@@ -328,59 +326,99 @@ async fn a_fold_that_moves_an_isbn_is_applied_elsewhere_with_nothing_held() {
     }
 }
 
-/// While one device folds two books, the other edits both and adds to the one the fold removes.
-/// What it wrote to the row that remains survives, merged field by field with the fold's own
-/// writes; what it wrote to the row removed, its fields and what it added under it, goes with that
-/// row, on both devices.
+/// Two books on both devices, made on the first: one, without an ISBN unless `isbn` gives one,
+/// made first, and two, with [`ISBN`], furnished. Their ids on the first device and the second.
+async fn one_and_two(a: Side<'_>, b: Side<'_>, isbn: Option<&str>) -> ((i64, i64), (i64, i64)) {
+    let one =
+        a.1.upsert_book(&felix("from the one", isbn), None)
+            .await
+            .unwrap();
+    let two =
+        a.1.upsert_book(&felix("from the other", Some(ISBN)), None)
+            .await
+            .unwrap();
+    a.1.set_book_created_at(one, OCT_4).await.unwrap();
+    a.1.set_book_created_at(two, OCT_4 + 1).await.unwrap();
+    a.1.create_list("Eliot", None).await.unwrap();
+    furnish(a.1, two, "two", 2).await;
+    exchange(a, b).await;
+    let on_b = (
+        same_row(a, b, "books", one).await,
+        same_row(a, b, "books", two).await,
+    );
+    ((one, two), on_b)
+}
+
+/// A second ISBN for the book without [`ISBN`]: two books whose ISBNs differ are two books to the
+/// sync, which refuses to make them one.
+const OTHER_ISBN: &str = "9780141439549";
+
+/// While one device folds two books, the other, not yet synced, edits the book that remains and
+/// the one the fold removes, and marks a passage in the one removed. Both edits and the passage
+/// stay, on the one book, on both devices.
 #[tokio::test]
 async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
     let ((ra, a), (rb, b)) = installed_pair().await;
-    let one = a
-        .upsert_book(&felix("from the one", None), None)
-        .await
-        .unwrap();
-    let two = a
-        .upsert_book(&felix("from the other", Some(ISBN)), None)
-        .await
-        .unwrap();
-    a.set_book_created_at(one, OCT_4).await.unwrap();
-    a.set_book_created_at(two, OCT_4 + 1).await.unwrap();
-    a.create_list("Eliot", None).await.unwrap();
-    furnish(&a, two, "two", 2).await;
-    exchange((&ra, &a), (&rb, &b)).await;
-    let (one_b, two_b) = (
-        same_row((&ra, &a), (&rb, &b), "books", one).await,
-        same_row((&ra, &a), (&rb, &b), "books", two).await,
-    );
-
+    let ((one, two), (one_b, two_b)) = one_and_two((&ra, &a), (&rb, &b), None).await;
     assert_eq!(a.merge_books(one, two).await.unwrap().remains, one);
-    for (id, publisher) in [(one_b, "Blackwood"), (two_b, "Harper")] {
-        sqlx::query(
-            "UPDATE books SET publisher = ?, last_modified = last_modified + 1 WHERE id = ?",
-        )
-        .bind(publisher)
-        .bind(id)
-        .execute(b.pool())
-        .await
-        .unwrap();
-    }
-    b.insert_highlight(two_b, &passage("Marked while the other device folded."))
-        .await
-        .unwrap();
+    edit_both_and_mark_the_removed((&b, one_b, two_b)).await;
     exchange((&ra, &a), (&rb, &b)).await;
     for s in [&a, &b] {
         assert_eq!(count(s, "SELECT count(*) FROM books").await, 1);
-        let (publisher, description): (Option<String>, Option<String>) =
-            sqlx::query_as("SELECT publisher, description FROM books")
+        let (publisher, pages, description): (Option<String>, Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT publisher, page_count, description FROM books")
                 .fetch_one(s.pool())
                 .await
                 .unwrap();
         assert_eq!(
             publisher.as_deref(),
             Some("Blackwood"),
-            "the edit to the row that remains"
+            "the edit to the row kept"
         );
-        assert_eq!(description.as_deref(), Some("from the other"));
+        assert_eq!(pages, Some(500), "the edit to the row removed");
+        assert_eq!(
+            description.as_deref(),
+            Some("from the other"),
+            "the details kept"
+        );
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM highlights WHERE text LIKE 'Marked while%'
+                    AND book_id = (SELECT id FROM books)"
+            )
+            .await,
+            1,
+            "added under the row removed, and kept"
+        );
+        assert_eq!(count(s, "SELECT count(*) FROM highlights").await, 2);
+    }
+}
+
+/// The same, where the two books carry different ISBNs: the sync refuses to make them one, so the
+/// fold is a delete of the one row and edits to the other. What the other device wrote to the row
+/// removed, its fields and what it added under it, goes with that row, on both devices.
+#[tokio::test]
+async fn a_fold_of_books_with_different_isbns_while_the_other_edits_the_book_it_removes() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let ((one, two), (one_b, two_b)) = one_and_two((&ra, &a), (&rb, &b), Some(OTHER_ISBN)).await;
+    assert_eq!(a.merge_books(one, two).await.unwrap().remains, one);
+    edit_both_and_mark_the_removed((&b, one_b, two_b)).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(count(s, "SELECT count(*) FROM books").await, 1);
+        let (publisher, pages, isbn): (Option<String>, Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT publisher, page_count, isbn_13 FROM books")
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            publisher.as_deref(),
+            Some("Blackwood"),
+            "the edit to the row kept"
+        );
+        assert_eq!(pages, None, "the edit to the row removed went with it");
+        assert_eq!(isbn.as_deref(), Some(ISBN), "the details kept");
         assert_eq!(
             count(
                 s,
@@ -391,6 +429,212 @@ async fn a_fold_on_one_device_while_the_other_edits_the_book_it_removes() {
             "added under the row removed, and gone with it"
         );
         assert_eq!(count(s, "SELECT count(*) FROM highlights").await, 1);
+    }
+}
+
+/// On the device given: the publisher of `kept`, the page count of `removed`, and a passage in
+/// `removed`.
+async fn edit_both_and_mark_the_removed((s, kept, removed): (&Storage, i64, i64)) {
+    for (sql, id) in [
+        (
+            "UPDATE books SET publisher = 'Blackwood', last_modified = last_modified + 1
+              WHERE id = ?",
+            kept,
+        ),
+        (
+            "UPDATE books SET page_count = 500, last_modified = last_modified + 1 WHERE id = ?",
+            removed,
+        ),
+    ] {
+        sqlx::query(sql).bind(id).execute(s.pool()).await.unwrap();
+    }
+    s.insert_highlight(removed, &passage("Marked while the other device folded."))
+        .await
+        .unwrap();
+}
+
+/// A file and a device link on the device given, for each of `books`, told apart by index.
+async fn files_and_links(s: &Storage, books: &[i64]) {
+    for (n, id) in books.iter().enumerate() {
+        let digit = char::from(b'1' + n as u8);
+        sqlx::query(
+            "INSERT INTO book_files (sha256, book_id, format, size, added_at)
+             VALUES (?, ?, 'epub', 1, 1)",
+        )
+        .bind(digit.to_string().repeat(64))
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_books (partial_md5, book_id, linked_by, first_seen, last_seen)
+             VALUES (?, ?, 'manual', 1, 1)",
+        )
+        .bind(digit.to_string().repeat(32))
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    }
+}
+
+/// Files and device links are each device's own and never sent. A fold made on one device hands
+/// those the other device holds of either book to the book that remains there.
+#[tokio::test]
+async fn a_fold_elsewhere_hands_this_devices_files_and_device_links_to_the_book_that_remains() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let ((one, two), (one_b, two_b)) = one_and_two((&ra, &a), (&rb, &b), None).await;
+    files_and_links(&b, &[one_b, two_b]).await;
+    a.merge_books(two, one).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    assert_eq!(count(&b, "SELECT count(*) FROM books").await, 1);
+    for table in ["book_files", "device_books"] {
+        assert_eq!(
+            count(
+                &b,
+                &format!("SELECT count(*) FROM {table} WHERE book_id = (SELECT id FROM books)")
+            )
+            .await,
+            2,
+            "{table}"
+        );
+    }
+}
+
+/// The same, where the two books carry different ISBNs and the fold is a delete: the other device
+/// loses the files and device links it held of the book removed.
+#[tokio::test]
+async fn a_fold_elsewhere_of_books_with_different_isbns_takes_the_removed_books_files_with_it() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let ((one, two), (one_b, two_b)) = one_and_two((&ra, &a), (&rb, &b), Some(OTHER_ISBN)).await;
+    files_and_links(&b, &[one_b, two_b]).await;
+    assert_eq!(a.merge_books(two, one).await.unwrap().remains, one);
+    exchange((&ra, &a), (&rb, &b)).await;
+    for table in ["book_files", "device_books"] {
+        let left: Vec<i64> = sqlx::query_scalar(&format!("SELECT book_id FROM {table}"))
+            .fetch_all(b.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, [one_b], "{table}");
+    }
+}
+
+/// Three books alike, `[x, y, z]`, made and furnished on the first of `sides` and sent to all.
+async fn three_on(sides: &[Side<'_>]) -> [[i64; 3]; 3] {
+    let s = sides[0].1;
+    s.create_list("Eliot", None).await.unwrap();
+    let mut made = [0; 3];
+    for (i, mark) in ["x", "y", "z"].into_iter().enumerate() {
+        let id = s
+            .upsert_book(&felix(&format!("from {mark}"), None), None)
+            .await
+            .unwrap();
+        s.set_book_created_at(id, OCT_4 + i as i64).await.unwrap();
+        furnish(s, id, mark, i as i64).await;
+        made[i] = id;
+    }
+    everywhere(sides).await;
+    let mut ids = [[0; 3]; 3];
+    for (d, side) in sides.iter().enumerate() {
+        for (m, id) in made.iter().enumerate() {
+            ids[d][m] = if d == 0 {
+                *id
+            } else {
+                same_row(sides[0], *side, "books", *id).await
+            };
+        }
+    }
+    ids
+}
+
+/// Everything three books carried, on the one book left.
+async fn one_book_with_everything_of_three(s: &Storage) {
+    assert_eq!(count(s, "SELECT count(*) FROM books").await, 1);
+    for table in [
+        "readings",
+        "highlights",
+        "copies",
+        "flashcards",
+        "external_ids",
+    ] {
+        assert_eq!(
+            count(
+                s,
+                &format!("SELECT count(*) FROM {table} WHERE book_id = (SELECT id FROM books)")
+            )
+            .await,
+            3,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        count(
+            s,
+            "SELECT count(*) FROM notes WHERE kind = 'reflection'
+                AND book_id = (SELECT id FROM books)"
+        )
+        .await,
+        3
+    );
+}
+
+/// One device folds x into y and the other, before they sync, y into z: the two folds share y, and
+/// all three books become one on both, with everything each carried.
+#[tokio::test]
+async fn folds_of_overlapping_pairs_on_two_devices_join_all_three_books() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let sides: [Side<'_>; 2] = [(&ra, &a), (&rb, &b)];
+    let ids = three_on(&sides).await;
+    a.merge_books(ids[0][0], ids[0][1]).await.unwrap();
+    b.merge_books(ids[1][2], ids[1][1]).await.unwrap();
+    everywhere(&sides).await;
+    for side in sides {
+        one_book_with_everything_of_three(side.1).await;
+    }
+    assert_eq!(seen(&a).await, seen(&b).await);
+}
+
+/// Three devices: the first folds x into y, the second y into z, and the third, which has heard
+/// of neither, marks a passage in x and edits z's description. One book on all three, with all of
+/// it.
+#[tokio::test]
+async fn overlapping_folds_and_work_added_meanwhile_meet_in_one_book_on_three_devices() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let (rc, c) = third().await;
+    let sides: [Side<'_>; 3] = [(&ra, &a), (&rb, &b), (&rc, &c)];
+    let ids = three_on(&sides).await;
+    a.merge_books(ids[0][0], ids[0][1]).await.unwrap();
+    b.merge_books(ids[1][1], ids[1][2]).await.unwrap();
+    c.insert_highlight(ids[2][0], &passage("Marked on the third device."))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE books SET description = 'from the third', last_modified = last_modified + 1
+          WHERE id = ?",
+    )
+    .bind(ids[2][2])
+    .execute(c.pool())
+    .await
+    .unwrap();
+    everywhere(&sides).await;
+    let first = seen(&a).await;
+    for side in sides {
+        let s = side.1;
+        assert_eq!(count(s, "SELECT count(*) FROM books").await, 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM highlights WHERE book_id = (SELECT id FROM books)"
+            )
+            .await,
+            4
+        );
+        let description: Option<String> = sqlx::query_scalar("SELECT description FROM books")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(description.as_deref(), Some("from the third"));
+        assert_eq!(seen(s).await, first);
     }
 }
 

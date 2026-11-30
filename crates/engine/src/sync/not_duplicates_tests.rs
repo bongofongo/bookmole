@@ -376,3 +376,64 @@ async fn marks_are_carried_to_the_row_a_fold_keeps() {
         }
     }
 }
+
+/// Three books alike on both devices. While one folds the first and the second into one, the
+/// other, not yet synced, marks the book the fold removes and the third as two books, and the
+/// first and the second too. On
+/// both, the book left and the third are marked, so their group stays out of the listing, and
+/// the mark of the two folded into one leaves nothing listed or marked.
+#[tokio::test]
+async fn marks_made_elsewhere_on_a_book_folded_away_name_the_book_kept() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let [one, two, three] =
+        three_marked((&ra, &a), (&rb, &b), DuplicateKind::Books, true, &[]).await;
+    let on_b: Vec<i64> = {
+        let mut ids = Vec::new();
+        for id in [one, two, three] {
+            let gid = ra
+                .gid_of(&mut a.pool().acquire().await.unwrap(), "books", id)
+                .await
+                .unwrap()
+                .unwrap();
+            let key = rb
+                .key_for_gid(&mut b.pool().acquire().await.unwrap(), "books", gid)
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(serde_json::from_str::<Vec<i64>>(&key).unwrap()[0]);
+        }
+        ids
+    };
+    let remains = a.merge_books(one, two).await.unwrap().remains;
+    let goes = if remains == one { on_b[1] } else { on_b[0] };
+    b.mark_not_duplicates(DuplicateKind::Books, &[goes, on_b[2]])
+        .await
+        .unwrap();
+    b.mark_not_duplicates(DuplicateKind::Books, &[on_b[0], on_b[1]])
+        .await
+        .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(
+            count(s, "SELECT count(*) FROM books WHERE title = 'Felix Holt'").await,
+            2
+        );
+        let found = s.possible_duplicates().await.unwrap();
+        assert!(groups(&found, DuplicateKind::Books).is_empty(), "{found:?}");
+        let marked = groups(
+            &s.marked_not_duplicates().await.unwrap(),
+            DuplicateKind::Books,
+        );
+        assert_eq!(marked.len(), 1, "{marked:?}");
+        assert_eq!(marked[0].len(), 2, "{marked:?}");
+    }
+    let mut left = groups(
+        &a.marked_not_duplicates().await.unwrap(),
+        DuplicateKind::Books,
+    )[0]
+    .clone();
+    left.sort_unstable();
+    let mut want = vec![remains, three];
+    want.sort_unstable();
+    assert_eq!(left, want);
+}
