@@ -161,6 +161,11 @@ async fn fold_copies(
     } else {
         k.tenure
     };
+    let (learned_from, created_at): (String, i64) =
+        sqlx::query_as("SELECT learned_from, created_at FROM copies WHERE id = ?")
+            .bind(stays)
+            .fetch_one(&mut *conn)
+            .await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Copies, goes, stays).await?;
     // After, not before: once declared one, the remaining row shows each field's latest write of
     // either copy until these are written over it.
@@ -168,7 +173,7 @@ async fn fold_copies(
     sqlx::query(
         "UPDATE copies SET form = ?, tenure = ?, have_now = ?, from_whom = ?, app = ?,
                 location = ?, started_at = ?, due_at = ?, ended_at = ?, lent_to = ?,
-                unreadable = ?, note = ?, updated_at = ?
+                unreadable = ?, note = ?, updated_at = ?, learned_from = ?, created_at = ?
           WHERE id = ?",
     )
     .bind(k.form.or(d.form).map(|f| f.as_str()))
@@ -184,6 +189,8 @@ async fn fold_copies(
     .bind(k.unreadable || d.unreadable)
     .bind(note)
     .bind(now_unix())
+    .bind(learned_from)
+    .bind(created_at)
     .bind(stays)
     .execute(&mut *conn)
     .await?;

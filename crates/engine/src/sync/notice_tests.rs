@@ -779,3 +779,78 @@ async fn a_reading_picked_up_in_its_put_down_group_is_not_news_and_one_put_down_
     let found = a.possible_duplicates().await.unwrap();
     assert_eq!(found.readings[0].reading_ids.len(), 3, "{found:?}");
 }
+
+/// The copy kept keeps the day it was recorded and where it was learned of, as it does in a
+/// library that does not sync: a declared fold would otherwise show the other copy's.
+#[tokio::test]
+async fn a_fold_keeps_when_and_how_the_copy_kept_was_recorded() {
+    let plain = Storage::open("sqlite::memory:").await.unwrap();
+    let ((_, synced), _) = installed_pair().await;
+    for s in [&plain, &synced] {
+        let book = s.upsert_book(&romola(), None).await.unwrap();
+        let mut ids = Vec::new();
+        for (learned, at) in [
+            (LearnedFrom::User, OCT_4),
+            (LearnedFrom::Calibre, OCT_4 + DAY),
+        ] {
+            let id = s
+                .create_copy(&NewCopy::new(
+                    book,
+                    Some(CopyForm::Print),
+                    Tenure::Own,
+                    learned,
+                ))
+                .await
+                .unwrap()
+                .id;
+            sqlx::query("UPDATE copies SET created_at = ? WHERE id = ?")
+                .bind(at)
+                .bind(id)
+                .execute(s.pool())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let stays = s.merge_copies(ids[1], ids[0]).await.unwrap();
+        assert_eq!(stays, ids[0], "the older copy's row remains");
+        let kept: (i64, String) =
+            sqlx::query_as("SELECT created_at, learned_from FROM copies WHERE id = ?")
+                .bind(stays)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(kept, (OCT_4, "user".to_string()));
+    }
+}
+
+/// The reading kept keeps the day it was recorded, as it does in a library that does not sync.
+#[tokio::test]
+async fn a_fold_keeps_the_day_the_reading_kept_was_recorded() {
+    let plain = Storage::open("sqlite::memory:").await.unwrap();
+    let ((_, synced), _) = installed_pair().await;
+    for s in [&plain, &synced] {
+        let book = s.upsert_book(&romola(), None).await.unwrap();
+        let mut ids = Vec::new();
+        for at in [OCT_4, OCT_4 + DAY] {
+            let id = s
+                .record_reading(book, None, Some(OCT_4 + 3_600), "finished", "manual")
+                .await
+                .unwrap();
+            sqlx::query("UPDATE readings SET created_at = ? WHERE id = ?")
+                .bind(at)
+                .bind(id)
+                .execute(s.pool())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let stays = s.merge_readings(ids[1], ids[0]).await.unwrap();
+        assert_eq!(stays, ids[0], "the older reading's row remains");
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM readings WHERE id = ?")
+            .bind(stays)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(created, OCT_4);
+    }
+}

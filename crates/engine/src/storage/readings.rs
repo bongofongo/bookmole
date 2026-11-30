@@ -333,7 +333,7 @@ pub fn ko_datetime_to_unix(s: &str) -> Option<i64> {
 
 /// What [`Storage::merge_readings`] writes to the reading that remains: `started_at`,
 /// `finished_at`, `status`, `put_down_at`, `source`, `current_page`, `ko_status`, `ko_percent`,
-/// `ko_rating`, `card_highlight_id`.
+/// `ko_rating`, `card_highlight_id`, and its own `created_at`.
 type Folded = (
     Option<i64>,
     Option<i64>,
@@ -345,6 +345,7 @@ type Folded = (
     Option<f64>,
     Option<i64>,
     Option<i64>,
+    i64,
 );
 
 impl Storage {
@@ -885,12 +886,14 @@ impl Storage {
                     COALESCE(k.ko_status, o.ko_status),
                     COALESCE(k.ko_percent, o.ko_percent),
                     COALESCE(k.ko_rating, o.ko_rating),
-                    COALESCE(k.card_highlight_id, o.card_highlight_id)
+                    COALESCE(k.card_highlight_id, o.card_highlight_id),
+                    (SELECT created_at FROM readings WHERE id = ?3)
                FROM (SELECT * FROM readings WHERE id = ?1) AS k,
                     (SELECT * FROM readings WHERE id = ?2) AS o",
         )
         .bind(keep)
         .bind(other)
+        .bind(stays)
         .fetch_one(&mut *tx)
         .await?;
         for table in ["notes", "highlights", "reading_events"] {
@@ -915,11 +918,12 @@ impl Storage {
             ko_percent,
             ko_rating,
             card,
+            created,
         ) = folded;
         sqlx::query(
             "UPDATE readings SET started_at = ?, finished_at = ?, status = ?, put_down_at = ?,
                     source = ?, current_page = ?, ko_status = ?, ko_percent = ?, ko_rating = ?,
-                    card_highlight_id = ?, last_modified = ?
+                    card_highlight_id = ?, created_at = ?, last_modified = ?
               WHERE id = ?",
         )
         .bind(started)
@@ -932,6 +936,7 @@ impl Storage {
         .bind(ko_percent)
         .bind(ko_rating)
         .bind(card)
+        .bind(created)
         .bind(now_unix())
         .bind(stays)
         .execute(&mut *tx)
