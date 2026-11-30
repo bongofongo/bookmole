@@ -207,8 +207,11 @@ pub struct SetArgs {
     #[arg(long = "series-index")]
     pub series_index: Option<f64>,
     /// An image to make the book's cover, as yours; sync carries it to your other devices
-    #[arg(long)]
+    #[arg(long, conflicts_with = "clear_cover")]
     pub cover: Option<std::path::PathBuf>,
+    /// Let go of the cover you chose: the book shows its file's cover, else its URL's
+    #[arg(long = "clear-cover")]
+    pub clear_cover: bool,
 }
 
 /// Fields written here are stamped `user` and are never overwritten by provider merges.
@@ -240,7 +243,7 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         }
     }
 
-    if is_empty(&fields) && args.cover.is_none() {
+    if is_empty(&fields) && args.cover.is_none() && !args.clear_cover {
         bail!("nothing to set — name at least one field (--help lists them)");
     }
     if let Some(orphan) = orphan_index(&fields, &book) {
@@ -251,6 +254,16 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         );
     }
 
+    if args.clear_cover {
+        let after = engine.clear_book_cover(id).await?;
+        println!(
+            "{} — your cover is let go of; the next sync does the same on your other devices.",
+            after.display_title()
+        );
+        if is_empty(&fields) {
+            return Ok(());
+        }
+    }
     if let Some(image) = &args.cover {
         let after = engine.set_book_cover(id, image).await?;
         println!(
