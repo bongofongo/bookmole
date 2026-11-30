@@ -8,13 +8,14 @@ use fongo_sync_client::{
     Apply, Credentials, Error as ClientError, Feature, Registered, Standing, SyncReport, Transport,
     WrapListing, merge_applied,
 };
-use fongo_sync_sqlite::{Applied, Collected, Conflict, Replica, Resume};
+use fongo_sync_sqlite::{Applied, Collected, Conflict, Replica, Resume, TooLarge};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{ConnectOptions, Connection};
 use zeroize::Zeroizing;
 
 use super::http::{HttpTransport, Origin};
 use super::identity::{self, Identity, Purpose, Registration, Stored};
+use super::report::{self, Kept, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -206,6 +207,11 @@ pub struct SyncState {
     /// it registered none (it joined with an earlier version): it will have to join again when
     /// the library's secret is changed.
     pub rejoin_at_secret_change: bool,
+    /// When the last sync on this device ended, and whether it succeeded, also after a restart;
+    /// `None` before the first.
+    pub last_sync: Option<SyncEnded>,
+    /// When the last sync that succeeded ended, in unix seconds.
+    pub last_succeeded_at: Option<i64>,
 }
 
 /// The code that joins another device to a library. Whoever holds it holds the library: show it
@@ -267,6 +273,10 @@ pub struct SyncOutcome {
     /// What happened to book files once the rows were synced; `None` where files do not move on
     /// this device.
     pub files: Option<super::FilesOutcome>,
+    /// Rows written here that this sync held back because a change to them is larger than the
+    /// server accepts; everything else was sent. [`Engine::sync_rows_too_large`] lists them
+    /// until a sync sends them.
+    pub too_large: Vec<SyncRowTooLarge>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -283,6 +293,8 @@ pub struct SyncConflict {
     pub field: String,
     /// Whether the field now holds the other device's edit rather than this one's.
     pub remote_won: bool,
+    /// The book and note the row belongs to, as the sync left it.
+    pub place: SyncRowPlace,
 }
 
 /// One sync at a time per engine, on a connection of its own.
@@ -501,6 +513,7 @@ impl Engine {
                 .bind(identity.credentials.device_id().to_hex())
                 .fetch_optional(&mut *conn)
                 .await?;
+        let kept = report::read(self.data_dir());
         Ok(SyncStatus::On(SyncState {
             library_id: library.to_hex(),
             server: identity.origin.as_str().to_owned(),
@@ -508,7 +521,39 @@ impl Engine {
             log_position,
             last_problem,
             rejoin_at_secret_change: identity.registration != Registration::Member,
+            last_sync: kept.last_sync(),
+            last_succeeded_at: kept.succeeded_at,
         }))
+    }
+
+    /// The rows written here that the last sync held back whole because a change to them is
+    /// larger than the sync server accepts, each with the book and note it belongs to as it
+    /// stands now: show the reader what to shorten. Everything else syncs; a sync after the value
+    /// is shortened sends the row. Empty when sync is off or no sync has ended here.
+    pub async fn sync_rows_too_large(&self) -> Result<Vec<SyncRowTooLarge>> {
+        if !self.sync_installed().await? {
+            return Ok(Vec::new());
+        }
+        let kept = report::read(self.data_dir()).too_large;
+        let mut conn = self.storage.pool().acquire().await?;
+        let mut out = Vec::with_capacity(kept.len());
+        for KeptRow {
+            collection,
+            key,
+            field,
+        } in kept
+        {
+            let place = report::place_of(&mut conn, &collection, Some(&key)).await?;
+            out.push(SyncRowTooLarge {
+                row: SyncRow {
+                    collection,
+                    key: Some(key),
+                },
+                field,
+                place,
+            });
+        }
+        Ok(out)
     }
 
     /// Makes a new synced library on the server at `server_url` from this one, with this device
@@ -574,6 +619,9 @@ impl Engine {
             None => Credentials::for_new_library().map_err(engine_error)?,
         };
         let code = RecoveryCode(Zeroizing::new(credentials.recovery_code()));
+        let max = fongo_sync_client::max_envelope(transport)
+            .await
+            .map_err(engine_error)?;
         let mut identity = Identity {
             origin,
             device_label,
@@ -607,7 +655,7 @@ impl Engine {
             answer => answer,
         };
         identity.registration = self.registration(registered)?;
-        self.install_identity(&mut held, &identity).await?;
+        self.install_identity(&mut held, &identity, max).await?;
         self.name_this_device(&identity).await;
         Ok(code)
     }
@@ -646,6 +694,9 @@ impl Engine {
             Some(stored) if stored.recovery_code() == fresh.recovery_code() => stored,
             _ => fresh,
         };
+        let max = fongo_sync_client::max_envelope(transport)
+            .await
+            .map_err(engine_error)?;
         let mut identity = Identity {
             origin,
             device_label,
@@ -658,7 +709,7 @@ impl Engine {
         let registered =
             fongo_sync_client::join_library_with(transport, &identity.credentials, now).await;
         identity.registration = self.registration(registered)?;
-        self.install_identity(&mut held, &identity).await?;
+        self.install_identity(&mut held, &identity, max).await?;
         self.name_this_device(&identity).await;
         Ok(())
     }
@@ -711,9 +762,17 @@ impl Engine {
     /// later step that fails leaves the rest to the next sync, which carries on from there. An
     /// install whose first step fails leaves sync off with the identity stored, so that the
     /// create or join can be repeated without registering anything twice.
-    async fn install_identity(&self, held: &mut Held, identity: &Identity) -> Result<()> {
+    ///
+    /// `max` is the server's limit on envelopes, read before registering: installing holds back
+    /// a row here too long to send, rather than putting it where it would stop every sync.
+    async fn install_identity(
+        &self,
+        held: &mut Held,
+        identity: &Identity,
+        max: Option<u64>,
+    ) -> Result<()> {
         identity::write(&self.config.sync_identity, identity)?;
-        let replica = replica()?;
+        let replica = replica()?.with_max_envelope(max);
         let mut receiver = Receiver {
             vault: Some(self.config.vault_dir.clone()),
             ..Receiver::default()
@@ -794,6 +853,7 @@ impl Engine {
             return Err(SyncError::Interrupted.into());
         }
         self.uninstall().await?;
+        report::remove(self.data_dir())?;
         sqlx::query("DELETE FROM device_names")
             .execute(self.storage.pool())
             .await?;
@@ -902,6 +962,7 @@ impl Engine {
         if result.is_ok() {
             held.last = Some((receiver.held, std::time::Instant::now()));
         }
+        self.keep_report(result.as_ref().ok());
         let mut problem = self
             .sync
             .problem
@@ -934,6 +995,8 @@ impl Engine {
         let mut busy = 0;
         let mut elsewhere = 0;
         let mut prepared_wrote = false;
+        let mut too_large: Vec<TooLarge>;
+        let mut prepared_too_large = Vec::new();
         loop {
             let mut conn = match SyncConnection::open(self, held).await {
                 Ok(conn) => conn,
@@ -956,6 +1019,7 @@ impl Engine {
                 let prepared = prepare(conn.get(), &replica, receiver).await?;
                 receiver.held += began.elapsed();
                 prepared_wrote |= !prepared.touched.is_empty();
+                prepared_too_large = prepared.too_large;
                 fongo_sync_client::sync_with(
                     conn.get(),
                     &replica,
@@ -971,6 +1035,10 @@ impl Engine {
             match round {
                 Ok(report) => {
                     conflicts.push(report.applied.conflicts.clone());
+                    too_large = held_for_size(
+                        std::mem::take(&mut prepared_too_large),
+                        &report.applied.too_large,
+                    );
                     let again = report.more
                         || (report.sending_elsewhere && elsewhere < SENDING_ELSEWHERE_ROUNDS);
                     if report.sending_elsewhere {
@@ -1020,27 +1088,30 @@ impl Engine {
                 None
             }
         };
-        let (reported, after) = match self.finish(&replica, receiver, &conflicts).await {
-            Ok(finished) => finished,
-            Err(e) => {
-                self.keep_returned(conflicts);
-                return Err(e);
-            }
-        };
+        let (reported, after, too_large) =
+            match self.finish(&replica, receiver, &conflicts, too_large).await {
+                Ok(finished) => finished,
+                Err(e) => {
+                    self.keep_returned(conflicts);
+                    return Err(e);
+                }
+            };
         outcome.conflicts = reported;
+        outcome.too_large = too_large;
         outcome.covers_to_fetch = after.covers_to_fetch;
         outcome.refused_notes = after.refused_notes;
         Ok(outcome)
     }
 
-    /// What a sync reports once its rounds are done: its conflicts, and what the database says
-    /// is left to do.
+    /// What a sync reports once its rounds are done: its conflicts, what the database says is
+    /// left to do, and the rows its last round held back for their size.
     async fn finish(
         &self,
         replica: &Replica,
         receiver: &mut Receiver,
         conflicts: &[Vec<Conflict>],
-    ) -> Result<(Vec<SyncConflict>, super::After)> {
+        too_large: Vec<TooLarge>,
+    ) -> Result<(Vec<SyncConflict>, super::After, Vec<SyncRowTooLarge>)> {
         #[cfg(test)]
         if std::mem::take(&mut receiver.faults.fail_after_rounds) {
             return Err(EngineError::Other("injected failure".into()));
@@ -1054,7 +1125,47 @@ impl Engine {
             &self.config.vault_dir,
         )
         .await?;
-        Ok((reported, after))
+        let mut conn = self.storage.pool().acquire().await?;
+        let mut held = Vec::with_capacity(too_large.len());
+        for t in too_large {
+            let place = report::place_of(&mut conn, &t.collection, Some(&t.key)).await?;
+            held.push(SyncRowTooLarge {
+                row: SyncRow {
+                    collection: t.collection,
+                    key: Some(t.key),
+                },
+                field: t.field,
+                place,
+            });
+        }
+        Ok((reported, after, held))
+    }
+
+    /// Records when this sync ended and whether it succeeded and, for one that did, the rows it
+    /// held back for their size. A failure to record is logged; the sync's result stands.
+    fn keep_report(&self, outcome: Option<&SyncOutcome>) {
+        let dir = self.data_dir();
+        let mut kept: Kept = report::read(dir);
+        let at = i64::try_from(now()).unwrap_or(i64::MAX);
+        kept.ended_at = Some(at);
+        kept.succeeded = outcome.is_some();
+        if let Some(outcome) = outcome {
+            kept.succeeded_at = Some(at);
+            kept.too_large = outcome
+                .too_large
+                .iter()
+                .filter_map(|t| {
+                    Some(KeptRow {
+                        collection: t.row.collection.clone(),
+                        key: t.row.key.clone()?,
+                        field: t.field.clone(),
+                    })
+                })
+                .collect();
+        }
+        if let Err(error) = report::write(dir, &kept) {
+            tracing::warn!(%error, "could not record how the sync ended");
+        }
     }
 
     /// Keeps the conflicts the kernel returned to a sync that then failed, for the next sync to
@@ -1093,18 +1204,23 @@ impl Engine {
             one.conflicts = conflicts;
             merge_applied(&mut merged, one);
         }
-        Ok(merged
-            .conflicts
-            .into_iter()
-            .map(|c| SyncConflict {
-                row: SyncRow {
-                    collection: c.collection,
-                    key: c.key,
-                },
-                field: c.field,
-                remote_won: c.remote_won,
-            })
-            .collect())
+        let mut out = Vec::with_capacity(merged.conflicts.len());
+        if !merged.conflicts.is_empty() {
+            let mut conn = self.storage.pool().acquire().await?;
+            for c in merged.conflicts {
+                let place = report::place_of(&mut conn, &c.collection, c.key.as_deref()).await?;
+                out.push(SyncConflict {
+                    row: SyncRow {
+                        collection: c.collection,
+                        key: c.key,
+                    },
+                    field: c.field,
+                    remote_won: c.remote_won,
+                    place,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1215,6 +1331,20 @@ async fn adopt_found(
         }
     }
     Ok(())
+}
+
+/// The rows one round held back for their size: those its own collect held, and those the
+/// sync's, each once.
+fn held_for_size(mut held: Vec<TooLarge>, by_sync: &[TooLarge]) -> Vec<TooLarge> {
+    for t in by_sync {
+        if !held
+            .iter()
+            .any(|o| o.collection == t.collection && o.key == t.key)
+        {
+            held.push(t.clone());
+        }
+    }
+    held
 }
 
 fn add(outcome: &mut SyncOutcome, report: SyncReport) {

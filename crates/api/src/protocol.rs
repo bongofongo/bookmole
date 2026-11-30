@@ -1221,6 +1221,12 @@ pub enum Request {
     DropStoredFileCopy {
         file_id: i64,
     },
+    /// The rows written here that the last sync held back because a change to them is larger
+    /// than the sync server accepts, each with the book and note it belongs to: tell the reader
+    /// "this note is too long to sync; shorten it". Everything else syncs, and the next sync
+    /// after the value is shortened sends the row. Empty when sync is off or before the first
+    /// sync. Answered with `SyncRowsTooLarge`.
+    SyncRowsTooLarge,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1402,6 +1408,7 @@ pub enum Response {
     FileSync(FileSyncDto),
     FetchedFile(FetchedFileDto),
     DroppedCopy(DropOutcomeDto),
+    SyncRowsTooLarge(Vec<SyncRowTooLargeDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

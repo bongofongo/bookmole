@@ -83,7 +83,7 @@ async fn a_create_with_an_entitlement_is_safe_to_repeat_and_never_stores_the_tok
     assert_eq!(refused(wrong), SyncError::EntitlementRefused);
     assert_eq!(server.devices(), 0);
 
-    server.lose_answer_at(2);
+    server.lose_answer_at(3);
     let lost = tokio::time::timeout(
         wait,
         a.engine

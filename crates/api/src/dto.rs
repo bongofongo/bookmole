@@ -34,7 +34,7 @@ use bookmole::{
     BookDuplicates, BooksAlike, CopyDuplicates, DeviceProof, DuplicateKind, EngineError,
     GoodreadsMatch, PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode,
     SyncConflict, SyncDevice, SyncDevices, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
-    SyncStanding, SyncState, SyncStatus,
+    SyncRowTooLarge, SyncStanding, SyncState, SyncStatus, SyncTitled,
 };
 
 fn path_str(p: &Path) -> String {
@@ -7421,11 +7421,28 @@ pub enum SyncStatusDto {
         /// sync of this library for good, `sync_server_log_changed`, which survives a restart.
         last_problem: Option<ApiError>,
         /// This device will have to join again when the library's secret is changed: the server
-        /// did not keep what it registered, or it joined with an earlier version. `null` from a
-        /// build that does not say.
+        /// did not keep what it registered, or it joined with an earlier version. Nothing is
+        /// wrong now and nothing is to be done now: it syncs as any other device. Show it, if at
+        /// all, as a quiet note beside the device's sync details ("keep the recovery code: this
+        /// device will need it to stay in the library"), never as an error. `null` from a build
+        /// that does not say.
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         rejoin_at_secret_change: Option<bool>,
+        /// When the last sync on this device ended, unix seconds, and whether it succeeded; kept
+        /// across restarts. What stopped it, in this process, is `last_problem`. `null` before
+        /// the first sync, or from a build that does not say.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        last_sync_at: Option<i64>,
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        last_sync_succeeded: Option<bool>,
+        /// When the last sync that succeeded ended, unix seconds: "last synced at". `null` before
+        /// one has, or from a build that does not say.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        last_succeeded_at: Option<i64>,
     },
 }
 
@@ -7649,6 +7666,8 @@ impl From<SyncStatus> for SyncStatusDto {
                 log_position,
                 last_problem,
                 rejoin_at_secret_change,
+                last_sync,
+                last_succeeded_at,
             }) => SyncStatusDto::On {
                 library_id,
                 server,
@@ -7656,6 +7675,9 @@ impl From<SyncStatus> for SyncStatusDto {
                 log_position,
                 last_problem: last_problem.map(|e| EngineError::Sync(e).into()),
                 rejoin_at_secret_change: Some(rejoin_at_secret_change),
+                last_sync_at: last_sync.map(|l| l.ended_at),
+                last_sync_succeeded: last_sync.map(|l| l.succeeded),
+                last_succeeded_at,
             },
         }
     }
@@ -7693,6 +7715,16 @@ pub struct SyncConflictDto {
     pub field: String,
     /// Whether the field now holds the other device's edit rather than this one's.
     pub remote_won: bool,
+    /// The book the row belongs to, as the sync left it. `null` for a row of no book, or from a
+    /// build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub book: Option<SyncTitledDto>,
+    /// The note the row belongs to (a note, its body, a citation or a review rating). `null`
+    /// otherwise, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub note: Option<SyncTitledDto>,
 }
 
 impl From<SyncConflict> for SyncConflictDto {
@@ -7701,11 +7733,63 @@ impl From<SyncConflict> for SyncConflictDto {
             row,
             field,
             remote_won,
+            place,
         } = c;
         SyncConflictDto {
             row: row.into(),
             field,
             remote_won,
+            book: place.book.map(Into::into),
+            note: place.note.map(Into::into),
+        }
+    }
+}
+
+/// A book or a note, by id, with its title: `null` for a book that has none.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTitledDto {
+    pub id: i64,
+    pub title: Option<String>,
+}
+
+impl From<SyncTitled> for SyncTitledDto {
+    fn from(t: SyncTitled) -> Self {
+        let SyncTitled { id, title } = t;
+        SyncTitledDto { id, title }
+    }
+}
+
+/// A row written here that sync holds back whole, because a change to `field` is larger than
+/// the sync server accepts: "this note in this book is too long to sync; shorten it".
+/// Everything else syncs; the row is sent once the value is shortened.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRowTooLargeDto {
+    pub row: SyncRowDto,
+    pub field: String,
+    /// The book the row belongs to, as it stands now; `null` for a row of no book.
+    pub book: Option<SyncTitledDto>,
+    /// The note the row belongs to (a note or its body); `null` otherwise.
+    pub note: Option<SyncTitledDto>,
+}
+
+impl From<SyncRowTooLarge> for SyncRowTooLargeDto {
+    fn from(t: SyncRowTooLarge) -> Self {
+        let SyncRowTooLarge { row, field, place } = t;
+        SyncRowTooLargeDto {
+            row: row.into(),
+            field,
+            book: place.book.map(Into::into),
+            note: place.note.map(Into::into),
         }
     }
 }
@@ -7764,6 +7848,12 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub files: Option<FilesOutcomeDto>,
+    /// Rows written here that this sync held back because a change to them is larger than the
+    /// server accepts; everything else was sent. `SyncRowsTooLarge` lists them until a sync
+    /// sends them. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub too_large: Option<Vec<SyncRowTooLargeDto>>,
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -7781,6 +7871,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             copied_here,
             copied_elsewhere,
             files,
+            too_large,
         } = o;
         SyncOutcomeDto {
             received,
@@ -7795,6 +7886,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             copied_device: Some(copied_here),
             copied_other_device: Some(copied_elsewhere),
             files: files.map(Into::into),
+            too_large: Some(map_vec(too_large)),
         }
     }
 }
