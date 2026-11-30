@@ -1055,6 +1055,7 @@ async fn a_lost_marker_is_taken_back_only_on_the_readers_word_and_says_what_it_f
             present: 1,
             missing: 0,
             unknown: 1,
+            other_library: false,
         }),
         "the conflicted copy of the marker is a file the records do not know"
     );
@@ -1116,6 +1117,7 @@ async fn records_restored_without_the_store_adopt_it_and_see_what_they_do_not_kn
             present: 0,
             missing: 0,
             unknown: 1,
+            other_library: false,
         })
     );
     assert_eq!(
@@ -1238,7 +1240,7 @@ async fn a_drive_ejected_during_an_add_is_never_recreated() {
 }
 
 #[tokio::test]
-async fn re_adding_over_a_folder_where_the_file_was_keeps_the_old_record() {
+async fn re_adding_over_a_folder_where_the_file_was_leaves_it_and_keeps_the_record_until_placed() {
     let (tmp, engine) = engine().await;
     let id = book(&engine, "Middlemarch", "George Eliot").await;
     let src = write(&tmp.path().join("in"), "m.epub", b"epub");
@@ -1246,10 +1248,18 @@ async fn re_adding_over_a_folder_where_the_file_was_keeps_the_old_record() {
     let at = first.path.clone().unwrap();
     std::fs::remove_file(&at).unwrap();
     std::fs::create_dir(&at).unwrap();
+    let beside = at.with_file_name(format!("Middlemarch ({}).epub", &first.sha256[..8]));
+    std::fs::create_dir(&beside).unwrap();
     assert!(engine.add_stored_file(id, &src).await.is_err());
     let now = &engine.stored_files(id).await.unwrap()[0];
     assert_eq!(now.rel_path, first.rel_path, "the old place is kept");
     assert!(!tmp.path().join("data/books/.incoming").exists());
+
+    std::fs::remove_dir(&beside).unwrap();
+    let again = engine.add_stored_file(id, &src).await.unwrap().file;
+    assert!(at.is_dir(), "what sits at the old path is left as it is");
+    assert_eq!(again.path.as_deref(), Some(beside.as_path()));
+    assert_eq!(again.presence, Presence::Present);
 }
 
 #[tokio::test]
@@ -1345,4 +1355,132 @@ async fn a_folder_left_in_its_old_case_is_found_and_tidied_on_a_disk_that_heeds_
     let now = &engine.stored_files(id).await.unwrap()[0];
     assert_eq!(now.rel_path, file.rel_path);
     assert_eq!(now.presence, Presence::Present);
+}
+
+#[tokio::test]
+async fn adopting_a_folder_another_library_still_uses_never_overwrites_its_files() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = Engine::open(EngineConfig::in_memory(a_dir.path().join("data")))
+        .await
+        .unwrap();
+    let a_book = book(&a, "Middlemarch", "George Eliot").await;
+    let shared = a_dir.path().join("Shared Books");
+    std::fs::create_dir(&shared).unwrap();
+    a.set_store_location(Some(&shared), false).await.unwrap();
+    let a_file = a
+        .add_stored_file(
+            a_book,
+            &write(&a_dir.path().join("in"), "a.epub", b"A's longer bytes"),
+        )
+        .await
+        .unwrap()
+        .file;
+
+    let b_dir = tempfile::tempdir().unwrap();
+    let b = Engine::open(EngineConfig::in_memory(b_dir.path().join("data")))
+        .await
+        .unwrap();
+    let b_book = book(&b, "Middlemarch", "George Eliot").await;
+    let b_src = write(&b_dir.path().join("in"), "b.epub", b"B's");
+    let b_own = b_dir.path().join("B Books");
+    std::fs::create_dir(&b_own).unwrap();
+    b.set_store_location(Some(&b_own), false).await.unwrap();
+    b.add_stored_file(b_book, &b_src).await.unwrap();
+
+    assert_eq!(
+        needs_adopting(b.set_store_location(Some(&shared), false).await),
+        AdoptRefusal::OtherLibrary
+    );
+    let taken = b.set_store_location(Some(&shared), true).await.unwrap();
+    assert!(
+        taken.adoption.unwrap().other_library,
+        "the report says whose it was"
+    );
+
+    let listed = &b.stored_files(b_book).await.unwrap()[0];
+    assert_eq!(listed.rel_path, a_file.rel_path);
+    assert_eq!(
+        listed.presence,
+        Presence::Differs,
+        "a size alone is not damage"
+    );
+
+    let again = b.add_stored_file(b_book, &b_src).await.unwrap();
+    assert_eq!(again.outcome, AddOutcome::Restored);
+    let a_path = a_file.path.clone().unwrap();
+    assert_eq!(
+        std::fs::read(&a_path).unwrap(),
+        b"A's longer bytes",
+        "A's file is untouched"
+    );
+    let b_at = again.file.path.unwrap();
+    assert_ne!(b_at, a_path);
+    assert_eq!(std::fs::read(&b_at).unwrap(), b"B's");
+    assert!(
+        again
+            .file
+            .rel_path
+            .unwrap()
+            .contains(&again.file.sha256[..8])
+    );
+
+    assert_eq!(
+        needs_adopting(a.set_store_location(Some(&shared), false).await),
+        AdoptRefusal::OtherLibrary
+    );
+    a.set_store_location(Some(&shared), true).await.unwrap();
+    assert_eq!(
+        a.stored_files(a_book).await.unwrap()[0].presence,
+        Presence::Present
+    );
+}
+
+#[tokio::test]
+async fn a_file_this_device_found_damaged_is_repaired_in_place() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let src = write(&tmp.path().join("in"), "m.epub", b"good");
+    let file = engine.add_stored_file(id, &src).await.unwrap().file;
+    let at = file.path.unwrap();
+    std::fs::write(&at, b"evil").unwrap();
+    assert_eq!(
+        engine.verify_stored_files(Some(id)).await.unwrap()[0].presence,
+        Presence::Damaged
+    );
+    let again = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(again.outcome, AddOutcome::Restored);
+    assert_eq!(again.file.rel_path, file.rel_path, "repaired where it was");
+    assert_eq!(std::fs::read(&at).unwrap(), b"good");
+    assert_eq!(again.file.presence, Presence::Present);
+
+    std::fs::write(&at, b"evil").unwrap();
+    engine.verify_stored_files(Some(id)).await.unwrap();
+    std::fs::write(&at, b"else").unwrap();
+    let third = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(
+        std::fs::read(&at).unwrap(),
+        b"else",
+        "bytes changed since the verify are not the damage it found, so they stay"
+    );
+    assert_ne!(third.file.rel_path, file.rel_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_cannot_take_the_marker_leaves_the_database_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, engine) = engine().await;
+    let ro = tmp.path().join("Read Only");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let chosen = engine.set_store_location(Some(&ro), false).await;
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(chosen.is_err(), "{chosen:?}");
+    let home = engine.file_home().await.unwrap();
+    assert_eq!(
+        home.store_id, None,
+        "no id was saved for a marker never written"
+    );
+    assert_eq!(home.root, None);
+    assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 0);
 }

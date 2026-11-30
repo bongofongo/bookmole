@@ -70,6 +70,8 @@ pub struct StorePlace {
     pub copied_from: Option<String>,
     pub verified_at: Option<i64>,
     pub damaged_at: Option<i64>,
+    /// The hash a verify found when it set `damaged_at`.
+    pub damaged_sha256: Option<String>,
 }
 
 /// What a new `store_files` row says about a file.
@@ -102,7 +104,7 @@ pub struct CalibreFileRow {
 
 const SELECT: &str = "SELECT f.id, f.book_id, f.format, f.sha256, f.size, f.original_name, \
      f.added_at, f.unreferenced_since, p.rel_path, p.pending_path, p.copied_from, \
-     p.verified_at, p.damaged_at \
+     p.verified_at, p.damaged_at, p.damaged_sha256 \
      FROM store_files f LEFT JOIN store_file_places p ON p.file_id = f.id";
 
 impl Storage {
@@ -391,15 +393,16 @@ impl Storage {
         &self,
         file_id: i64,
         at: i64,
-        damaged: bool,
+        found_instead: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE store_file_places SET verified_at = ?1,
-                    damaged_at = CASE WHEN ?2 THEN COALESCE(damaged_at, ?1) ELSE NULL END
+                    damaged_at = CASE WHEN ?2 IS NOT NULL THEN COALESCE(damaged_at, ?1) END,
+                    damaged_sha256 = ?2
               WHERE file_id = ?3",
         )
         .bind(at)
-        .bind(damaged)
+        .bind(found_instead)
         .bind(file_id)
         .execute(self.pool())
         .await?;
@@ -499,6 +502,7 @@ fn row_to_file(row: &sqlx::sqlite::SqliteRow) -> Result<StoreFile> {
             copied_from: row.try_get("copied_from")?,
             verified_at: row.try_get("verified_at")?,
             damaged_at: row.try_get("damaged_at")?,
+            damaged_sha256: row.try_get("damaged_sha256")?,
         }),
         None => None,
     };

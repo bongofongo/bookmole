@@ -16,7 +16,8 @@
 //!
 //! On a disk that ignores case, a change of only the case of a book's folder leaves the folder's
 //! old case on disk; on a disk that heeds case its files then list as missing until `tidy`
-//! (`relocate`) finds them by their caseless names and moves them.
+//! (`relocate`) finds them by their caseless names and hash and moves them, except a book whose
+//! old-case author folder now sits beside a new-case one another book made.
 //!
 //! The store id is per database, so two devices of one synced library cannot share one folder as
 //! their store; sync moves files between devices instead.
@@ -94,8 +95,11 @@ pub enum Presence {
     Present,
     /// The store's folder is there and the file is not.
     Missing,
-    /// The last verify found other bytes, or the size on disk is not the recorded one.
+    /// This device's last verify found other bytes in it.
     Damaged,
+    /// The file at the recorded path is not the recorded size, and no verify has looked at it: it
+    /// may be another program's file. It is never replaced.
+    Differs,
     /// The store's folder itself cannot be reached, so nothing is known about the file.
     Unavailable,
     /// A move was interrupted; the next open finishes it.
@@ -269,6 +273,10 @@ pub struct Adoption {
     pub missing: usize,
     /// Files in the folder that no record names.
     pub unknown: usize,
+    /// The folder was marked by another library. If that library still uses it, it loses it;
+    /// files at this library's paths that differ from its records are left as they are, and this
+    /// library's copies go beside them.
+    pub other_library: bool,
 }
 
 /// Entries looked at when counting a folder's files for [`Adoption`].
@@ -337,6 +345,14 @@ fn unavailable(root: &Path, state: StoreState) -> EngineError {
 pub(crate) struct OpenStore {
     root: PathBuf,
     dir: Dir,
+    id: String,
+}
+
+/// What every temp file this library writes is named with first: its store id. The sweep removes
+/// only names that start with it, so another library's temp files in a folder taken over from it
+/// are never touched.
+fn temp_prefix(store_id: &str) -> String {
+    format!("{}-", &store_id[..store_id.len().min(16)])
 }
 
 impl OpenStore {
@@ -357,6 +373,7 @@ impl OpenStore {
         Ok(OpenStore {
             root: root.to_path_buf(),
             dir,
+            id: store_id.to_string(),
         })
     }
 
@@ -478,7 +495,10 @@ pub(crate) async fn adopt(
         });
     }
     let found = if refusal.is_some() {
-        Some(survey(storage, root).await?)
+        let mut found = survey(storage, root).await?;
+        found.other_library = refusal == Some(AdoptRefusal::OtherLibrary)
+            && theirs.as_deref().is_some_and(|t| !t.is_empty());
+        Some(found)
     } else {
         None
     };
@@ -574,7 +594,8 @@ fn new_temp(store: &OpenStore) -> Result<(Dir, String, store_fs::Held)> {
         let mut nonce = [0u8; 4];
         getrandom::fill(&mut nonce).ok();
         let name = format!(
-            "{}-{}-{:02x}{:02x}{:02x}{:02x}.part",
+            "{}{}-{}-{:02x}{:02x}{:02x}{:02x}.part",
+            temp_prefix(&store.id),
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed),
             nonce[0],
@@ -703,19 +724,39 @@ async fn place_new(
         if here {
             return Ok((AddOutcome::AlreadyHeld, existing.id));
         }
-        let current = existing.place.as_ref().map(|p| p.rel_path.as_str());
-        let dest = planned_path(
-            storage,
-            &store.root,
-            a.book,
-            Some(existing.id),
-            current,
-            a.sha256,
-            a.format,
-        )
-        .await?;
-        let replace = current == Some(dest.as_str());
-        place_into(store, a.incoming, a.name, &dest, replace)?;
+        let replace = proven_damaged(store, &existing);
+        let occupied = existing
+            .place
+            .as_ref()
+            .and_then(|p| store.parent_of(&p.rel_path, false).ok())
+            .is_some_and(|(dir, name)| dir.stat(name).ok().flatten().is_some());
+        let current = existing
+            .place
+            .as_ref()
+            .map(|p| p.rel_path.as_str())
+            .filter(|_| replace || !occupied);
+        let dest = match (replace, current) {
+            (true, Some(current)) => current.to_string(),
+            _ => {
+                planned_path(
+                    storage,
+                    &store.root,
+                    a.book,
+                    Some(existing.id),
+                    current,
+                    a.sha256,
+                    a.format,
+                )
+                .await?
+            }
+        };
+        place_into(
+            store,
+            a.incoming,
+            a.name,
+            &dest,
+            replace && current == Some(dest.as_str()),
+        )?;
         storage
             .set_store_place(existing.id, &dest, a.copied_from)
             .await?;
@@ -764,6 +805,22 @@ async fn place_new(
     Err(EngineError::InvalidInput(format!(
         "no free name in the book store for book id {book_id}"
     )))
+}
+
+/// Whether the file at `file`'s recorded path is the one this device's own verify found damaged:
+/// it recorded the hash it found, and the file still has exactly that hash now. Nothing else is
+/// ever replaced in place.
+fn proven_damaged(store: &OpenStore, file: &StoreFile) -> bool {
+    let Some(place) = &file.place else {
+        return false;
+    };
+    let Some(found) = place.damaged_sha256.as_deref() else {
+        return false;
+    };
+    store
+        .file_at(&place.rel_path)
+        .and_then(|(dir, name, _)| dir.hash(&name).ok())
+        .is_some_and(|(sha, _)| sha == found)
 }
 
 fn on_disk(root: &Path, file: &StoreFile) -> bool {
@@ -945,7 +1002,7 @@ pub(crate) async fn relocate(
         let from = if on_disk(root, &file) {
             place.rel_path.clone()
         } else {
-            match spelled_on_disk(root, &place.rel_path, file.size) {
+            match spelled_on_disk(root, &place.rel_path, file.size, &file.sha256) {
                 Some(found) => found,
                 None => continue,
             }
@@ -987,10 +1044,10 @@ pub(crate) async fn relocate(
 }
 
 /// Where `rel_path` is on disk when the disk spells its names differently: the same names by
-/// [`store_path::key`], and a regular file of `size`. A store folder whose case changed only on a
+/// [`store_path::key`], and a regular file of `size` and `sha256`. A store folder whose case changed only on a
 /// disk that ignores case keeps its old case there; moved to a disk that heeds case, its files are
 /// found again this way, and tidying moves them to the recorded spelling.
-fn spelled_on_disk(root: &Path, rel_path: &str, size: i64) -> Option<String> {
+fn spelled_on_disk(root: &Path, rel_path: &str, size: i64, sha256: &str) -> Option<String> {
     if !store_path::is_plain(rel_path) {
         return None;
     }
@@ -1017,7 +1074,10 @@ fn spelled_on_disk(root: &Path, rel_path: &str, size: i64) -> Option<String> {
         found.push(name);
     }
     let meta = std::fs::symlink_metadata(&dir).ok()?;
-    (meta.is_file() && meta.len() as i64 == size).then(|| found.join("/"))
+    let ours = meta.is_file()
+        && meta.len() as i64 == size
+        && files::sha256_of(&dir).is_ok_and(|sha| sha == sha256);
+    ours.then(|| found.join("/"))
 }
 
 /// Finishes what an interrupted add or move left. A file at its pending path whose hash is the
@@ -1079,8 +1139,9 @@ async fn sweep(storage: &Storage, store: &OpenStore) {
     let Ok(incoming) = store.dir.sub(INCOMING, false) else {
         return;
     };
+    let ours = temp_prefix(&store.id);
     for name in incoming.names().unwrap_or_default() {
-        if !name.ends_with(".part") {
+        if !name.ends_with(".part") || !name.starts_with(&ours) {
             continue;
         }
         let Ok(Some(stat)) = incoming.stat(&name) else {
@@ -1121,8 +1182,10 @@ pub(crate) fn presence(root: &Path, state: StoreState, file: &StoreFile) -> Pres
     }
     match std::fs::symlink_metadata(&path) {
         Ok(m) if m.is_file() => {
-            if m.len() as i64 != file.size || place.damaged_at.is_some() {
+            if place.damaged_at.is_some() {
                 Presence::Damaged
+            } else if m.len() as i64 != file.size {
+                Presence::Differs
             } else {
                 Presence::Present
             }
@@ -1144,7 +1207,7 @@ pub(crate) async fn describe(
         .as_deref()
         .and_then(|r| store_path::resolve(root, r).ok());
     let planned_path = match (&rel_path, file.book_id, presence) {
-        (Some(rel), Some(book_id), Presence::Present | Presence::Damaged) => {
+        (Some(rel), Some(book_id), Presence::Present | Presence::Damaged | Presence::Differs) => {
             match storage.get_book(book_id).await? {
                 Some(book) => {
                     let planned = planned_path(
@@ -1197,7 +1260,7 @@ pub(crate) async fn verify(
     for file in files {
         if !matches!(
             presence(root, state, &file),
-            Presence::Present | Presence::Damaged
+            Presence::Present | Presence::Damaged | Presence::Differs
         ) {
             continue;
         }
@@ -1218,7 +1281,7 @@ pub(crate) async fn verify(
             Ok((sha, size)) => {
                 let damaged = sha != file.sha256 || size != file.size;
                 storage
-                    .set_store_verified(file.id, now_unix(), damaged)
+                    .set_store_verified(file.id, now_unix(), damaged.then_some(sha.as_str()))
                     .await?;
             }
             Err(e) => {
@@ -1521,14 +1584,21 @@ mod tests {
         s.set_store_pending(1, None).await.unwrap();
         let incoming = tmp.path().join(INCOMING);
         std::fs::create_dir_all(&incoming).unwrap();
-        let stray = incoming.join("1-1.part");
-        let fresh = incoming.join("1-2.part");
+        let stray = incoming.join(format!("{}1-1.part", temp_prefix(ID)));
+        let fresh = incoming.join(format!("{}1-2.part", temp_prefix(ID)));
+        let theirs = incoming.join("fedcba9876543210-1-1.part");
+        std::fs::write(&theirs, b"another library's").unwrap();
+        age(&theirs);
         std::fs::write(&stray, b"half").unwrap();
         std::fs::write(&fresh, b"half").unwrap();
         age(&stray);
         reconcile(&s, &location(tmp.path())).await.unwrap();
         assert!(!stray.exists());
         assert!(fresh.exists(), "a copy may still be writing it");
+        assert!(
+            theirs.exists(),
+            "another library's temp file is never swept"
+        );
     }
 
     fn age(path: &Path) {
@@ -1548,7 +1618,7 @@ mod tests {
         s.set_store_pending(1, None).await.unwrap();
         let incoming = tmp.path().join(INCOMING);
         std::fs::create_dir_all(&incoming).unwrap();
-        let slow = incoming.join("9-9.part");
+        let slow = incoming.join(format!("{}9-9.part", temp_prefix(ID)));
         let held = store_fs::hold(std::fs::File::create(&slow).unwrap());
         age(&slow);
         reconcile(&s, &location(tmp.path())).await.unwrap();
@@ -1568,7 +1638,7 @@ mod tests {
         let incoming = root.join(INCOMING);
         let outside = tempfile::tempdir().unwrap();
         for i in 0..200 {
-            let name = format!("a{i:03}.part");
+            let name = format!("{}a{i:03}.part", temp_prefix(ID));
             std::fs::create_dir_all(&incoming).unwrap();
             std::fs::write(incoming.join(&name), b"x").unwrap();
             age(&incoming.join(&name));
@@ -1608,16 +1678,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            spelled_on_disk(tmp.path(), "George Eliot/Middlemarch/Middlemarch.epub", 4).as_deref(),
+            spelled_on_disk(
+                tmp.path(),
+                "George Eliot/Middlemarch/Middlemarch.epub",
+                4,
+                &sha(EPUB)
+            )
+            .as_deref(),
             Some("george eliot/middlemarch/Middlemarch.epub")
         );
         assert_eq!(
-            spelled_on_disk(tmp.path(), "George Eliot/Middlemarch/Middlemarch.epub", 5),
+            spelled_on_disk(
+                tmp.path(),
+                "George Eliot/Middlemarch/Middlemarch.epub",
+                4,
+                &sha(b"abcd")
+            ),
             None,
-            "another size is another file"
+            "the same size with other bytes is another file"
         );
         assert_eq!(
-            spelled_on_disk(tmp.path(), "George Eliot/Romola/Romola.epub", 4),
+            spelled_on_disk(tmp.path(), "George Eliot/Romola/Romola.epub", 4, &sha(EPUB)),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_book_left_under_an_old_case_author_folder_beside_a_new_case_one_is_not_found_by_tidy() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("george eliot/middlemarch")).unwrap();
+        std::fs::write(
+            tmp.path().join("george eliot/middlemarch/Middlemarch.epub"),
+            EPUB,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("George Eliot/Romola")).unwrap();
+        assert_eq!(
+            spelled_on_disk(
+                tmp.path(),
+                "George Eliot/Middlemarch/Middlemarch.epub",
+                4,
+                &sha(EPUB)
+            ),
             None
         );
     }

@@ -101,6 +101,13 @@ pub async fn location(
              file(s) the records do not know",
             a.present, a.missing, a.unknown
         );
+        if a.other_library {
+            println!(
+                "another library had marked this folder. If it still uses it, it will lose it. \
+                 Files at this library's paths that differ from its records are left as they \
+                 are, and this library's copies will be stored beside them."
+            );
+        }
     }
     if chosen.is_some() || default {
         eprintln!(
@@ -153,6 +160,12 @@ pub async fn verify(engine: &Engine, book: Option<&str>) -> Result<()> {
         return Ok(());
     }
     print_files(&files);
+    if files.iter().any(|f| f.presence == Presence::Differs) {
+        eprintln!(
+            "a file that differs from the record is left as it is; adding the book's file again \
+             stores it beside it: bookmole files add BOOK PATH"
+        );
+    }
     if files.iter().any(|f| f.presence == Presence::Damaged) {
         eprintln!("a damaged file can be replaced: bookmole files add BOOK PATH");
     }
@@ -297,6 +310,7 @@ fn presence_word(p: Presence) -> &'static str {
         Presence::Present => "here",
         Presence::Missing => "missing",
         Presence::Damaged => "damaged",
+        Presence::Differs => "differs",
         Presence::Unavailable => "unreachable",
         Presence::Moving => "moving",
         Presence::NotHere => "elsewhere",
@@ -318,10 +332,16 @@ fn location_line(l: &StoreLocation) -> String {
         StoreState::Missing => {
             " — missing; if it is on a drive, connect it. No file is taken for gone.".into()
         }
-        StoreState::NotThisStore => " — not marked as this library's book store (an empty mount \
-            point, or a folder whose marker was lost). Connect the drive; or, if this is the store, \
-            take it back: bookmole files location PATH --adopt"
-            .into(),
+        StoreState::NotThisStore => format!(
+            " — not marked as this library's book store (an empty mount point, or a folder whose \
+             marker was lost). Connect the drive; or, if this is the store, take it back: \
+             bookmole files location {} --adopt",
+            if l.is_default {
+                "--default".to_string()
+            } else {
+                l.root.display().to_string()
+            }
+        ),
         StoreState::NotCreated => " — set up when the first file is added".into(),
         other => format!(" — {other}"),
     };
