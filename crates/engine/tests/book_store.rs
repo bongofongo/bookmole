@@ -967,7 +967,7 @@ async fn only_an_empty_folder_or_this_librarys_store_can_be_chosen_without_adopt
     assert!(!busy.join(MARKER).exists());
 
     let theirs = tmp.path().join("Another Library");
-    write(&theirs, MARKER, b"someone else's id");
+    write(&theirs, MARKER, b"fedcba9876543210fedcba9876543210");
     assert_eq!(
         needs_adopting(engine.set_store_location(Some(&theirs), false).await),
         AdoptRefusal::RecordsRestored
