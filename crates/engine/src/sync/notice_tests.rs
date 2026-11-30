@@ -854,3 +854,81 @@ async fn a_fold_keeps_the_day_the_reading_kept_was_recorded() {
         assert_eq!(created, OCT_4);
     }
 }
+
+/// A current reading and an earlier finished read logged after it, on both devices. The first
+/// folds the two keeping the current reading's details, while the second, not yet synced,
+/// finishes the current reading before the fold (`before`) or after it. The fold's choice is
+/// written as new, so it beats the finish made before it, which has to be made again; a finish
+/// made after it stands. What each device shows, as (status, finished_at).
+async fn a_finish_elsewhere_of_the_reading_kept(before: bool) -> Vec<(String, Option<i64>)> {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let book = a.upsert_book(&romola(), None).await.unwrap();
+    let open = a
+        .record_reading(book, Some(OCT_4), None, "reading", "manual")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let done = a
+        .record_reading(
+            book,
+            Some(OCT_4 - 30 * DAY),
+            Some(OCT_4 - 20 * DAY),
+            "finished",
+            "manual",
+        )
+        .await
+        .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    let open_b = same_row((&ra, &a), (&rb, &b), "readings", open).await;
+    let finish = async {
+        sqlx::query(
+            "UPDATE readings SET status = 'finished', finished_at = ?,
+                    last_modified = last_modified + 1
+              WHERE id = ?",
+        )
+        .bind(OCT_4 + 5 * DAY)
+        .bind(open_b)
+        .execute(b.pool())
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    if before {
+        finish.await;
+        a.merge_readings(open, done).await.unwrap();
+    } else {
+        a.merge_readings(open, done).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        finish.await;
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    let mut shown = Vec::new();
+    for s in [&a, &b] {
+        let rows: Vec<(String, Option<i64>)> =
+            sqlx::query_as("SELECT status, finished_at FROM readings")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        shown.extend(rows);
+    }
+    shown
+}
+
+#[tokio::test]
+async fn a_fold_beats_a_finish_of_the_reading_kept_made_elsewhere_before_it() {
+    let open = ("reading".to_string(), None);
+    assert_eq!(
+        a_finish_elsewhere_of_the_reading_kept(true).await,
+        [open.clone(), open]
+    );
+}
+
+#[tokio::test]
+async fn a_finish_of_the_reading_kept_made_elsewhere_after_a_fold_stands() {
+    let finished = ("finished".to_string(), Some(OCT_4 + 5 * DAY));
+    assert_eq!(
+        a_finish_elsewhere_of_the_reading_kept(false).await,
+        [finished.clone(), finished]
+    );
+}

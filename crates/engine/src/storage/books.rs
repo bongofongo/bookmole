@@ -991,6 +991,9 @@ impl Storage {
     /// the removed book's local file and device links; two devices folding overlapping but
     /// different pairs of books before they sync can still lose one book's dependents; and
     /// anything added under the removed book on a device that has not synced yet goes with it.
+    /// Either way each field the fold changes is written as new: it beats an edit to that field
+    /// that another device made before hearing of the fold, which must be made again, while an
+    /// edit made after it stands.
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         let mut report = MergeReport {
             remains: dst,

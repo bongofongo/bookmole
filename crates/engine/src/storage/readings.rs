@@ -837,7 +837,9 @@ impl Storage {
     /// at the earlier start. Highlights, notes and logged reading days of the row removed move to
     /// the one that remains. Where both have a reflection, or both a review, the remaining row's
     /// stays and the other becomes a plain note, as when two devices' readings clash, so every
-    /// device folding the pair keeps the same one.
+    /// device folding the pair keeps the same one. Each field the fold changes is written as new:
+    /// it beats an edit to that field, a finish among them, that another device made before
+    /// hearing of the fold, which must be made again; an edit made after it stands.
     pub async fn merge_readings(&self, keep: i64, other: i64) -> Result<i64> {
         if keep == other {
             return Err(EngineError::InvalidInput(

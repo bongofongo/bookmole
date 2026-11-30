@@ -576,6 +576,73 @@ async fn a_fold_while_capture_is_suspended_folds_by_delete() {
     );
 }
 
+/// Two books on both devices, the second's details written later by the clock; folded on the first
+/// keeping the first's details, while the second device, not yet synced, edits the first's
+/// description before the fold (`before`) or after it. The fold's choice is written as new, so it
+/// beats the edit made before it, which has to be made again; the edit made after it stands.
+async fn an_edit_elsewhere_to_the_book_kept(before: bool) -> Vec<String> {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let one = a
+        .upsert_book(&felix("from the one", None), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let two = a
+        .upsert_book(&felix("from the other", None), None)
+        .await
+        .unwrap();
+    a.set_book_created_at(one, OCT_4).await.unwrap();
+    a.set_book_created_at(two, OCT_4 + 1).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    let one_b = same_row((&ra, &a), (&rb, &b), "books", one).await;
+    let edit = async {
+        sqlx::query(
+            "UPDATE books SET description = 'edited elsewhere', last_modified = last_modified + 1
+              WHERE id = ?",
+        )
+        .bind(one_b)
+        .execute(b.pool())
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    if before {
+        edit.await;
+        assert_eq!(a.merge_books(two, one).await.unwrap().remains, one);
+    } else {
+        assert_eq!(a.merge_books(two, one).await.unwrap().remains, one);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        edit.await;
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    let mut shown = Vec::new();
+    for s in [&a, &b] {
+        shown.push(
+            sqlx::query_scalar("SELECT description FROM books")
+                .fetch_one(s.pool())
+                .await
+                .unwrap(),
+        );
+    }
+    shown
+}
+
+#[tokio::test]
+async fn a_fold_beats_an_edit_to_the_book_kept_made_elsewhere_before_it() {
+    assert_eq!(
+        an_edit_elsewhere_to_the_book_kept(true).await,
+        ["from the one", "from the one"]
+    );
+}
+
+#[tokio::test]
+async fn an_edit_to_the_book_kept_made_elsewhere_after_a_fold_stands() {
+    assert_eq!(
+        an_edit_elsewhere_to_the_book_kept(false).await,
+        ["edited elsewhere", "edited elsewhere"]
+    );
+}
+
 /// Three books alike, `[x, y, z]`, made and furnished on the first of `sides` and sent to all.
 async fn three_on(sides: &[Side<'_>]) -> [[i64; 3]; 3] {
     let s = sides[0].1;

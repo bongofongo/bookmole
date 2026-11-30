@@ -114,7 +114,8 @@ pub enum Request {
     /// Fold book `src` into book `dst`: `dst`'s details win and `src`'s fill its gaps; highlights,
     /// notes, readings, copies and everything else of the two move to one. The report's `remains`
     /// is the book that remains, which may be either: every device folding the same two removes
-    /// the same row.
+    /// the same row. A field the fold changes beats an edit to it that another device made before
+    /// hearing of the fold, which must be made again; an edit made after it stands.
     MergeBooks {
         src: i64,
         dst: i64,
@@ -1110,7 +1111,9 @@ pub enum Request {
     PossibleDuplicates,
     /// Fold two copies of one book into one: `keep`'s fields win and `other`'s fill its gaps,
     /// notes join, places and highlights move. Answers the id of the copy that remains, which
-    /// may be either: every device folding the same two removes the same row.
+    /// may be either: every device folding the same two removes the same row. A field the fold
+    /// changes beats an edit to it that another device made before hearing of the fold; an edit
+    /// made after it stands.
     MergeCopies {
         keep: i64,
         other: i64,
@@ -1119,7 +1122,9 @@ pub enum Request {
     /// put-down, its reflection or review where both have one; `other`'s page and device fields
     /// fill its gaps) and begins at the earlier start; highlights, notes and logged days move.
     /// Answers the id of the reading that remains, which may be either: every device folding the
-    /// same two removes the same row.
+    /// same two removes the same row. A field the fold changes beats an edit to it that another
+    /// device made before hearing of the fold, a finish among them, which must be made again; an
+    /// edit made after it stands.
     MergeReadings {
         keep: i64,
         other: i64,
