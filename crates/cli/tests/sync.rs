@@ -304,8 +304,7 @@ fn two_processes_sync_a_library_and_one_leaves_and_joins_again() {
     }
 }
 
-/// The code is read only from stdin or a prompt, and no refusal repeats it or what was typed
-/// as a server address.
+/// A book's file goes up with `sync now` and comes down on another computer only when asked for.
 #[test]
 fn a_book_file_goes_up_with_a_sync_and_comes_down_only_when_asked() {
     let server = TestServer::default();
@@ -366,6 +365,8 @@ fn a_book_file_goes_up_with_a_sync_and_comes_down_only_when_asked() {
     assert!(listed.stdout.contains("elsewhere"), "{}", listed.text());
 }
 
+/// The code is read only from stdin or a prompt, and no refusal repeats it or what was typed
+/// as a server address.
 #[test]
 fn the_recovery_code_never_goes_where_it_could_be_kept() {
     let server = TestServer::default();
