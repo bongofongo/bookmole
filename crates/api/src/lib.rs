@@ -2058,6 +2058,29 @@ impl Api {
             R::MarkedNotDuplicates => {
                 Response::PossibleDuplicates(self.marked_not_duplicates().await?)
             }
+
+            R::FileHome => Response::FileHome(self.file_home().await?),
+            R::SetFileHome { home } => Response::FileHome(self.set_file_home(home).await?),
+            R::StoreLocation => Response::StoreLocation(self.store_location().await?),
+            R::SetStoreLocation { path } => {
+                Response::StoreLocation(self.set_store_location(path.as_deref()).await?)
+            }
+            R::AddStoredFile { book_id, path } => {
+                Response::StoredFile(self.add_stored_file(book_id, &path).await?)
+            }
+            R::StoredFiles { book_id } => Response::StoredFiles(self.stored_files(book_id).await?),
+            R::VerifyStoredFiles { book_id } => {
+                Response::StoredFiles(self.verify_stored_files(book_id).await?)
+            }
+            R::UnreferencedStoredFiles => {
+                Response::StoredFiles(self.unreferenced_stored_files().await?)
+            }
+            R::CopyFromCalibre { dry_run } => {
+                Response::CalibreCopy(self.copy_from_calibre(dry_run).await?)
+            }
+            R::TidyStoredFiles { dry_run } => {
+                Response::StoreMoves(self.tidy_stored_files(dry_run).await?)
+            }
         })
     }
 }
@@ -2475,6 +2498,51 @@ impl Api {
         book_id: i64,
     ) -> ApiResult<Vec<CopyHighlightSourceDto>> {
         Ok(map(self.engine.copy_highlight_sources(book_id).await?))
+    }
+
+    pub async fn file_home(&self) -> ApiResult<FileHomeStateDto> {
+        Ok(self.engine.file_home().await?.into())
+    }
+
+    pub async fn set_file_home(&self, home: FileHomeDto) -> ApiResult<FileHomeStateDto> {
+        Ok(self.engine.set_file_home(home.into()).await?.into())
+    }
+
+    pub async fn store_location(&self) -> ApiResult<StoreLocationDto> {
+        Ok(self.engine.store_location().await?.into())
+    }
+
+    pub async fn set_store_location(&self, path: Option<&str>) -> ApiResult<StoreLocationDto> {
+        let path = path.filter(|p| !p.is_empty()).map(Path::new);
+        Ok(self.engine.set_store_location(path).await?.into())
+    }
+
+    pub async fn add_stored_file(&self, book_id: i64, path: &str) -> ApiResult<AddedStoredFileDto> {
+        Ok(self
+            .engine
+            .add_stored_file(book_id, Path::new(path))
+            .await?
+            .into())
+    }
+
+    pub async fn stored_files(&self, book_id: i64) -> ApiResult<Vec<StoredFileDto>> {
+        Ok(map(self.engine.stored_files(book_id).await?))
+    }
+
+    pub async fn verify_stored_files(&self, book_id: Option<i64>) -> ApiResult<Vec<StoredFileDto>> {
+        Ok(map(self.engine.verify_stored_files(book_id).await?))
+    }
+
+    pub async fn unreferenced_stored_files(&self) -> ApiResult<Vec<StoredFileDto>> {
+        Ok(map(self.engine.unreferenced_stored_files().await?))
+    }
+
+    pub async fn copy_from_calibre(&self, dry_run: bool) -> ApiResult<CalibreCopyReportDto> {
+        Ok(self.engine.copy_from_calibre(dry_run).await?.into())
+    }
+
+    pub async fn tidy_stored_files(&self, dry_run: bool) -> ApiResult<Vec<StoreMoveDto>> {
+        Ok(map(self.engine.tidy_stored_files(dry_run).await?))
     }
 
     pub async fn relocate_copy_file(&self, copy_id: i64, path: &str) -> ApiResult<CopyDto> {

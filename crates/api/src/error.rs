@@ -82,6 +82,9 @@ pub enum ErrorCode {
     /// since can be sent; what other devices send still arrives. The message names the table
     /// and field.
     SyncChangeTooLarge,
+    /// The book store's folder cannot be written now (missing, perhaps a drive not mounted;
+    /// read-only; not a folder). Nothing was written; `StoreLocation` says which.
+    StoreUnavailable,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -154,6 +157,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::Json(_) => ErrorCode::Decode,
         EngineError::Url(_) | EngineError::Format(_) | EngineError::Other(_) => ErrorCode::Internal,
         EngineError::Sync(e) => sync_code(e),
+        EngineError::StoreUnavailable { .. } => ErrorCode::StoreUnavailable,
     }
 }
 

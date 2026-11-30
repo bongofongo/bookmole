@@ -210,3 +210,13 @@ MergeReadings keep other
 MarkNotDuplicates kind ids
 UnmarkNotDuplicates kind ids
 MarkedNotDuplicates
+FileHome
+SetFileHome home
+StoreLocation
+SetStoreLocation path
+AddStoredFile book_id path
+StoredFiles book_id
+VerifyStoredFiles book_id
+UnreferencedStoredFiles
+CopyFromCalibre dry_run
+TidyStoredFiles dry_run

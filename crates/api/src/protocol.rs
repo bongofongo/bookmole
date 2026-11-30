@@ -1086,6 +1086,55 @@ pub enum Request {
     },
     /// The groups `PossibleDuplicates` leaves out because every two of their rows are marked.
     MarkedNotDuplicates,
+
+    /// Where this library's ebook files live on this device: calibre (the default) or Bookmole's
+    /// book store. Answered with `FileHome`.
+    FileHome,
+    /// Sets the home of files. `bookmole` copies nothing by itself; `CopyFromCalibre` makes the
+    /// one copy. `calibre` again leaves the store's files where they are, still listed. Safe to
+    /// repeat. Answered with `FileHome`.
+    SetFileHome {
+        home: FileHomeDto,
+    },
+    /// The book store's folder and its state. Answered with `StoreLocation`.
+    StoreLocation,
+    /// Points the book store at an absolute folder, or back at the default with `null`. Moves no
+    /// file: point it at where the reader moved the folder. Answered with `StoreLocation`.
+    SetStoreLocation {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Copies the file at `path` into the book store for `book_id`. The same bytes again write
+    /// nothing. `store_unavailable` when the folder cannot be written. Answered with `StoredFile`.
+    AddStoredFile {
+        book_id: i64,
+        path: String,
+    },
+    /// A book's files in the book store with whether this device holds each; `not_found` for an
+    /// unknown book. Answered with `StoredFiles`.
+    StoredFiles {
+        book_id: i64,
+    },
+    /// Hashes the store's files (one book's, or all with `null`), records any that changed, and
+    /// lists them. Reads every byte. Answered with `StoredFiles`.
+    VerifyStoredFiles {
+        #[serde(default)]
+        book_id: Option<i64>,
+    },
+    /// Files whose book was removed; they stay on disk. Answered with `StoredFiles`.
+    UnreferencedStoredFiles,
+    /// The one copy of calibre's files into the book store, once Bookmole is the home; resumes
+    /// after an interruption and copies nothing once done. `dry_run` lists what it would copy,
+    /// also while calibre is the home; otherwise `invalid_input` while calibre is the home.
+    /// Answered with `CalibreCopy`.
+    CopyFromCalibre {
+        dry_run: bool,
+    },
+    /// Moves files whose book's title or authors changed by other than the reader's hand to where
+    /// those now put them. `dry_run` lists the moves. Answered with `StoreMoves`.
+    TidyStoredFiles {
+        dry_run: bool,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1253,6 +1302,13 @@ pub enum Response {
     RecoveryCode(RecoveryCodeDto),
     SyncOutcome(SyncOutcomeDto),
     PossibleDuplicates(PossibleDuplicatesDto),
+
+    FileHome(FileHomeStateDto),
+    StoreLocation(StoreLocationDto),
+    StoredFile(AddedStoredFileDto),
+    StoredFiles(Vec<StoredFileDto>),
+    CalibreCopy(CalibreCopyReportDto),
+    StoreMoves(Vec<StoreMoveDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

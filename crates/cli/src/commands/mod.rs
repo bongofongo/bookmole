@@ -5,6 +5,7 @@ pub mod cards;
 pub mod config;
 pub mod covers;
 pub mod enrich;
+pub mod files;
 pub mod find;
 pub mod goodreads;
 pub mod ko;
