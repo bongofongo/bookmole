@@ -151,7 +151,7 @@ async fn keep_a_copy_here_stores_the_file_and_adds_a_store_place() {
     let kept = keep(&engine, &src).await;
     assert_eq!(kept.sha256, report.sha256);
     assert!(!kept.already_present);
-    assert_eq!(kept.attached, bookmole::PlaceAttach::Added);
+    assert_eq!(kept.attached, Some(bookmole::PlaceAttach::Added));
 
     let files = engine.book_files(book_id).await.unwrap();
     assert_eq!(files.len(), 1);
@@ -179,7 +179,7 @@ async fn keep_a_copy_here_stores_the_file_and_adds_a_store_place() {
 
     let again = keep(&engine, &src).await;
     assert!(again.already_present);
-    assert_eq!(again.attached, bookmole::PlaceAttach::Present);
+    assert_eq!(again.attached, Some(bookmole::PlaceAttach::Present));
     assert_eq!(stored_files(&files_dir(&tmp)).len(), 1);
 }
 

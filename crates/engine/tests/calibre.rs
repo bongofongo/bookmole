@@ -540,6 +540,59 @@ async fn calibres_files_are_identified_so_the_device_can_find_them_later() {
 }
 
 #[tokio::test]
+async fn importing_while_bookmole_is_the_home_copies_the_new_files_in_and_leaves_calibre_alone() {
+    let work = tempfile::tempdir().unwrap();
+    let epub = "Jacob Grimm/Grimms' Fairy Tales (1)/Grimms' Fairy Tales - Jacob Grimm.epub";
+    let lib = library(&work.path().join("lib"), &[(epub, b"the bytes")]);
+    let fake = Fake::new();
+    fake.calibredb(&json_rooted(&work.path().join("lib")));
+    let (tmp, engine) = common::engine_with_calibre(Some(fake.path())).await;
+    engine
+        .set_file_home(bookmole::FileHome::Bookmole)
+        .await
+        .unwrap();
+
+    let report = engine
+        .import_calibre_library(&ImportOptions {
+            library: Some(lib.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.store_copy_error, None);
+    let grimm = report
+        .books
+        .iter()
+        .find(|b| b.title == "Grimms' Fairy Tales")
+        .unwrap()
+        .book_id
+        .unwrap();
+    assert!(
+        report
+            .store_copy
+            .iter()
+            .any(|e| e.book_id == grimm && e.outcome == bookmole::CalibreCopyOutcome::Copied),
+        "{:?}",
+        report.store_copy
+    );
+    let held = engine.stored_files(grimm).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(
+        held[0]
+            .path
+            .as_ref()
+            .unwrap()
+            .starts_with(tmp.path().join("books"))
+    );
+    assert_eq!(std::fs::read(lib.join(epub)).unwrap(), b"the bytes");
+    assert_eq!(
+        engine.file_home().await.unwrap().calibre_copy_done_at,
+        None,
+        "an import copies its own books and leaves the one copy to its command"
+    );
+}
+
+#[tokio::test]
 async fn a_titleless_row_is_skipped_and_an_id_less_row_says_it_will_recur() {
     let work = tempfile::tempdir().unwrap();
     let lib = library(&work.path().join("lib"), &[]);

@@ -2050,6 +2050,13 @@ pub struct FileImportReportDto {
     pub stored_path: Option<String>,
     #[serde(default)]
     pub candidates: Vec<MatchCandidateDto>,
+    /// When Bookmole is the home of files: the file as the book store now holds it.
+    #[serde(default)]
+    pub store_file: Option<StoredFileDto>,
+    /// When Bookmole is the home and the book store could not take the file now; the import
+    /// itself stands.
+    #[serde(default)]
+    pub store_error: Option<String>,
 }
 
 impl From<FileImportReport> for FileImportReportDto {
@@ -2062,8 +2069,12 @@ impl From<FileImportReport> for FileImportReportDto {
             sha256,
             stored_path,
             candidates,
+            store_file,
+            store_error,
         } = r;
         FileImportReportDto {
+            store_file: store_file.map(Into::into),
+            store_error,
             outcome: outcome.into(),
             book_id,
             matched_by: matched_by.map(Into::into),
@@ -3901,6 +3912,12 @@ pub struct CalibreReportDto {
     pub books: Vec<CalibreBookReportDto>,
     pub unmatched: Vec<UnmatchedCalibreBookDto>,
     pub warnings: Vec<DiagnosticDto>,
+    /// When Bookmole is the home of files: these books' files copied into the book store.
+    #[serde(default)]
+    pub store_copy: Vec<CalibreCopyEntryDto>,
+    /// Why the book store could not take them now; what was copied is kept.
+    #[serde(default)]
+    pub store_copy_error: Option<String>,
 }
 
 impl From<CalibreReport> for CalibreReportDto {
@@ -3911,8 +3928,12 @@ impl From<CalibreReport> for CalibreReportDto {
             books,
             unmatched,
             warnings,
+            store_copy,
+            store_copy_error,
         } = r;
         CalibreReportDto {
+            store_copy: store_copy.into_iter().map(Into::into).collect(),
+            store_copy_error,
             dry_run,
             rows,
             books: books.into_iter().map(Into::into).collect(),
@@ -6752,6 +6773,9 @@ pub struct StoreLocationDto {
     /// The folder beside the vault rather than one the reader chose.
     pub is_default: bool,
     pub state: StoreStateDto,
+    /// Another program syncs this folder too. Allowed: say so to the reader.
+    #[serde(default)]
+    pub cloud: Option<CloudFolderDto>,
 }
 
 impl From<bookmole::StoreLocation> for StoreLocationDto {
@@ -6760,11 +6784,13 @@ impl From<bookmole::StoreLocation> for StoreLocationDto {
             root,
             is_default,
             state,
+            cloud,
         } = l;
         StoreLocationDto {
             root: path_str(&root),
             is_default,
             state: state.into(),
+            cloud: cloud.map(Into::into),
         }
     }
 }

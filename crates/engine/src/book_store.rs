@@ -74,6 +74,8 @@ pub struct StoreLocation {
     /// The folder beside the vault, not one the reader chose.
     pub is_default: bool,
     pub state: StoreState,
+    /// Another program syncs this folder too. Allowed; a frontend says so.
+    pub cloud: Option<crate::CloudFolder>,
 }
 
 /// Whether this device holds a recorded file. Only a verify the reader asks for hashes; listing
@@ -1152,6 +1154,7 @@ mod tests {
             root: root.to_path_buf(),
             is_default: false,
             state: StoreState::Ready,
+            cloud: None,
         }
     }
 

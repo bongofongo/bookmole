@@ -1087,3 +1087,71 @@ async fn re_adding_over_a_folder_where_the_file_was_keeps_the_old_record() {
     assert_eq!(now.rel_path, first.rel_path, "the old place is kept");
     assert!(!tmp.path().join("data/books/.incoming").exists());
 }
+
+#[tokio::test]
+async fn a_file_imported_while_bookmole_is_the_home_is_copied_into_the_store() {
+    let (tmp, engine) = engine().await;
+    engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    let src = tmp.path().join("in/Middlemarch.epub");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    write_isbnless_epub_by(&src, "Middlemarch", "George Eliot");
+    let report = engine
+        .import_file(&src, bookmole::FileImportOptions { new: true })
+        .await
+        .unwrap();
+    let stored = report.store_file.expect("copied into the store");
+    assert_eq!(stored.presence, Presence::Present);
+    assert!(stored.rel_path.unwrap().ends_with("/Middlemarch.epub"));
+    assert!(src.is_file(), "the original stays where it was");
+
+    let id = report.book_id.unwrap();
+    let pdf = write(&tmp.path().join("in"), "m.pdf", b"%PDF-1.4 not much");
+    let attached = engine.add_file_to_book(id, &pdf).await.unwrap();
+    assert!(attached.store_file.is_some() || attached.store_error.is_some());
+    assert_eq!(engine.stored_files(id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn keeping_a_copy_while_bookmole_is_the_home_uses_the_store() {
+    let (tmp, engine) = engine().await;
+    let src = tmp.path().join("in/Middlemarch.epub");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    write_isbnless_epub_by(&src, "Middlemarch", "George Eliot");
+    let report = engine
+        .import_file(&src, bookmole::FileImportOptions { new: true })
+        .await
+        .unwrap();
+    assert!(
+        report.store_file.is_none(),
+        "calibre is the home: nothing copied"
+    );
+    let id = report.book_id.unwrap();
+    engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    let at = std::path::absolute(&src).unwrap().display().to_string();
+    let copy = engine
+        .copy_for_place(PlaceKind::Path, &at)
+        .await
+        .unwrap()
+        .unwrap();
+    let kept = engine.keep_copy_here(copy.id).await.unwrap();
+    assert_eq!(kept.attached, None);
+    assert!(kept.stored_path.starts_with(tmp.path().join("data/books")));
+    assert_eq!(engine.stored_files(id).await.unwrap().len(), 1);
+    assert!(
+        engine.book_files(id).await.unwrap().is_empty(),
+        "not the older store"
+    );
+    let copy = engine.get_copy(copy.id).await.unwrap().unwrap();
+    assert!(!engine.copy_facts(&copy).await.unwrap().can_keep_here);
+}
+
+#[tokio::test]
+async fn a_store_inside_a_synced_folder_is_allowed() {
+    let (tmp, engine) = engine().await;
+    let icloud = tmp
+        .path()
+        .join("Library/Mobile Documents/com~apple~CloudDocs/Books");
+    std::fs::create_dir_all(&icloud).unwrap();
+    let location = engine.set_store_location(Some(&icloud)).await.unwrap();
+    assert_eq!(location.state, StoreState::Ready, "allowed, with a warning");
+}
