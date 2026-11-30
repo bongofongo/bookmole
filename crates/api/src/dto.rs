@@ -7088,6 +7088,11 @@ pub struct FilesOutcomeDto {
     pub waiting: bool,
     #[serde(default)]
     pub failed: Option<ApiError>,
+    /// A cover another device named is refused here and never shown: larger than a cover may
+    /// be, or not an image within the limits. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub declined: Option<bool>,
 }
 
 impl From<bookmole::FilesOutcome> for FilesOutcomeDto {
@@ -7098,6 +7103,7 @@ impl From<bookmole::FilesOutcome> for FilesOutcomeDto {
             stopped,
             waiting,
             failed,
+            declined,
         } = o;
         FilesOutcomeDto {
             sent,
@@ -7105,6 +7111,7 @@ impl From<bookmole::FilesOutcome> for FilesOutcomeDto {
             stopped: stopped.map(Into::into),
             waiting,
             failed: failed.map(files_failure),
+            declined: Some(declined),
         }
     }
 }

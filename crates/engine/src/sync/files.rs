@@ -117,6 +117,10 @@ impl std::fmt::Display for FilesFailure {
 
 /// What one sync did with files. It says whether things happened, never how many.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says whether one independent thing happened"
+)]
 pub struct FilesOutcome {
     /// Files of this device's are on the server now.
     pub sent: bool,
@@ -127,6 +131,9 @@ pub struct FilesOutcome {
     /// Some file still waits to be sent or fetched; later syncs carry on.
     pub waiting: bool,
     pub failed: Option<FilesFailure>,
+    /// A cover another device named is refused here and never shown: larger than a cover may
+    /// be, or not an image within the limits. Never true of book files.
+    pub declined: bool,
 }
 
 /// What the kernel's runs said for the whole library.
@@ -141,6 +148,8 @@ type Standing = Vec<(FileRef, FileTransfer)>;
 struct Statuses {
     books: Standing,
     covers: Standing,
+    /// A book names a cover refused here, which is left out of `covers`.
+    declined: bool,
 }
 
 /// What moving files did, book files and covers apart.
@@ -373,6 +382,7 @@ impl Engine {
             Ok(after) => {
                 books.settle(&before.books, &after.books, &report, true);
                 covers.settle(&before.covers, &after.covers, &report, false);
+                covers.declined = after.declined;
             }
             Err(e) => {
                 let failed = failure_of(e);
@@ -390,7 +400,8 @@ impl Engine {
         }
         moved.books = matches!(books_here, Ok(true) | Err(_)).then_some(books);
         moved.covers =
-            (!before.covers.is_empty() || covers != FilesOutcome::default()).then_some(covers);
+            (!before.covers.is_empty() || before.declined || covers != FilesOutcome::default())
+                .then_some(covers);
         moved
     }
 
@@ -474,13 +485,16 @@ impl Engine {
             .iter()
             .filter_map(reference)
             .collect();
-        let covers: Vec<FileRef> = self
+        let refused = self.storage.declined_covers().await?;
+        let (covers, declined): (Vec<FileRef>, Vec<FileRef>) = self
             .storage
             .synced_covers(None)
             .await?
             .iter()
             .filter_map(|c| FileRef::decode(&c.reference).ok())
-            .collect();
+            .partition(|f| {
+                f.size <= crate::images::COVER_LIMIT as u64 && !refused.contains(&f.hash.0[..])
+            });
         let mut conn = self.storage.pool().acquire().await?;
         let library = identity.credentials.library_id();
         let mut status = async |refs: &[FileRef]| -> Result<Vec<(FileRef, FileTransfer)>> {
@@ -495,13 +509,18 @@ impl Engine {
         };
         let books = status(&books).await?;
         let covers = status(&covers).await?;
-        Ok(Statuses { books, covers })
+        Ok(Statuses {
+            books,
+            covers,
+            declined: !declined.is_empty(),
+        })
     }
 
     /// Names as the cover sync carries each cover this device held from a file before covers
     /// synced, where no other device named one first. Run only after a sync read what the others
     /// sent: an older cover held here must not replace one named elsewhere meanwhile. A cover
-    /// whose file cannot be read is left as it is, never named.
+    /// whose file cannot be read, or that another device would refuse, is left as it is, never
+    /// named.
     pub(crate) async fn name_held_covers(&self) -> Result<()> {
         for (book, path) in self.storage.covers_to_name().await? {
             let Some(path) = path.filter(|p| !crate::images::downloaded(p)) else {
@@ -511,7 +530,16 @@ impl Engine {
             let images_dir = self.config.images_dir.clone();
             let at = path.clone();
             let named = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&at).ok()?;
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::open(&at)
+                    .ok()?
+                    .take(crate::images::COVER_LIMIT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if !crate::images::travels(&bytes) {
+                    return None;
+                }
                 let file = FileRef::of(&bytes);
                 let named = crate::images::named_hash(std::path::Path::new(&at))
                     == Some(crate::storage::sha256_hex(&file.hash).as_str());

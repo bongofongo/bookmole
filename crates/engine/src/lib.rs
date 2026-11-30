@@ -1277,15 +1277,18 @@ impl Engine {
                 )));
             }
             let bytes = std::fs::read(&path)?;
-            if images::dimensions(&bytes).is_none() {
+            let Some(size) = images::dimensions(&bytes) else {
                 return Err(EngineError::InvalidInput(
                     "this file is not an image Bookmole reads".into(),
                 ));
-            }
-            Ok((
-                images::store_cover(&bytes, &images_dir)?,
-                images::reference(&bytes),
-            ))
+            };
+            let Some(reference) = images::reference(&bytes) else {
+                return Err(EngineError::InvalidInput(format!(
+                    "this image is {} by {} pixels, more than a cover may be",
+                    size.0, size.1
+                )));
+            };
+            Ok((images::store_cover(&bytes, &images_dir)?, reference))
         })
         .await
         .map_err(|e| EngineError::Other(format!("storing a cover: {e}")))??;
@@ -1657,13 +1660,12 @@ impl Engine {
             && let Some(stored) = self.storage.get_book(id).await?
             && stored.cover_path.as_deref() == Some(cover.path.display().to_string().as_str())
         {
+            let reference = match reference {
+                Some(reference) => storage::CoverRef::Set(reference),
+                None => storage::CoverRef::Keep,
+            };
             self.storage
-                .set_cover_as(
-                    id,
-                    cover,
-                    Some(storage::Source::Epub),
-                    storage::CoverRef::Set(reference),
-                )
+                .set_cover_as(id, cover, Some(storage::Source::Epub), reference)
                 .await?;
         }
         let saved = self

@@ -1327,6 +1327,38 @@ impl Storage {
         Ok(shown == 1)
     }
 
+    /// Records that the cover of SHA-256 `sha256` was refused here, for good.
+    pub(crate) async fn decline_cover(&self, sha256: &[u8]) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO declined_covers (sha256, declined_at) VALUES (?, ?)
+             ON CONFLICT (sha256) DO NOTHING",
+        )
+        .bind(sha256)
+        .bind(now_unix())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The SHA-256s of every cover refused here.
+    pub(crate) async fn declined_covers(&self) -> Result<std::collections::HashSet<Vec<u8>>> {
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM declined_covers")
+            .fetch_all(self.pool())
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Whether the cover of SHA-256 `sha256` was refused here.
+    pub(crate) async fn cover_declined(&self, sha256: &[u8]) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM declined_covers WHERE sha256 = ?")
+                .bind(sha256)
+                .fetch_optional(self.pool())
+                .await?
+                .is_some(),
+        )
+    }
+
     /// The books whose cover this device held before covers synced and has not yet named, with
     /// their cover's path.
     pub(crate) async fn covers_to_name(&self) -> Result<Vec<(i64, Option<String>)>> {

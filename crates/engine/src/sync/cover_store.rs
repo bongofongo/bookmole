@@ -2,6 +2,12 @@
 //! their content, as every cover from a file does there. A download is assembled in the folder's
 //! `.incoming/` and, once the kernel has checked it whole, placed under its content's name,
 //! never over another file, and shown as the cover of each book that names it.
+//!
+//! A row from another device can name any content as a cover, so a cover is refused unless it
+//! is one this device would have sent itself ([`crate::images::travels`]): one larger than
+//! [`COVER_LIMIT`] before any byte is fetched, and bytes that are not an image within the limits
+//! as they arrive. A refusal is recorded and stands, since a content never changes; such a cover
+//! is never shown.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::file_store::{Partial, Reader, accepting, blocking, store_error};
 use crate::error::Result;
+use crate::images::COVER_LIMIT;
 use crate::storage::{Storage, sha256_hex, synced::shows};
 
 const INCOMING: &str = ".incoming";
@@ -132,9 +139,18 @@ impl CoverFiles {
             .is_empty())
     }
 
+    /// Whether `file` may be a cover here at all: not larger than a cover may be, and not
+    /// refused before.
+    async fn acceptable(&self, file: &FileRef) -> Result<bool> {
+        Ok(file.size <= COVER_LIMIT as u64 && !self.storage.cover_declined(&file.hash.0).await?)
+    }
+
     /// A file here holding exactly the bytes `file` names, checked: a cover of a book that names
     /// them or whose file is named for them, or a file in the covers folder named for them.
     pub(crate) async fn held(&self, file: &FileRef) -> Result<Option<PathBuf>> {
+        if file.size > COVER_LIMIT as u64 {
+            return Ok(None);
+        }
         let sha256 = sha256_hex(&file.hash);
         let mut candidates: Vec<PathBuf> = self
             .storage
@@ -232,11 +248,23 @@ impl CoverFiles {
         }
     }
 
+    /// Refuses a cover that may not be one here before the kernel fetches a byte of it: it then
+    /// sets the file aside and asks again at most once a day, with one request that carries no
+    /// file bytes.
     pub(crate) async fn partial(
         &self,
         file: &FileRef,
         token: &PartialToken,
     ) -> std::result::Result<Partial, StoreError> {
+        if !self.acceptable(file).await.map_err(store_error)? {
+            if file.size > COVER_LIMIT as u64 {
+                self.storage
+                    .decline_cover(&file.hash.0)
+                    .await
+                    .map_err(store_error)?;
+            }
+            return Err(store_error("this cover is refused here"));
+        }
         let path = self.partial_path(file, token);
         let opened = blocking(move || {
             if let Some(dir) = path.parent() {
@@ -260,6 +288,21 @@ impl CoverFiles {
     ) -> std::result::Result<(), StoreError> {
         let _turn = accepting().lock().await;
         let partial = self.partial_path(file, token);
+        let at = partial.clone();
+        let image = blocking(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            match std::fs::File::open(&at) {
+                Ok(f) => f.take(COVER_LIMIT as u64 + 1).read_to_end(&mut bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            Ok(Some(crate::images::travels(&bytes)))
+        })
+        .await?;
+        if image == Some(false) {
+            return self.decline(file, partial).await;
+        }
         if !partial.is_file() {
             return match self.held(file).await.map_err(store_error)? {
                 Some(path) => {
@@ -273,6 +316,24 @@ impl CoverFiles {
         let placed = blocking(move || place(&dir, &partial, &f)).await?;
         self.show(file, &placed).await.map_err(store_error)?;
         Ok(())
+    }
+
+    /// Throws away a download that may not be a cover here and records the refusal. The kernel
+    /// is told it is done, so it forgets the download; the cover is never shown.
+    async fn decline(
+        &self,
+        file: &FileRef,
+        partial: PathBuf,
+    ) -> std::result::Result<(), StoreError> {
+        self.storage
+            .decline_cover(&file.hash.0)
+            .await
+            .map_err(store_error)?;
+        blocking(move || match std::fs::remove_file(&partial) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .await
     }
 
     pub(crate) async fn discard(

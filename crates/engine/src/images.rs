@@ -103,9 +103,17 @@ pub(crate) fn named_hash(path: &Path) -> Option<&str> {
     (hashed && !ext.is_empty() && !ext.ends_with("thumb.jpg")).then_some(stem)
 }
 
-/// The reference sync names these bytes by.
-pub(crate) fn reference(bytes: &[u8]) -> Vec<u8> {
-    fongo_sync_client::protocol::FileRef::of(bytes).encode()
+/// The reference sync names these bytes by, where they may be a cover sync carries
+/// ([`travels`]).
+pub(crate) fn reference(bytes: &[u8]) -> Option<Vec<u8>> {
+    travels(bytes).then(|| fongo_sync_client::protocol::FileRef::of(bytes).encode())
+}
+
+/// Whether these bytes may be a cover sync carries: at most [`COVER_LIMIT`] bytes of an image
+/// this version reads, whose stated size is within the limits. Another device refuses any other
+/// on arrival, so none is sent.
+pub(crate) fn travels(bytes: &[u8]) -> bool {
+    bytes.len() <= COVER_LIMIT && dimensions(bytes).is_some_and(within_limits)
 }
 
 /// The extension a cover of these bytes is named with.
@@ -407,8 +415,19 @@ pub(crate) fn sweep_unused(
 /// Re-measures a cover on disk. Reads the bytes (an old name is not its hash) and never renames:
 /// the stored `cover_path` is what frontends resolve, so its shape is a contract.
 pub fn measure_stored(cover: &Path) -> Result<CoverFile> {
-    let bytes = std::fs::read(cover)?;
-    let Some(img) = decode(&bytes) else {
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        std::fs::File::open(cover)?
+            .take(COVER_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    let measured = if bytes.len() > COVER_LIMIT {
+        None
+    } else {
+        decode(&bytes)
+    };
+    let Some(img) = measured else {
         return Ok(CoverFile {
             path: cover.to_path_buf(),
             thumb_path: None,
