@@ -6,7 +6,7 @@ use fongo_sync_sqlite::Replica;
 use sqlx::Connection;
 
 use super::Receiver;
-use super::tests::{Side, count, exchange, installed_pair, outbox};
+use super::tests::{Side, count, exchange, installed_pair, outbox, settle};
 use crate::book::Book;
 use crate::copies::{CopyForm, LearnedFrom, NewCopy, Tenure};
 use crate::storage::{NewHighlight, NewNoteMeta, Storage};
@@ -931,4 +931,72 @@ async fn a_finish_of_the_reading_kept_made_elsewhere_after_a_fold_stands() {
         a_finish_elsewhere_of_the_reading_kept(false).await,
         [finished.clone(), finished]
     );
+}
+
+/// Two readings of one book on both devices, the first with a reflection made at `kept` (unix
+/// seconds); the second device, not yet synced, writes a reflection made at `added` on the second
+/// reading; then the first device folds the two readings. Each device ends with one reading,
+/// nothing held, both texts, and the earlier reflection still one, the later a plain note. Run over
+/// several pairs of libraries, since which row the second device keeps follows the ids sync
+/// gives the readings.
+async fn reflections_meeting_in_a_fold(kept: i64, added: i64) {
+    for _ in 0..6 {
+        let ((ra, a), (rb, b)) = installed_pair().await;
+        let book = a.upsert_book(&romola(), None).await.unwrap();
+        let one = a
+            .record_reading(book, None, Some(OCT_4), "finished", "manual")
+            .await
+            .unwrap();
+        let two = a
+            .record_reading(book, None, Some(OCT_4 + 3_600), "finished", "manual")
+            .await
+            .unwrap();
+        let note = reflection(&a, book, one, "Romola/one.md").await;
+        made_at(&a, note, kept).await;
+        exchange((&ra, &a), (&rb, &b)).await;
+        let two_b = same_row((&ra, &a), (&rb, &b), "readings", two).await;
+        let note = reflection(&b, book_on(&b).await, two_b, "Romola/two.md").await;
+        made_at(&b, note, added).await;
+        a.merge_readings(one, two).await.unwrap();
+        let held = settle((&ra, &a), (&rb, &b)).await;
+        assert!(held.is_empty(), "{held:?}");
+        let (earlier, later) = if kept < added {
+            ("Romola/one.md", "Romola/two.md")
+        } else {
+            ("Romola/two.md", "Romola/one.md")
+        };
+        for s in [&a, &b] {
+            assert_eq!(count(s, "SELECT count(*) FROM readings").await, 1);
+            let notes: Vec<(String, String)> = sqlx::query_as(
+                "SELECT file_path, kind FROM notes
+                  WHERE reading_id = (SELECT id FROM readings) ORDER BY file_path",
+            )
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+            let mut want = vec![
+                (earlier.to_string(), "reflection".to_string()),
+                (later.to_string(), "note".to_string()),
+            ];
+            want.sort();
+            assert_eq!(notes, want);
+        }
+    }
+}
+
+async fn made_at(s: &Storage, note: i64, at: i64) {
+    sqlx::query("UPDATE notes SET created_at = ? WHERE id = ?")
+        .bind(at)
+        .bind(note)
+        .execute(s.pool())
+        .await
+        .unwrap();
+}
+
+/// A reflection written elsewhere on the reading a fold removes meets the reflection of the
+/// reading kept: whichever was written later becomes a plain note, the same on both devices.
+#[tokio::test]
+async fn a_reflection_written_elsewhere_on_the_reading_folded_away_meets_the_kept_one() {
+    reflections_meeting_in_a_fold(2_000, 1_000).await;
+    reflections_meeting_in_a_fold(2_000, 3_000).await;
 }

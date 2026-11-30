@@ -1052,6 +1052,31 @@ mod tests {
         }
     }
 
+    /// Sends both ways as syncs do, each settling clashes once it has read everything, until
+    /// neither side has anything to send; returns what either still holds back. Unlike
+    /// [`exchange`], rows may be held on the way.
+    pub(super) async fn settle(a: Side<'_>, b: Side<'_>) -> Vec<fongo_sync_sqlite::Held> {
+        for _ in 0..8 {
+            for (from, to) in [(a, b), (b, a)] {
+                let out = outbox(from).await;
+                if !out.changes.is_empty() {
+                    receive(to.1, to.0, &out.changes).await.unwrap();
+                    let mut conn = from.1.pool().acquire().await.unwrap();
+                    from.0.acknowledge(&mut conn, out.through).await.unwrap();
+                }
+                settle_clashes(to.1, to.0).await.unwrap();
+            }
+            if outbox(a).await.changes.is_empty() && outbox(b).await.changes.is_empty() {
+                break;
+            }
+        }
+        let mut held = Vec::new();
+        for side in [a, b] {
+            held.extend(settle_clashes(side.1, side.0).await.unwrap().applied.held);
+        }
+        held
+    }
+
     /// Sends both ways until neither side has anything to send, then checks that one more collect
     /// on each finds nothing: what a repair wrote is either local or already agreed.
     pub(super) async fn exchange(a: Side<'_>, b: Side<'_>) {

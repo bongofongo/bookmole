@@ -3,7 +3,7 @@
 
 use fongo_sync_sqlite::Replica;
 
-use super::tests::{Side, count, exchange, installed_pair, outbox};
+use super::tests::{Side, count, exchange, installed_pair, outbox, settle};
 use crate::book::Book;
 use crate::copies::{CopyForm, LearnedFrom, NewCopy, Tenure};
 use crate::storage::{Confidence, NewHighlight, NewNoteMeta, NewReadingEvent, Storage};
@@ -641,6 +641,90 @@ async fn an_edit_to_the_book_kept_made_elsewhere_after_a_fold_stands() {
         an_edit_elsewhere_to_the_book_kept(false).await,
         ["edited elsewhere", "edited elsewhere"]
     );
+}
+
+/// Two books alike on both devices, an open reading made at `here` (unix seconds) on the book
+/// `on_one` says (else the other) on both, and the second device, not yet synced, opens one made
+/// at `there` on the other book; then the first device folds the two books. Each device ends with
+/// one book, nothing held, and the same two readings, the one made last open and the other put
+/// down. Run over several pairs of libraries, since which row the second device keeps follows the
+/// ids sync gives the books.
+async fn open_readings_meeting_in_a_fold(on_one: bool, here: i64, there: i64) {
+    for _ in 0..6 {
+        let ((ra, a), (rb, b)) = installed_pair().await;
+        let one = a
+            .upsert_book(&felix("from the one", None), None)
+            .await
+            .unwrap();
+        a.set_book_created_at(one, OCT_4).await.unwrap();
+        let two = a
+            .upsert_book(&felix("from the other", None), None)
+            .await
+            .unwrap();
+        a.set_book_created_at(two, OCT_4 + 1).await.unwrap();
+        exchange((&ra, &a), (&rb, &b)).await;
+        let (one_b, two_b) = (
+            same_row((&ra, &a), (&rb, &b), "books", one).await,
+            same_row((&ra, &a), (&rb, &b), "books", two).await,
+        );
+        let (mine, theirs) = if on_one { (one, two_b) } else { (two, one_b) };
+        let r = a
+            .record_reading(mine, Some(OCT_4), None, "reading", "manual")
+            .await
+            .unwrap();
+        made_at(&a, r, here).await;
+        exchange((&ra, &a), (&rb, &b)).await;
+        let r = b
+            .record_reading(theirs, Some(OCT_4 + DAY), None, "reading", "manual")
+            .await
+            .unwrap();
+        made_at(&b, r, there).await;
+        assert_eq!(a.merge_books(two, one).await.unwrap().remains, one);
+        let held = settle((&ra, &a), (&rb, &b)).await;
+        assert!(held.is_empty(), "{held:?}");
+        let (older, newer) = (here.min(there), here.max(there));
+        for s in [&a, &b] {
+            assert_eq!(count(s, "SELECT count(*) FROM books").await, 1);
+            let readings: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT created_at, status FROM readings
+                  WHERE book_id = (SELECT id FROM books) ORDER BY created_at",
+            )
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                readings,
+                [
+                    (older, "abandoned".to_string()),
+                    (newer, "reading".to_string())
+                ]
+            );
+        }
+    }
+}
+
+async fn made_at(s: &Storage, reading: i64, at: i64) {
+    sqlx::query("UPDATE readings SET created_at = ? WHERE id = ?")
+        .bind(at)
+        .bind(reading)
+        .execute(s.pool())
+        .await
+        .unwrap();
+}
+
+/// The fault this guards against: an older reading opened elsewhere on the book folded away, or
+/// on the book kept while the open one was on the book folded away, waited on both devices for
+/// ever, and the book's two rows with it.
+#[tokio::test]
+async fn an_older_reading_opened_elsewhere_on_either_book_of_a_fold_is_put_down() {
+    open_readings_meeting_in_a_fold(true, 2_000, 1_000).await;
+    open_readings_meeting_in_a_fold(false, 2_000, 1_000).await;
+}
+
+#[tokio::test]
+async fn a_newer_reading_opened_elsewhere_on_either_book_of_a_fold_puts_the_other_down() {
+    open_readings_meeting_in_a_fold(true, 2_000, 3_000).await;
+    open_readings_meeting_in_a_fold(false, 2_000, 3_000).await;
 }
 
 /// Three books alike, `[x, y, z]`, made and furnished on the first of `sides` and sent to all.
