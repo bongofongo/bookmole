@@ -1,18 +1,17 @@
-//! `bookmole sync`: turning sync on, syncing, and leaving. A recovery code never comes in as an
-//! argument, where shell history and the process list would keep it, and goes out on stdout alone.
+//! `bookmole sync`: turning sync on, syncing, the library's devices, and leaving. A recovery code
+//! never comes in as an argument, where shell history and the process list would keep it, and goes
+//! out on stdout alone. An entitlement token is never printed.
 
 use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
-    BooksAlike, DuplicateKind, Engine, EngineError, PossibleDuplicates, ReadingsAlike, SyncError,
-    SyncOutcome, SyncStatus,
+    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, PossibleDuplicates, ReadingsAlike,
+    SyncDevices, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncStatus,
 };
 use clap::{Subcommand, ValueEnum};
 
 use crate::prompt;
-
-const LABEL: &str = "This computer";
 
 #[derive(Subcommand)]
 pub enum SyncCmd {
@@ -25,9 +24,16 @@ pub enum SyncCmd {
     Create {
         /// The server's address: https://host[:port] (http:// is accepted too)
         server: String,
-        /// What to call this device in `sync status`
-        #[arg(long, default_value = LABEL)]
-        label: String,
+        /// What to call this device in `sync status` and `sync devices` [default: this
+        /// computer's name]
+        #[arg(long)]
+        label: Option<String>,
+        /// Create with an entitlement token from the sync service, for a server that requires
+        /// one. The token is read as `sync join` reads a recovery code, never as an argument; it
+        /// is sent to the server alone, never stored or printed. After a lost answer or a refused
+        /// token, run the same command again: nothing is registered twice
+        #[arg(long)]
+        entitlement: bool,
     },
     /// Join this library to a synced library, with its recovery code
     ///
@@ -36,10 +42,29 @@ pub enum SyncCmd {
     Join {
         /// The server's address: https://host[:port] (http:// is accepted too)
         server: String,
-        /// What to call this device in `sync status`
-        #[arg(long, default_value = LABEL)]
-        label: String,
+        /// What to call this device in `sync status` and `sync devices` [default: this
+        /// computer's name]
+        #[arg(long)]
+        label: Option<String>,
     },
+    /// What the sync server says of the library: whether its subscription is current, and the
+    /// file storage it counts
+    ServerStatus,
+    /// Renew a lapsed library with a new entitlement token from the sync service
+    ///
+    /// The token is read from a hidden prompt, or from the first line of stdin when that is not
+    /// a terminal; it is never an argument, and never stored or printed.
+    Renew,
+    /// The library's devices, by name; or rename or remove one
+    Devices {
+        #[command(subcommand)]
+        cmd: Option<DevicesCmd>,
+    },
+    /// Bring this device back after it was removed from the library; what was written here
+    /// meanwhile is sent by the next `sync now`
+    ///
+    /// The recovery code is read as `sync join` reads it.
+    Rejoin,
     /// Send what changed here and bring in what changed on other devices
     Now {
         /// Leave covers that changed on other devices for a later sync to fetch
@@ -103,11 +128,46 @@ pub enum SyncCmd {
     },
 }
 
+#[derive(Subcommand)]
+pub enum DevicesCmd {
+    /// List the library's devices (the default)
+    List,
+    /// Name a device on every device of the library, from their next sync
+    Rename {
+        /// The device's id, as `sync devices` lists it
+        device: String,
+        name: String,
+    },
+    /// Remove a device from the library on the sync server, which then refuses all it asks
+    ///
+    /// What that device had not synced arrives only if it rejoins with the recovery code. This
+    /// device may be named too.
+    Remove {
+        /// The device's id, as `sync devices` lists it
+        device: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
     match cmd {
         SyncCmd::Status => status(engine).await,
-        SyncCmd::Create { server, label } => create(engine, &server, &label, quiet).await,
-        SyncCmd::Join { server, label } => join(engine, &server, &label).await,
+        SyncCmd::Create {
+            server,
+            label,
+            entitlement,
+        } => create(engine, &server, label, entitlement, quiet).await,
+        SyncCmd::Join { server, label } => join(engine, &server, label).await,
+        SyncCmd::ServerStatus => server_status(engine).await,
+        SyncCmd::Renew => renew(engine).await,
+        SyncCmd::Devices { cmd } => match cmd.unwrap_or(DevicesCmd::List) {
+            DevicesCmd::List => devices(engine).await,
+            DevicesCmd::Rename { device, name } => rename(engine, &device, &name).await,
+            DevicesCmd::Remove { device, yes } => remove(engine, &device, yes, quiet).await,
+        },
+        SyncCmd::Rejoin => rejoin(engine).await,
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
@@ -142,10 +202,7 @@ fn explain(e: EngineError) -> anyhow::Error {
         SyncError::NeedsCredentials => NEEDS_CREDENTIALS,
         SyncError::CodeInvalid => "check the code and try again",
         SyncError::Unreachable => "check the address and the connection, then try again",
-        SyncError::Refused { .. } => {
-            "check the address; if this device was removed from the library, \
-             `bookmole sync leave` and join again with the recovery code"
-        }
+        SyncError::Refused { .. } => "check the address, then try again",
         SyncError::ClockSkew => "set this computer's clock right, then try again",
         SyncError::SchemaMismatch => "update bookmole, then try again",
         SyncError::Interrupted => "try again",
@@ -154,6 +211,46 @@ fn explain(e: EngineError) -> anyhow::Error {
             "nothing here is lost, and changes from other devices still come in; writing the \
              field again does not clear it yet"
         }
+        SyncError::DeviceRemoved => {
+            "`bookmole sync rejoin` brings this device back with the recovery code and sends what \
+             waited; or `bookmole sync leave` stops syncing here and keeps everything"
+        }
+        SyncError::NotAMember => {
+            "check the address; `bookmole sync rejoin` adds this device again with the recovery \
+             code"
+        }
+        SyncError::NoSuchLibrary => {
+            "check the address; if the service deleted the library, everything here is kept, and \
+             `bookmole sync leave` then `bookmole sync create` makes it anew"
+        }
+        SyncError::Lapsed => {
+            "renew the subscription, then `bookmole sync renew` with the new token; changes from \
+             other devices still come in meanwhile"
+        }
+        SyncError::EntitlementRefused => {
+            "the token may have expired or be for another library: get a new one from the sync \
+             service and run the same command again; nothing was registered twice"
+        }
+        SyncError::EntitlementNeeded => {
+            "get an entitlement token from the sync service, then run `bookmole sync create \
+             <server> --entitlement`, which asks for it"
+        }
+        SyncError::RemovedBeforeRegistering => {
+            "nothing here is lost; run the same `bookmole sync join` (or `create`) again to \
+             register this device anew"
+        }
+        SyncError::LibraryFull | SyncError::OverAllowance => {
+            "nothing is lost; free space on the server or raise the library's allowance, then \
+             sync again"
+        }
+        SyncError::DeviceLimit => {
+            "`bookmole sync devices remove <id>` on a device of the library frees a place; a \
+             removed device comes back with `bookmole sync rejoin` rather than as a new one"
+        }
+        SyncError::NotOffered(SyncFeature::DeviceRemoval) => {
+            "this server keeps every device it was given"
+        }
+        SyncError::NotOffered(_) => "the sync service renews the library from its own side",
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")
@@ -196,11 +293,23 @@ async fn status(engine: &Engine) -> Result<()> {
     Ok(())
 }
 
-async fn create(engine: &Engine, server: &str, label: &str, quiet: bool) -> Result<()> {
-    let code = engine
-        .create_sync_library(server, label)
-        .await
-        .map_err(explain)?;
+async fn create(
+    engine: &Engine,
+    server: &str,
+    label: Option<String>,
+    entitlement: bool,
+    quiet: bool,
+) -> Result<()> {
+    let label = label.unwrap_or_else(bookmole::default_device_name);
+    let code = if entitlement {
+        let token = read_token()?;
+        engine
+            .create_sync_library_with_entitlement(server, &label, &token)
+            .await
+    } else {
+        engine.create_sync_library(server, &label).await
+    }
+    .map_err(explain)?;
     if !quiet {
         eprintln!(
             "this library now syncs; `bookmole sync now` sends it to the server.\n\
@@ -213,10 +322,11 @@ async fn create(engine: &Engine, server: &str, label: &str, quiet: bool) -> Resu
     Ok(())
 }
 
-async fn join(engine: &Engine, server: &str, label: &str) -> Result<()> {
+async fn join(engine: &Engine, server: &str, label: Option<String>) -> Result<()> {
+    let label = label.unwrap_or_else(bookmole::default_device_name);
     let code = read_code()?;
     engine
-        .join_sync_library(server, &code, label)
+        .join_sync_library(server, &code, &label)
         .await
         .map_err(explain)?;
     println!(
@@ -241,6 +351,186 @@ fn read_code() -> Result<String> {
         );
     }
     Ok(code.to_owned())
+}
+
+/// An entitlement token, read as a recovery code is: a hidden prompt, or stdin. Never printed.
+fn read_token() -> Result<String> {
+    let token = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("entitlement token (input hidden): ")?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        bail!(
+            "no entitlement token given — type it at the prompt, or pass it on stdin: \
+             `bookmole sync renew < token.txt`"
+        );
+    }
+    Ok(token.to_owned())
+}
+
+async fn server_status(engine: &Engine) -> Result<()> {
+    match engine.sync_library_status().await.map_err(explain)? {
+        SyncLibraryStatus::NotOffered => println!(
+            "this sync server does not tell a library's status; a lapsed subscription shows as \
+             `bookmole sync now` refusing to send."
+        ),
+        SyncLibraryStatus::Known(standing) => {
+            if standing.entitled {
+                println!("the subscription is current.");
+            } else {
+                println!(
+                    "the subscription has lapsed: the server takes no new changes until it is \
+                     renewed with `bookmole sync renew`. what is written here waits."
+                );
+            }
+            match standing.allowance_bytes {
+                Some(allowance) => println!(
+                    "files stored: {} of {}",
+                    bytes(standing.used_bytes),
+                    bytes(allowance)
+                ),
+                None => println!("files stored: {}", bytes(standing.used_bytes)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bytes(n: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if n >= MIB {
+        format!("{:.1} MiB", n as f64 / MIB as f64)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+async fn renew(engine: &Engine) -> Result<()> {
+    let token = read_token()?;
+    let standing = engine
+        .present_sync_entitlement(&token)
+        .await
+        .map_err(explain)?;
+    if standing.entitled {
+        println!("the subscription is current; `bookmole sync now` sends what waited.");
+    } else {
+        println!(
+            "the server took the token, but the library is still lapsed: the token may be older \
+             than one it already holds. get a fresh one from the sync service."
+        );
+    }
+    Ok(())
+}
+
+async fn devices(engine: &Engine) -> Result<()> {
+    let list = engine.sync_devices().await.map_err(explain)?;
+    for line in device_lines(&list) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn device_lines(list: &SyncDevices) -> Vec<String> {
+    let mut lines = Vec::new();
+    for d in &list.devices {
+        let name = d
+            .name
+            .clone()
+            .unwrap_or_else(|| "(not named; `bookmole sync devices rename`)".into());
+        let mut notes = Vec::new();
+        if d.this_device {
+            notes.push("this device".to_owned());
+        }
+        if d.removed {
+            notes.push("removed".to_owned());
+        }
+        if let Some(seen) = d.last_seen {
+            notes.push(format!("last seen {}", crate::render::date(seen as i64)));
+        }
+        if d.proof == DeviceProof::Invalid {
+            notes.push(
+                "its proof of membership does not check: it may not be one of yours".to_owned(),
+            );
+        }
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", notes.join("; "))
+        };
+        lines.push(format!("{}  {name}{notes}", d.id));
+    }
+    if let Some(max) = list.max_devices {
+        lines.push(format!("the server allows {max} devices not removed."));
+    }
+    lines
+}
+
+async fn rename(engine: &Engine, device: &str, name: &str) -> Result<()> {
+    engine
+        .rename_sync_device(device, name)
+        .await
+        .map_err(explain)?;
+    println!("renamed; other devices show the name after their next sync.");
+    Ok(())
+}
+
+async fn remove(engine: &Engine, device: &str, yes: bool, quiet: bool) -> Result<()> {
+    let list = engine.sync_devices().await.map_err(explain)?;
+    let Some(target) = list
+        .devices
+        .iter()
+        .find(|d| d.id == device.trim().to_lowercase())
+    else {
+        bail!("no device {device} in this library — `bookmole sync devices` lists them");
+    };
+    let this = target.this_device;
+    let last = !target.removed && list.devices.iter().filter(|d| !d.removed).count() == 1;
+    let mut warning = if this {
+        "this device will no longer sync; what it has not sent stays here, and `bookmole sync \
+         rejoin` with the recovery code brings it back."
+            .to_owned()
+    } else {
+        "what that device has not synced will not arrive unless it rejoins with the recovery \
+         code."
+            .to_owned()
+    };
+    if last {
+        warning.push_str(
+            " it is the library's last device: only the recovery code adds a device again.",
+        );
+    }
+    if yes {
+        if !quiet {
+            eprintln!("{warning}");
+        }
+    } else if !prompt::confirm(&format!("{warning}\nremove it?"))? {
+        println!("nothing was removed.");
+        return Ok(());
+    }
+    match engine.remove_sync_device(device).await.map_err(explain)? {
+        SyncRemoval::ThisDevice => println!(
+            "this device is removed from the library. `bookmole sync leave` stops syncing here, \
+             or `bookmole sync rejoin` brings it back."
+        ),
+        SyncRemoval::Removed(list) => {
+            println!("removed. the library's devices now:");
+            for line in device_lines(&list) {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn rejoin(engine: &Engine) -> Result<()> {
+    let code = read_code()?;
+    engine.rejoin_sync_library(&code).await.map_err(explain)?;
+    println!("this device is back in the library; `bookmole sync now` sends what waited.");
+    Ok(())
 }
 
 async fn now(engine: &Engine, no_cover: bool, quiet: bool) -> Result<()> {

@@ -632,3 +632,113 @@ fn sync_not_duplicates_keeps_a_group_out_and_undo_brings_it_back() {
         none.text()
     );
 }
+
+/// The id `sync devices` lists for the device named `name`.
+fn device_id(listing: &Out, name: &str) -> String {
+    listing
+        .stdout
+        .lines()
+        .find(|l| l.contains(name))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no device named {name}\n{}", listing.text()))
+        .to_owned()
+}
+
+#[test]
+fn a_library_made_with_a_token_names_renames_and_removes_its_devices() {
+    let token = "bme1.a-token-the-operator-issued";
+    let server = TestServer::default();
+    server.require_entitlement(token);
+    server.offer_removal(true);
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (Device::new(), Device::new());
+    a.add("Middlemarch", "9780141439549");
+
+    let needed = a.try_run(&["sync", "create", &url, "--label", "Study"]);
+    assert!(!needed.ok);
+    assert!(
+        needed.stderr.contains("--entitlement") && !needed.stderr.contains("new one"),
+        "{}",
+        needed.text()
+    );
+    let as_argument = a.try_run(&["sync", "create", &url, "--entitlement", token]);
+    assert!(!as_argument.ok, "a token is never an argument");
+    let wrong = a.try_run_with_stdin(
+        &["sync", "create", &url, "--label", "Study", "--entitlement"],
+        "bme1.not-one\n",
+    );
+    assert!(!wrong.ok);
+    assert!(wrong.stderr.contains("new one"), "{}", wrong.text());
+    let renew_argument = a.try_run(&["sync", "renew", token]);
+    assert!(!renew_argument.ok, "a token is never an argument");
+    let created = a.try_run_with_stdin(
+        &["sync", "create", &url, "--label", "Study", "--entitlement"],
+        &format!("{token}\n"),
+    );
+    assert!(created.ok, "{}", created.text());
+    assert!(!created.stdout.contains(token) && !created.stderr.contains(token));
+    let code = the_code(&created);
+    let joined = b.try_run_with_stdin(
+        &["sync", "join", &url, "--label", "Reading chair"],
+        &format!("{code}\n"),
+    );
+    assert!(joined.ok, "{}", joined.text());
+    sync_all(&[&a, &b]);
+
+    let listing = a.run(&["sync", "devices"]);
+    assert!(listing.stdout.contains("this device"), "{}", listing.text());
+    let chair = device_id(&listing, "Reading chair");
+    a.run(&["sync", "devices", "rename", &chair, "Armchair"]);
+    sync_all(&[&a, &b]);
+    let status = b.run(&["sync", "status"]);
+    assert!(status.stdout.contains("\"Armchair\""), "{}", status.text());
+
+    let server_status = a.run(&["sync", "server-status"]);
+    assert!(
+        server_status.stdout.contains("does not tell"),
+        "{}",
+        server_status.text()
+    );
+
+    b.add("Romola", "9780140434705");
+    let removed = a.run(&["sync", "devices", "remove", &chair, "--yes"]);
+    assert!(removed.stdout.contains("removed"), "{}", removed.text());
+    assert!(removed.stderr.contains("rejoins"), "{}", removed.text());
+    let refused = b.try_run(&["sync", "now"]);
+    assert!(!refused.ok);
+    assert!(
+        refused.stderr.contains("bookmole sync rejoin"),
+        "{}",
+        refused.text()
+    );
+    let rejoined = b.try_run_with_stdin(&["sync", "rejoin"], &format!("{code}\n"));
+    assert!(rejoined.ok, "{}", rejoined.text());
+    hides(&rejoined, &code);
+    sync_all(&[&b, &a]);
+    assert_eq!(a.titles(), ["Middlemarch", "Romola"]);
+}
+
+#[test]
+fn a_join_answered_that_this_device_was_removed_says_to_join_again() {
+    use bookmole::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (Device::new(), Device::new());
+    let code = the_code(&a.run(&["sync", "create", &url, "--label", "Study"]));
+    server.refuse_adds(Some(RefusalCode::DeviceRemoved));
+    let refused = b.try_run_with_stdin(&["sync", "join", &url], &format!("{code}\n"));
+    assert!(!refused.ok);
+    assert!(
+        refused.stderr.contains("`bookmole sync join`") && !refused.stderr.contains("rejoin"),
+        "{}",
+        refused.text()
+    );
+    hides(&refused, &code);
+    server.refuse_adds(None);
+    let joined = b.try_run_with_stdin(&["sync", "join", &url], &format!("{code}\n"));
+    assert!(joined.ok, "{}", joined.text());
+    assert_eq!(server.devices(), 2);
+}
