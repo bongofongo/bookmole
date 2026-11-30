@@ -769,13 +769,34 @@ mod tests {
         Storage::open("sqlite::memory:").await.unwrap()
     }
 
+    /// The fields `sync/registry_fields.txt` records, and those it marks retired.
+    fn recorded_fields() -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut recorded = BTreeSet::new();
+        let mut retired = BTreeSet::new();
+        for line in include_str!("sync/registry_fields.txt").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match line.strip_prefix("retired ") {
+                Some(field) => retired.insert(field.to_owned()),
+                None => recorded.insert(line.to_owned()),
+            };
+        }
+        (recorded, retired)
+    }
+
     /// A registry only grows: the kernel refuses one that lacks a field a database was installed
-    /// under, so a field this build declares is in every later one, or is retired with
-    /// `Registry::retire`.
+    /// under, so every field a released registry declared stays declared or is retired.
     #[test]
     fn the_registry_keeps_every_field_it_ever_declared() {
-        let declared: BTreeSet<String> = registry()
-            .unwrap()
+        let registry = registry().unwrap();
+        let collections: BTreeSet<&str> = registry
+            .collections()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        let declared: BTreeSet<String> = registry
             .collections()
             .iter()
             .flat_map(|c| {
@@ -784,23 +805,84 @@ mod tests {
                     .map(move |f| format!("{}.{}", c.name, f.name))
             })
             .collect();
-        let recorded: BTreeSet<String> = include_str!("sync/registry_fields.txt")
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let gone: Vec<_> = recorded.difference(&declared).collect();
-        assert!(
-            gone.is_empty(),
-            "fields left out of the registry, which a database installed under it refuses; \
-             retire each with `Registry::retire` and remove it from sync/registry_fields.txt in \
-             the same change: {gone:?}"
-        );
+        let (recorded, retired) = recorded_fields();
+        for field in &retired {
+            assert!(
+                recorded.contains(field),
+                "`retired {field}` names a field registry_fields.txt never recorded"
+            );
+            assert!(
+                !declared.contains(field),
+                "`{field}` is retired and declared again, which loses what was written to its \
+                 column meanwhile; declare a new field instead"
+            );
+        }
+        if let Some(field) = recorded
+            .difference(&declared)
+            .find(|f| !retired.contains(*f))
+        {
+            let collection = field.split('.').next().unwrap_or_default();
+            assert!(
+                !collections.contains(collection),
+                "`{field}` left the registry without being retired, so every library installed \
+                 under it would refuse this version as older (NewerRegistry); declare it again, \
+                 or retire it with `Registry::retire` and add the line `retired {field}` to \
+                 sync/registry_fields.txt. Never delete a line there."
+            );
+            panic!(
+                "the collection `{collection}` left the registry: the kernel accepts that and keeps \
+                 its changes for a registry that declares it, and `Registry::retire` cannot name \
+                 it; once that is decided, add `retired {field}` to sync/registry_fields.txt for \
+                 each of its fields. Never delete a line there."
+            );
+        }
         let new: Vec<_> = declared.difference(&recorded).collect();
         assert!(
             new.is_empty(),
-            "add these to sync/registry_fields.txt: {new:?}"
+            "add these to sync/registry_fields.txt, which only ever gains lines: {new:?}"
         );
+    }
+
+    /// A library installed under a registry declaring every field ever recorded, the retired
+    /// ones too, takes this build's registry: each field it lacks is retired, not left out.
+    #[tokio::test]
+    async fn a_library_installed_with_every_field_ever_declared_takes_the_registry() {
+        let s = fresh().await;
+        let mut conn = s.pool().acquire().await.unwrap();
+        let (recorded, _) = recorded_fields();
+        let mut collections = registry().unwrap().collections().to_vec();
+        for field in &recorded {
+            let (name, column) = field.split_once('.').unwrap();
+            let Some(c) = collections.iter_mut().find(|c| c.name == name) else {
+                continue;
+            };
+            if c.fields.iter().any(|f| f.name == column) {
+                continue;
+            }
+            let columns: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT name FROM pragma_table_info('{}')",
+                c.table
+            ))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+            if !columns.iter().any(|existing| existing == column) {
+                sqlx::query(&format!("ALTER TABLE {} ADD COLUMN {column}", c.table))
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            }
+            *c = c.clone().field(column);
+        }
+        Replica::new(Registry::new(collections).unwrap())
+            .install(&mut conn)
+            .await
+            .unwrap();
+        replica()
+            .unwrap()
+            .install(&mut conn)
+            .await
+            .expect("a recorded field is left out of the registry rather than retired");
     }
 
     #[tokio::test]

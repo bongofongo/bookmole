@@ -222,7 +222,7 @@ endif
 # CI passes the pull request's base commit.
 MIGRATIONS_BASE ?= origin/main
 
-migrations-check: ## Refuse an applied migration that was modified, deleted or renamed since MIGRATIONS_BASE
+migrations-check: ## Refuse an applied migration that was modified, deleted or renamed, or a line taken out of the sync registry's record of fields, since MIGRATIONS_BASE
 	@# sqlx checksums every applied migration, so an edited one breaks every
 	@# database that ran it. The exclusions in .github/amended-migrations.txt are
 	@# the comment-only amendments that `AMENDED` (storage/mod.rs) repairs.
@@ -236,7 +236,17 @@ migrations-check: ## Refuse an applied migration that was modified, deleted or r
 	  echo "Add a new numbered migration instead; never edit an applied one."; \
 	  exit 1; \
 	fi; \
-	echo "migrations are append-only."
+	echo "migrations are append-only."; \
+	dropped=$$(git diff "$(MIGRATIONS_BASE)...HEAD" -- crates/engine/src/sync/registry_fields.txt \
+	  | grep -E '^-[^-]' || true); \
+	if [ -n "$$dropped" ]; then \
+	  echo "lines were taken out of the sync registry's record of fields:"; \
+	  echo "$$dropped"; \
+	  echo; \
+	  echo "Put them back; a field the registry stops using is retired and gains a 'retired' line."; \
+	  exit 1; \
+	fi; \
+	echo "the sync registry's record of fields only grows."
 
 
 # ---------------------------------------------------------------------------

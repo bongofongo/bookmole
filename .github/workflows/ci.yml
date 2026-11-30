@@ -95,7 +95,7 @@ jobs:
           # does not have.
           fetch-depth: 0
 
-      - name: refuse a modified, deleted or renamed migration
+      - name: refuse a modified, deleted or renamed migration, or a registry field taken out
         run: make migrations-check
         env:
           MIGRATIONS_BASE: ${{ github.event.pull_request.base.sha }}
