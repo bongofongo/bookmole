@@ -1,0 +1,519 @@
+//! Covers no provider can give back moving between real engines through [`TestServer`], unasked,
+//! whatever each device's file home.
+
+use std::path::{Path, PathBuf};
+
+use super::test_server::TestServer;
+use super::{FileRefusal, FilesFailure, FilesOutcome, Receiver};
+use crate::config::EngineConfig;
+use crate::storage::{CoverRef, FileHome};
+use crate::{Book, Engine, RecoveryCode, SyncOutcome};
+
+use super::http::Origin;
+
+struct Device {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    engine: Engine,
+}
+
+async fn device(home: FileHome) -> Device {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();
+    engine.set_file_home(home).await.unwrap();
+    Device {
+        _dir: dir,
+        root,
+        engine,
+    }
+}
+
+fn origin() -> Origin {
+    Origin::parse("https://sync.example.test").unwrap()
+}
+
+/// Two devices of one library whose book files live in calibre, a server that takes files, and
+/// Middlemarch on both.
+async fn pair() -> (TestServer, Device, Device) {
+    let server = TestServer::default();
+    server.offer_files(true);
+    let a = device(FileHome::Calibre).await;
+    let b = device(FileHome::Calibre).await;
+    let code: RecoveryCode = a
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await
+        .unwrap();
+    b.engine
+        .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server)
+        .await
+        .unwrap();
+    let book = Book {
+        title: Some("Middlemarch".into()),
+        authors: vec!["George Eliot".into()],
+        cover_url: Some("https://covers.example.test/middlemarch.jpg".into()),
+        ..Default::default()
+    };
+    a.engine.storage().upsert_book(&book, None).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    (server, a, b)
+}
+
+async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
+    d.engine
+        .sync_now_with(|_| Ok(server.clone()), Receiver::default())
+        .await
+        .unwrap()
+}
+
+async fn book_on(d: &Device) -> i64 {
+    sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch'")
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// A PNG of its own for each `seed`.
+fn png(seed: u8) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(6, 9, |x, y| {
+        image::Rgb([seed, (x * 40) as u8, (y * 25) as u8])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// The reader on `d` makes `bytes` Middlemarch's cover.
+async fn set_cover(d: &Device, bytes: &[u8]) {
+    let src = d.root.join("chosen.png");
+    std::fs::write(&src, bytes).unwrap();
+    d.engine
+        .set_book_cover(book_on(d).await, &src)
+        .await
+        .unwrap();
+}
+
+/// The bytes of the cover `d` shows for Middlemarch, if any.
+async fn shown(d: &Device) -> Option<Vec<u8>> {
+    let book = d
+        .engine
+        .storage()
+        .get_book(book_on(d).await)
+        .await
+        .unwrap()
+        .unwrap();
+    book.cover_path.map(|p| std::fs::read(p).unwrap())
+}
+
+async fn cover_file(d: &Device) -> Option<Vec<u8>> {
+    d.engine
+        .storage()
+        .cover_file_of(book_on(d).await)
+        .await
+        .unwrap()
+}
+
+fn sha(bytes: &[u8]) -> String {
+    crate::storage::sha256_hex(&fongo_sync_client::protocol::FileRef::of(bytes).hash)
+}
+
+/// Every file in the covers folder and below it.
+fn files_under(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_readers_cover_set_on_one_device_shows_on_another_unasked() {
+    let (server, a, b) = pair().await;
+    let cover = png(1);
+    set_cover(&a, &cover).await;
+
+    let sent = sync(&a, &server).await;
+    let covers = sent.covers.expect("a cover sync carries");
+    assert!(covers.sent && !covers.waiting, "{covers:?}");
+    assert_eq!(server.files(), 1);
+    assert_eq!(sent.files, None, "book files do not move from calibre");
+
+    let got = sync(&b, &server).await;
+    let covers = got.covers.expect("a cover sync carries");
+    assert!(covers.fetched && !covers.waiting, "{covers:?}");
+    assert_eq!(covers.failed, None);
+    assert_eq!(shown(&b).await, Some(cover.clone()), "no request was made");
+    assert_eq!(cover_file(&b).await, cover_file(&a).await);
+    assert!(
+        !got.covers_to_fetch.contains(&book_on(&b).await),
+        "its URL's cover would replace the reader's"
+    );
+    let path = b
+        .engine
+        .storage()
+        .get_book(book_on(&b).await)
+        .await
+        .unwrap()
+        .unwrap()
+        .cover_path
+        .unwrap();
+    assert!(Path::new(&path).starts_with(b.engine.images_dir()));
+    assert!(
+        !files_under(b.engine.images_dir())
+            .iter()
+            .any(|f| f.starts_with(".incoming/") && f.ends_with(".part")),
+        "no partial file is left behind"
+    );
+
+    let again = sync(&b, &server).await;
+    assert_eq!(
+        again.covers,
+        Some(FilesOutcome::default()),
+        "a cover held is not fetched again"
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_cover_replaces_it_on_the_other_device() {
+    let (server, a, b) = pair().await;
+    set_cover(&a, &png(1)).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+
+    let second = png(2);
+    set_cover(&a, &second).await;
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert!(got.covers.unwrap().fetched);
+    assert_eq!(shown(&b).await, Some(second));
+}
+
+#[tokio::test]
+async fn a_damaged_cover_is_thrown_away_and_never_shown() {
+    let (server, a, b) = pair().await;
+    set_cover(&a, &png(1)).await;
+    sync(&a, &server).await;
+    server.tamper_chunks(true);
+
+    let got = sync(&b, &server).await;
+    let covers = got.covers.unwrap();
+    assert!(covers.waiting && !covers.fetched, "{covers:?}");
+    assert_eq!(shown(&b).await, None);
+    let left = files_under(b.engine.images_dir());
+    for rel in &left {
+        assert!(
+            rel.starts_with(".incoming/"),
+            "only a partial file may be there: {left:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(b.engine.images_dir().join(rel))
+                .unwrap()
+                .len(),
+            0,
+            "no byte that failed its check was kept"
+        );
+    }
+}
+
+#[tokio::test]
+async fn over_its_allowance_a_library_syncs_the_cover_row_and_sends_no_cover() {
+    let (server, a, b) = pair().await;
+    server.allowance(Some(10));
+    set_cover(&a, &png(1)).await;
+
+    let out = sync(&a, &server).await;
+    assert!(out.sent, "the row went");
+    let covers = out.covers.unwrap();
+    assert_eq!(covers.stopped, Some(FileRefusal::OverAllowance));
+    assert!(covers.waiting && !covers.sent);
+    assert_eq!(server.files(), 0);
+
+    let got = sync(&b, &server).await;
+    assert_eq!(
+        cover_file(&b).await,
+        cover_file(&a).await,
+        "the row arrived"
+    );
+    assert_eq!(shown(&b).await, None);
+    assert!(got.covers.unwrap().waiting);
+    assert!(
+        got.covers_to_fetch.is_empty(),
+        "the URL's cover is not fetched over the reader's: {:?}",
+        got.covers_to_fetch
+    );
+}
+
+#[tokio::test]
+async fn a_server_asking_to_wait_is_reported_as_temporary_for_covers() {
+    for (status, code) in [(429, "rate_limited"), (503, "unavailable")] {
+        let (server, a, _b) = pair().await;
+        server.refuse_files(Some((status, code)));
+        set_cover(&a, &png(1)).await;
+
+        let covers = sync(&a, &server).await.covers.unwrap();
+        assert_eq!(covers.failed, Some(FilesFailure::TryLater), "{status}");
+        assert_eq!(covers.stopped, None, "{status}: not the allowance");
+        assert!(covers.waiting);
+
+        server.refuse_files(None);
+        let covers = sync(&a, &server).await.covers.unwrap();
+        assert!(covers.sent && covers.failed.is_none(), "{covers:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_already_holds_the_bytes_downloads_nothing() {
+    let (server, a, b) = pair().await;
+    let cover = png(1);
+    // Another book on `b` already has this image as its cover.
+    let other = b
+        .engine
+        .storage()
+        .upsert_book(
+            &Book {
+                title: Some("Romola".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let src = b.root.join("same.png");
+    std::fs::write(&src, &cover).unwrap();
+    b.engine.set_book_cover(other, &src).await.unwrap();
+
+    set_cover(&a, &cover).await;
+    sync(&a, &server).await;
+    let before = server.count("chunk down");
+    sync(&b, &server).await;
+    assert_eq!(server.count("chunk down"), before, "nothing was downloaded");
+    assert_eq!(shown(&b).await, Some(cover));
+}
+
+#[tokio::test]
+async fn a_cover_never_lands_on_another_file_at_its_name() {
+    let (server, a, b) = pair().await;
+    let cover = png(1);
+    set_cover(&a, &cover).await;
+    sync(&a, &server).await;
+    let images = b.engine.images_dir().to_path_buf();
+    std::fs::create_dir_all(&images).unwrap();
+    let squatter = images.join(format!("{}.png", sha(&cover)));
+    std::fs::write(&squatter, b"something else entirely").unwrap();
+
+    sync(&b, &server).await;
+    assert_eq!(
+        std::fs::read(&squatter).unwrap(),
+        b"something else entirely",
+        "the file there is kept as it was"
+    );
+    assert_eq!(shown(&b).await, Some(cover.clone()));
+    assert!(images.join(format!("{}.1.png", sha(&cover))).is_file());
+}
+
+#[tokio::test]
+async fn a_cover_from_a_url_is_never_sent_and_a_cover_let_go_elsewhere_is_fetched_from_its_url() {
+    let (server, a, b) = pair().await;
+    set_cover(&a, &png(1)).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert!(shown(&b).await.is_some());
+
+    // The reader on `a` takes the cover from the book's URL instead.
+    let images = a.engine.images_dir().to_path_buf();
+    let downloaded = tokio::task::spawn_blocking(move || {
+        crate::images::store_cover_from(&png(3), &images, crate::images::CoverOrigin::Url)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    a.engine
+        .storage()
+        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Clear)
+        .await
+        .unwrap();
+    let files = server.files();
+    sync(&a, &server).await;
+    assert_eq!(server.files(), files, "a cover from a URL is not sent");
+
+    let got = sync(&b, &server).await;
+    assert_eq!(cover_file(&b).await, None);
+    assert_eq!(shown(&b).await, None, "the cover let go of is not shown");
+    assert_eq!(got.covers_to_fetch, [book_on(&b).await]);
+}
+
+#[tokio::test]
+async fn a_cover_held_before_covers_synced_travels_but_never_replaces_one_named_elsewhere() {
+    let (server, a, b) = pair().await;
+    // `a` held a cover from the book's own file before this version.
+    let held = png(4);
+    let images = a.engine.images_dir().to_path_buf();
+    let stored = {
+        let held = held.clone();
+        tokio::task::spawn_blocking(move || crate::images::store_cover(&held, &images))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let on_a = book_on(&a).await;
+    a.engine
+        .storage()
+        .set_cover(on_a, &stored, None)
+        .await
+        .unwrap();
+    // And so did `b`, a different one, while `a` named the first cover as the book's.
+    let other = png(5);
+    let images = b.engine.images_dir().to_path_buf();
+    let stored_b = tokio::task::spawn_blocking(move || crate::images::store_cover(&other, &images))
+        .await
+        .unwrap()
+        .unwrap();
+    let on_b = book_on(&b).await;
+    b.engine
+        .storage()
+        .set_cover(on_b, &stored_b, None)
+        .await
+        .unwrap();
+    for (d, id) in [(&a, on_a), (&b, on_b)] {
+        sqlx::query("INSERT INTO cover_backfill (book_id) VALUES (?)")
+            .bind(id)
+            .execute(d.engine.storage().pool())
+            .await
+            .unwrap();
+    }
+
+    sync(&a, &server).await;
+    sync(&a, &server).await;
+    assert!(cover_file(&a).await.is_some(), "the held cover is named");
+    sync(&b, &server).await;
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    assert_eq!(shown(&b).await, Some(held.clone()));
+    assert_eq!(
+        shown(&a).await,
+        Some(held),
+        "b's older cover replaced nothing"
+    );
+    assert_eq!(cover_file(&a).await, cover_file(&b).await);
+}
+
+#[tokio::test]
+async fn covers_move_whatever_the_file_home() {
+    let server = TestServer::default();
+    server.offer_files(true);
+    let a = device(FileHome::Bookmole).await;
+    let b = device(FileHome::Calibre).await;
+    let code = a
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await
+        .unwrap();
+    b.engine
+        .join_sync_library_via(origin(), code.as_str(), "Reading chair", &server)
+        .await
+        .unwrap();
+    a.engine
+        .storage()
+        .upsert_book(
+            &Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    let cover = png(6);
+    set_cover(&b, &cover).await;
+    sync(&b, &server).await;
+    let got = sync(&a, &server).await;
+    assert!(got.files.is_some() && got.covers.unwrap().fetched);
+    assert_eq!(shown(&a).await, Some(cover));
+}
+
+#[tokio::test]
+async fn a_cover_of_this_devices_own_is_kept_when_another_lets_go_of_a_cover_it_never_showed() {
+    let (server, a, b) = pair().await;
+    // `b` shows a cover downloaded from the book's URL, and the reader's cover never arrives.
+    let images = b.engine.images_dir().to_path_buf();
+    let own = tokio::task::spawn_blocking(move || {
+        crate::images::store_cover_from(&png(7), &images, crate::images::CoverOrigin::Url)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    b.engine
+        .storage()
+        .set_cover(book_on(&b).await, &own, None)
+        .await
+        .unwrap();
+    server.allowance(Some(10));
+    set_cover(&a, &png(1)).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert!(cover_file(&b).await.is_some());
+    assert_eq!(
+        shown(&b).await,
+        Some(png(7)),
+        "kept until the cover arrives"
+    );
+
+    let images = a.engine.images_dir().to_path_buf();
+    let downloaded = tokio::task::spawn_blocking(move || {
+        crate::images::store_cover_from(&png(3), &images, crate::images::CoverOrigin::Url)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    a.engine
+        .storage()
+        .set_cover_as(book_on(&a).await, &downloaded, None, CoverRef::Clear)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert_eq!(cover_file(&b).await, None);
+    assert_eq!(
+        shown(&b).await,
+        Some(png(7)),
+        "a cover sync never carried stays"
+    );
+}
+
+#[tokio::test]
+async fn folding_two_books_keeps_the_cover_sync_carries() {
+    let d = device(FileHome::Calibre).await;
+    let s = d.engine.storage();
+    let mut ids = Vec::new();
+    for title in ["Middlemarch", "Middlemarch, a study"] {
+        let book = Book {
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        ids.push(s.upsert_book(&book, None).await.unwrap());
+    }
+    let src = d.root.join("chosen.png");
+    std::fs::write(&src, png(1)).unwrap();
+    d.engine.set_book_cover(ids[1], &src).await.unwrap();
+    let named = s.cover_file_of(ids[1]).await.unwrap();
+    assert!(named.is_some());
+
+    let report = s.merge_books(ids[1], ids[0]).await.unwrap();
+    assert_eq!(s.cover_file_of(report.remains).await.unwrap(), named);
+}

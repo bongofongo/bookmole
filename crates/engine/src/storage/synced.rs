@@ -52,6 +52,14 @@ const WATCH_COVERS: &[&str] = &[
         INSERT OR IGNORE INTO bookmole_cover_before VALUES (old.id, 1, old.cover_path,
             old.cover_thumb_path, old.cover_width, old.cover_height, old.cover_accent);
      END",
+    "CREATE TEMP TABLE IF NOT EXISTS bookmole_cover_file_before (
+        id INTEGER PRIMARY KEY, cover_file BLOB)",
+    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_cover_file_moved
+     BEFORE UPDATE OF cover_file ON main.books
+     WHEN old.cover_file IS NOT new.cover_file
+     BEGIN
+        INSERT OR IGNORE INTO bookmole_cover_file_before VALUES (old.id, old.cover_file);
+     END",
 ];
 
 /// Starts recording covers for [`repair`]; call in the apply's transaction, before the apply.
@@ -185,6 +193,31 @@ async fn covers_before(conn: &mut SqliteConnection) -> Result<HashMap<i64, (bool
         .collect()
 }
 
+/// The cover sync carried for each book whose `cover_file` the apply changed, as it was before,
+/// after which nothing more is recorded.
+async fn cover_files_before(conn: &mut SqliteConnection) -> Result<HashMap<i64, Option<Vec<u8>>>> {
+    let rows: Vec<(i64, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT id, cover_file FROM temp.bookmole_cover_file_before")
+            .fetch_all(&mut *conn)
+            .await?;
+    for sql in [
+        "DROP TRIGGER IF EXISTS temp.bookmole_cover_file_moved",
+        "DROP TABLE IF EXISTS temp.bookmole_cover_file_before",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await?;
+    }
+    Ok(rows.into_iter().collect())
+}
+
+/// Whether the cover file at `path` is named as holding the bytes `reference` names.
+pub(crate) fn shows(path: Option<&str>, reference: &[u8]) -> bool {
+    let Some(path) = path else { return false };
+    let Ok(file) = fongo_sync_client::protocol::FileRef::decode(reference) else {
+        return false;
+    };
+    crate::images::named_hash(Path::new(path)) == Some(super::sha256_hex(&file.hash).as_str())
+}
+
 /// A row the kernel gave up when two books became one hands its file to the row that stays, as
 /// `merge_books` does, unless that row has its own; otherwise the file is left unused.
 async fn carry_cover(conn: &mut SqliteConnection, to: i64, cover: &Cover) -> Result<()> {
@@ -252,6 +285,7 @@ pub(crate) async fn repair(
     vault: Option<&Path>,
 ) -> Result<Repaired> {
     let before = covers_before(conn).await?;
+    let files_before = cover_files_before(conn).await?;
     let books: BTreeSet<i64> = keys_of(touched, &["books"])
         .filter_map(|k| k.first().copied())
         .collect();
@@ -282,7 +316,7 @@ pub(crate) async fn repair(
                         .as_deref()
                         .is_some_and(crate::images::downloaded)
             });
-            if downloaded_cover_moved {
+            if downloaded_cover_moved || synced_cover_dropped(conn, id, &files_before).await? {
                 forget_cover(conn, id).await?;
             }
             continue;
@@ -346,6 +380,25 @@ async fn forget_self_marks(conn: &mut SqliteConnection) -> Result<()> {
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Whether another device let go of the cover sync carried for book `id`, so that its cover is
+/// the one its URL gives, while this device still shows the cover let go of. A cover of this
+/// device's own that sync never carried is kept.
+async fn synced_cover_dropped(
+    conn: &mut SqliteConnection,
+    id: i64,
+    files_before: &HashMap<i64, Option<Vec<u8>>>,
+) -> Result<bool> {
+    let Some(Some(was)) = files_before.get(&id) else {
+        return Ok(false);
+    };
+    let (now, path): (Option<Vec<u8>>, Option<String>) =
+        sqlx::query_as("SELECT cover_file, cover_path FROM books WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(now.is_none() && shows(path.as_deref(), was))
 }
 
 /// Forgets the downloaded file of a book whose cover URL another device changed; only local

@@ -164,6 +164,14 @@ impl Api {
         Ok(self.engine.delete_book(id).await?)
     }
 
+    pub async fn set_book_cover(&self, book_id: i64, path: &str) -> ApiResult<BookDto> {
+        Ok(self
+            .engine
+            .set_book_cover(book_id, std::path::Path::new(path))
+            .await?
+            .into())
+    }
+
     pub async fn fetch_cover(&self, book_id: i64) -> ApiResult<Option<String>> {
         Ok(self
             .engine
@@ -1401,6 +1409,9 @@ impl Api {
                 Response::Unit
             }
             R::FetchCover { book_id } => Response::MaybePath(self.fetch_cover(book_id).await?),
+            R::SetBookCover { book_id, path } => {
+                Response::Book(Some(self.set_book_cover(book_id, &path).await?))
+            }
             R::MergeBooks { src, dst } => Response::MergeReport(self.merge_books(src, dst).await?),
 
             R::ListReadings { book_id } => Response::Readings(self.list_readings(book_id).await?),

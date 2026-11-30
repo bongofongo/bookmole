@@ -35,6 +35,7 @@ pub use book_search::BookMatch;
 #[cfg(test)]
 pub(crate) use book_search::LibraryBook;
 pub(crate) use book_search::{HeldFacts, LibraryIdentities};
+pub(crate) use books::CoverRef;
 pub use books::{BookSort, MergeReport};
 /// Lets enrichment name columns the merge table knows rather than column-like strings.
 pub(crate) use books::{
@@ -962,8 +963,7 @@ mod tests {
             .filter(|c| !matches!(c.name.as_str(), "store_files" | "device_names"))
             .cloned()
             .collect();
-        let replica =
-            fongo_sync_sqlite::Replica::new(fongo_sync_sqlite::Registry::new(earlier).unwrap());
+        let replica = crate::sync::replica_of_columns(&mut conn, earlier).await;
         replica.install(&mut conn).await.unwrap();
         replica.collect(&mut conn).await.unwrap();
         let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
@@ -984,6 +984,102 @@ mod tests {
             .collect();
         assert_eq!(
             contents,
+            [&fongo_sync_sqlite::core::Value::Blob(file.encode())],
+            "{:?}",
+            out.changes
+        );
+        assert_eq!(
+            replica.refers(&mut conn, &[file.hash]).await.unwrap(),
+            [true]
+        );
+    }
+
+    /// A library synced before covers did gets them on its update: a cover it held from a file
+    /// waits to be named, one downloaded from its URL does not, and a cover named afterwards is
+    /// sent.
+    #[tokio::test]
+    async fn an_update_queues_the_covers_a_library_held_and_sends_those_named() {
+        use sqlx::Connection;
+        use sqlx::migrate::Migrate;
+
+        let covers = MIGRATOR
+            .iter()
+            .find(|m| m.sql.contains("CREATE TABLE cover_backfill"))
+            .unwrap()
+            .version;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("app.db").display());
+        let opts = SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        conn.ensure_migrations_table().await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < covers) {
+            conn.apply(m).await.unwrap();
+        }
+        let hash = "0f".repeat(32);
+        let mut ids = Vec::new();
+        for (title, path) in [
+            ("Middlemarch", Some(format!("/data/images/{hash}.jpg"))),
+            ("Romola", Some(format!("/data/images/url-{hash}.jpg"))),
+            ("Adam Bede", None),
+        ] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, cover_path, created_at, last_modified)
+                 VALUES (?, ?, 0, 0) RETURNING id",
+            )
+            .bind(title)
+            .bind(path)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let earlier = crate::sync::registry().unwrap().collections().to_vec();
+        let replica = crate::sync::replica_of_columns(&mut conn, earlier).await;
+        replica.install(&mut conn).await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
+        replica.acknowledge(&mut conn, sent.through).await.unwrap();
+        conn.close().await.unwrap();
+
+        let s = Storage::connect(&url).await.unwrap();
+        let queued: Vec<i64> = s
+            .covers_to_name()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(queued, [ids[0]]);
+        let replica = crate::sync::replica().unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        while replica.install_step(&mut conn, 100).await.unwrap().more {}
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        assert!(out.changes.is_empty(), "{:?}", out.changes);
+        drop(conn);
+
+        let file = fongo_sync_client::protocol::FileRef::of(b"a cover");
+        s.name_held_cover(
+            ids[0],
+            Some((&format!("/data/images/{hash}.jpg"), None, &file.encode())),
+        )
+        .await
+        .unwrap();
+        assert!(s.covers_to_name().await.unwrap().is_empty());
+        let mut conn = s.pool().acquire().await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        let named: Vec<&fongo_sync_sqlite::core::Value> = out
+            .changes
+            .iter()
+            .filter(|c| c.collection == "books" && c.field == "cover_file")
+            .map(|c| &c.value)
+            .collect();
+        assert_eq!(
+            named,
             [&fongo_sync_sqlite::core::Value::Blob(file.encode())],
             "{:?}",
             out.changes
@@ -1215,6 +1311,7 @@ mod tests {
         let mut conn = s.pool().acquire().await.unwrap();
         assert!(!migrations_pending(&mut conn).await.unwrap());
         assert!(capture_installed(&mut conn).await.unwrap());
+        let replica = crate::sync::replica().unwrap();
         assert_eq!(replica.uncollected_rows(&mut conn, 10).await.unwrap(), 0);
     }
 

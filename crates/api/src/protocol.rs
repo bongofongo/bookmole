@@ -1227,6 +1227,14 @@ pub enum Request {
     /// after the value is shortened sends the row. Empty when sync is off or before the first
     /// sync. Answered with `SyncRowsTooLarge`.
     SyncRowsTooLarge,
+    /// Makes the image at `path` the book's cover, as the reader's own: a copy is kept, no
+    /// provider's cover replaces it, and sync carries it to the reader's other devices, which
+    /// show it unasked. `invalid_input`, with nothing written, for a file that is not an image
+    /// Bookmole reads or is larger than a cover may be. Answered with `Book`.
+    SetBookCover {
+        book_id: i64,
+        path: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]

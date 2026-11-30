@@ -10,7 +10,8 @@ use fongo_sync_client::{Error as ClientError, FileStatus, Transport};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{ConnectOptions, Connection};
 
-use super::file_store::BookFiles;
+use super::cover_store::CoverFiles;
+use super::file_store::{BookFiles, LibraryFiles};
 use super::http::{HttpTransport, Origin};
 use super::identity::{self, Identity, Stored};
 use super::replica;
@@ -126,6 +127,52 @@ pub struct FilesOutcome {
     /// Some file still waits to be sent or fetched; later syncs carry on.
     pub waiting: bool,
     pub failed: Option<FilesFailure>,
+}
+
+/// What the kernel's runs said for the whole library.
+#[derive(Debug, Default)]
+struct Report {
+    stopped: Option<FileRefusal>,
+}
+
+/// Where each file of one kind stood, by its reference.
+type Standing = Vec<(FileRef, FileTransfer)>;
+
+struct Statuses {
+    books: Standing,
+    covers: Standing,
+}
+
+/// What moving files did, book files and covers apart.
+#[derive(Debug, Default)]
+pub(crate) struct Moved {
+    pub books: Option<FilesOutcome>,
+    pub covers: Option<FilesOutcome>,
+}
+
+impl FilesOutcome {
+    /// What happened to one kind of file between `before` and `after` the runs. A refusal for
+    /// the whole library is this kind's when `every_stop`, else only while one of them waits to
+    /// be sent.
+    fn settle(&mut self, before: &Standing, after: &Standing, report: &Report, every_stop: bool) {
+        let was: std::collections::HashMap<Vec<u8>, FileTransfer> =
+            before.iter().map(|(f, t)| (f.encode(), *t)).collect();
+        for (file, now) in after {
+            match (was.get(&file.encode()), now) {
+                (Some(FileTransfer::ToSend { .. }), FileTransfer::Idle) => self.sent = true,
+                (
+                    Some(FileTransfer::ToFetch { .. } | FileTransfer::Fetching { .. }),
+                    FileTransfer::Idle,
+                ) => self.fetched = true,
+                _ => {}
+            }
+        }
+        self.waiting = after.iter().any(|(_, t)| *t != FileTransfer::Idle);
+        let sending = after
+            .iter()
+            .any(|(_, t)| matches!(t, FileTransfer::ToSend { .. }));
+        self.stopped = report.stopped.filter(|_| sending || every_stop);
+    }
 }
 
 /// What asking for a book's file did.
@@ -252,122 +299,244 @@ impl Engine {
             .await?)
     }
 
-    /// Sends this device's files the server lacks, then fetches those asked for here, after a
-    /// sync's rows. `None` when files do not move on this device. Never fails: a failure is part
+    /// Sends this device's files the server lacks, then fetches those asked for here and the
+    /// covers named elsewhere, after a sync's rows. Book files move only where this device keeps
+    /// them in the book store; covers move whatever the file home. Never fails: a failure is part
     /// of what it returns.
     pub(crate) async fn move_files<T: Transport>(
         &self,
         transport: &T,
         identity: &Identity,
-    ) -> Option<FilesOutcome> {
-        match self.storage.file_home().await {
-            Ok(home) if home.home == FileHome::Bookmole => {}
-            Ok(_) => return None,
-            Err(e) => {
-                return Some(FilesOutcome {
-                    failed: Some(failure_of(e)),
-                    ..FilesOutcome::default()
-                });
-            }
-        }
+    ) -> Moved {
+        let books_here = match self.storage.file_home().await {
+            Ok(home) => Ok(home.home == FileHome::Bookmole),
+            Err(e) => Err(failure_of(e)),
+        };
         let _turn = self.sync.files.lock().await;
-        let mut outcome = FilesOutcome::default();
-        if let Err(e) = self.transfer(transport, identity, &mut outcome).await {
-            outcome.failed = Some(e);
+        let mut moved = Moved::default();
+        // A leave may have run between the rows and this turn.
+        if !matches!(self.sync_installed().await, Ok(true)) {
+            return moved;
         }
-        match self.files_waiting(identity).await {
-            Ok(waiting) => outcome.waiting = waiting,
+        let named = self.name_held_covers().await;
+        let before = match self.statuses(identity).await {
+            Ok(before) => before,
             Err(e) => {
-                outcome.waiting = true;
-                outcome.failed.get_or_insert(failure_of(e));
+                let failed = Some(failure_of(e));
+                return Moved {
+                    books: matches!(books_here, Ok(true) | Err(_)).then(|| FilesOutcome {
+                        failed: failed.clone(),
+                        waiting: true,
+                        ..FilesOutcome::default()
+                    }),
+                    covers: Some(FilesOutcome {
+                        failed,
+                        waiting: true,
+                        ..FilesOutcome::default()
+                    }),
+                };
+            }
+        };
+        let mut books = FilesOutcome::default();
+        let mut covers = FilesOutcome::default();
+        let location = match &books_here {
+            Ok(true) => match self.store_location().await {
+                Ok(location) => Some(location),
+                Err(e) => {
+                    books.failed = Some(failure_of(e));
+                    None
+                }
+            },
+            Ok(false) => None,
+            Err(e) => {
+                books.failed = Some(e.clone());
+                None
+            }
+        };
+        if let Some(location) = &location
+            && !readable(location.state)
+        {
+            books.failed = Some(FilesFailure::StoreUnavailable(location.state));
+        }
+        let mut report = Report::default();
+        if let Err(e) = self
+            .transfer(transport, identity, location.as_ref(), &mut report)
+            .await
+        {
+            books.failed.get_or_insert(e.clone());
+            covers.failed = Some(e);
+        }
+        if let Err(e) = named.and(self.show_covers().await) {
+            covers.failed.get_or_insert(failure_of(e));
+        }
+        match self.statuses(identity).await {
+            Ok(after) => {
+                books.settle(&before.books, &after.books, &report, true);
+                covers.settle(&before.covers, &after.covers, &report, false);
+            }
+            Err(e) => {
+                let failed = failure_of(e);
+                for outcome in [&mut books, &mut covers] {
+                    outcome.waiting = true;
+                    outcome.failed.get_or_insert(failed.clone());
+                }
             }
         }
-        Some(outcome)
+        if let Some(location) = &location
+            && books.failed.is_none()
+            && !writable(location)
+        {
+            books.failed = Some(FilesFailure::StoreUnavailable(location.state));
+        }
+        moved.books = matches!(books_here, Ok(true) | Err(_)).then_some(books);
+        moved.covers =
+            (!before.covers.is_empty() || covers != FilesOutcome::default()).then_some(covers);
+        moved
     }
 
+    /// The kernel's runs of uploads, then downloads, over the store of every kind of file this
+    /// device can hold now: book files only where `location` is the book store and can be read
+    /// from (and, for downloads, written to).
     async fn transfer<T: Transport>(
         &self,
         transport: &T,
         identity: &Identity,
-        outcome: &mut FilesOutcome,
+        location: Option<&StoreLocation>,
+        report: &mut Report,
     ) -> std::result::Result<(), FilesFailure> {
-        let location = self.store_location().await.map_err(failure_of)?;
-        if !readable(location.state) {
-            return Err(FilesFailure::StoreUnavailable(location.state));
-        }
         let replica = replica().map_err(failure_of)?;
-        let store = BookFiles::new(self.storage.clone(), location.clone(), None);
+        let store = |usable: fn(&StoreLocation) -> bool| LibraryFiles {
+            books: location
+                .filter(|l| usable(l))
+                .map(|l| BookFiles::new(self.storage.clone(), l.clone(), None)),
+            covers: CoverFiles::new(self.storage.clone(), self.config.images_dir.clone()),
+        };
         let mut conn = self.file_connection().await.map_err(failure_of)?;
         let moved = async {
+            let sending = store(|l| readable(l.state));
             for _ in 0..RUNS {
-                let report = fongo_sync_client::upload(
+                let run = fongo_sync_client::upload(
                     &mut conn,
                     &replica,
                     transport,
                     &identity.credentials,
-                    &store,
+                    &sending,
                     now,
                     RUN_FILES,
                 )
                 .await
                 .map_err(failure)?;
-                outcome.sent |= report.done > 0;
-                if !report.offered {
-                    outcome.stopped = Some(FileRefusal::NotOffered);
+                if !run.offered {
+                    report.stopped = Some(FileRefusal::NotOffered);
                     return Ok(());
                 }
-                if let Some(stopped) = report.stopped {
-                    outcome.stopped = Some(refusal(stopped));
+                if let Some(stopped) = run.stopped {
+                    report.stopped = Some(refusal(stopped));
                     break;
                 }
-                if report.waiting == 0 || report.done + report.parked == 0 {
+                if run.waiting == 0 || run.done + run.parked == 0 {
                     break;
                 }
             }
-            if !writable(&location) {
-                return Err(FilesFailure::StoreUnavailable(location.state));
-            }
+            let fetching = store(writable);
             for _ in 0..RUNS {
-                let report = fongo_sync_client::download(
+                let run = fongo_sync_client::download(
                     &mut conn,
                     &replica,
                     transport,
                     &identity.credentials,
-                    &store,
+                    &fetching,
                     now,
                     RUN_FILES,
                 )
                 .await
                 .map_err(failure)?;
-                outcome.fetched |= report.done > 0 && report.bytes > 0;
-                if report.waiting == 0 || report.done + report.parked == 0 {
+                if run.waiting == 0 || run.done + run.parked == 0 {
                     break;
                 }
             }
-            self.fill_asks().await.map_err(failure_of)
+            if location.is_some() {
+                self.fill_asks().await.map_err(failure_of)?;
+            }
+            Ok(())
         }
         .await;
         conn.close().await.ok();
         moved
     }
 
-    /// Whether any file sync carries waits in the kernel's queues.
-    async fn files_waiting(&self, identity: &Identity) -> Result<bool> {
-        let refs: Vec<FileRef> = self
+    /// Where each file sync carries stands in the kernel's queues, book files and covers apart.
+    async fn statuses(&self, identity: &Identity) -> Result<Statuses> {
+        let books: Vec<FileRef> = self
             .storage
             .synced_store_files(None)
             .await?
             .iter()
             .filter_map(reference)
             .collect();
+        let covers: Vec<FileRef> = self
+            .storage
+            .synced_covers(None)
+            .await?
+            .iter()
+            .filter_map(|c| FileRef::decode(&c.reference).ok())
+            .collect();
         let mut conn = self.storage.pool().acquire().await?;
-        let statuses =
-            fongo_sync_client::file_status(&mut conn, identity.credentials.library_id(), &refs)
+        let library = identity.credentials.library_id();
+        let mut status = async |refs: &[FileRef]| -> Result<Vec<(FileRef, FileTransfer)>> {
+            let found = fongo_sync_client::file_status(&mut conn, library, refs)
                 .await
                 .map_err(engine_error)?;
-        Ok(statuses
-            .into_iter()
-            .any(|s| transfer(s) != FileTransfer::Idle))
+            Ok(refs
+                .iter()
+                .copied()
+                .zip(found.into_iter().map(transfer))
+                .collect())
+        };
+        let books = status(&books).await?;
+        let covers = status(&covers).await?;
+        Ok(Statuses { books, covers })
+    }
+
+    /// Names as the cover sync carries each cover this device held from a file before covers
+    /// synced, where no other device named one first. Run only after a sync read what the others
+    /// sent: an older cover held here must not replace one named elsewhere meanwhile. A cover
+    /// whose file cannot be read is left as it is, never named.
+    pub(crate) async fn name_held_covers(&self) -> Result<()> {
+        for (book, path) in self.storage.covers_to_name().await? {
+            let Some(path) = path.filter(|p| !crate::images::downloaded(p)) else {
+                self.storage.name_held_cover(book, None).await?;
+                continue;
+            };
+            let images_dir = self.config.images_dir.clone();
+            let at = path.clone();
+            let named = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&at).ok()?;
+                let file = FileRef::of(&bytes);
+                let named = crate::images::named_hash(std::path::Path::new(&at))
+                    == Some(crate::storage::sha256_hex(&file.hash).as_str());
+                let stored = if named {
+                    None
+                } else {
+                    Some(crate::images::store_cover(&bytes, &images_dir).ok()?)
+                };
+                Some((stored, file.encode()))
+            })
+            .await
+            .map_err(|e| EngineError::Other(format!("naming a cover: {e}")))?;
+            let named = named
+                .as_ref()
+                .map(|(cover, reference)| (path.as_str(), cover.as_ref(), reference.as_slice()));
+            self.storage.name_held_cover(book, named).await?;
+        }
+        Ok(())
+    }
+
+    /// Shows each cover sync carries whose bytes are here, where its book shows another.
+    pub(crate) async fn show_covers(&self) -> Result<bool> {
+        CoverFiles::new(self.storage.clone(), self.config.images_dir.clone())
+            .show_all()
+            .await
     }
 
     /// The files sync carries, one book's or every book's, with whether this device holds each

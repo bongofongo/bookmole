@@ -232,3 +232,4 @@ StoredFileSync book_id
 FetchStoredFile file_id
 DropStoredFileCopy file_id
 SyncRowsTooLarge
+SetBookCover book_id path
