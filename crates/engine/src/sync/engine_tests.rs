@@ -479,7 +479,16 @@ async fn a_pull_that_fails_part_way_keeps_nothing_it_did_not_commit_and_the_next
         0
     );
     assert!(files[0].exists());
-    assert_eq!(b.engine.sync_status().await.unwrap(), before);
+    let SyncStatus::On(mut after) = b.engine.sync_status().await.unwrap() else {
+        panic!("sync is not on");
+    };
+    assert_eq!(after.last_sync.map(|l| l.succeeded), Some(false));
+    after.last_sync = None;
+    let SyncStatus::On(mut was) = before.clone() else {
+        panic!("sync is not on");
+    };
+    was.last_sync = None;
+    assert_eq!(after, was);
 
     // c's own envelope lands after a's, which c has not read, so its next pull commits part-way.
     // That commit fails once; the client applies again, which commits, and still ends the sync
@@ -3026,7 +3035,7 @@ async fn a_create_and_a_join_whose_answers_were_lost_register_nothing_twice() {
     let server = TestServer::default();
     let (a, b) = (device().await, device().await);
     add_book(&a, "Middlemarch").await;
-    server.lose_answer_at(2);
+    server.lose_answer_at(3);
     let lost = tokio::time::timeout(
         wait,
         a.engine.create_sync_library_via(origin(), "Study", &server),
@@ -3038,7 +3047,7 @@ async fn a_create_and_a_join_whose_answers_were_lost_register_nothing_twice() {
     let code = create(&a, &server).await;
     assert_eq!(server.devices(), 1);
 
-    server.lose_answer_at(2);
+    server.lose_answer_at(3);
     let lost = tokio::time::timeout(
         wait,
         b.engine
@@ -3054,9 +3063,9 @@ async fn a_create_and_a_join_whose_answers_were_lost_register_nothing_twice() {
     assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
 }
 
-/// A change larger than the server accepts stops this device's sending with an error that
-/// names the row and field, every sync until it is cleared; what other devices send still
-/// arrives.
+/// A change larger than a server that lowered its limit accepts, collected before this device
+/// learnt of the lower limit, stops this device's sending with an error that names the row and
+/// field, every sync until it is cleared; what other devices send still arrives.
 #[tokio::test]
 async fn a_change_too_large_to_send_names_its_row_and_lets_changes_in() {
     let server = TestServer::default();
@@ -3418,4 +3427,126 @@ async fn a_conflict_found_by_a_sync_that_failed_after_its_rounds_is_reported_by_
     assert_eq!(got.conflicts.len(), 1, "{got:?}");
     assert_eq!(got.conflicts[0].field, "body");
     assert!(sync(&a, &server).await.conflicts.is_empty());
+}
+
+async fn add_note(d: &Device, book: Option<i64>, file_path: &str, body: &str) -> i64 {
+    d.engine
+        .storage()
+        .insert_note(
+            NewNoteMeta {
+                book_id: book,
+                reading_id: None,
+                highlight_id: None,
+                page: None,
+                location: None,
+                file_path,
+                title: "Prelude",
+                kind: "note",
+            },
+            body,
+            &[],
+        )
+        .await
+        .unwrap()
+}
+
+fn too_long() -> String {
+    "Who that cares much to know the history of man. ".repeat(400)
+}
+
+/// A note too long for the server is held back and everything else is sent; the reader is told
+/// which note of which book, after a restart too; shortened, it is sent.
+#[tokio::test]
+async fn a_note_too_long_to_sync_is_held_and_everything_else_syncs() {
+    let server = TestServer::default();
+    server.max_batch_bytes(8 << 10);
+    let (a, b) = synced_pair(&server).await;
+    let book: i64 = scalar(&a, "SELECT id FROM books WHERE title = 'Middlemarch'").await;
+    let note = add_note(&a, Some(book), "Middlemarch/prelude.md", &too_long()).await;
+    add_book(&a, "Felix Holt").await;
+
+    let got = sync(&a, &server).await;
+    assert!(got.sent, "{got:?}");
+    let place = crate::SyncRowPlace {
+        book: Some(crate::SyncTitled {
+            id: book,
+            title: Some("Middlemarch".into()),
+        }),
+        note: Some(crate::SyncTitled {
+            id: note,
+            title: Some("Prelude".into()),
+        }),
+    };
+    assert_eq!(
+        got.too_large,
+        [crate::SyncRowTooLarge {
+            row: crate::SyncRow {
+                collection: "note_bodies".into(),
+                key: Some(format!("[{note}]")),
+            },
+            field: "body".into(),
+            place,
+        }]
+    );
+    sync(&b, &server).await;
+    assert_eq!(
+        scalar::<i64>(&b, "SELECT count(*) FROM books WHERE title = 'Felix Holt'").await,
+        1
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &b,
+            "SELECT count(*) FROM note_bodies WHERE length(body) > 1000"
+        )
+        .await,
+        0
+    );
+
+    let a = reopen(a).await;
+    assert_eq!(a.engine.sync_rows_too_large().await.unwrap(), got.too_large);
+    raw_sql(&a, "UPDATE note_bodies SET body = 'Who that cares much'").await;
+    let shortened = sync(&a, &server).await;
+    assert!(
+        shortened.sent && shortened.too_large.is_empty(),
+        "{shortened:?}"
+    );
+    assert!(a.engine.sync_rows_too_large().await.unwrap().is_empty());
+    sync(&b, &server).await;
+    assert_eq!(
+        rows(&b, "SELECT body FROM note_bodies").await,
+        ["Who that cares much"]
+    );
+}
+
+/// Notes too long for the server, already here when a library is created or joined, are held
+/// back from the first sync, which sends everything else, also after a restart before it.
+#[tokio::test]
+async fn notes_too_long_found_at_create_and_join_are_held_and_the_first_syncs_send_the_rest() {
+    let server = TestServer::default();
+    server.max_batch_bytes(8 << 10);
+    let (a, b) = (device().await, device().await);
+    let book = add_book(&a, "Middlemarch").await;
+    add_note(&a, Some(book), "Middlemarch/prelude.md", &too_long()).await;
+    add_book(&b, "Romola").await;
+    add_note(&b, None, "Romola/proem.md", &too_long()).await;
+
+    let code = create(&a, &server).await;
+    let a = reopen(a).await;
+    let got = sync(&a, &server).await;
+    assert!(got.sent, "{got:?}");
+    assert_eq!(got.too_large.len(), 1, "{got:?}");
+    assert_eq!(
+        got.too_large[0].place.book.as_ref().map(|b| b.id),
+        Some(book)
+    );
+
+    join(&b, &server, &code).await;
+    let got = sync(&b, &server).await;
+    assert!(got.sent, "{got:?}");
+    assert_eq!(got.too_large.len(), 1, "{got:?}");
+    assert_eq!(got.too_large[0].place.book, None);
+    sync(&a, &server).await;
+    let mut titles = rows(&a, "SELECT title FROM books").await;
+    titles.sort();
+    assert_eq!(titles, ["Middlemarch", "Romola"]);
 }

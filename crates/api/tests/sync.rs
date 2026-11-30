@@ -1275,3 +1275,69 @@ async fn a_server_without_status_says_so() {
         ErrorCode::SyncNotOffered
     );
 }
+
+/// A note too long for the server is listed with its book, the sync that held it back says when
+/// it ended, and the note is sent once shortened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_too_long_to_sync_is_listed_with_its_book() {
+    let server = TestServer::default();
+    server.max_batch_bytes(8 << 10);
+    let http = server.serve().unwrap();
+    let a = device().await;
+    let middlemarch = save(&a, "Middlemarch", "9780141439549").await;
+    let note = a
+        .api
+        .create_note(NewNoteDto {
+            book_id: Some(middlemarch),
+            title: Some("Prelude".into()),
+            body: "Who that cares much to know the history of man. ".repeat(400),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    a.api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    let outcome = a.api.sync_now().await.unwrap();
+    assert!(outcome.sent, "{outcome:?}");
+
+    let Response::SyncRowsTooLarge(rows) = wire(&a, Request::SyncRowsTooLarge).await.unwrap()
+    else {
+        panic!("not the held rows");
+    };
+    assert_eq!(Some(rows.clone()), outcome.too_large);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].field, "body");
+    assert_eq!(rows[0].note.as_ref().map(|n| n.id), Some(note));
+    let book = rows[0].book.clone().unwrap();
+    assert_eq!(
+        (book.id, book.title.as_deref()),
+        (middlemarch, Some("Middlemarch"))
+    );
+    let SyncStatusDto::On {
+        last_sync_at,
+        last_sync_succeeded,
+        last_succeeded_at,
+        ..
+    } = a.api.sync_status().await.unwrap()
+    else {
+        panic!("sync is not on");
+    };
+    assert!(last_sync_at.is_some());
+    assert_eq!(last_sync_succeeded, Some(true));
+    assert_eq!(last_succeeded_at, last_sync_at);
+
+    a.api
+        .update_note_body(note, "Who that cares much")
+        .await
+        .unwrap();
+    let outcome = a.api.sync_now().await.unwrap();
+    assert!(outcome.sent, "{outcome:?}");
+    assert_eq!(outcome.too_large, Some(Vec::new()));
+    assert_eq!(
+        wire(&a, Request::SyncRowsTooLarge).await.unwrap(),
+        Response::SyncRowsTooLarge(Vec::new())
+    );
+}

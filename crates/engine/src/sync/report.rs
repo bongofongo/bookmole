@@ -1,0 +1,186 @@
+//! What the last sync leaves for a reader to see after a restart, kept in the data directory
+//! beside the sync identity: when it ended, whether it succeeded, and the rows written here that
+//! it held back for their size. And which book or note a synced row belongs to.
+
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sqlx::SqliteConnection;
+
+use super::session::SyncRow;
+use crate::error::Result;
+
+pub(crate) const FILE_NAME: &str = "sync-report.json";
+const TEMPORARY: &str = ".sync-report-";
+
+/// A book or a note, by id, with its title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTitled {
+    pub id: i64,
+    pub title: Option<String>,
+}
+
+/// The book and the note a synced row belongs to, where it belongs to one: a note's body
+/// belongs to the note and to the note's book, a highlight to its book, a book to itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncRowPlace {
+    pub book: Option<SyncTitled>,
+    pub note: Option<SyncTitled>,
+}
+
+/// A row written here that sync holds back whole, because a change to `field` is larger than
+/// the sync server accepts. Everything else is sent; the row is sent once the value is
+/// shortened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRowTooLarge {
+    pub row: SyncRow,
+    pub field: String,
+    pub place: SyncRowPlace,
+}
+
+/// When a sync ended, and whether it succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncEnded {
+    /// Unix seconds.
+    pub ended_at: i64,
+    pub succeeded: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Kept {
+    #[serde(default)]
+    pub(super) ended_at: Option<i64>,
+    #[serde(default)]
+    pub(super) succeeded: bool,
+    #[serde(default)]
+    pub(super) succeeded_at: Option<i64>,
+    #[serde(default)]
+    pub(super) too_large: Vec<KeptRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct KeptRow {
+    pub(super) collection: String,
+    pub(super) key: String,
+    pub(super) field: String,
+}
+
+impl Kept {
+    pub(super) fn last_sync(&self) -> Option<SyncEnded> {
+        self.ended_at.map(|ended_at| SyncEnded {
+            ended_at,
+            succeeded: self.succeeded,
+        })
+    }
+}
+
+/// What the last sync kept; nothing when no sync has ended here, or the file cannot be read.
+pub(super) fn read(dir: &Path) -> Kept {
+    let Ok(bytes) = std::fs::read(dir.join(FILE_NAME)) else {
+        return Kept::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub(super) fn write(dir: &Path, kept: &Kept) -> Result<()> {
+    let bytes = serde_json::to_vec(kept)?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(TEMPORARY)
+        .tempfile_in(dir)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(FILE_NAME)).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(super) fn remove(dir: &Path) -> Result<()> {
+    match std::fs::remove_file(dir.join(FILE_NAME)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The book and note the row at `key` of `collection` belongs to, read as the row stands now:
+/// nothing for a row that is gone or that belongs to neither.
+pub(super) async fn place_of(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    key: Option<&str>,
+) -> Result<SyncRowPlace> {
+    let Some(key) = key else {
+        return Ok(SyncRowPlace::default());
+    };
+    let Ok(key) = serde_json::from_str::<Vec<serde_json::Value>>(key) else {
+        return Ok(SyncRowPlace::default());
+    };
+    let first = key.first().and_then(serde_json::Value::as_i64);
+    let (book, note) = match collection {
+        "books" => (first, None),
+        "notes" | "note_bodies" | "citations" | "review_ratings" => (None, first),
+        "copies" | "readings" | "highlights" | "flashcards" | "store_files" => {
+            let Some(id) = first else {
+                return Ok(SyncRowPlace::default());
+            };
+            let sql = format!("SELECT book_id FROM {collection} WHERE id = ?");
+            (
+                sqlx::query_scalar::<_, Option<i64>>(&sql)
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten(),
+                None,
+            )
+        }
+        "book_tags" | "field_provenance" | "reading_events" => (first, None),
+        "book_list_entries" => (key.get(1).and_then(serde_json::Value::as_i64), None),
+        "external_ids" => {
+            let (Some(source), Some(id)) = (
+                key.first().and_then(serde_json::Value::as_str),
+                key.get(1).and_then(serde_json::Value::as_str),
+            ) else {
+                return Ok(SyncRowPlace::default());
+            };
+            (
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT book_id FROM external_ids WHERE source = ? AND external_id = ?",
+                )
+                .bind(source)
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?,
+                None,
+            )
+        }
+        _ => (None, None),
+    };
+    let mut place = SyncRowPlace::default();
+    let mut book = book;
+    if let Some(id) = note
+        && let Some((title, of_book)) = sqlx::query_as::<_, (String, Option<i64>)>(
+            "SELECT n.title,
+                    COALESCE(n.book_id, (SELECT h.book_id FROM highlights h WHERE h.id = n.highlight_id))
+               FROM notes n WHERE n.id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+    {
+        place.note = Some(SyncTitled {
+            id,
+            title: Some(title),
+        });
+        book = book.or(of_book);
+    }
+    if let Some(id) = book
+        && let Some(title) =
+            sqlx::query_scalar::<_, Option<String>>("SELECT title FROM books WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?
+    {
+        place.book = Some(SyncTitled { id, title });
+    }
+    Ok(place)
+}

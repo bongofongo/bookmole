@@ -1253,6 +1253,16 @@ impl Api {
         Ok(self.engine.sync_devices().await?.into())
     }
 
+    pub async fn sync_rows_too_large(&self) -> ApiResult<Vec<SyncRowTooLargeDto>> {
+        Ok(self
+            .engine
+            .sync_rows_too_large()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     pub async fn rename_sync_device(&self, device: &str, name: &str) -> ApiResult<()> {
         Ok(self.engine.rename_sync_device(device, name).await?)
     }
@@ -2105,6 +2115,7 @@ impl Api {
                 Response::SyncStanding(self.present_sync_entitlement(&entitlement).await?)
             }
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
+            R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::RenameSyncDevice { device, name } => {
                 self.rename_sync_device(&device, &name).await?;
                 Response::Unit

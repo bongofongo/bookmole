@@ -752,6 +752,7 @@ mod file_store;
 mod files;
 pub(crate) mod http;
 pub(crate) mod identity;
+mod report;
 mod session;
 
 pub use files::{
@@ -763,6 +764,7 @@ pub use devices::{
     DeviceProof, SyncDevice, SyncDevices, SyncLibraryStatus, SyncRemoval, SyncStanding,
     default_device_name,
 };
+pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{
     RecoveryCode, SyncConflict, SyncError, SyncFeature, SyncOutcome, SyncRow, SyncState, SyncStatus,

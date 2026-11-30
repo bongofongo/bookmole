@@ -7,7 +7,8 @@ use std::io::{BufRead, IsTerminal};
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
     BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, PossibleDuplicates, ReadingsAlike,
-    SyncDevices, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncStatus,
+    SyncDevices, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
+    SyncRowPlace, SyncRowTooLarge, SyncStatus,
 };
 use clap::{Subcommand, ValueEnum};
 
@@ -282,15 +283,65 @@ async fn status(engine: &Engine) -> Result<()> {
             } else {
                 println!("read the server's log to position {}", state.log_position);
             }
+            match (state.last_sync, state.last_succeeded_at) {
+                (Some(last), _) if last.succeeded => {
+                    println!("last synced {}", crate::render::date(last.ended_at));
+                }
+                (Some(last), Some(ok)) => println!(
+                    "the last sync, {}, did not finish; last synced {}",
+                    crate::render::date(last.ended_at),
+                    crate::render::date(ok)
+                ),
+                (Some(last), None) => println!(
+                    "the last sync, {}, did not finish",
+                    crate::render::date(last.ended_at)
+                ),
+                (None, _) => {}
+            }
             if let Some(problem) = state.last_problem {
                 println!("the last sync stopped: {problem}");
                 if matches!(problem, SyncError::ServerLogChanged { .. }) {
                     println!("{LOG_CHANGED}.");
                 }
             }
+            for line in too_large_lines(&engine.sync_rows_too_large().await?) {
+                println!("{line}");
+            }
         }
     }
     Ok(())
+}
+
+/// A synced row as a reader knows it: the note or book it belongs to, else its table and key.
+fn row_words(row: &SyncRow, place: &SyncRowPlace) -> String {
+    let titled = |t: &bookmole::SyncTitled, what: &str| match &t.title {
+        Some(title) => format!("{what} \"{title}\""),
+        None => format!("{what} #{}", t.id),
+    };
+    match (&place.note, &place.book) {
+        (Some(note), Some(book)) => format!("{} of {}", titled(note, "note"), titled(book, "book")),
+        (Some(note), None) => titled(note, "note"),
+        (None, Some(book)) if row.collection == "books" => titled(book, "book"),
+        (None, Some(book)) => format!("{} of {}", row.collection, titled(book, "book")),
+        (None, None) => match &row.key {
+            Some(key) => format!("{} {key}", row.collection),
+            None => row.collection.clone(),
+        },
+    }
+}
+
+/// The rows held back for their size, each with what to shorten.
+fn too_large_lines(rows: &[SyncRowTooLarge]) -> Vec<String> {
+    rows.iter()
+        .map(|t| {
+            format!(
+                "`{}` of {} is too long to sync; shorten it and the next sync sends it. \
+                 everything else syncs.",
+                t.field,
+                row_words(&t.row, &t.place)
+            )
+        })
+        .collect()
 }
 
 async fn create(
@@ -588,10 +639,7 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
         .to_string(),
     ];
     for c in &o.conflicts {
-        let row = match &c.row.key {
-            Some(key) => format!("{} {key}", c.row.collection),
-            None => c.row.collection.clone(),
-        };
+        let row = row_words(&c.row, &c.place);
         let kept = if c.remote_won {
             "another device's"
         } else {
@@ -652,6 +700,7 @@ fn warnings(o: &SyncOutcome) -> Vec<String> {
             );
         }
     }
+    lines.extend(too_large_lines(&o.too_large));
     if !o.held.is_empty() {
         lines.push(
             "some changes from other devices wait on others that have not arrived; the next \
@@ -939,7 +988,7 @@ async fn merge(engine: &Engine, what: Merge, duplicate: i64, keep: i64, yes: boo
 
 #[cfg(test)]
 mod tests {
-    use bookmole::{SyncConflict, SyncRow};
+    use bookmole::SyncConflict;
 
     use super::*;
 
@@ -971,6 +1020,33 @@ mod tests {
     }
 
     #[test]
+    fn a_row_too_long_to_sync_names_its_note_and_book() {
+        let titled = |id, title: &str| bookmole::SyncTitled {
+            id,
+            title: Some(title.into()),
+        };
+        let o = SyncOutcome {
+            too_large: vec![SyncRowTooLarge {
+                row: SyncRow {
+                    collection: "note_bodies".into(),
+                    key: Some("[4]".into()),
+                },
+                field: "body".into(),
+                place: SyncRowPlace {
+                    book: Some(titled(7, "Middlemarch")),
+                    note: Some(titled(4, "Prelude")),
+                },
+            }],
+            ..SyncOutcome::default()
+        };
+        let lines = warnings(&o);
+        assert!(
+            lines[0].starts_with("`body` of note \"Prelude\" of book \"Middlemarch\" is too long"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn a_conflict_names_the_field_and_whose_edit_was_kept() {
         let o = SyncOutcome {
             conflicts: vec![SyncConflict {
@@ -980,6 +1056,7 @@ mod tests {
                 },
                 field: "title".into(),
                 remote_won: true,
+                place: SyncRowPlace::default(),
             }],
             refused_notes: vec![12, 15],
             ..SyncOutcome::default()
