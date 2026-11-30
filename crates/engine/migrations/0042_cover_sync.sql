@@ -34,5 +34,17 @@ SELECT id FROM books
    AND cover_path NOT LIKE '%/url-%'
    AND cover_path NOT LIKE '%\url-%';
 
+-- ---------------------------------------------------------------------------
+-- `declined_covers`: covers another device named that this device refused,
+-- by the SHA-256 of their bytes: larger than a cover may be, refused before
+-- any byte is fetched, or bytes that are not an image within the limits,
+-- thrown away on arrival. A content never changes, so a refusal stands. Never
+-- synced; such a cover is never shown here.
+-- ---------------------------------------------------------------------------
+CREATE TABLE declined_covers (
+    sha256      BLOB PRIMARY KEY,
+    declined_at INTEGER NOT NULL
+);
+
 -- Books are found by the cover they name when its bytes arrive.
 CREATE INDEX idx_books_cover_file ON books(cover_file) WHERE cover_file IS NOT NULL;

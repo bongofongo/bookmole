@@ -941,13 +941,12 @@ async fn apply(
             .as_deref()
             == Some(copied.path.display().to_string().as_str())
     {
+        let reference = match reference {
+            Some(reference) => crate::storage::CoverRef::Set(reference),
+            None => crate::storage::CoverRef::Keep,
+        };
         storage
-            .set_cover_as(
-                book_id,
-                copied,
-                Some(Source::Calibre),
-                crate::storage::CoverRef::Set(reference),
-            )
+            .set_cover_as(book_id, copied, Some(Source::Calibre), reference)
             .await?;
         cover_copied = true;
     }
@@ -976,7 +975,10 @@ async fn apply(
 
 /// A copy of calibre's cover in the covers folder, named by its content as every cover from a
 /// file is, with the reference sync names it by.
-fn copy_cover(src: &Path, images_dir: &Path) -> Result<(crate::images::CoverFile, Vec<u8>)> {
+fn copy_cover(
+    src: &Path,
+    images_dir: &Path,
+) -> Result<(crate::images::CoverFile, Option<Vec<u8>>)> {
     let bytes = std::fs::read(src)?;
     let cover = crate::images::store_cover(&bytes, images_dir)?;
     Ok((cover, crate::images::reference(&bytes)))

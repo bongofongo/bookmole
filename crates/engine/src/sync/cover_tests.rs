@@ -517,3 +517,177 @@ async fn folding_two_books_keeps_the_cover_sync_carries() {
     let report = s.merge_books(ids[1], ids[0]).await.unwrap();
     assert_eq!(s.cover_file_of(report.remains).await.unwrap(), named);
 }
+
+/// Another build's device naming `bytes` as Middlemarch's cover on `a`, with no check of what
+/// they are, and the server holding them.
+async fn planted(server: &TestServer, a: &Device, bytes: &[u8]) {
+    use fongo_sync_client::protocol::FileRef;
+    let file = FileRef::of(bytes);
+    sqlx::query("UPDATE books SET cover_file = ? WHERE id = ?")
+        .bind(file.encode())
+        .bind(book_on(a).await)
+        .execute(a.engine.storage().pool())
+        .await
+        .unwrap();
+    sync(a, server).await;
+    let super::identity::Stored::Found(identity) =
+        super::identity::read(&a.engine.config.sync_identity).unwrap()
+    else {
+        panic!("a syncs");
+    };
+    let mut conn = a.engine.storage().pool().acquire().await.unwrap();
+    // `a`'s own store holds no such file and set it aside; the other build's sends it now.
+    sqlx::query("UPDATE fongo_client_uploads SET retry_at = 0, refusal = NULL")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let sent = fongo_sync_client::upload(
+        &mut conn,
+        &super::replica().unwrap(),
+        server,
+        &identity.credentials,
+        &Unchecked(bytes.to_vec()),
+        super::session::now,
+        4,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.done, 1, "{sent:?}");
+}
+
+/// A store of one file, as a build that checked nothing would hold it.
+struct Unchecked(Vec<u8>);
+
+struct UncheckedReader(std::io::Cursor<Vec<u8>>);
+
+impl fongo_sync_client::FileReader for UncheckedReader {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, fongo_sync_client::StoreError> {
+        Ok(std::io::Read::read(&mut self.0, buf).unwrap())
+    }
+}
+
+impl fongo_sync_client::FileStore for Unchecked {
+    type Reader = UncheckedReader;
+    type Partial = super::file_store::Partial;
+
+    async fn open(
+        &self,
+        file: &fongo_sync_client::protocol::FileRef,
+    ) -> Result<Option<UncheckedReader>, fongo_sync_client::StoreError> {
+        let mine = fongo_sync_client::protocol::FileRef::of(&self.0);
+        Ok((mine == *file).then(|| UncheckedReader(std::io::Cursor::new(self.0.clone()))))
+    }
+
+    async fn partial(
+        &self,
+        _: &fongo_sync_client::protocol::FileRef,
+        _: &fongo_sync_client::PartialToken,
+    ) -> Result<super::file_store::Partial, fongo_sync_client::StoreError> {
+        Err(fongo_sync_client::StoreError::new("sends only"))
+    }
+
+    async fn accept(
+        &self,
+        _: &fongo_sync_client::protocol::FileRef,
+        _: &fongo_sync_client::PartialToken,
+    ) -> Result<(), fongo_sync_client::StoreError> {
+        Err(fongo_sync_client::StoreError::new("sends only"))
+    }
+
+    async fn discard(
+        &self,
+        _: &fongo_sync_client::protocol::FileRef,
+        _: &fongo_sync_client::PartialToken,
+    ) -> Result<(), fongo_sync_client::StoreError> {
+        Ok(())
+    }
+}
+
+/// A one-pixel PNG whose header claims `width` by `height`.
+fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(1, 1)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let mut bytes = out.into_inner();
+    let ihdr = 8 + 4;
+    bytes[ihdr + 4..ihdr + 8].copy_from_slice(&width.to_be_bytes());
+    bytes[ihdr + 8..ihdr + 12].copy_from_slice(&height.to_be_bytes());
+    let crc = crc32(&bytes[ihdr..ihdr + 4 + 13]);
+    bytes[ihdr + 4 + 13..ihdr + 4 + 17].copy_from_slice(&crc.to_be_bytes());
+    bytes
+}
+
+/// What a device that refused a cover reports and keeps: nothing shown, nothing in the covers
+/// folder, nothing left to wait for.
+async fn refused_on(b: &Device, got: &SyncOutcome) {
+    let covers = got.covers.clone().unwrap();
+    assert!(covers.declined, "{covers:?}");
+    assert!(!covers.waiting && !covers.fetched, "{covers:?}");
+    assert_eq!(shown(b).await, None);
+    assert_eq!(
+        files_under(b.engine.images_dir()),
+        Vec::<String>::new(),
+        "nothing of it is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_cover_larger_than_a_cover_may_be_is_never_downloaded() {
+    let (server, a, b) = pair().await;
+    planted(&server, &a, &vec![7u8; crate::images::COVER_LIMIT + 1]).await;
+
+    let before = server.count("chunk down");
+    let got = sync(&b, &server).await;
+    assert_eq!(server.count("chunk down"), before, "not a byte was fetched");
+    refused_on(&b, &got).await;
+    let again = sync(&b, &server).await;
+    assert_eq!(server.count("chunk down"), before);
+    assert!(again.covers.unwrap().declined);
+}
+
+#[tokio::test]
+async fn bytes_that_are_not_a_cover_are_thrown_away_reported_and_not_fetched_again() {
+    for bytes in [b"not a picture at all".to_vec(), png_claiming(5_000, 5_000)] {
+        let (server, a, b) = pair().await;
+        planted(&server, &a, &bytes).await;
+
+        let got = sync(&b, &server).await;
+        refused_on(&b, &got).await;
+        let fetched = server.count("chunk down");
+        assert!(fetched > 0, "these were looked at");
+        let again = sync(&b, &server).await;
+        assert_eq!(server.count("chunk down"), fetched, "and not fetched again");
+        assert!(again.covers.unwrap().declined);
+    }
+}
+
+#[tokio::test]
+async fn a_cover_another_device_would_refuse_is_not_sent() {
+    let (server, a, _b) = pair().await;
+    let src = a.root.join("huge.png");
+    std::fs::write(&src, png_claiming(5_000, 5_000)).unwrap();
+    let refused = a
+        .engine
+        .set_book_cover(book_on(&a).await, &src)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("pixels"), "{refused}");
+    assert_eq!(cover_file(&a).await, None);
+    sync(&a, &server).await;
+    assert_eq!(server.files(), 0);
+}
