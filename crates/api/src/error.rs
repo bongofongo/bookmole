@@ -62,8 +62,9 @@ pub enum ErrorCode {
     SyncClockSkew,
     /// The server or the library was synced by a newer version: this one needs an update.
     SyncNeedsUpdate,
-    /// Another writer held the library and sync gave way, it was stopped part-way, or another
-    /// Bookmole on this data directory is syncing; what was done is kept, and trying again
+    /// Another writer held the library and sync gave way, it was stopped part-way, the server
+    /// asked this device to wait (over one of its limits on requests for a while), or another
+    /// Bookmole on this data directory is syncing; what was done is kept, and trying again later
     /// carries on.
     SyncBusy,
     /// The library needs an update and sync could not be paused for it, so it did not open.
@@ -216,7 +217,7 @@ fn sync_code(e: &SyncError) -> ErrorCode {
             "quota_exceeded" => ErrorCode::SyncOverAllowance,
             "device_limit" => ErrorCode::SyncDeviceLimit,
             "stale_request" => ErrorCode::SyncClockSkew,
-            "replayed_request" => ErrorCode::SyncBusy,
+            "replayed_request" | "rate_limited" => ErrorCode::SyncBusy,
             "internal" | "unknown" | "not_found" | "method_not_allowed" | "too_large" => {
                 ErrorCode::SyncServerFault
             }
@@ -518,7 +519,7 @@ mod tests {
                 R::QuotaExceeded => ErrorCode::SyncOverAllowance,
                 R::DeviceLimit => ErrorCode::SyncDeviceLimit,
                 R::StaleRequest => ErrorCode::SyncClockSkew,
-                R::ReplayedRequest => ErrorCode::SyncBusy,
+                R::ReplayedRequest | R::RateLimited => ErrorCode::SyncBusy,
                 R::Internal | R::Unknown | R::NotFound | R::MethodNotAllowed | R::TooLarge => {
                     ErrorCode::SyncServerFault
                 }

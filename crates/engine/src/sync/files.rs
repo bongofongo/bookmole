@@ -152,7 +152,7 @@ pub enum DropOutcome {
 /// The one place that decides a refusal means only "not now". It is never taken for a problem
 /// of the library's allowance.
 fn try_later(status: u16, code: ErrorCode) -> bool {
-    status == 429 || status == 503 || code == ErrorCode::Unknown
+    status == 429 || status == 503 || matches!(code, ErrorCode::RateLimited | ErrorCode::Unknown)
 }
 
 fn refusal(r: fongo_sync_client::FileRefusal) -> FileRefusal {

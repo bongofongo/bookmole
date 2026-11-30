@@ -21,12 +21,11 @@ version = 2
 # licence allowlist names every licence: a *new* unmaintained crate arriving
 # with a routine update must still turn this job red.
 #
-# One vulnerability is ignored, named below with its reason and the change
-# that removes it. The one block there was (zip 3.0.0, through the old `epub`
-# crate) left with that crate. Should one ever be listed, it is only because
-# the vulnerable function is provably never called, and its comment must say
-# how. A vulnerability that is reachable is fixed by an upgrade, never listed
-# here.
+# No *vulnerability* is ignored here. The one block there was (zip 3.0.0,
+# through the old `epub` crate) left with that crate. Should one ever be listed,
+# it is only because the vulnerable function is provably never called, and its
+# comment must say how. A vulnerability that is reachable is fixed by an
+# upgrade, never listed here.
 #
 # Re-read this list whenever a dependency moves, and delete an entry the day
 # `cargo deny` reports it "not encountered" rather than renewing it.
@@ -35,8 +34,6 @@ ignore = [
     # concatenation at compile time and is absent from the shipped binary; it
     # clears when ratatui drops it.
     { id = "RUSTSEC-2024-0436", reason = "paste, via ratatui; proc-macro only, not in the shipped binary" },
-    # In the AVX-512 backend only, which a stable build does not compile.
-    { id = "RUSTSEC-2026-0620", reason = "RUSTSEC-2026-0620: in curve25519-dalek's AVX-512 backend only, which a stable build does not compile; remove when the sync kernel moves to curve25519-dalek 5" },
 ]
 
 [licenses]

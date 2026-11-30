@@ -51,8 +51,9 @@ pub enum SyncError {
     /// not declare. Nothing is changed, and what that version wrote is kept for it.
     #[error("this version of the app cannot sync with this server or library; it needs an update")]
     SchemaMismatch,
-    /// Stopped part-way, for instance by another writer holding the database. Whatever was
-    /// committed stays; trying again carries on.
+    /// Stopped part-way, for instance by another writer holding the database, or refused by a
+    /// server over one of its limits on requests for a while. Whatever was committed stays;
+    /// trying again, later, carries on.
     #[error("sync stopped before it finished; try again")]
     Interrupted,
     /// Another engine on this data directory, in this process or another, is syncing, turning
@@ -289,8 +290,9 @@ pub struct SyncConflict {
 pub(crate) struct Slot {
     pub(crate) held: tokio::sync::Mutex<Held>,
     problem: std::sync::Mutex<Option<SyncError>>,
-    /// Conflicts applies committed in syncs that then failed, for the next sync to report.
-    unreported: std::sync::Mutex<Vec<Vec<Conflict>>>,
+    /// Conflicts the kernel returned to a round of a sync that then failed, and so forgot: the
+    /// next sync reports them. Those of a round that failed the kernel keeps itself.
+    returned: std::sync::Mutex<Vec<Vec<Conflict>>>,
     /// The turn of the one run of file transfers at a time; taken after `held` where both are.
     pub(crate) files: tokio::sync::Mutex<()>,
 }
@@ -925,7 +927,7 @@ impl Engine {
         let mut conflicts = std::mem::take(
             &mut *self
                 .sync
-                .unreported
+                .returned
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
@@ -936,7 +938,7 @@ impl Engine {
             let mut conn = match SyncConnection::open(self, held).await {
                 Ok(conn) => conn,
                 Err(e) => {
-                    self.keep_unreported(conflicts);
+                    self.keep_returned(conflicts);
                     return Err(e);
                 }
             };
@@ -966,9 +968,9 @@ impl Engine {
             }
             .await;
             conn.close().await;
-            conflicts.push(std::mem::take(&mut receiver.conflicts));
             match round {
                 Ok(report) => {
+                    conflicts.push(report.applied.conflicts.clone());
                     let again = report.more
                         || (report.sending_elsewhere && elsewhere < SENDING_ELSEWHERE_ROUNDS);
                     if report.sending_elsewhere {
@@ -1001,7 +1003,7 @@ impl Engine {
                 }
                 Err(ClientError::ResolvedMeanwhile) if busy < BUSY_RETRIES => busy += 1,
                 Err(e) => {
-                    self.keep_unreported(conflicts);
+                    self.keep_returned(conflicts);
                     return Err(match e {
                         ClientError::ConnectionUnsound { .. } => SyncError::Interrupted.into(),
                         e => engine_error(e),
@@ -1021,7 +1023,7 @@ impl Engine {
         let (reported, after) = match self.finish(&replica, receiver, &conflicts).await {
             Ok(finished) => finished,
             Err(e) => {
-                self.keep_unreported(conflicts);
+                self.keep_returned(conflicts);
                 return Err(e);
             }
         };
@@ -1055,12 +1057,12 @@ impl Engine {
         Ok((reported, after))
     }
 
-    /// Keeps the conflicts of a sync that failed after its applies committed them, for the next
-    /// sync to report: the kernel reports each conflict once.
-    fn keep_unreported(&self, conflicts: Vec<Vec<Conflict>>) {
+    /// Keeps the conflicts the kernel returned to a sync that then failed, for the next sync to
+    /// report: the kernel forgets a conflict once a sync has returned it.
+    fn keep_returned(&self, conflicts: Vec<Vec<Conflict>>) {
         *self
             .sync
-            .unreported
+            .returned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = conflicts;
     }
@@ -1305,6 +1307,7 @@ pub(super) fn engine_error(e: ClientError) -> EngineError {
     }
     match e {
         ClientError::Transport(_) => SyncError::Unreachable.into(),
+        e if e.is_temporary() => SyncError::Interrupted.into(),
         ClientError::NotOffered(feature) => match feature {
             Feature::DeviceRemoval => SyncError::NotOffered(SyncFeature::DeviceRemoval).into(),
             Feature::LibraryStatus => SyncError::NotOffered(SyncFeature::LibraryStatus).into(),

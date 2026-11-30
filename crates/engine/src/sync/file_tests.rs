@@ -322,6 +322,7 @@ async fn over_its_allowance_a_library_still_syncs_rows_and_sends_no_file() {
 async fn a_server_asking_to_wait_is_reported_as_temporary_not_as_the_allowance() {
     for (status, code) in [
         (429, "rate_limited"),
+        (507, "rate_limited"),
         (503, "unavailable"),
         (400, "a_code_from_a_later_server"),
     ] {

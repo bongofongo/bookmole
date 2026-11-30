@@ -12,9 +12,7 @@ use std::path::Path;
 
 use fongo_sync_client::{Apply, Error as ClientError, Pace, merge_applied};
 use fongo_sync_sqlite::core::{Change, Strategy};
-use fongo_sync_sqlite::{
-    Applied, Collected, Collection, Conflict, Fetch, LocalDefault, Registry, Replica,
-};
+use fongo_sync_sqlite::{Applied, Collected, Collection, Fetch, LocalDefault, Registry, Replica};
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
@@ -299,9 +297,6 @@ pub(crate) struct Receiver {
     /// about once the sync is done. Only ever added to: an apply repeated after a rollback brings
     /// in the same rows again.
     pub(crate) arrived: Arrived,
-    /// The conflicts of every apply, taken as each commits rather than from the sync's report,
-    /// which a sync whose send fails never returns although its applies marked them reported.
-    pub(crate) conflicts: Vec<Conflict>,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -376,7 +371,6 @@ impl Apply for Receiver {
         let (applied, timing, arrived) =
             apply_and_repair(conn, replica, changes, false, vault).await?;
         self.arrived.extend(arrived);
-        self.conflicts.extend(applied.conflicts.iter().cloned());
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -433,7 +427,6 @@ impl Apply for Receiver {
         let (applied, _, arrived) =
             apply_and_repair(conn, replica, &[], true, self.vault.as_deref()).await?;
         self.arrived.extend(arrived);
-        self.conflicts.extend(applied.conflicts.iter().cloned());
         Ok(Some(applied))
     }
 
@@ -446,6 +439,13 @@ impl Apply for Receiver {
             gaps.lock().unwrap().push(std::time::Instant::now());
         }
         Ok(())
+    }
+
+    /// The kernel keeps each apply's conflicts in the transaction that applied them, so a sync
+    /// that fails after its applies, or a restart, loses none: the next sync that succeeds
+    /// reports them.
+    fn keeps_conflicts(&self) -> bool {
+        true
     }
 
     fn pace(&self) -> Pace {
