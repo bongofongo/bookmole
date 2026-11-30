@@ -1496,3 +1496,50 @@ async fn a_folder_that_cannot_take_the_marker_leaves_the_database_as_it_was() {
     assert_eq!(home.root, None);
     assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn a_folder_in_the_data_folder_is_refused_unless_the_disk_makes_it_the_default_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let engine = Engine::open(rooted(&data)).await.unwrap();
+    let other_case = data.join("Books");
+    std::fs::create_dir_all(&other_case).unwrap();
+    let same_folder = data.join("books").is_dir();
+    let chosen = engine.set_store_location(Some(&other_case), false).await;
+    if same_folder {
+        assert_eq!(
+            chosen.unwrap().state,
+            StoreState::Ready,
+            "on a disk that ignores case this is the default `books` folder"
+        );
+    } else {
+        assert!(
+            matches!(chosen, Err(EngineError::InvalidInput(_))),
+            "on a disk that heeds case this is another folder inside the data folder: {chosen:?}"
+        );
+    }
+    let link = tmp.path().join("link to data");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        std::fs::create_dir_all(data.join("Store")).unwrap();
+        assert!(
+            matches!(
+                engine
+                    .set_store_location(Some(&link.join("Store")), false)
+                    .await,
+                Err(EngineError::InvalidInput(_))
+            ),
+            "a link into the data folder is seen through"
+        );
+        assert!(
+            matches!(
+                engine
+                    .set_store_location(Some(&link.join("not made yet")), false)
+                    .await,
+                Err(EngineError::InvalidInput(_))
+            ),
+            "and so is a folder below it that does not exist yet"
+        );
+    }
+}

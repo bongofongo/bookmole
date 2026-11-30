@@ -4438,7 +4438,8 @@ async fn the_book_store_crosses_the_seam() {
     };
     assert_eq!(home.home, FileHomeDto::Calibre);
 
-    let chosen = tmp.path().join("Books");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let chosen = elsewhere.path().join("Books");
     std::fs::create_dir_all(&chosen).unwrap();
     let Response::StoreLocation(location) = ok(api
         .dispatch(Request::SetStoreLocation {
@@ -4476,7 +4477,7 @@ async fn the_book_store_crosses_the_seam() {
     };
     assert_eq!(listed[0].presence, PresenceDto::Present);
 
-    std::fs::rename(&chosen, tmp.path().join("unplugged")).unwrap();
+    std::fs::rename(&chosen, elsewhere.path().join("unplugged")).unwrap();
     let err = api
         .dispatch(Request::AddStoredFile {
             book_id: id,
