@@ -4425,3 +4425,78 @@ async fn alternative_annotations_agree_across_dispatch_and_are_rechecked() {
         assert_eq!(err.code, ErrorCode::NotFound);
     }
 }
+
+#[tokio::test]
+async fn the_book_store_crosses_the_seam() {
+    use bookmole_api::{AddOutcomeDto, FileHomeDto, PresenceDto, StoreStateDto};
+
+    let (api, tmp) = api().await;
+    let id = seed(&api).await;
+
+    let Response::FileHome(home) = ok(api.dispatch(Request::FileHome).await) else {
+        panic!("FileHome answers FileHome");
+    };
+    assert_eq!(home.home, FileHomeDto::Calibre);
+
+    let chosen = tmp.path().join("Books");
+    std::fs::create_dir_all(&chosen).unwrap();
+    let Response::StoreLocation(location) = ok(api
+        .dispatch(Request::SetStoreLocation {
+            path: Some(chosen.display().to_string()),
+        })
+        .await)
+    else {
+        panic!("SetStoreLocation answers StoreLocation");
+    };
+    assert_eq!(location.state, StoreStateDto::Ready);
+    assert!(!location.is_default);
+
+    let src = tmp.path().join("in.epub");
+    std::fs::write(&src, b"bytes").unwrap();
+    let Response::StoredFile(added) = ok(api
+        .dispatch(Request::AddStoredFile {
+            book_id: id,
+            path: src.display().to_string(),
+        })
+        .await)
+    else {
+        panic!("AddStoredFile answers StoredFile");
+    };
+    assert_eq!(added.outcome, AddOutcomeDto::Added);
+    assert_eq!(
+        added.file.rel_path.as_deref(),
+        Some("Emily St. John Mandel/Station Eleven/Station Eleven.epub")
+    );
+
+    let Response::StoredFiles(listed) =
+        ok(api.dispatch(Request::StoredFiles { book_id: id }).await)
+    else {
+        panic!("StoredFiles answers StoredFiles");
+    };
+    assert_eq!(listed[0].presence, PresenceDto::Present);
+
+    std::fs::rename(&chosen, tmp.path().join("unplugged")).unwrap();
+    let err = api
+        .dispatch(Request::AddStoredFile {
+            book_id: id,
+            path: src.display().to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StoreUnavailable);
+
+    assert!(matches!(
+        ok(api
+            .dispatch(Request::CopyFromCalibre { dry_run: true })
+            .await),
+        Response::CalibreCopy(_)
+    ));
+    assert_eq!(
+        api.dispatch(Request::CopyFromCalibre { dry_run: false })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput,
+        "calibre is still the home"
+    );
+}

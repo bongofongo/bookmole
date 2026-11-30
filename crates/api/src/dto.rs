@@ -6677,6 +6677,350 @@ impl From<bookmole::CopyFile> for CopyFileDto {
     }
 }
 
+wire_enum! {
+    /// Where a library's ebook files live: calibre holds them, or Bookmole's book store does.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    FileHomeDto <=> bookmole::FileHome { Calibre, Bookmole }
+}
+
+wire_enum! {
+    /// `missing` covers a folder moved away and a drive not mounted; neither means files are gone.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    StoreStateDto <=> bookmole::StoreState {
+        Ready, NotCreated, Missing, NotAFolder, ReadOnly, Unreadable
+    }
+}
+
+wire_enum! {
+    /// Whether this device holds a file. `damaged` comes from a verify the reader asked for, or a
+    /// size that no longer matches; `unavailable` means the store's folder cannot be reached.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    PresenceDto <=> bookmole::Presence {
+        Present, Missing, Damaged, Unavailable, Moving, NotHere, Refused
+    }
+}
+
+wire_enum! {
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    AddOutcomeDto <=> bookmole::AddOutcome { Added, AlreadyHeld, Restored }
+}
+
+/// This library's home of files on this device, and the one copy from calibre it may owe.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHomeStateDto {
+    pub home: FileHomeDto,
+    /// When Bookmole became the home; the copy from calibre is owed until `calibre_copy_done_at`.
+    #[serde(default)]
+    pub calibre_copy_owed_since: Option<i64>,
+    #[serde(default)]
+    pub calibre_copy_done_at: Option<i64>,
+}
+
+impl From<bookmole::FileHomeRow> for FileHomeStateDto {
+    fn from(r: bookmole::FileHomeRow) -> Self {
+        let bookmole::FileHomeRow {
+            home,
+            root: _,
+            calibre_copy_owed_since,
+            calibre_copy_done_at,
+        } = r;
+        FileHomeStateDto {
+            home: home.into(),
+            calibre_copy_owed_since,
+            calibre_copy_done_at,
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreLocationDto {
+    /// Absolute.
+    pub root: String,
+    /// The folder beside the vault rather than one the reader chose.
+    pub is_default: bool,
+    pub state: StoreStateDto,
+}
+
+impl From<bookmole::StoreLocation> for StoreLocationDto {
+    fn from(l: bookmole::StoreLocation) -> Self {
+        let bookmole::StoreLocation {
+            root,
+            is_default,
+            state,
+        } = l;
+        StoreLocationDto {
+            root: path_str(&root),
+            is_default,
+            state: state.into(),
+        }
+    }
+}
+
+/// One file in the book store.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFileDto {
+    pub id: i64,
+    /// Absent once the book was removed: the file stays until the reader removes it.
+    #[serde(default)]
+    pub book_id: Option<i64>,
+    pub format: String,
+    pub sha256: String,
+    pub size: i64,
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub added_at: i64,
+    #[serde(default)]
+    pub unreferenced_since: Option<i64>,
+    /// Relative to the store's folder, joined with `/`. Absent when this device does not hold it.
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    /// Absolute, under the store's folder as it is set now.
+    #[serde(default)]
+    pub path: Option<String>,
+    pub presence: PresenceDto,
+    #[serde(default)]
+    pub verified_at: Option<i64>,
+    #[serde(default)]
+    pub damaged_at: Option<i64>,
+    /// Where the book's title and authors would put the file, when that is not `rel_path`:
+    /// `TidyStoredFiles` moves it there.
+    #[serde(default)]
+    pub planned_path: Option<String>,
+}
+
+impl From<bookmole::StoredFile> for StoredFileDto {
+    fn from(f: bookmole::StoredFile) -> Self {
+        let bookmole::StoredFile {
+            id,
+            book_id,
+            format,
+            sha256,
+            size,
+            original_name,
+            added_at,
+            unreferenced_since,
+            rel_path,
+            path,
+            presence,
+            verified_at,
+            damaged_at,
+            planned_path,
+        } = f;
+        StoredFileDto {
+            id,
+            book_id,
+            format,
+            sha256,
+            size,
+            original_name,
+            added_at,
+            unreferenced_since,
+            rel_path,
+            path: path.map(|p| path_str(&p)),
+            presence: presence.into(),
+            verified_at,
+            damaged_at,
+            planned_path,
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedStoredFileDto {
+    pub outcome: AddOutcomeDto,
+    pub file: StoredFileDto,
+}
+
+impl From<bookmole::AddedFile> for AddedStoredFileDto {
+    fn from(a: bookmole::AddedFile) -> Self {
+        let bookmole::AddedFile { outcome, file } = a;
+        AddedStoredFileDto {
+            outcome: outcome.into(),
+            file: file.into(),
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibreCopyOutcomeDto {
+    WouldCopy,
+    Copied,
+    AlreadyHeld,
+    SourceMissing,
+    /// No calibre scan recorded this book's files; a calibre import records them.
+    NotRecorded,
+    /// `error` says why.
+    Failed,
+}
+
+/// One calibre file in the copy into the book store.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibreCopyEntryDto {
+    pub book_id: i64,
+    pub calibre_uuid: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Bytes on disk now; absent when the file is not there.
+    #[serde(default)]
+    pub size: Option<i64>,
+    pub outcome: CalibreCopyOutcomeDto,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl From<bookmole::CalibreCopyEntry> for CalibreCopyEntryDto {
+    fn from(e: bookmole::CalibreCopyEntry) -> Self {
+        let bookmole::CalibreCopyEntry {
+            book_id,
+            calibre_uuid,
+            format,
+            source,
+            size,
+            outcome,
+        } = e;
+        use bookmole::CalibreCopyOutcome as O;
+        let (outcome, error) = match outcome {
+            O::WouldCopy => (CalibreCopyOutcomeDto::WouldCopy, None),
+            O::Copied => (CalibreCopyOutcomeDto::Copied, None),
+            O::AlreadyHeld => (CalibreCopyOutcomeDto::AlreadyHeld, None),
+            O::SourceMissing => (CalibreCopyOutcomeDto::SourceMissing, None),
+            O::NotRecorded => (CalibreCopyOutcomeDto::NotRecorded, None),
+            O::Failed(e) => (CalibreCopyOutcomeDto::Failed, Some(e)),
+        };
+        CalibreCopyEntryDto {
+            book_id,
+            calibre_uuid,
+            format,
+            source: source.map(|p| path_str(&p)),
+            size,
+            outcome,
+            error,
+        }
+    }
+}
+
+/// The one copy of calibre's files into the book store. Entries, never a count of what is left.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibreCopyReportDto {
+    pub dry_run: bool,
+    #[serde(default)]
+    pub owed_since: Option<i64>,
+    /// Set once the copy is done; after that it copies nothing and `entries` is empty.
+    #[serde(default)]
+    pub done_at: Option<i64>,
+    pub entries: Vec<CalibreCopyEntryDto>,
+}
+
+impl From<bookmole::CalibreCopyReport> for CalibreCopyReportDto {
+    fn from(r: bookmole::CalibreCopyReport) -> Self {
+        let bookmole::CalibreCopyReport {
+            dry_run,
+            owed_since,
+            done_at,
+            entries,
+        } = r;
+        CalibreCopyReportDto {
+            dry_run,
+            owed_since,
+            done_at,
+            entries: entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveOutcomeDto {
+    WouldMove,
+    Moved,
+    /// `error` says why; the file stays at `from`.
+    Failed,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreMoveDto {
+    pub file_id: i64,
+    pub book_id: i64,
+    pub from: String,
+    pub to: String,
+    pub outcome: MoveOutcomeDto,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl From<bookmole::StoreMove> for StoreMoveDto {
+    fn from(m: bookmole::StoreMove) -> Self {
+        let bookmole::StoreMove {
+            file_id,
+            book_id,
+            from,
+            to,
+            outcome,
+        } = m;
+        let (outcome, error) = match outcome {
+            bookmole::MoveOutcome::WouldMove => (MoveOutcomeDto::WouldMove, None),
+            bookmole::MoveOutcome::Moved => (MoveOutcomeDto::Moved, None),
+            bookmole::MoveOutcome::Failed(e) => (MoveOutcomeDto::Failed, Some(e)),
+        };
+        StoreMoveDto {
+            file_id,
+            book_id,
+            from,
+            to,
+            outcome,
+            error,
+        }
+    }
+}
+
 /// Where one copy's highlights of one origin came from, and when that source was last read.
 /// Deliberately no count.
 #[cfg_attr(

@@ -173,6 +173,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "covers",
         "enrich",
         "epub",
+        "files",
         "find",
         "goodreads",
         "help",
@@ -748,4 +749,31 @@ fn a_library_in_a_synced_folder_is_named_once_on_stderr() {
 
     run_at(&cli, &synced, &["--quiet"], &["list"]).lacks(SAID);
     run_at(&cli, &cli.data_dir(), &[], &["list"]).lacks("The library is in");
+}
+
+#[test]
+fn the_book_store_is_reachable_from_the_binary_and_previews_before_it_copies() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Middlemarch.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    cli.run(&["files"]).has("calibre").has("(default)");
+    let book = cli.root.path().join("download.epub");
+    std::fs::write(&book, b"not really an epub").unwrap();
+    cli.run(&["files", "add", "Middlemarch", book.to_str().unwrap()])
+        .has("added")
+        .has("Middlemarch.epub");
+    cli.run(&["files", "list", "Middlemarch"]).has("here");
+
+    cli.run(&["files", "home", "bookmole"])
+        .has("twice the disk")
+        .has("--yes");
+    cli.run(&["files"]).has("calibre");
+    cli.run(&["files", "home", "bookmole", "--yes"])
+        .has("Bookmole is the home");
+    cli.run(&["files", "status"])
+        .has("bookmole")
+        .lacks("not finished");
+    cli.run(&["files", "unreferenced"]).has("belongs to a book");
 }

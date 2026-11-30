@@ -215,6 +215,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CalibreCmd,
     },
+    /// Where this library's ebook files live, and Bookmole's own folder of them
+    Files {
+        #[command(subcommand)]
+        cmd: Option<FilesCmd>,
+    },
     /// KOReader integration
     Ko {
         #[command(subcommand)]
@@ -315,6 +320,44 @@ enum GoodreadsCmd {
         /// Output file (default: goodreads.csv)
         #[arg(long, short, default_value = "goodreads.csv")]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilesCmd {
+    /// The home of files and the book store's folder
+    Status,
+    /// Show or set the home of files: calibre | bookmole. Making Bookmole the home previews the
+    /// copy from calibre; --yes makes it and copies
+    Home {
+        home: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show or set the book store's folder; moves no file
+    Location {
+        path: Option<PathBuf>,
+        /// Back to the folder beside the vault
+        #[arg(long, conflicts_with = "path")]
+        default: bool,
+    },
+    /// Copy a file into the book store for a book
+    Add { book: String, path: PathBuf },
+    /// A book's files in the book store, and whether this computer holds each
+    List { book: String },
+    /// Hash the book store's files (one book's, or all) and say which changed
+    Verify { book: Option<String> },
+    /// Files whose book was removed; they stay on disk
+    Unreferenced,
+    /// Copy calibre's files into the book store, once. Previews unless --yes
+    CopyFromCalibre {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Move folders to match their books' titles and authors. Previews unless --yes
+    Tidy {
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -635,6 +678,21 @@ async fn main() -> Result<()> {
                 dry_run,
                 new,
             } => commands::calibre::import(&engine, library, dry_run, new).await?,
+        },
+        Cmd::Files { cmd } => match cmd.unwrap_or(FilesCmd::Status) {
+            FilesCmd::Status => commands::files::status(&engine).await?,
+            FilesCmd::Home { home, yes } => {
+                commands::files::home(&engine, home.as_deref(), yes).await?
+            }
+            FilesCmd::Location { path, default } => {
+                commands::files::location(&engine, path.as_deref(), default).await?
+            }
+            FilesCmd::Add { book, path } => commands::files::add(&engine, &book, &path).await?,
+            FilesCmd::List { book } => commands::files::list(&engine, &book).await?,
+            FilesCmd::Verify { book } => commands::files::verify(&engine, book.as_deref()).await?,
+            FilesCmd::Unreferenced => commands::files::unreferenced(&engine).await?,
+            FilesCmd::CopyFromCalibre { yes } => commands::files::copy(&engine, yes).await?,
+            FilesCmd::Tidy { yes } => commands::files::tidy(&engine, yes).await?,
         },
         Cmd::Ko { cmd } => match cmd {
             KoCmd::Import { path, dry_run } => {
