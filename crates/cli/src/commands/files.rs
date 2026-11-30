@@ -146,6 +146,7 @@ pub async fn list(engine: &Engine, book: &str) -> Result<()> {
         return Ok(());
     }
     print_files(&files);
+    hint_beside(&files);
     Ok(())
 }
 
@@ -160,16 +161,21 @@ pub async fn verify(engine: &Engine, book: Option<&str>) -> Result<()> {
         return Ok(());
     }
     print_files(&files);
-    if files.iter().any(|f| f.presence == Presence::Differs) {
+    hint_beside(&files);
+    Ok(())
+}
+
+fn hint_beside(files: &[StoredFile]) {
+    if files
+        .iter()
+        .any(|f| matches!(f.presence, Presence::Differs | Presence::Damaged))
+    {
         eprintln!(
-            "a file that differs from the record is left as it is; adding the book's file again \
-             stores it beside it: bookmole files add BOOK PATH"
+            "for a file that is damaged or differs from the record, adding the book's file again \
+             stores a good copy beside it (bookmole files add BOOK PATH); the old file is left \
+             where it is and listed by `bookmole files unreferenced`."
         );
     }
-    if files.iter().any(|f| f.presence == Presence::Damaged) {
-        eprintln!("a damaged file can be replaced: bookmole files add BOOK PATH");
-    }
-    Ok(())
 }
 
 pub async fn unreferenced(engine: &Engine) -> Result<()> {

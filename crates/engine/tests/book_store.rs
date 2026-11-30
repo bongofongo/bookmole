@@ -1404,6 +1404,11 @@ async fn adopting_a_folder_another_library_still_uses_never_overwrites_its_files
         Presence::Differs,
         "a size alone is not damage"
     );
+    assert_eq!(
+        b.verify_stored_files(Some(b_book)).await.unwrap()[0].presence,
+        Presence::Damaged,
+        "B's own verify finds A's bytes where its record points"
+    );
 
     let again = b.add_stored_file(b_book, &b_src).await.unwrap();
     assert_eq!(again.outcome, AddOutcome::Restored);
@@ -1436,7 +1441,7 @@ async fn adopting_a_folder_another_library_still_uses_never_overwrites_its_files
 }
 
 #[tokio::test]
-async fn a_file_this_device_found_damaged_is_repaired_in_place() {
+async fn a_damaged_file_is_never_replaced_and_a_good_copy_goes_beside_it() {
     let (tmp, engine) = engine().await;
     let id = book(&engine, "Middlemarch", "George Eliot").await;
     let src = write(&tmp.path().join("in"), "m.epub", b"good");
@@ -1449,20 +1454,27 @@ async fn a_file_this_device_found_damaged_is_repaired_in_place() {
     );
     let again = engine.add_stored_file(id, &src).await.unwrap();
     assert_eq!(again.outcome, AddOutcome::Restored);
-    assert_eq!(again.file.rel_path, file.rel_path, "repaired where it was");
-    assert_eq!(std::fs::read(&at).unwrap(), b"good");
+    assert_ne!(again.file.rel_path, file.rel_path, "stored beside");
     assert_eq!(again.file.presence, Presence::Present);
-
-    std::fs::write(&at, b"evil").unwrap();
-    engine.verify_stored_files(Some(id)).await.unwrap();
-    std::fs::write(&at, b"else").unwrap();
-    let third = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(std::fs::read(again.file.path.unwrap()).unwrap(), b"good");
     assert_eq!(
         std::fs::read(&at).unwrap(),
-        b"else",
-        "bytes changed since the verify are not the damage it found, so they stay"
+        b"evil",
+        "the damaged file is left"
     );
-    assert_ne!(third.file.rel_path, file.rel_path);
+
+    let left = engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].rel_path, file.rel_path);
+    assert_eq!(left[0].book_id, None);
+    assert_eq!(left[0].size, 4);
+
+    let unchanged = engine.add_stored_file(id, &src).await.unwrap();
+    assert_eq!(
+        unchanged.outcome,
+        AddOutcome::AlreadyHeld,
+        "the good bytes are already there"
+    );
 }
 
 #[cfg(unix)]

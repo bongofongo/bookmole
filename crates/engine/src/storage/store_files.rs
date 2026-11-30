@@ -70,8 +70,6 @@ pub struct StorePlace {
     pub copied_from: Option<String>,
     pub verified_at: Option<i64>,
     pub damaged_at: Option<i64>,
-    /// The hash a verify found when it set `damaged_at`.
-    pub damaged_sha256: Option<String>,
 }
 
 /// What a new `store_files` row says about a file.
@@ -104,7 +102,7 @@ pub struct CalibreFileRow {
 
 const SELECT: &str = "SELECT f.id, f.book_id, f.format, f.sha256, f.size, f.original_name, \
      f.added_at, f.unreferenced_since, p.rel_path, p.pending_path, p.copied_from, \
-     p.verified_at, p.damaged_at, p.damaged_sha256 \
+     p.verified_at, p.damaged_at \
      FROM store_files f LEFT JOIN store_file_places p ON p.file_id = f.id";
 
 impl Storage {
@@ -400,20 +398,55 @@ impl Storage {
         &self,
         file_id: i64,
         at: i64,
-        found_instead: Option<&str>,
+        damaged: bool,
     ) -> Result<()> {
         sqlx::query(
             "UPDATE store_file_places SET verified_at = ?1,
-                    damaged_at = CASE WHEN ?2 IS NOT NULL THEN COALESCE(damaged_at, ?1) END,
-                    damaged_sha256 = ?2
+                    damaged_at = CASE WHEN ?2 THEN COALESCE(damaged_at, ?1) ELSE NULL END
               WHERE file_id = ?3",
         )
         .bind(at)
-        .bind(found_instead)
+        .bind(damaged)
         .bind(file_id)
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Records the file a re-add left at `rel_path` when it stored the book's good copy beside it:
+    /// a file of no book, so it is listed as unreferenced until the reader removes it.
+    pub(crate) async fn record_left_behind(
+        &self,
+        format: &str,
+        sha256: &str,
+        size: i64,
+        rel_path: &str,
+    ) -> Result<i64> {
+        let now = now_unix();
+        let mut tx = self.pool().begin().await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO store_files (book_id, format, sha256, size, added_at, unreferenced_since)
+             VALUES (NULL, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(format)
+        .bind(sha256)
+        .bind(size)
+        .bind(now)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO store_file_places (file_id, rel_path, path_key, folder_key)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(rel_path)
+        .bind(store_path::key(rel_path))
+        .bind(store_path::folder_key(rel_path))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     /// The file copied from this calibre path for this book, if this device holds one.
@@ -509,7 +542,6 @@ fn row_to_file(row: &sqlx::sqlite::SqliteRow) -> Result<StoreFile> {
             copied_from: row.try_get("copied_from")?,
             verified_at: row.try_get("verified_at")?,
             damaged_at: row.try_get("damaged_at")?,
-            damaged_sha256: row.try_get("damaged_sha256")?,
         }),
         None => None,
     };
