@@ -75,8 +75,10 @@ CREATE UNIQUE INDEX idx_store_files_book_sha ON store_files(book_id, sha256);
 -- * `copied_from` is the absolute path a calibre file was copied from, so an
 --   interrupted copy from calibre resumes without hashing what it already has.
 -- * `verified_at` is the last time the reader asked for the file to be hashed;
---   `damaged_at` is set when that hash or size disagreed with the record, and
---   cleared by a later verify that agrees.
+--   `damaged_at` is set when that hash or size disagreed with the record, with
+--   `damaged_sha256` the hash it found, and both are cleared by a later verify
+--   that agrees. Only a file this device found damaged so is ever replaced in
+--   place; any other file at a recorded path is left as it is.
 -- ---------------------------------------------------------------------------
 CREATE TABLE store_file_places (
     file_id      INTEGER PRIMARY KEY REFERENCES store_files(id) ON DELETE CASCADE,
@@ -86,8 +88,9 @@ CREATE TABLE store_file_places (
     pending_path TEXT,
     pending_key  TEXT UNIQUE,
     copied_from  TEXT,
-    verified_at  INTEGER,
-    damaged_at   INTEGER
+    verified_at    INTEGER,
+    damaged_at     INTEGER,
+    damaged_sha256 TEXT
 );
 CREATE INDEX idx_store_file_places_folder ON store_file_places(folder_key);
 CREATE INDEX idx_store_file_places_copied ON store_file_places(copied_from);

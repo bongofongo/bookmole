@@ -6716,11 +6716,12 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Whether this device holds a file. `damaged` comes from a verify the reader asked for, or a
-    /// size that no longer matches; `unavailable` means the store's folder cannot be reached.
+    /// Whether this device holds a file. `damaged` comes only from a verify the reader asked for;
+    /// `differs` is a file at the path whose size is not the record's, which may be another
+    /// program's and is never replaced; `unavailable` means the store's folder cannot be reached.
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     PresenceDto <=> bookmole::Presence {
-        Present, Missing, Damaged, Unavailable, Moving, NotHere, Refused
+        Present, Missing, Damaged, Differs, Unavailable, Moving, NotHere, Refused
     }
 }
 
@@ -6796,6 +6797,10 @@ pub struct AdoptionDto {
     pub missing: usize,
     /// Files in the folder that no record names.
     pub unknown: usize,
+    /// Another library had marked the folder: if it still uses it, it loses it. Files at this
+    /// library's paths that differ from its records are left as they are, and this library's
+    /// copies go beside them.
+    pub other_library: bool,
 }
 
 impl From<bookmole::Adoption> for AdoptionDto {
@@ -6804,11 +6809,13 @@ impl From<bookmole::Adoption> for AdoptionDto {
             present,
             missing,
             unknown,
+            other_library,
         } = a;
         AdoptionDto {
             present,
             missing,
             unknown,
+            other_library,
         }
     }
 }
