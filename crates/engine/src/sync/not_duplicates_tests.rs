@@ -437,3 +437,37 @@ async fn marks_made_elsewhere_on_a_book_folded_away_name_the_book_kept() {
     want.sort_unstable();
     assert_eq!(left, want);
 }
+
+/// While one device folds two books, the other, not yet synced, marks the same two as two books.
+/// Once both hear of both, the mark names one book twice, means nothing, and goes on both.
+#[tokio::test]
+async fn a_mark_of_a_pair_folded_elsewhere_goes() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    alike_on_two_devices((&ra, &a), (&rb, &b)).await;
+    let felix = |s: &Storage| {
+        let pool = s.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM books WHERE title = 'Felix Holt'")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let (on_a, on_b) = (felix(&a).await, felix(&b).await);
+    a.merge_books(on_a[0], on_a[1]).await.unwrap();
+    b.mark_not_duplicates(DuplicateKind::Books, &on_b)
+        .await
+        .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(felix(s).await.len(), 1);
+        assert_eq!(
+            count(
+                s,
+                "SELECT count(*) FROM not_duplicates WHERE book_a IS NOT NULL"
+            )
+            .await,
+            0
+        );
+    }
+}

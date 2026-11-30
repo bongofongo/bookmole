@@ -1,6 +1,7 @@
 //! What this device derives from synced rows, brought up to date after another device's changes
 //! land, inside the transaction that applied them. Nothing here writes a synced column: a write
-//! after the apply would be sent with a newer clock than the changes still on their way.
+//! after the apply would be sent with a newer clock than the changes still on their way. The one
+//! exception deletes marks that can never mean anything again ([`forget_self_marks`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -320,12 +321,31 @@ pub(crate) async fn repair(
     let refused_notes =
         super::notes::settle_groups(conn, &keys, |path| acceptable(vault, path), &mut titles)
             .await?;
+    if touched
+        .iter()
+        .any(|t| ["books", "copies", "readings", "not_duplicates"].contains(&t.collection.as_str()))
+    {
+        forget_self_marks(conn).await?;
+    }
     // Last: refreshing sort keys above is itself a change that can make two books alike.
     let arrived = arrived(conn).await?;
     Ok(Repaired {
         refused_notes,
         arrived,
     })
+}
+
+/// Deletes the marks that name one record twice: the reader marked two rows as two things on one
+/// device while another declared them one. The only write here that is sent: no later change can
+/// make such a mark mean anything, so its delete cannot undo one.
+async fn forget_self_marks(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM not_duplicates
+          WHERE copy_a = copy_b OR reading_a = reading_b OR book_a = book_b",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Forgets the downloaded file of a book whose cover URL another device changed; only local

@@ -177,13 +177,14 @@ async fn seen(s: &Storage) -> Vec<String> {
 }
 
 /// Two devices, a book without an ISBN made on one and the same book with one made on the other
-/// in the same second, each furnished there, then exchanged: `(one, two)` on the first device and
-/// `(one, two)` on the second.
+/// in the same second, the second's details written later by the clock, each furnished there,
+/// then exchanged: `(one, two)` on the first device and `(one, two)` on the second.
 async fn two_books_on_two_devices(a: Side<'_>, b: Side<'_>) -> ((i64, i64), (i64, i64)) {
     let one =
         a.1.upsert_book(&felix("from the one", None), None)
             .await
             .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let two =
         b.1.upsert_book(&felix("from the other", Some(ISBN)), None)
             .await
@@ -247,9 +248,9 @@ async fn everything_once(s: &Storage) {
 }
 
 /// The fault this guards against: each device removed the row the other kept, and both books went
-/// with everything they carried. Each device keeps the row it chose, and the two are one book. Each
-/// device wrote the details its reader kept where the one book showed others, so both show the
-/// later of those writes.
+/// with everything they carried. Each device keeps the row it chose, and the two are one book,
+/// showing at first the later-written details, the other book's. Only the device whose reader kept
+/// the one book's details sees anything to write, so both end with those.
 #[tokio::test]
 async fn one_fold_of_books_made_on_two_devices_either_way_round_keeps_one_book_with_everything() {
     let ((ra, a), (rb, b)) = installed_pair().await;
@@ -273,8 +274,7 @@ async fn one_fold_of_books_made_on_two_devices_either_way_round_keeps_one_book_w
         assert_eq!(isbn.as_deref(), Some(ISBN));
         shown.push(description.unwrap());
     }
-    assert_eq!(shown[0], shown[1]);
-    assert!(["from the one", "from the other"].contains(&shown[0].as_str()));
+    assert_eq!(shown, ["from the one", "from the one"]);
     assert_eq!(seen(&a).await, seen(&b).await);
 }
 
@@ -517,6 +517,63 @@ async fn a_fold_elsewhere_of_books_with_different_isbns_takes_the_removed_books_
             .unwrap();
         assert_eq!(left, [one_b], "{table}");
     }
+}
+
+/// The book kept keeps the day it was added, as it does in a library that does not sync: a
+/// declared fold would otherwise show the one added later.
+#[tokio::test]
+async fn a_fold_keeps_the_day_the_book_kept_was_added() {
+    let plain = Storage::open("sqlite::memory:").await.unwrap();
+    let ((_, synced), _) = installed_pair().await;
+    for s in [&plain, &synced] {
+        let one = s
+            .upsert_book(&felix("from the one", None), None)
+            .await
+            .unwrap();
+        let two = s
+            .upsert_book(&felix("from the other", None), None)
+            .await
+            .unwrap();
+        s.set_book_created_at(one, OCT_4).await.unwrap();
+        s.set_book_created_at(two, OCT_4 + DAY).await.unwrap();
+        assert_eq!(s.merge_books(two, one).await.unwrap().remains, one);
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM books")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(created, OCT_4);
+    }
+}
+
+/// An open that could not resume change capture leaves it suspended. A fold then is a delete and
+/// edits, as in a library that does not sync, sent once capture resumes.
+#[tokio::test]
+async fn a_fold_while_capture_is_suspended_folds_by_delete() {
+    let ((ra, a), _) = installed_pair().await;
+    let one = a
+        .upsert_book(&felix("from the one", None), None)
+        .await
+        .unwrap();
+    let two = a
+        .upsert_book(&felix("from the other", None), None)
+        .await
+        .unwrap();
+    a.insert_highlight(two, &passage("Marked before the fold."))
+        .await
+        .unwrap();
+    ra.suspend(&mut a.pool().acquire().await.unwrap())
+        .await
+        .unwrap();
+    let remains = a.merge_books(two, one).await.unwrap().remains;
+    assert_eq!(count(&a, "SELECT count(*) FROM books").await, 1);
+    assert_eq!(
+        count(
+            &a,
+            &format!("SELECT count(*) FROM highlights WHERE book_id = {remains}")
+        )
+        .await,
+        1
+    );
 }
 
 /// Three books alike, `[x, y, z]`, made and furnished on the first of `sides` and sent to all.

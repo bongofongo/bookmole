@@ -1047,6 +1047,10 @@ impl Storage {
 
         // `goes` before the remaining row's details: isbn_10 and isbn_13 are UNIQUE, so the
         // remaining row cannot take an ISBN `goes` still holds.
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM books WHERE id = ?")
+            .bind(stays)
+            .fetch_one(&mut *tx)
+            .await?;
         let declared = super::fold_away(&mut tx, "books", stays, goes).await?;
 
         // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
@@ -1067,6 +1071,13 @@ impl Storage {
             );
             bind_merge_columns(sqlx::query(&write), incoming)?
                 .bind(now_unix())
+                .bind(stays)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if declared {
+            sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
+                .bind(created)
                 .bind(stays)
                 .execute(&mut *tx)
                 .await?;

@@ -629,9 +629,10 @@ pub(crate) type Rank = (i64, bool, Option<fongo_sync_sqlite::core::Gid>, i64);
 /// Ends a fold of the row `goes` of `table` into `stays`, once everything that names `goes` has
 /// been moved to `stays`. In a library that syncs, the two are declared one record, so every
 /// device folds them, what another device adds under `goes` before it hears of this included;
-/// the row `goes` is removed here without a delete being sent. Otherwise, and wherever the sync
-/// kernel refuses (two books with different ISBNs, a row it holds back or does not show), `goes`
-/// is deleted, as a library that does not sync always does. True when declared.
+/// the row `goes` is removed here without a delete being sent. Otherwise, wherever the sync
+/// kernel refuses (two books with different ISBNs, a row it holds back or does not show), and
+/// while change capture is suspended, `goes` is deleted, as a library that does not sync always
+/// does. True when declared.
 pub(crate) async fn fold_away(
     conn: &mut SqliteConnection,
     table: &str,
@@ -660,11 +661,15 @@ async fn declare_same(
         .execute(&mut *conn)
         .await?;
     let declared = declare_in(conn, table, stays, goes).await;
-    let keep = matches!(declared, Ok(true));
-    if !keep {
-        sqlx::query("ROLLBACK TO bookmole_declare")
+    if !matches!(declared, Ok(true)) {
+        let rolled_back = sqlx::query("ROLLBACK TO bookmole_declare")
             .execute(&mut *conn)
-            .await?;
+            .await;
+        // A failure of the kernel's can have ended the transaction, and the savepoint with it.
+        if let Err(e) = rolled_back {
+            declared?;
+            return Err(e.into());
+        }
     }
     sqlx::query("RELEASE bookmole_declare")
         .execute(&mut *conn)
@@ -702,6 +707,11 @@ async fn declare_in(
         Ok(_) => {}
         Err(fongo_sync_sqlite::Error::Refused(refusal)) => {
             tracing::debug!(table, %refusal, "not declared one; folding by delete");
+            return Ok(false);
+        }
+        // Capture an open failed to resume: what is written now is sent once it resumes.
+        Err(fongo_sync_sqlite::Error::Suspended) => {
+            tracing::debug!(table, "capture suspended; folding by delete");
             return Ok(false);
         }
         Err(e) => return Err(crate::sync::kernel(e)),
