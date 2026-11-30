@@ -1,3 +1,7 @@
+# Every field a released sync registry declared, as collection.field. A registry only grows:
+# lines are only ever added, never edited or deleted. A field the registry stops using is
+# retired with Registry::retire and gains a second line, `retired collection.field`.
+
 book_list_entries.added_at
 book_list_entries.book_id
 book_list_entries.list_id
