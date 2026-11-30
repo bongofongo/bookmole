@@ -717,8 +717,17 @@ async fn in_transaction(
 }
 
 pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
+    use fongo_sync_sqlite::Error as Kernel;
     match e {
-        fongo_sync_sqlite::Error::Sql(e) => EngineError::Db(e),
+        Kernel::Sql(e) => EngineError::Db(e),
+        // Each refuses a database or registry of another version, on every call and before
+        // changing anything, until the app is updated. A newer registry is never answered by
+        // leaving its fields out: what that version wrote there would be lost.
+        Kernel::NewerLayout { .. }
+        | Kernel::OlderLayout { .. }
+        | Kernel::UnknownLayout { .. }
+        | Kernel::FileKind { .. }
+        | Kernel::NewerRegistry { .. } => SyncError::SchemaMismatch.into(),
         other => EngineError::Other(format!("sync: {other}")),
     }
 }
@@ -758,6 +767,40 @@ mod tests {
 
     async fn fresh() -> Storage {
         Storage::open("sqlite::memory:").await.unwrap()
+    }
+
+    /// A registry only grows: the kernel refuses one that lacks a field a database was installed
+    /// under, so a field this build declares is in every later one, or is retired with
+    /// `Registry::retire`.
+    #[test]
+    fn the_registry_keeps_every_field_it_ever_declared() {
+        let declared: BTreeSet<String> = registry()
+            .unwrap()
+            .collections()
+            .iter()
+            .flat_map(|c| {
+                c.fields
+                    .iter()
+                    .map(move |f| format!("{}.{}", c.name, f.name))
+            })
+            .collect();
+        let recorded: BTreeSet<String> = include_str!("sync/registry_fields.txt")
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let gone: Vec<_> = recorded.difference(&declared).collect();
+        assert!(
+            gone.is_empty(),
+            "fields left out of the registry, which a database installed under it refuses; \
+             retire each with `Registry::retire` and remove it from sync/registry_fields.txt in \
+             the same change: {gone:?}"
+        );
+        let new: Vec<_> = declared.difference(&recorded).collect();
+        assert!(
+            new.is_empty(),
+            "add these to sync/registry_fields.txt: {new:?}"
+        );
     }
 
     #[tokio::test]
