@@ -14,6 +14,13 @@
 //! through `store_fs`, relative to folders held open. Listing, status and an ordinary open write
 //! nothing into the folder.
 //!
+//! On a disk that ignores case, a change of only the case of a book's folder leaves the folder's
+//! old case on disk; on a disk that heeds case its files then list as missing until `tidy`
+//! (`relocate`) finds them by their caseless names and moves them.
+//!
+//! The store id is per database, so two devices of one synced library cannot share one folder as
+//! their store; sync moves files between devices instead.
+//!
 //! The same bytes under two books are two files, each in its own book's folder: no hard links and
 //! no sharing. `store_files` points at books without a foreign key, and the sync registry does not
 //! name it; how it should follow two books folded into one is decided with the sync kernel.
@@ -76,6 +83,8 @@ pub struct StoreLocation {
     pub state: StoreState,
     /// Another program syncs this folder too. Allowed; a frontend says so.
     pub cloud: Option<crate::CloudFolder>,
+    /// Set only by choosing a folder with `adopt`: what it held against the records.
+    pub adoption: Option<Adoption>,
 }
 
 /// Whether this device holds a recorded file. Only a verify the reader asks for hashes; listing
@@ -195,9 +204,75 @@ fn marker_in(root: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Files operating systems and sync programs leave in any folder, which do not make it someone's:
+/// a list, kept by hand.
+const SYSTEM_FILES: &[&str] = &[
+    ".DS_Store",
+    "desktop.ini",
+    "Thumbs.db",
+    ".dropbox",
+    ".dropbox.attr",
+    "Icon\r",
+    ".localized",
+    ".directory",
+    ".sync",
+    ".stfolder",
+];
+
 fn is_empty_folder(names: &[String]) -> bool {
-    names.iter().all(|n| n == ".DS_Store")
+    names.iter().all(|n| SYSTEM_FILES.contains(&n.as_str()))
 }
+
+/// Why a folder needs the reader's word before it becomes the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptRefusal {
+    /// It is the store's folder as recorded, but its marker file is gone: deleted, or renamed by a
+    /// sync program as a conflicted copy.
+    MarkerMissing,
+    /// It holds other files and no marker.
+    OtherFiles,
+    /// Its marker names another library, or this one from before its records were restored.
+    OtherLibrary,
+    /// Its marker names a store these records have never had: they may be restored from an
+    /// older database.
+    RecordsRestored,
+}
+
+impl std::fmt::Display for AdoptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AdoptRefusal::MarkerMissing => {
+                "this is the book store's folder, but its marker file is missing (deleted, or \
+                 renamed by a sync program)"
+            }
+            AdoptRefusal::OtherFiles => {
+                "this folder holds other files and is not marked as a book store"
+            }
+            AdoptRefusal::OtherLibrary => {
+                "this folder is marked as another library's book store, or as this library's from \
+                 before its records were restored"
+            }
+            AdoptRefusal::RecordsRestored => {
+                "this folder is marked as a book store these records do not know; they may be \
+                 restored from an older database"
+            }
+        })
+    }
+}
+
+/// What adopting a folder found, against the records, before it was adopted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Adoption {
+    /// Recorded files at their paths with the recorded size.
+    pub present: usize,
+    /// Recorded files not there, or not that size.
+    pub missing: usize,
+    /// Files in the folder that no record names.
+    pub unknown: usize,
+}
+
+/// Entries looked at when counting a folder's files for [`Adoption`].
+const ADOPT_WALK_MAX: usize = 200_000;
 
 /// What the folder is like, by metadata only: nothing is written. Writability is what the
 /// permissions say; a write proves it.
@@ -356,7 +431,7 @@ pub(crate) async fn open_for_write(
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
-            adopt(storage, &location.root).await?;
+            adopt(storage, &location.root, false, None).await?;
         }
         state => return Err(unavailable(&location.root, state)),
     }
@@ -368,44 +443,124 @@ pub(crate) async fn open_for_write(
     OpenStore::open(&location.root, &id)
 }
 
-/// Makes `root` this library's store: an empty folder gets the marker, a folder already marked with
-/// this library's id is taken as it is. Anything else is refused and nothing is written.
-pub(crate) async fn adopt(storage: &Storage, root: &Path) -> Result<()> {
+/// Makes `root` this library's store. An empty folder (system files aside) gets the marker, and a
+/// folder already marked with this library's id is taken as it is. Anything else needs `take`, the
+/// reader's word: without it the call is refused and writes nothing, to the folder or the
+/// database. With it the folder is checked against the records, then marked as this library's.
+/// `recorded` is the store's folder as the records have it, to tell a lost marker from a stranger.
+pub(crate) async fn adopt(
+    storage: &Storage,
+    root: &Path,
+    take: bool,
+    recorded: Option<&Path>,
+) -> Result<Option<Adoption>> {
     let dir = Dir::open_root(root)?;
     let names = dir.names()?;
-    let ours = match storage.file_home().await?.store_id {
-        Some(id) => id,
-        None => {
+    let ours = storage.file_home().await?.store_id;
+    let theirs = names
+        .iter()
+        .any(|n| n == MARKER)
+        .then(|| marker_in(root).unwrap_or_default());
+    let refusal = match (&theirs, &ours) {
+        (Some(t), Some(o)) if t == o => return Ok(None),
+        (Some(_), Some(_)) => Some(AdoptRefusal::OtherLibrary),
+        (Some(_), None) => Some(AdoptRefusal::RecordsRestored),
+        (None, _) if is_empty_folder(&names) => None,
+        (None, _) if recorded.is_some_and(|r| r == root) => Some(AdoptRefusal::MarkerMissing),
+        (None, _) => Some(AdoptRefusal::OtherFiles),
+    };
+    if let Some(reason) = refusal
+        && !take
+    {
+        return Err(EngineError::StoreNeedsAdopting {
+            root: root.to_path_buf(),
+            reason,
+        });
+    }
+    let found = if refusal.is_some() {
+        Some(survey(storage, root).await?)
+    } else {
+        None
+    };
+    let id = match (theirs, ours) {
+        (Some(t), None) if !t.is_empty() => {
+            storage.set_store_id(&t).await?;
+            return Ok(found);
+        }
+        (_, Some(o)) => o,
+        (_, None) => {
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes)
                 .map_err(|e| EngineError::Other(format!("no randomness for a store id: {e}")))?;
-            let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            storage.set_store_id(&id).await?;
-            id
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
         }
     };
-    if names.iter().any(|n| n == MARKER) {
-        return if marker_in(root).as_deref() == Some(ours.as_str()) {
-            Ok(())
-        } else {
-            Err(EngineError::InvalidInput(format!(
-                "{} is another library's book store",
-                root.display()
-            )))
-        };
-    }
-    if !is_empty_folder(&names) {
-        return Err(EngineError::InvalidInput(format!(
-            "{} has other files in it: choose an empty folder, or the book store's folder where it now is",
-            root.display()
-        )));
-    }
     use std::io::Write;
-    let mut marker = dir.create_new(MARKER)?;
-    marker.write_all(ours.as_bytes())?;
+    let part = format!("{MARKER}.{}.part", std::process::id());
+    let mut marker = dir.create_new(&part)?;
+    marker.write_all(id.as_bytes())?;
     marker.sync_all()?;
+    dir.rename(&part, &dir, MARKER)?;
     dir.sync()?;
-    Ok(())
+    storage.set_store_id(&id).await?;
+    Ok(found)
+}
+
+/// The records against what is in `root`, by name and size only.
+async fn survey(storage: &Storage, root: &Path) -> Result<Adoption> {
+    let mut found = Adoption::default();
+    let mut known = std::collections::HashSet::new();
+    for file in storage.placed_store_files().await? {
+        let Some(place) = &file.place else { continue };
+        known.insert(store_path::key(&place.rel_path));
+        let here = store_path::resolve(root, &place.rel_path)
+            .ok()
+            .and_then(|p| std::fs::symlink_metadata(p).ok())
+            .is_some_and(|m| m.is_file() && m.len() as i64 == file.size);
+        if here {
+            found.present += 1;
+        } else {
+            found.missing += 1;
+        }
+    }
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut seen = 0usize;
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > ADOPT_WALK_MAX {
+                return Ok(found);
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                found.unknown += 1;
+                continue;
+            };
+            if rel.is_empty() && (name == MARKER || name == INCOMING) {
+                continue;
+            }
+            if SYSTEM_FILES.contains(&name.as_str()) {
+                continue;
+            }
+            let child = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push((entry.path(), child)),
+                Ok(t) if t.is_file() => {
+                    if !known.contains(&store_path::key(&child)) {
+                        found.unknown += 1;
+                    }
+                }
+                _ => found.unknown += 1,
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A temp file in `.incoming/`, created exclusively and locked while it is written.
@@ -784,9 +939,17 @@ pub(crate) async fn relocate(
     let mut moves = Vec::new();
     for file in storage.store_files_for_book(book_id).await? {
         let Some(place) = &file.place else { continue };
-        if place.pending_path.is_some() || !on_disk(root, &file) {
+        if place.pending_path.is_some() {
             continue;
         }
+        let from = if on_disk(root, &file) {
+            place.rel_path.clone()
+        } else {
+            match spelled_on_disk(root, &place.rel_path, file.size) {
+                Some(found) => found,
+                None => continue,
+            }
+        };
         let to = planned_path(
             storage,
             root,
@@ -797,7 +960,7 @@ pub(crate) async fn relocate(
             &file.format,
         )
         .await?;
-        if to == place.rel_path {
+        if to == from {
             continue;
         }
         let outcome = if dry_run {
@@ -807,7 +970,7 @@ pub(crate) async fn relocate(
                 store = Some(open_for_write(storage, location).await?);
             }
             let open = store.as_ref().expect("opened above");
-            match recorded_move(storage, open, file.id, &place.rel_path, &to).await {
+            match recorded_move(storage, open, file.id, &from, &to).await {
                 Ok(()) => MoveOutcome::Moved,
                 Err(e) => MoveOutcome::Failed(e.to_string()),
             }
@@ -815,12 +978,46 @@ pub(crate) async fn relocate(
         moves.push(StoreMove {
             file_id: file.id,
             book_id,
-            from: place.rel_path.clone(),
+            from,
             to,
             outcome,
         });
     }
     Ok(moves)
+}
+
+/// Where `rel_path` is on disk when the disk spells its names differently: the same names by
+/// [`store_path::key`], and a regular file of `size`. A store folder whose case changed only on a
+/// disk that ignores case keeps its old case there; moved to a disk that heeds case, its files are
+/// found again this way, and tidying moves them to the recorded spelling.
+fn spelled_on_disk(root: &Path, rel_path: &str, size: i64) -> Option<String> {
+    if !store_path::is_plain(rel_path) {
+        return None;
+    }
+    let mut dir = root.to_path_buf();
+    let mut found = Vec::new();
+    for part in rel_path.split('/') {
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let name = if names.iter().any(|n| n == part) {
+            part.to_string()
+        } else {
+            let key = store_path::key(part);
+            let mut alike = names.into_iter().filter(|n| store_path::key(n) == key);
+            let one = alike.next()?;
+            if alike.next().is_some() {
+                return None;
+            }
+            one
+        };
+        dir.push(&name);
+        found.push(name);
+    }
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.is_file() && meta.len() as i64 == size).then(|| found.join("/"))
 }
 
 /// Finishes what an interrupted add or move left. A file at its pending path whose hash is the
@@ -1155,6 +1352,7 @@ mod tests {
             is_default: false,
             state: StoreState::Ready,
             cloud: None,
+            adoption: None,
         }
     }
 
@@ -1397,6 +1595,30 @@ mod tests {
             std::fs::read_dir(outside.path()).unwrap().count(),
             200,
             "nothing outside the store was deleted"
+        );
+    }
+
+    #[test]
+    fn a_folder_spelled_in_another_case_is_found_by_its_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("george eliot/middlemarch")).unwrap();
+        std::fs::write(
+            tmp.path().join("george eliot/middlemarch/Middlemarch.epub"),
+            EPUB,
+        )
+        .unwrap();
+        assert_eq!(
+            spelled_on_disk(tmp.path(), "George Eliot/Middlemarch/Middlemarch.epub", 4).as_deref(),
+            Some("george eliot/middlemarch/Middlemarch.epub")
+        );
+        assert_eq!(
+            spelled_on_disk(tmp.path(), "George Eliot/Middlemarch/Middlemarch.epub", 5),
+            None,
+            "another size is another file"
+        );
+        assert_eq!(
+            spelled_on_disk(tmp.path(), "George Eliot/Romola/Romola.epub", 4),
+            None
         );
     }
 

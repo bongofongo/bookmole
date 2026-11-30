@@ -882,8 +882,10 @@ pub enum Request {
     CopiesForBook {
         book_id: i64,
     },
-    /// Store the file of this copy's `path` place in the library's folder and attach a `store` place.
-    /// `invalid_input` for a copy with no file on this computer.
+    /// Keep the file of this copy's `path` place on this computer. When Bookmole is the home of
+    /// files it goes into the book store under its book's folder and no place is attached;
+    /// otherwise into the library's own folder, with a `store` place attached. `invalid_input` for
+    /// a copy with no file on this computer.
     KeepCopyHere {
         copy_id: i64,
     },
@@ -1099,10 +1101,16 @@ pub enum Request {
     /// The book store's folder and its state. Answered with `StoreLocation`.
     StoreLocation,
     /// Points the book store at an absolute folder, or back at the default with `null`. Moves no
-    /// file: point it at where the reader moved the folder. Answered with `StoreLocation`.
+    /// file: point it at where the reader moved the folder. A folder that is not empty and not
+    /// this library's store (its marker lost, another's, or records restored from an older
+    /// database) is refused with `store_needs_adopting` and nothing is written; with `adopt`, the
+    /// reader's word, it is taken, and the answer's `adoption` says what it held. Answered with
+    /// `StoreLocation`.
     SetStoreLocation {
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        adopt: bool,
     },
     /// Copies the file at `path` into the book store for `book_id`. The same bytes again write
     /// nothing. `store_unavailable` when the folder cannot be written. Answered with `StoredFile`.

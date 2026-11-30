@@ -2062,8 +2062,8 @@ impl Api {
             R::FileHome => Response::FileHome(self.file_home().await?),
             R::SetFileHome { home } => Response::FileHome(self.set_file_home(home).await?),
             R::StoreLocation => Response::StoreLocation(self.store_location().await?),
-            R::SetStoreLocation { path } => {
-                Response::StoreLocation(self.set_store_location(path.as_deref()).await?)
+            R::SetStoreLocation { path, adopt } => {
+                Response::StoreLocation(self.set_store_location(path.as_deref(), adopt).await?)
             }
             R::AddStoredFile { book_id, path } => {
                 Response::StoredFile(self.add_stored_file(book_id, &path).await?)
@@ -2512,9 +2512,13 @@ impl Api {
         Ok(self.engine.store_location().await?.into())
     }
 
-    pub async fn set_store_location(&self, path: Option<&str>) -> ApiResult<StoreLocationDto> {
+    pub async fn set_store_location(
+        &self,
+        path: Option<&str>,
+        adopt: bool,
+    ) -> ApiResult<StoreLocationDto> {
         let path = path.filter(|p| !p.is_empty()).map(Path::new);
-        Ok(self.engine.set_store_location(path).await?.into())
+        Ok(self.engine.set_store_location(path, adopt).await?.into())
     }
 
     pub async fn add_stored_file(&self, book_id: i64, path: &str) -> ApiResult<AddedStoredFileDto> {

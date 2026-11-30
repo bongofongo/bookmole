@@ -60,17 +60,49 @@ pub async fn home(engine: &Engine, to: Option<&str>, yes: bool) -> Result<()> {
     }
 }
 
-pub async fn location(engine: &Engine, path: Option<&Path>, default: bool) -> Result<()> {
-    let location = if default {
-        engine.set_store_location(None).await?
-    } else if let Some(path) = path {
-        let path = std::path::absolute(path)?;
-        engine.set_store_location(Some(&path)).await?
+pub async fn location(
+    engine: &Engine,
+    path: Option<&Path>,
+    default: bool,
+    adopt: bool,
+) -> Result<()> {
+    let chosen = match path {
+        Some(p) => Some(std::path::absolute(p)?),
+        None => None,
+    };
+    if adopt && chosen.is_none() && !default {
+        bail!(
+            "name the folder to adopt: bookmole files location PATH --adopt (or --default --adopt)"
+        );
+    }
+    let location = if default || chosen.is_some() {
+        match engine.set_store_location(chosen.as_deref(), adopt).await {
+            Ok(l) => l,
+            Err(EngineError::StoreNeedsAdopting { root, reason }) => {
+                let target = if chosen.is_some() {
+                    root.display().to_string()
+                } else {
+                    "--default".to_string()
+                };
+                bail!(
+                    "{reason}. Nothing was written. If it is this library's book store, take it \
+                     back with: bookmole files location {target} --adopt"
+                )
+            }
+            Err(e) => return Err(e.into()),
+        }
     } else {
         engine.store_location().await?
     };
     println!("{}", location_line(&location));
-    if path.is_some() || default {
+    if let Some(a) = location.adoption {
+        println!(
+            "adopted: {} recorded file(s) found in place, {} recorded file(s) not there, {} \
+             file(s) the records do not know",
+            a.present, a.missing, a.unknown
+        );
+    }
+    if chosen.is_some() || default {
         eprintln!(
             "no file was moved: a folder you moved yourself is found again here. A new folder \
              must be empty; it gets one small marker file naming it this library's store."
@@ -286,8 +318,9 @@ fn location_line(l: &StoreLocation) -> String {
         StoreState::Missing => {
             " — missing; if it is on a drive, connect it. No file is taken for gone.".into()
         }
-        StoreState::NotThisStore => " — not this library's book store (an empty mount point, or \
-            another folder). Connect the drive, or point at the store: bookmole files location PATH"
+        StoreState::NotThisStore => " — not marked as this library's book store (an empty mount \
+            point, or a folder whose marker was lost). Connect the drive; or, if this is the store, \
+            take it back: bookmole files location PATH --adopt"
             .into(),
         StoreState::NotCreated => " — set up when the first file is added".into(),
         other => format!(" — {other}"),

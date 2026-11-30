@@ -4443,6 +4443,7 @@ async fn the_book_store_crosses_the_seam() {
     let Response::StoreLocation(location) = ok(api
         .dispatch(Request::SetStoreLocation {
             path: Some(chosen.display().to_string()),
+            adopt: false,
         })
         .await)
     else {

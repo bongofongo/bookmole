@@ -571,6 +571,7 @@ async fn importing_while_bookmole_is_the_home_copies_the_new_files_in_and_leaves
         report
             .store_copy
             .iter()
+            .flatten()
             .any(|e| e.book_id == grimm && e.outcome == bookmole::CalibreCopyOutcome::Copied),
         "{:?}",
         report.store_copy

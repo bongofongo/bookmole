@@ -227,11 +227,13 @@ mod imp {
         if st.kind != Kind::File || st.id != listed {
             return Ok(false);
         }
-        let Ok(file) = dir.open_read(name) else {
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let Ok(fd) = openat(&dir.fd, name, flags, Mode::empty()) else {
             return Ok(false);
         };
+        let file = File::from(fd);
         let m = file.metadata()?;
-        if (m.dev(), m.ino()) != listed {
+        if !m.is_file() || (m.dev(), m.ino()) != listed {
             return Ok(false);
         }
         let Ok(_lock) = lock_if_free(file) else {

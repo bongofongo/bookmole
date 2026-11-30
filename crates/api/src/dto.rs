@@ -3912,9 +3912,10 @@ pub struct CalibreReportDto {
     pub books: Vec<CalibreBookReportDto>,
     pub unmatched: Vec<UnmatchedCalibreBookDto>,
     pub warnings: Vec<DiagnosticDto>,
-    /// When Bookmole is the home of files: these books' files copied into the book store.
+    /// When Bookmole is the home of files: these books' files copied into the book store. Absent
+    /// when calibre is the home, or for a dry run.
     #[serde(default)]
-    pub store_copy: Vec<CalibreCopyEntryDto>,
+    pub store_copy: Option<Vec<CalibreCopyEntryDto>>,
     /// Why the book store could not take them now; what was copied is kept.
     #[serde(default)]
     pub store_copy_error: Option<String>,
@@ -3932,7 +3933,7 @@ impl From<CalibreReport> for CalibreReportDto {
             store_copy_error,
         } = r;
         CalibreReportDto {
-            store_copy: store_copy.into_iter().map(Into::into).collect(),
+            store_copy: store_copy.map(|v| v.into_iter().map(Into::into).collect()),
             store_copy_error,
             dry_run,
             rows,
@@ -6776,6 +6777,40 @@ pub struct StoreLocationDto {
     /// Another program syncs this folder too. Allowed: say so to the reader.
     #[serde(default)]
     pub cloud: Option<CloudFolderDto>,
+    /// Only after `SetStoreLocation` with `adopt`: what the folder held against the records.
+    #[serde(default)]
+    pub adoption: Option<AdoptionDto>,
+}
+
+/// A folder adopted as the book store, against the records, as found before it was adopted.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptionDto {
+    /// Recorded files at their paths with the recorded size.
+    pub present: usize,
+    /// Recorded files not there, or not that size.
+    pub missing: usize,
+    /// Files in the folder that no record names.
+    pub unknown: usize,
+}
+
+impl From<bookmole::Adoption> for AdoptionDto {
+    fn from(a: bookmole::Adoption) -> Self {
+        let bookmole::Adoption {
+            present,
+            missing,
+            unknown,
+        } = a;
+        AdoptionDto {
+            present,
+            missing,
+            unknown,
+        }
+    }
 }
 
 impl From<bookmole::StoreLocation> for StoreLocationDto {
@@ -6785,12 +6820,14 @@ impl From<bookmole::StoreLocation> for StoreLocationDto {
             is_default,
             state,
             cloud,
+            adoption,
         } = l;
         StoreLocationDto {
             root: path_str(&root),
             is_default,
             state: state.into(),
             cloud: cloud.map(Into::into),
+            adoption: adoption.map(Into::into),
         }
     }
 }

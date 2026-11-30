@@ -776,4 +776,15 @@ fn the_book_store_is_reachable_from_the_binary_and_previews_before_it_copies() {
         .has("bookmole")
         .lacks("not finished");
     cli.run(&["files", "unreferenced"]).has("belongs to a book");
+
+    std::fs::remove_file(cli.data_dir().join("books/.bookmole-store")).unwrap();
+    cli.run(&["files"]).has("--adopt");
+    let elsewhere = cli.root.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("letter.txt"), b"dear reader").unwrap();
+    let refused = cli.try_run(&["files", "location", elsewhere.to_str().unwrap()]);
+    assert!(!refused.ok);
+    assert!(refused.stderr.contains("--adopt"), "{}", refused.stderr);
+    cli.run(&["files", "location", "--default", "--adopt"])
+        .has("adopted: 1 recorded file(s) found in place");
 }
