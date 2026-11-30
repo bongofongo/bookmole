@@ -27,12 +27,19 @@ pub(crate) async fn give_way(
     replica: &Replica,
     held: &[Held],
 ) -> Result<bool> {
-    // Two book rows becoming one wait while each has an open reading: the book is held under
-    // both keys, and the reading that would move is held under its own.
+    // Two book rows becoming one wait while each has an open reading: the book is held under the
+    // key of the row given up, and maybe the row kept too, and the reading that would move is held
+    // under its own.
     let mut merging: BTreeMap<Gid, BTreeSet<i64>> = BTreeMap::new();
     for h in held.iter().filter(|h| h.collection == "books") {
         if let Some(id) = h.key.as_deref().and_then(first_id) {
-            merging.entry(h.gid).or_default().insert(id);
+            let kept = replica
+                .key_for_gid(&mut *conn, "books", h.gid)
+                .await
+                .map_err(kernel)?;
+            let rows = merging.entry(h.gid).or_default();
+            rows.insert(id);
+            rows.extend(kept.as_deref().and_then(first_id));
         }
     }
     let mut losers = BTreeSet::new();
@@ -50,7 +57,11 @@ pub(crate) async fn give_way(
             .merged(&mut *conn, &h.collection, h.gid)
             .await
             .map_err(kernel)?;
-        let held = Clashing { gid: h.gid, facts };
+        let held = Clashing {
+            gid: h.gid,
+            row: h.key.as_deref().and_then(first_id),
+            facts,
+        };
         match h.collection.as_str() {
             "readings" => losers.extend(open_reading(conn, replica, &held).await?),
             "notes" => losers.extend(one_per_reading(conn, replica, &held).await?),
@@ -108,6 +119,9 @@ fn first_id(key: &str) -> Option<i64> {
 
 struct Clashing {
     gid: Gid,
+    /// The held entity's own row here, when it has one. It loses as a row here does, or a fold
+    /// of its parent elsewhere waits on both devices for ever.
+    row: Option<i64>,
     facts: Facts,
 }
 
@@ -181,19 +195,20 @@ async fn open_reading(
         conn,
         replica,
         &BTreeSet::from([book]),
-        Some((created, held.gid)),
+        Some(((created, held.gid), held.row)),
     )
     .await
 }
 
-/// Of the open readings on the book rows `rows`, and `held` if given, the one made last stays open
-/// and the others here are put down, as when two books become one. Not by when each began: a reader may
-/// move that while two cross, and two devices would decide on different starts.
+/// Of the open readings on the book rows `rows`, and `held` if given with its row here if it has
+/// one, the one made last stays open and the others here are put down, as when two books become
+/// one. Not by when each began: a reader may move that while two cross, and two devices would
+/// decide on different starts.
 async fn open_readings(
     conn: &mut SqliteConnection,
     replica: &Replica,
     rows: &BTreeSet<i64>,
-    held: Option<(i64, Gid)>,
+    held: Option<((i64, Gid), Option<i64>)>,
 ) -> Result<Vec<Loser>> {
     let mut open = Vec::new();
     for &book in rows {
@@ -209,7 +224,15 @@ async fn open_readings(
             }
         }
     }
-    let Some(newest) = open.iter().map(|(age, _)| *age).chain(held).max() else {
+    if let Some((age, Some(id))) = held {
+        open.push((age, id));
+    }
+    let Some(newest) = open
+        .iter()
+        .map(|(age, _)| *age)
+        .chain(held.map(|(age, _)| age))
+        .max()
+    else {
         return Ok(Vec::new());
     };
     Ok(open
@@ -258,7 +281,12 @@ async fn one_per_reading(
     let Some(gid) = gid_of(conn, replica, "notes", id).await? else {
         return Ok(None);
     };
-    Ok(((made, gid) > (created, held.gid)).then_some(Loser {
+    let loser = if (made, gid) > (created, held.gid) {
+        Some(id)
+    } else {
+        held.row.filter(|&row| row != id)
+    };
+    Ok(loser.map(|id| Loser {
         rule: Rule::OnePerReading,
         id,
     }))
