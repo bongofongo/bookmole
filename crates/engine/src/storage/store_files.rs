@@ -70,6 +70,25 @@ pub struct StorePlace {
     pub damaged_at: Option<i64>,
 }
 
+/// What a new `store_files` row says about a file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NewStoreFile<'a> {
+    pub book_id: i64,
+    pub format: &'a str,
+    pub sha256: &'a str,
+    pub size: i64,
+    pub original_name: Option<&'a str>,
+}
+
+/// A file arriving on this device: written at `rel_path` (under `.incoming/`), on its way to
+/// `pending_path`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Arrival<'a> {
+    pub rel_path: &'a str,
+    pub pending_path: &'a str,
+    pub copied_from: Option<&'a str>,
+}
+
 /// One file calibre holds, as its last scan recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalibreFileRow {
@@ -254,51 +273,41 @@ impl Storage {
         .await?)
     }
 
-    /// Records a file arriving at `rel_path` (under `.incoming/`) on its way to `pending_path`.
     pub(crate) async fn insert_store_file(
         &self,
-        book_id: i64,
-        format: &str,
-        sha256: &str,
-        size: i64,
-        original_name: Option<&str>,
-        rel_path: &str,
-        pending_path: &str,
-        copied_from: Option<&str>,
+        file: &NewStoreFile<'_>,
+        arrival: &Arrival<'_>,
     ) -> Result<i64> {
         let mut tx = self.pool().begin().await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO store_files (book_id, format, sha256, size, original_name, added_at)
              VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
         )
-        .bind(book_id)
-        .bind(format)
-        .bind(sha256)
-        .bind(size)
-        .bind(original_name)
+        .bind(file.book_id)
+        .bind(file.format)
+        .bind(file.sha256)
+        .bind(file.size)
+        .bind(file.original_name)
         .bind(now_unix())
         .fetch_one(&mut *tx)
         .await?;
-        insert_place(&mut tx, id, rel_path, pending_path, copied_from).await?;
+        insert_place(&mut tx, id, arrival).await?;
         tx.commit().await?;
         Ok(id)
     }
 
-    /// Gives a recorded file a place on this device again, arriving at `rel_path` on its way to
-    /// `pending_path`.
+    /// Gives a recorded file a fresh place on this device, forgetting any verify of the old one.
     pub(crate) async fn replace_store_place(
         &self,
         file_id: i64,
-        rel_path: &str,
-        pending_path: &str,
-        copied_from: Option<&str>,
+        arrival: &Arrival<'_>,
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
             .bind(file_id)
             .execute(&mut *tx)
             .await?;
-        insert_place(&mut tx, file_id, rel_path, pending_path, copied_from).await?;
+        insert_place(&mut tx, file_id, arrival).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -422,10 +431,13 @@ impl Storage {
 async fn insert_place(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     file_id: i64,
-    rel_path: &str,
-    pending_path: &str,
-    copied_from: Option<&str>,
+    arrival: &Arrival<'_>,
 ) -> Result<()> {
+    let Arrival {
+        rel_path,
+        pending_path,
+        copied_from,
+    } = *arrival;
     sqlx::query(
         "INSERT INTO store_file_places
             (file_id, rel_path, path_key, folder_key, pending_path, pending_key, copied_from)
@@ -530,14 +542,18 @@ mod tests {
         let (s, book) = seeded().await;
         let id = s
             .insert_store_file(
-                book,
-                "epub",
-                "aa11",
-                3,
-                None,
-                ".incoming/x",
-                "A/B/B.epub",
-                None,
+                &NewStoreFile {
+                    book_id: book,
+                    format: "epub",
+                    sha256: "aa11",
+                    size: 3,
+                    original_name: None,
+                },
+                &Arrival {
+                    rel_path: ".incoming/x",
+                    pending_path: "A/B/B.epub",
+                    copied_from: None,
+                },
             )
             .await
             .unwrap();
@@ -554,14 +570,18 @@ mod tests {
         let (s, book) = seeded().await;
         let other = book + 1000;
         s.insert_store_file(
-            book,
-            "epub",
-            "aa11",
-            3,
-            None,
-            "George Eliot/Middlemarch/Middlemarch.epub",
-            "George Eliot/Middlemarch/Middlemarch.epub",
-            None,
+            &NewStoreFile {
+                book_id: book,
+                format: "epub",
+                sha256: "aa11",
+                size: 3,
+                original_name: None,
+            },
+            &Arrival {
+                rel_path: "George Eliot/Middlemarch/Middlemarch.epub",
+                pending_path: "George Eliot/Middlemarch/Middlemarch.epub",
+                copied_from: None,
+            },
         )
         .await
         .unwrap();
@@ -583,14 +603,18 @@ mod tests {
         let (s, book) = seeded().await;
         let id = s
             .insert_store_file(
-                book,
-                "epub",
-                "aa11",
-                3,
-                None,
-                ".incoming/x",
-                "A/B/B.epub",
-                None,
+                &NewStoreFile {
+                    book_id: book,
+                    format: "epub",
+                    sha256: "aa11",
+                    size: 3,
+                    original_name: None,
+                },
+                &Arrival {
+                    rel_path: ".incoming/x",
+                    pending_path: "A/B/B.epub",
+                    copied_from: None,
+                },
             )
             .await
             .unwrap();

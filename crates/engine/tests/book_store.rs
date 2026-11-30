@@ -749,3 +749,49 @@ async fn an_interrupted_move_is_finished_when_the_library_opens_again() {
     assert_eq!(f.presence, Presence::Present);
     assert!(!old.exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_planted_at_the_incoming_folder_or_the_final_name_is_never_written_through() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let root = store_root(&engine, tmp.path()).await;
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let theirs = write(&outside, "theirs.epub", b"theirs");
+
+    std::os::unix::fs::symlink(&outside, root.join(".incoming")).unwrap();
+    let err = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"ours"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidInput(_)), "{err:?}");
+    std::fs::remove_file(root.join(".incoming")).unwrap();
+
+    let folder = root.join("George Eliot/Middlemarch");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&theirs, folder.join("Middlemarch.epub")).unwrap();
+    let added = engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"ours"))
+        .await
+        .unwrap()
+        .file;
+    assert_ne!(
+        added.rel_path.as_deref(),
+        Some("George Eliot/Middlemarch/Middlemarch.epub"),
+        "the planted name is passed over"
+    );
+    assert_eq!(std::fs::read(added.path.unwrap()).unwrap(), b"ours");
+
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+    let mut there: Vec<_> = std::fs::read_dir(&outside)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    there.sort();
+    assert_eq!(
+        there,
+        ["theirs.epub"],
+        "nothing was written outside the store"
+    );
+}
