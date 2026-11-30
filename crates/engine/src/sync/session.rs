@@ -187,6 +187,9 @@ pub struct SyncOutcome {
     pub copied_here: bool,
     /// Two copies of another device's library sync as that one device.
     pub copied_elsewhere: bool,
+    /// What happened to book files once the rows were synced; `None` where files do not move on
+    /// this device.
+    pub files: Option<super::FilesOutcome>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -212,6 +215,8 @@ pub(crate) struct Slot {
     problem: std::sync::Mutex<Option<SyncError>>,
     /// Conflicts applies committed in syncs that then failed, for the next sync to report.
     unreported: std::sync::Mutex<Vec<Vec<Conflict>>>,
+    /// The turn of the one run of file transfers at a time; taken after `held` where both are.
+    pub(crate) files: tokio::sync::Mutex<()>,
 }
 
 /// The turn of the one sync, create or join running at a time. It holds no connection between
@@ -337,7 +342,7 @@ const SENDING_ELSEWHERE_ROUNDS: u32 = 2;
 
 const LABEL_MAX: usize = 64;
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -359,7 +364,7 @@ impl Engine {
         self.config.db_url.contains(":memory:")
     }
 
-    async fn sync_installed(&self) -> Result<bool> {
+    pub(super) async fn sync_installed(&self) -> Result<bool> {
         let mut conn = self.storage.pool().acquire().await?;
         super::installed(&mut conn).await
     }
@@ -634,6 +639,7 @@ impl Engine {
     /// not sync removes any identity left in the data directory and is otherwise nothing.
     pub async fn leave_sync_library(&self) -> Result<()> {
         let mut held = self.sync.held.lock().await;
+        let _files = self.sync.files.lock().await;
         #[cfg(test)]
         let wait = held.leave_wait.unwrap_or(LEAVE_WAIT);
         #[cfg(not(test))]
@@ -682,6 +688,11 @@ impl Engine {
     /// Sends what was written here since the last sync and applies what other devices sent,
     /// until the server's log is read to its end. One runs at a time; a second waits for the
     /// first. A failure leaves whatever was committed, and the next sync carries on from it.
+    ///
+    /// Once the rows are synced, and where this device keeps the library's files in the book
+    /// store, it sends the files the server lacks and fetches those asked for here, without the
+    /// sync lock; what that did, or why it stopped, is [`SyncOutcome::files`], and never fails
+    /// the sync.
     pub async fn sync_now(&self) -> Result<SyncOutcome> {
         self.sync_now_with(HttpTransport::new, Receiver::default())
             .await
@@ -693,6 +704,19 @@ impl Engine {
         mut receiver: Receiver,
     ) -> Result<SyncOutcome> {
         receiver.vault = Some(self.config.vault_dir.clone());
+        let (rows, identity, transport) = self.sync_rows(transport, receiver).await?;
+        let mut outcome = rows?;
+        outcome.files = self.move_files(&transport, &identity).await;
+        Ok(outcome)
+    }
+
+    /// The rows of [`Engine::sync_now`], under the sync lock, with what its files need: the
+    /// identity and transport, also when the rows failed.
+    async fn sync_rows<T: Transport>(
+        &self,
+        transport: impl FnOnce(Origin) -> Result<T>,
+        mut receiver: Receiver,
+    ) -> Result<(Result<SyncOutcome>, Box<Identity>, T)> {
         let mut held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
         if !self.sync_installed().await? {
@@ -727,7 +751,7 @@ impl Engine {
             Err(EngineError::Sync(e)) if e.is_a_problem_to_report() => *problem = Some(e.clone()),
             Err(_) => {}
         }
-        result
+        Ok((result, identity, transport))
     }
 
     async fn sync_rounds<T: Transport>(
@@ -1107,7 +1131,7 @@ fn kernel_error(e: fongo_sync_sqlite::Error) -> EngineError {
 
 /// What a client error means to a frontend. The client's messages carry no secret, but a
 /// recovery code's error can quote a character of the code, so that one is never shown.
-fn engine_error(e: ClientError) -> EngineError {
+pub(super) fn engine_error(e: ClientError) -> EngineError {
     if is_busy(&e) {
         return SyncError::Interrupted.into();
     }

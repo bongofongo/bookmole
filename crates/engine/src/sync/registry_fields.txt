@@ -144,3 +144,10 @@ readings.status
 review_ratings.note_id
 review_ratings.scale_id
 review_ratings.value
+store_files.added_at
+store_files.book_id
+store_files.content
+store_files.format
+store_files.original_name
+store_files.sha256
+store_files.size

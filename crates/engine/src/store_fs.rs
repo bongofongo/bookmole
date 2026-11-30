@@ -136,6 +136,22 @@ mod imp {
             Ok(File::from(openat(&self.fd, name, flags, Mode::empty())?))
         }
 
+        /// The regular file `name`, to read and write, made empty if nothing is there; never
+        /// through a link.
+        pub(crate) fn open_rw(&self, name: &str) -> io::Result<File> {
+            let flags = OFlag::O_RDWR
+                | OFlag::O_CREAT
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_CLOEXEC;
+            let fd = openat(&self.fd, name, flags, Mode::from_bits_truncate(0o644))?;
+            let file = File::from(fd);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(format!("{name} is not a regular file")));
+            }
+            Ok(file)
+        }
+
         /// What `name` is, without following a link; `None` when nothing is there.
         pub(crate) fn stat(&self, name: &str) -> io::Result<Option<Stat>> {
             match fstatat(&self.fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
@@ -341,6 +357,21 @@ mod imp {
             let path = self.path.join(name);
             refuse_link(&path)?;
             File::open(path)
+        }
+
+        pub(crate) fn open_rw(&self, name: &str) -> io::Result<File> {
+            let path = self.path.join(name);
+            refuse_link(&path)?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(format!("{name} is not a regular file")));
+            }
+            Ok(file)
         }
 
         pub(crate) fn stat(&self, name: &str) -> io::Result<Option<Stat>> {

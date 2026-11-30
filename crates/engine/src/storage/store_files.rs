@@ -2,6 +2,7 @@
 //! where this device holds each (`store_file_places`). Paths here are relative to the store's
 //! folder; `crate::book_store` turns them into files.
 
+use fongo_sync_client::protocol::{ContentHash, FileRef};
 use sqlx::Row;
 
 use super::{Storage, now_unix};
@@ -59,6 +60,8 @@ pub struct StoreFile {
     pub original_name: Option<String>,
     pub added_at: i64,
     pub unreferenced_since: Option<i64>,
+    /// The file's reference as sync names it; `None` for a file that is never sent.
+    pub content: Option<Vec<u8>>,
     /// `None`: this device does not hold the file.
     pub place: Option<StorePlace>,
 }
@@ -100,8 +103,39 @@ pub struct CalibreFileRow {
     pub path: String,
 }
 
+/// The reference sync names a file of this hash and size by, or `None` when the hash is not one
+/// the engine writes (64 lowercase hex digits).
+pub(crate) fn file_ref(sha256: &str, size: i64) -> Option<FileRef> {
+    let size = u64::try_from(size).ok()?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&sha256[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(FileRef {
+        hash: ContentHash(hash),
+        size,
+    })
+}
+
+/// `content` as a row of this hash and size holds it.
+pub(crate) fn content_of(sha256: &str, size: i64) -> Option<Vec<u8>> {
+    file_ref(sha256, size).map(|f| f.encode())
+}
+
+/// The hash as `store_files.sha256` writes it.
+pub(crate) fn sha256_hex(hash: &ContentHash) -> String {
+    hash.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 const SELECT: &str = "SELECT f.id, f.book_id, f.format, f.sha256, f.size, f.original_name, \
-     f.added_at, f.unreferenced_since, p.rel_path, p.pending_path, p.copied_from, \
+     f.added_at, f.unreferenced_since, f.content, p.rel_path, p.pending_path, p.copied_from, \
      p.verified_at, p.damaged_at \
      FROM store_files f LEFT JOIN store_file_places p ON p.file_id = f.id";
 
@@ -273,6 +307,41 @@ impl Storage {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Every record of a file with these bytes, by id.
+    pub(crate) async fn store_files_of(&self, file: &FileRef) -> Result<Vec<StoreFile>> {
+        let size = i64::try_from(file.size)
+            .map_err(|_| EngineError::InvalidInput("a file larger than any disk".into()))?;
+        let rows = sqlx::query(&format!(
+            "{SELECT} WHERE f.sha256 = ? AND f.size = ? ORDER BY f.id"
+        ))
+        .bind(sha256_hex(&file.hash))
+        .bind(size)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    /// The files sync names, one book's or every book's, in book then added order.
+    pub(crate) async fn synced_store_files(&self, book_id: Option<i64>) -> Result<Vec<StoreFile>> {
+        let rows = sqlx::query(&format!(
+            "{SELECT} WHERE f.content IS NOT NULL AND (?1 IS NULL OR f.book_id = ?1)
+              ORDER BY f.book_id, f.added_at, f.id"
+        ))
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    /// This device no longer holds the file.
+    pub(crate) async fn delete_store_place(&self, file_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
+            .bind(file_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Every file this device holds, by id.
     pub(crate) async fn placed_store_files(&self) -> Result<Vec<StoreFile>> {
         let rows = sqlx::query(&format!(
@@ -338,8 +407,9 @@ impl Storage {
     ) -> Result<i64> {
         let mut tx = self.pool().begin().await?;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO store_files (book_id, format, sha256, size, original_name, added_at)
-             VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO store_files
+                (book_id, format, sha256, size, original_name, added_at, content)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(file.book_id)
         .bind(file.format)
@@ -347,11 +417,24 @@ impl Storage {
         .bind(file.size)
         .bind(file.original_name)
         .bind(now_unix())
+        .bind(content_of(file.sha256, file.size))
         .fetch_one(&mut *tx)
         .await?;
         insert_place(&mut tx, id, arrival).await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    /// Records a file arriving on this device for a record it did not hold.
+    pub(crate) async fn insert_store_place(
+        &self,
+        file_id: i64,
+        arrival: &Arrival<'_>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        insert_place(&mut tx, file_id, arrival).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Records that `file_id` is moving to `pending`, without moving it.
@@ -554,6 +637,7 @@ fn row_to_file(row: &sqlx::sqlite::SqliteRow) -> Result<StoreFile> {
         original_name: row.try_get("original_name")?,
         added_at: row.try_get("added_at")?,
         unreferenced_since: row.try_get("unreferenced_since")?,
+        content: row.try_get("content")?,
         place,
     })
 }

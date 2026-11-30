@@ -1,0 +1,577 @@
+//! Book files moving between a reader's devices, beside sync. A file's record syncs as any row
+//! does; its bytes go up after the rows of each sync, and come down only when the reader asks
+//! for them on a device. Only a library whose files live in Bookmole's own store, on this device,
+//! moves any. Every transfer runs on a connection of its own, outside any transaction, and never
+//! holds the sync lock: what it does in the database is the kernel's own short transactions.
+
+use fongo_sync_client::protocol::FileRef;
+use fongo_sync_client::protocol::api::ErrorCode;
+use fongo_sync_client::{Error as ClientError, FileStatus, Transport};
+use sqlx::sqlite::SqliteConnection;
+use sqlx::{ConnectOptions, Connection};
+
+use super::file_store::BookFiles;
+use super::http::{HttpTransport, Origin};
+use super::identity::{self, Identity, Stored};
+use super::replica;
+use super::session::{SyncError, engine_error, now};
+use crate::Engine;
+use crate::book_store::{self, Presence, StoreLocation, StoreState, StoredFile};
+use crate::error::{EngineError, Result};
+use crate::storage::{FileHome, StoreFile};
+
+/// Files one run of uploads or downloads takes up at most.
+const RUN_FILES: usize = 16;
+/// Runs one sync makes of each at most, so that files which keep failing cannot keep it going.
+const RUNS: usize = 32;
+
+/// Why a book's file waits to move between devices, as the last attempt found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRefusal {
+    /// The sync server does not take files.
+    NotOffered,
+    /// The library may not store files on the server now: sending stops, fetching goes on.
+    NotEntitled,
+    /// The library is over its allowance of stored files: new files are not sent, rows still
+    /// sync.
+    OverAllowance,
+    /// The server has no room for another file record in this library.
+    LibraryFull,
+    /// The file is larger than the server takes.
+    TooLarge,
+    /// The server does not hold the file: the device that has it has not sent it yet.
+    NotOnServer,
+    /// What the server sent failed its check and was thrown away; it is tried again later.
+    Damaged,
+    /// This device does not hold the bytes its record names.
+    NotHeld,
+    /// A refusal this version does not know; tried again later.
+    TryLater,
+}
+
+/// Where a book's file stands between this device and the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransfer {
+    /// Nothing waits: the file is here, or is elsewhere and was not asked for here.
+    Idle,
+    /// Waiting to be sent from here, with what refused it last, if anything.
+    ToSend { refused: Option<FileRefusal> },
+    /// Asked for here and not arrived: `chunks_done` of `chunks` are written.
+    ToFetch {
+        chunks_done: u64,
+        chunks: u64,
+        refused: Option<FileRefusal>,
+    },
+    /// Another run on this device is fetching it now.
+    Fetching { chunks_done: u64, chunks: u64 },
+}
+
+/// Why no file moves between this device and the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesPaused {
+    SyncOff,
+    /// On this device the library's files live in calibre, which Bookmole never writes to.
+    CalibreHome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncedFile {
+    pub file: StoredFile,
+    pub transfer: FileTransfer,
+}
+
+/// The files sync carries, with where each stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSync {
+    pub paused: Option<FilesPaused>,
+    pub files: Vec<SyncedFile>,
+}
+
+/// Why the work on files stopped short. The rows synced all the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilesFailure {
+    /// The server asked this device to wait, or refused with a code this version does not know.
+    /// Trying later carries on where this stopped.
+    TryLater,
+    /// The book store's folder cannot be used now.
+    StoreUnavailable(StoreState),
+    Sync(SyncError),
+    Other(String),
+}
+
+impl std::fmt::Display for FilesFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FilesFailure::TryLater => f.write_str(
+                "the sync server asked this device to wait; a later sync carries on with files",
+            ),
+            FilesFailure::StoreUnavailable(state) => {
+                write!(f, "the book store's folder is {state}")
+            }
+            FilesFailure::Sync(e) => e.fmt(f),
+            FilesFailure::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// What one sync did with files. It says whether things happened, never how many.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilesOutcome {
+    /// Files of this device's are on the server now.
+    pub sent: bool,
+    /// Files asked for here arrived.
+    pub fetched: bool,
+    /// Sending stopped for the whole library.
+    pub stopped: Option<FileRefusal>,
+    /// Some file still waits to be sent or fetched; later syncs carry on.
+    pub waiting: bool,
+    pub failed: Option<FilesFailure>,
+}
+
+/// What asking for a book's file did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    /// The file is on this device.
+    Here(StoredFile),
+    /// Not here yet. The request is kept: later syncs carry it on.
+    Waiting {
+        transfer: FileTransfer,
+        failed: Option<FilesFailure>,
+    },
+}
+
+/// What letting go of this device's copy of a book's file did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropOutcome {
+    Dropped,
+    /// Kept: sync cannot yet promise the file can be had again. It is not on the server yet, or
+    /// something written here is not sent yet.
+    Kept,
+}
+
+/// The one place that decides a refusal means only "not now". It is never taken for a problem
+/// of the library's allowance.
+fn try_later(status: u16, code: ErrorCode) -> bool {
+    status == 429 || status == 503 || code == ErrorCode::Unknown
+}
+
+fn refusal(r: fongo_sync_client::FileRefusal) -> FileRefusal {
+    use fongo_sync_client::FileRefusal as Kernel;
+    match r {
+        Kernel::NotOffered => FileRefusal::NotOffered,
+        Kernel::NotEntitled => FileRefusal::NotEntitled,
+        Kernel::OverAllowance => FileRefusal::OverAllowance,
+        Kernel::LibraryFull => FileRefusal::LibraryFull,
+        Kernel::TooLarge => FileRefusal::TooLarge,
+        Kernel::NotOnServer => FileRefusal::NotOnServer,
+        Kernel::Damaged => FileRefusal::Damaged,
+        Kernel::NotHeld => FileRefusal::NotHeld,
+        _ => FileRefusal::TryLater,
+    }
+}
+
+fn transfer(status: FileStatus) -> FileTransfer {
+    match status {
+        FileStatus::ToUpload { refused } => FileTransfer::ToSend {
+            refused: refused.map(refusal),
+        },
+        FileStatus::ToDownload {
+            chunks_done,
+            chunks,
+            refused,
+            ..
+        } => FileTransfer::ToFetch {
+            chunks_done,
+            chunks,
+            refused: refused.map(refusal),
+        },
+        FileStatus::Downloading {
+            chunks_done,
+            chunks,
+        } => FileTransfer::Fetching {
+            chunks_done,
+            chunks,
+        },
+        _ => FileTransfer::Idle,
+    }
+}
+
+fn failure(e: ClientError) -> FilesFailure {
+    if let ClientError::Server { status, code } = &e
+        && try_later(*status, *code)
+    {
+        return FilesFailure::TryLater;
+    }
+    failure_of(engine_error(e))
+}
+
+fn failure_of(e: EngineError) -> FilesFailure {
+    match e {
+        EngineError::Sync(e) => FilesFailure::Sync(e),
+        EngineError::StoreUnavailable { state, .. } => FilesFailure::StoreUnavailable(state),
+        e => FilesFailure::Other(e.to_string()),
+    }
+}
+
+/// The reference a record names its file by, when sync carries it.
+fn reference(file: &StoreFile) -> Option<FileRef> {
+    file.content
+        .as_deref()
+        .and_then(|c| FileRef::decode(c).ok())
+}
+
+/// Whether files can be read from the store's folder as it is.
+fn readable(state: StoreState) -> bool {
+    matches!(state, StoreState::Ready | StoreState::ReadOnly)
+}
+
+/// Whether a download can be placed in the store's folder as it is.
+fn writable(location: &StoreLocation) -> bool {
+    location.state == StoreState::Ready
+        || (location.state == StoreState::NotCreated && location.is_default)
+}
+
+impl Engine {
+    /// This device's identity, when the library syncs.
+    async fn file_identity(&self) -> Result<Box<Identity>> {
+        if !self.sync_installed().await? {
+            return Err(SyncError::Off.into());
+        }
+        match identity::read(&self.config.sync_identity)? {
+            Stored::Found(identity) => Ok(identity),
+            Stored::Newer => Err(SyncError::SchemaMismatch.into()),
+            Stored::Missing | Stored::Unreadable => Err(SyncError::NeedsCredentials.into()),
+        }
+    }
+
+    /// A connection of the transfers' own, never one of the pool's.
+    async fn file_connection(&self) -> Result<SqliteConnection> {
+        Ok((*self.storage.pool().connect_options())
+            .clone()
+            .connect()
+            .await?)
+    }
+
+    /// Sends this device's files the server lacks, then fetches those asked for here, after a
+    /// sync's rows. `None` when files do not move on this device. Never fails: a failure is part
+    /// of what it returns.
+    pub(crate) async fn move_files<T: Transport>(
+        &self,
+        transport: &T,
+        identity: &Identity,
+    ) -> Option<FilesOutcome> {
+        match self.storage.file_home().await {
+            Ok(home) if home.home == FileHome::Bookmole => {}
+            Ok(_) => return None,
+            Err(e) => {
+                return Some(FilesOutcome {
+                    failed: Some(failure_of(e)),
+                    ..FilesOutcome::default()
+                });
+            }
+        }
+        let _turn = self.sync.files.lock().await;
+        let mut outcome = FilesOutcome::default();
+        if let Err(e) = self.transfer(transport, identity, &mut outcome).await {
+            outcome.failed = Some(e);
+        }
+        match self.files_waiting(identity).await {
+            Ok(waiting) => outcome.waiting = waiting,
+            Err(e) => {
+                outcome.waiting = true;
+                outcome.failed.get_or_insert(failure_of(e));
+            }
+        }
+        Some(outcome)
+    }
+
+    async fn transfer<T: Transport>(
+        &self,
+        transport: &T,
+        identity: &Identity,
+        outcome: &mut FilesOutcome,
+    ) -> std::result::Result<(), FilesFailure> {
+        let location = self.store_location().await.map_err(failure_of)?;
+        if !readable(location.state) {
+            return Err(FilesFailure::StoreUnavailable(location.state));
+        }
+        let replica = replica().map_err(failure_of)?;
+        let store = BookFiles::new(self.storage.clone(), location.clone(), None);
+        let mut conn = self.file_connection().await.map_err(failure_of)?;
+        let moved = async {
+            for _ in 0..RUNS {
+                let report = fongo_sync_client::upload(
+                    &mut conn,
+                    &replica,
+                    transport,
+                    &identity.credentials,
+                    &store,
+                    now,
+                    RUN_FILES,
+                )
+                .await
+                .map_err(failure)?;
+                outcome.sent |= report.done > 0;
+                if !report.offered {
+                    outcome.stopped = Some(FileRefusal::NotOffered);
+                    return Ok(());
+                }
+                if let Some(stopped) = report.stopped {
+                    outcome.stopped = Some(refusal(stopped));
+                    break;
+                }
+                if report.waiting == 0 || report.done + report.parked == 0 {
+                    break;
+                }
+            }
+            if !writable(&location) {
+                return Err(FilesFailure::StoreUnavailable(location.state));
+            }
+            for _ in 0..RUNS {
+                let report = fongo_sync_client::download(
+                    &mut conn,
+                    &replica,
+                    transport,
+                    &identity.credentials,
+                    &store,
+                    now,
+                    RUN_FILES,
+                )
+                .await
+                .map_err(failure)?;
+                outcome.fetched |= report.done > 0 && report.bytes > 0;
+                if report.waiting == 0 || report.done + report.parked == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        conn.close().await.ok();
+        moved
+    }
+
+    /// Whether any file sync carries waits in the kernel's queues.
+    async fn files_waiting(&self, identity: &Identity) -> Result<bool> {
+        let refs: Vec<FileRef> = self
+            .storage
+            .synced_store_files(None)
+            .await?
+            .iter()
+            .filter_map(reference)
+            .collect();
+        let mut conn = self.storage.pool().acquire().await?;
+        let statuses =
+            fongo_sync_client::file_status(&mut conn, identity.credentials.library_id(), &refs)
+                .await
+                .map_err(engine_error)?;
+        Ok(statuses
+            .into_iter()
+            .any(|s| transfer(s) != FileTransfer::Idle))
+    }
+
+    /// The files sync carries, one book's or every book's, with whether this device holds each
+    /// and what waits to move. An unknown book is `NotFound`.
+    pub async fn stored_file_sync(&self, book_id: Option<i64>) -> Result<FileSync> {
+        if let Some(id) = book_id
+            && self.storage.get_book(id).await?.is_none()
+        {
+            return Err(EngineError::NotFound(format!("book id {id}")));
+        }
+        let records = self.storage.synced_store_files(book_id).await?;
+        let refs: Vec<Option<FileRef>> = records.iter().map(reference).collect();
+        let files = self.describe_all(records).await?;
+        let identity = match self.file_identity().await {
+            Ok(identity) => Some(identity),
+            Err(EngineError::Sync(
+                SyncError::Off | SyncError::NeedsCredentials | SyncError::SchemaMismatch,
+            )) => None,
+            Err(e) => return Err(e),
+        };
+        let paused = if identity.is_none() {
+            Some(FilesPaused::SyncOff)
+        } else if self.storage.file_home().await?.home != FileHome::Bookmole {
+            Some(FilesPaused::CalibreHome)
+        } else {
+            None
+        };
+        let mut transfers = vec![FileTransfer::Idle; files.len()];
+        if let Some(identity) = identity {
+            let known: Vec<FileRef> = refs.iter().flatten().copied().collect();
+            let mut conn = self.storage.pool().acquire().await?;
+            let mut statuses = fongo_sync_client::file_status(
+                &mut conn,
+                identity.credentials.library_id(),
+                &known,
+            )
+            .await
+            .map_err(engine_error)?
+            .into_iter();
+            for (slot, r) in transfers.iter_mut().zip(&refs) {
+                if r.is_some()
+                    && let Some(status) = statuses.next()
+                {
+                    *slot = transfer(status);
+                }
+            }
+        }
+        Ok(FileSync {
+            paused,
+            files: files
+                .into_iter()
+                .zip(transfers)
+                .map(|(file, transfer)| SyncedFile { file, transfer })
+                .collect(),
+        })
+    }
+
+    /// Fetches a book's file that another device holds, now. A file this device already holds
+    /// under another book is copied from there. The request outlives a failure: later syncs carry
+    /// it on until the file is here.
+    pub async fn fetch_stored_file(&self, file_id: i64) -> Result<FetchOutcome> {
+        self.fetch_stored_file_via(file_id, HttpTransport::new)
+            .await
+    }
+
+    pub(crate) async fn fetch_stored_file_via<T: Transport>(
+        &self,
+        file_id: i64,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<FetchOutcome> {
+        let file = self.carried_file(file_id).await?;
+        let location = self.store_location().await?;
+        if book_store::presence(&location.root, location.state, &file) == Presence::Present {
+            return Ok(FetchOutcome::Here(self.describe_stored(file_id).await?));
+        }
+        let (Some(content), Some(book_id)) = (reference(&file), file.book_id) else {
+            return Err(EngineError::InvalidInput(format!(
+                "stored file id {file_id} belongs to no book, so no device fetches it"
+            )));
+        };
+        if self.storage.file_home().await?.home != FileHome::Bookmole {
+            return Err(EngineError::InvalidInput(
+                "this library's files live in calibre on this device; make Bookmole their home \
+                 to fetch them from other devices"
+                    .into(),
+            ));
+        }
+        if !writable(&location) {
+            return Err(EngineError::StoreUnavailable {
+                root: location.root,
+                state: location.state,
+            });
+        }
+        let copies = self.storage.store_files_of(&content).await?;
+        let here = copies.iter().find(|r| {
+            r.id != file_id
+                && book_store::presence(&location.root, location.state, r) == Presence::Present
+        });
+        if let Some(path) = here.and_then(|r| {
+            r.place
+                .as_ref()
+                .and_then(|p| crate::store_path::resolve(&location.root, &p.rel_path).ok())
+        }) {
+            book_store::add(&self.storage, &location, book_id, &path, None).await?;
+            return Ok(FetchOutcome::Here(self.describe_stored(file_id).await?));
+        }
+        let identity = self.file_identity().await?;
+        let transport = transport(identity.origin.clone())?;
+        let replica = replica()?;
+        let _turn = self.sync.files.lock().await;
+        let store = BookFiles::new(self.storage.clone(), location, Some(file_id));
+        let mut conn = self.file_connection().await?;
+        let fetched = fongo_sync_client::fetch(
+            &mut conn,
+            &replica,
+            &transport,
+            &identity.credentials,
+            &store,
+            now,
+            content,
+        )
+        .await;
+        conn.close().await.ok();
+        let described = self.describe_stored(file_id).await?;
+        if described.presence == Presence::Present {
+            return Ok(FetchOutcome::Here(described));
+        }
+        Ok(match fetched {
+            Ok(status) => FetchOutcome::Waiting {
+                transfer: transfer(status),
+                failed: None,
+            },
+            Err(e) => {
+                let failed = failure(e);
+                let mut conn = self.storage.pool().acquire().await?;
+                let status = fongo_sync_client::file_status(
+                    &mut conn,
+                    identity.credentials.library_id(),
+                    &[content],
+                )
+                .await
+                .map_err(engine_error)?;
+                FetchOutcome::Waiting {
+                    transfer: status
+                        .into_iter()
+                        .next()
+                        .map_or(FileTransfer::Idle, transfer),
+                    failed: Some(failed),
+                }
+            }
+        })
+    }
+
+    /// Lets go of this device's copy of a book's file, to make room, only where sync can promise
+    /// the file can be had again: the server holds it whole and nothing written here that names
+    /// it is unsent. Otherwise the copy is kept. The record stays, and fetching brings it back.
+    pub async fn drop_stored_file_copy(&self, file_id: i64) -> Result<DropOutcome> {
+        self.drop_stored_file_copy_via(file_id, HttpTransport::new)
+            .await
+    }
+
+    pub(crate) async fn drop_stored_file_copy_via<T: Transport>(
+        &self,
+        file_id: i64,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<DropOutcome> {
+        let file = self.carried_file(file_id).await?;
+        let location = self.store_location().await?;
+        if book_store::presence(&location.root, location.state, &file) != Presence::Present {
+            return Err(EngineError::InvalidInput(format!(
+                "this device does not hold stored file id {file_id}"
+            )));
+        }
+        let Some(content) = reference(&file) else {
+            return Err(EngineError::InvalidInput(format!(
+                "stored file id {file_id} is not carried by sync, so this copy may be the only one"
+            )));
+        };
+        let identity = self.file_identity().await?;
+        let transport = transport(identity.origin.clone())?;
+        let replica = replica()?;
+        let _turn = self.sync.files.lock().await;
+        let mut conn = self.file_connection().await?;
+        let may = fongo_sync_client::may_drop(
+            &mut conn,
+            &replica,
+            &transport,
+            &identity.credentials,
+            now,
+            &[content.hash],
+        )
+        .await;
+        conn.close().await.ok();
+        if may.map_err(engine_error)?.first() != Some(&true) {
+            return Ok(DropOutcome::Kept);
+        }
+        book_store::drop_copy(&self.storage, &location, &file).await?;
+        Ok(DropOutcome::Dropped)
+    }
+
+    async fn carried_file(&self, file_id: i64) -> Result<StoreFile> {
+        self.storage
+            .store_file(file_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("stored file id {file_id}")))
+    }
+}

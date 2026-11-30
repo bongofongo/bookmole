@@ -26,7 +26,7 @@ mod search_cache;
 mod settings;
 mod sidecar_seen;
 mod store_files;
-pub(crate) use store_files::{Arrival, NewStoreFile};
+pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
 pub(crate) mod synced;
 
 pub use annotation_alternatives::AnnotationAlternative;
@@ -812,6 +812,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replica.collect(&mut conn).await.unwrap(), 1);
+    }
+
+    /// A library synced before book files did gets them on its update: each file of a book is
+    /// sent once, naming its bytes as the kernel names files, and a file left behind is not.
+    #[tokio::test]
+    async fn an_update_sends_the_book_files_a_library_held_before_they_synced() {
+        use sqlx::Connection;
+        use sqlx::migrate::Migrate;
+
+        const FIRST_LATER: i64 = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("app.db").display());
+        let opts = SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        conn.ensure_migrations_table().await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < FIRST_LATER) {
+            conn.apply(m).await.unwrap();
+        }
+        let book: i64 = sqlx::query_scalar(
+            "INSERT INTO books (title, created_at, last_modified)
+             VALUES ('Middlemarch', 0, 0) RETURNING id",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let bytes = b"Middlemarch, a study of provincial life";
+        let file = fongo_sync_client::protocol::FileRef::of(bytes);
+        let sha = sha256_hex(&file.hash);
+        for (book_id, sha) in [(Some(book), sha.as_str()), (None, &"ab".repeat(32))] {
+            sqlx::query(
+                "INSERT INTO store_files (book_id, format, sha256, size, added_at)
+                 VALUES (?, 'epub', ?, ?, 0)",
+            )
+            .bind(book_id)
+            .bind(sha)
+            .bind(bytes.len() as i64)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let earlier = crate::sync::registry()
+            .unwrap()
+            .collections()
+            .iter()
+            .filter(|c| c.name != "store_files")
+            .cloned()
+            .collect();
+        let replica =
+            fongo_sync_sqlite::Replica::new(fongo_sync_sqlite::Registry::new(earlier).unwrap());
+        replica.install(&mut conn).await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
+        replica.acknowledge(&mut conn, sent.through).await.unwrap();
+        conn.close().await.unwrap();
+
+        let s = Storage::connect(&url).await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        while replica.install_step(&mut conn, 100).await.unwrap().more {}
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        let contents: Vec<&fongo_sync_sqlite::core::Value> = out
+            .changes
+            .iter()
+            .filter(|c| c.collection == "store_files" && c.field == "content")
+            .map(|c| &c.value)
+            .collect();
+        assert_eq!(
+            contents,
+            [&fongo_sync_sqlite::core::Value::Blob(file.encode())],
+            "{:?}",
+            out.changes
+        );
+        assert_eq!(
+            replica.refers(&mut conn, &[file.hash]).await.unwrap(),
+            [true]
+        );
+    }
+
+    /// The migration's reference is the kernel's, byte for byte, at every length of size.
+    #[tokio::test]
+    async fn the_migrated_reference_is_the_kernels() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let sql = include_str!("../../migrations/0040_store_file_sync.sql");
+        let update =
+            &sql[sql.find("UPDATE store_files").unwrap()..sql.find(";\n\n-- A device").unwrap()];
+        let book: i64 = sqlx::query_scalar(
+            "INSERT INTO books (title, created_at, last_modified) VALUES ('Middlemarch', 0, 0)
+             RETURNING id",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        let sha = "0f".repeat(32);
+        for size in [
+            0i64,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            (4 << 20) + 1,
+            (1 << 35) - 1,
+            1 << 35,
+            1 << 49,
+            (1 << 56) - 1,
+            1 << 56,
+            i64::MAX,
+        ] {
+            sqlx::query("DELETE FROM store_files")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO store_files (book_id, format, sha256, size, added_at)
+                 VALUES (?, 'epub', ?, ?, 0)",
+            )
+            .bind(book)
+            .bind(&sha)
+            .bind(size)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE store_files SET content = NULL")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(update).execute(&mut *conn).await.unwrap();
+            let content: Vec<u8> = sqlx::query_scalar("SELECT content FROM store_files")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            let expected = store_files::file_ref(&sha, size).unwrap();
+            assert_eq!(content, expected.encode(), "size {size}");
+            assert_eq!(
+                fongo_sync_client::protocol::FileRef::decode(&content).unwrap(),
+                expected
+            );
+        }
     }
 
     /// What was written before an update is collected before capture is paused for its
