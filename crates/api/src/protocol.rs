@@ -1052,6 +1052,57 @@ pub enum Request {
     /// `sync_busy` when another process is syncing this data directory. Leaving a library that
     /// does not sync is not an error.
     LeaveSyncLibrary,
+    /// `CreateSyncLibrary` on a server that requires an entitlement to create a library:
+    /// `entitlement` is the token its operator issued, sent with this request alone and never
+    /// stored or logged. Repeat it, with the same token or a fresh one, after a lost answer or a
+    /// refused token: it registers nothing twice. `sync_entitlement_refused` when the server could
+    /// not confirm the token; answered with `RecoveryCode`.
+    CreateSyncLibraryWithEntitlement {
+        server: String,
+        device_label: String,
+        entitlement: EntitlementDto,
+    },
+    /// The library's standing on its server: whether it takes new changes, and its file storage.
+    /// `not_offered` where the server does not tell it; a lapse then shows only as a sync refused
+    /// with `sync_lapsed`. Changes nothing. Answered with `SyncLibraryStatus`.
+    SyncLibraryStatus,
+    /// Presents a renewed entitlement token for this library, as after the reader pays again.
+    /// Never stored or logged. `sync_entitlement_refused` when the server could not confirm it,
+    /// `sync_not_offered` when the server takes renewals only from its operator. After a lost
+    /// answer, ask `SyncLibraryStatus` rather than present it again. Answered with `SyncStanding`.
+    PresentSyncEntitlement {
+        entitlement: EntitlementDto,
+    },
+    /// The library's devices as its server lists them, removed ones included, each with the name
+    /// the library gave it. Answered with `SyncDevices`.
+    SyncDevices,
+    /// Names a device, by its id from `SyncDevices`, on every device of the library from their
+    /// next sync. Needs no server. `invalid_input` for a malformed id or a name that is empty,
+    /// over 64 characters or holds a line break.
+    RenameSyncDevice {
+        device: String,
+        name: String,
+    },
+    /// Removes a device, by its id from `SyncDevices`, from the library on its server, which then
+    /// refuses all it asks; this device may name itself. What the removed device had not sent
+    /// arrives only if it rejoins with the recovery code. Removing the last device not removed
+    /// is allowed: warn that only the recovery code adds one again. Safe to repeat. `not_found`
+    /// for an id the library does not list; `sync_server_fault` when the server answers without
+    /// removing a device it lists (that device may still have access); `sync_not_offered` when
+    /// the server cannot remove devices. Answered with `SyncRemoval`.
+    RemoveSyncDevice {
+        device: String,
+    },
+    /// Brings this device back after it was removed, keeping everything written here, which the
+    /// next `SyncNow` sends. Asks for the recovery code so a removal cannot be undone by a tap.
+    /// `invalid_input` for another library's code, `sync_device_limit` when the library has no
+    /// free place. Changes nothing on a device that was not removed.
+    RejoinSyncLibrary {
+        recovery_code: RecoveryCodeDto,
+    },
+    /// A name for this device to offer when creating or joining: the computer's name, or "This
+    /// computer". Answered with `Text`.
+    DefaultSyncDeviceName,
     /// Rows that may be one thing recorded twice and that nothing merges on its own: copies of
     /// one book of the same form and tenure; readings of one book finished on one day, or put
     /// down having begun on one day; books with neither ISBN under one filing title and author,
@@ -1332,6 +1383,10 @@ pub enum Response {
     RecoveryCode(RecoveryCodeDto),
     SyncOutcome(SyncOutcomeDto),
     PossibleDuplicates(PossibleDuplicatesDto),
+    SyncLibraryStatus(SyncLibraryStatusDto),
+    SyncStanding(SyncStandingDto),
+    SyncDevices(SyncDevicesDto),
+    SyncRemoval(SyncRemovalDto),
 
     FileHome(FileHomeStateDto),
     StoreLocation(StoreLocationDto),

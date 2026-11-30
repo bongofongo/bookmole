@@ -204,6 +204,14 @@ JoinSyncLibrary server recovery_code device_label
 SyncNow
 SyncRecoveryCode
 LeaveSyncLibrary
+CreateSyncLibraryWithEntitlement server device_label entitlement
+SyncLibraryStatus
+PresentSyncEntitlement entitlement
+SyncDevices
+RenameSyncDevice device name
+RemoveSyncDevice device
+RejoinSyncLibrary recovery_code
+DefaultSyncDeviceName
 PossibleDuplicates
 MergeCopies keep other
 MergeReadings keep other
