@@ -13,6 +13,10 @@
 --   'calibre', what every library did before this table existed.
 -- * `root` is the store's folder, absolute. NULL means the default, a folder
 --   beside the notes vault in the data directory.
+-- * `store_id` is a random id this library writes into a marker file in the
+--   store's folder when the folder is chosen or first used. A folder without
+--   the marker (an empty mount point, someone else's folder) is not this
+--   library's store, and nothing is written into it. NULL until first used.
 -- * `calibre_copy_owed_since` is when the reader made Bookmole the home, so the
 --   one copy of calibre's files into the store is owed; `calibre_copy_done_at`
 --   is when that copy finished. Making calibre the home again clears neither;
@@ -25,6 +29,7 @@ CREATE TABLE file_home (
     id                      INTEGER PRIMARY KEY CHECK (id = 1),
     home                    TEXT NOT NULL CHECK (home IN ('calibre', 'bookmole')),
     root                    TEXT,
+    store_id                TEXT,
     calibre_copy_owed_since INTEGER,
     calibre_copy_done_at    INTEGER,
     updated_at              INTEGER NOT NULL

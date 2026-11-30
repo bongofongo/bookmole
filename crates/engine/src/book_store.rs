@@ -8,8 +8,15 @@
 //! that is not mounted is reported as a [`StoreState`]; it never makes a file count as gone, and
 //! nothing here deletes a reader's file.
 //!
+//! The store's folder carries a marker file holding this library's id. A folder without it (an
+//! empty mount point, a folder of someone else's) is never written to; only the default folder is
+//! ever made, and nothing creates a folder the reader chose. Every create, rename and delete goes
+//! through `store_fs`, relative to folders held open. Listing, status and an ordinary open write
+//! nothing into the folder.
+//!
 //! The same bytes under two books are two files, each in its own book's folder: no hard links and
-//! no sharing.
+//! no sharing. `store_files` points at books without a foreign key, and the sync registry does not
+//! name it; how it should follow two books folded into one is decided with the sync kernel.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,19 +25,23 @@ use crate::book::Book;
 use crate::error::{EngineError, Result};
 use crate::files;
 use crate::storage::{Arrival, FileHome, NewStoreFile, Storage, StoreFile, now_unix};
+use crate::store_fs::{self, Dir, Kind};
 use crate::store_path::{self, INCOMING, Refusal};
+
+/// The marker file in the store's folder; it holds the library's store id.
+pub const MARKER: &str = ".bookmole-store";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A temp file left in `.incoming/` by a run that stopped is removed once it has been still this
-/// long; a copy in progress keeps touching its file.
+/// long and no process holds its lock; a copy in progress holds the lock and keeps writing.
 const STRAY_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What the store's folder is like now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreState {
     Ready,
-    /// The default folder, not made yet; the first file added makes it.
+    /// The default folder, not made or not set up yet; the first file added does both.
     NotCreated,
     /// Nothing is at the path: moved, deleted, or on a drive that is not mounted.
     Missing,
@@ -38,6 +49,9 @@ pub enum StoreState {
     ReadOnly,
     /// The folder is there but cannot be listed.
     Unreadable,
+    /// The folder is there but is not this library's store: it lacks the marker (an empty mount
+    /// point of a drive that is not connected, say). Nothing is written into it.
+    NotThisStore,
 }
 
 impl std::fmt::Display for StoreState {
@@ -49,6 +63,7 @@ impl std::fmt::Display for StoreState {
             StoreState::NotAFolder => "not a folder",
             StoreState::ReadOnly => "read-only",
             StoreState::Unreadable => "unreadable",
+            StoreState::NotThisStore => "not this library's book store",
         })
     }
 }
@@ -145,7 +160,8 @@ pub struct CalibreCopyEntry {
 pub struct CalibreCopyReport {
     pub dry_run: bool,
     pub owed_since: Option<i64>,
-    /// Set once every file was copied or reported; after that calibre is not followed.
+    /// Set once every file is copied; after that calibre is not followed. A file not copied for
+    /// any reason keeps the copy owed, and running it again carries on.
     pub done_at: Option<i64>,
     pub entries: Vec<CalibreCopyEntry>,
 }
@@ -166,74 +182,57 @@ pub struct StoreMove {
     pub outcome: MoveOutcome,
 }
 
-/// What the folder is like, by metadata only: a read-only folder reads as `Ready` here, and
-/// [`writable`] finds out.
-pub(crate) fn state_of(root: &Path, is_default: bool) -> StoreState {
-    match looked(root, is_default) {
-        Ok(()) => StoreState::Ready,
-        Err(state) => state,
+fn marker_in(root: &Path) -> Option<String> {
+    let path = root.join(MARKER);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 256 {
+        return None;
     }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
-/// [`state_of`], and for a folder that is there, whether a file can be made in it: writes an
-/// empty probe file and removes it.
-pub(crate) fn probed_state_of(root: &Path, is_default: bool) -> StoreState {
-    if let Err(state) = looked(root, is_default) {
-        return state;
-    }
-    let probe = root.join(format!(".bookmole-probe-{}", std::process::id()));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            std::fs::remove_file(&probe).ok();
-            StoreState::Ready
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => StoreState::Ready,
-        Err(_) => StoreState::ReadOnly,
-    }
+fn is_empty_folder(names: &[String]) -> bool {
+    names.iter().all(|n| n == ".DS_Store")
 }
 
-fn looked(root: &Path, is_default: bool) -> std::result::Result<(), StoreState> {
+/// What the folder is like, by metadata only: nothing is written. Writability is what the
+/// permissions say; a write proves it.
+pub(crate) fn state_of(root: &Path, is_default: bool, store_id: Option<&str>) -> StoreState {
     let meta = match std::fs::metadata(root) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(if is_default && root.parent().is_some_and(Path::is_dir) {
+            return if is_default && root.parent().is_some_and(Path::is_dir) {
                 StoreState::NotCreated
             } else {
                 StoreState::Missing
-            });
+            };
         }
-        Err(_) => return Err(StoreState::Unreadable),
+        Err(_) => return StoreState::Unreadable,
     };
     if !meta.is_dir() {
-        return Err(StoreState::NotAFolder);
+        return StoreState::NotAFolder;
     }
-    if std::fs::read_dir(root).is_err() {
-        return Err(StoreState::Unreadable);
-    }
-    Ok(())
-}
-
-/// Only the default folder is ever created: a chosen one that is missing may be a drive that is not
-/// mounted, and creating it would write onto another disk.
-pub(crate) fn writable(location: &StoreLocation) -> Result<&Path> {
-    let state = match location.state {
-        StoreState::Ready => probed_state_of(&location.root, location.is_default),
-        other => other,
+    let names: Vec<String> = match std::fs::read_dir(root) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect(),
+        Err(_) => return StoreState::Unreadable,
     };
-    match state {
-        StoreState::Ready => Ok(&location.root),
-        StoreState::NotCreated => {
-            std::fs::create_dir_all(&location.root)?;
-            Ok(&location.root)
-        }
-        state => Err(EngineError::StoreUnavailable {
-            root: location.root.clone(),
-            state,
-        }),
+    let marked = store_id.is_some() && marker_in(root).as_deref() == store_id;
+    if !marked {
+        return if is_default && is_empty_folder(&names) {
+            StoreState::NotCreated
+        } else {
+            StoreState::NotThisStore
+        };
+    }
+    if store_fs::writable(root) {
+        StoreState::Ready
+    } else {
+        StoreState::ReadOnly
     }
 }
 
@@ -250,20 +249,226 @@ fn refused(rel_path: &str, why: Refusal) -> EngineError {
     EngineError::InvalidInput(format!("the store path {rel_path:?} {detail}"))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (
-        crate::notes::file_identity(a),
-        crate::notes::file_identity(b),
-    ) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+fn unavailable(root: &Path, state: StoreState) -> EngineError {
+    EngineError::StoreUnavailable {
+        root: root.to_path_buf(),
+        state,
     }
+}
+
+/// The store held open for writing, its marker checked through the handle.
+pub(crate) struct OpenStore {
+    root: PathBuf,
+    dir: Dir,
+}
+
+impl OpenStore {
+    fn open(root: &Path, store_id: &str) -> Result<OpenStore> {
+        let dir = Dir::open_root(root).map_err(|_| unavailable(root, StoreState::Missing))?;
+        let marked = dir
+            .open_read(MARKER)
+            .ok()
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut s = String::new();
+                f.read_to_string(&mut s).ok().map(|_| s)
+            })
+            .is_some_and(|s| s.trim() == store_id);
+        if !marked {
+            return Err(unavailable(root, StoreState::NotThisStore));
+        }
+        Ok(OpenStore {
+            root: root.to_path_buf(),
+            dir,
+        })
+    }
+
+    /// The folder held open is still the one at the store's path: it was not moved away or
+    /// unmounted while work was under way.
+    fn still_there(&self) -> bool {
+        match (
+            Dir::open_root(&self.root).and_then(|d| d.id()),
+            self.dir.id(),
+        ) {
+            (Ok(now), Ok(held)) => now == held,
+            _ => false,
+        }
+    }
+
+    fn check_still_there(&self) -> Result<()> {
+        if self.still_there() {
+            Ok(())
+        } else {
+            Err(unavailable(&self.root, StoreState::Missing))
+        }
+    }
+
+    fn io(&self, what: &str, e: std::io::Error) -> EngineError {
+        if matches!(e.kind(), std::io::ErrorKind::PermissionDenied) || e.raw_os_error() == Some(30)
+        {
+            return unavailable(&self.root, StoreState::ReadOnly);
+        }
+        if !self.still_there() {
+            return unavailable(&self.root, StoreState::Missing);
+        }
+        EngineError::InvalidInput(format!(
+            "the store path {what:?} cannot be used: {e} (a link, or not a folder)"
+        ))
+    }
+
+    /// The folder of `rel` and its last name, the folder made when `create`.
+    fn parent_of<'a>(&self, rel: &'a str, create: bool) -> Result<(Dir, &'a str)> {
+        if !store_path::is_plain(rel) {
+            return Err(refused(rel, Refusal::NotPlain));
+        }
+        let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let dir = self.dir.walk(folder, create).map_err(|e| self.io(rel, e))?;
+        Ok((dir, name))
+    }
+
+    /// A regular file at `rel`, if one is there.
+    fn file_at(&self, rel: &str) -> Option<(Dir, String, store_fs::Stat)> {
+        let (dir, name) = self.parent_of(rel, false).ok()?;
+        let stat = dir.stat(name).ok()??;
+        (stat.kind == Kind::File).then(|| (dir, name.to_string(), stat))
+    }
+}
+
+/// Opens the store to write: the default folder is made and marked on first use; any other must
+/// already carry this library's marker.
+pub(crate) async fn open_for_write(
+    storage: &Storage,
+    location: &StoreLocation,
+) -> Result<OpenStore> {
+    let home = storage.file_home().await?;
+    let state = state_of(
+        &location.root,
+        location.is_default,
+        home.store_id.as_deref(),
+    );
+    match state {
+        StoreState::Ready => {}
+        StoreState::NotCreated if location.is_default => {
+            match std::fs::create_dir(&location.root) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            adopt(storage, &location.root).await?;
+        }
+        state => return Err(unavailable(&location.root, state)),
+    }
+    let id = storage
+        .file_home()
+        .await?
+        .store_id
+        .ok_or_else(|| unavailable(&location.root, StoreState::NotThisStore))?;
+    OpenStore::open(&location.root, &id)
+}
+
+/// Makes `root` this library's store: an empty folder gets the marker, a folder already marked with
+/// this library's id is taken as it is. Anything else is refused and nothing is written.
+pub(crate) async fn adopt(storage: &Storage, root: &Path) -> Result<()> {
+    let dir = Dir::open_root(root)?;
+    let names = dir.names()?;
+    let ours = match storage.file_home().await?.store_id {
+        Some(id) => id,
+        None => {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|e| EngineError::Other(format!("no randomness for a store id: {e}")))?;
+            let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            storage.set_store_id(&id).await?;
+            id
+        }
+    };
+    if names.iter().any(|n| n == MARKER) {
+        return if marker_in(root).as_deref() == Some(ours.as_str()) {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidInput(format!(
+                "{} is another library's book store",
+                root.display()
+            )))
+        };
+    }
+    if !is_empty_folder(&names) {
+        return Err(EngineError::InvalidInput(format!(
+            "{} has other files in it: choose an empty folder, or the book store's folder where it now is",
+            root.display()
+        )));
+    }
+    use std::io::Write;
+    let mut marker = dir.create_new(MARKER)?;
+    marker.write_all(ours.as_bytes())?;
+    marker.sync_all()?;
+    dir.sync()?;
+    Ok(())
+}
+
+/// A temp file in `.incoming/`, created exclusively and locked while it is written.
+fn new_temp(store: &OpenStore) -> Result<(Dir, String, store_fs::Held)> {
+    let mut last = None;
+    for _ in 0..3 {
+        let incoming = store
+            .dir
+            .sub(INCOMING, true)
+            .map_err(|e| store.io(INCOMING, e))?;
+        let mut nonce = [0u8; 4];
+        getrandom::fill(&mut nonce).ok();
+        let name = format!(
+            "{}-{}-{:02x}{:02x}{:02x}{:02x}.part",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+            nonce[0],
+            nonce[1],
+            nonce[2],
+            nonce[3]
+        );
+        match incoming.create_new(&name) {
+            Ok(file) => {
+                incoming.sync().ok();
+                return Ok((incoming, name, store_fs::hold(file)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => last = Some(e),
+            Err(e) => return Err(store.io(&name, e)),
+        }
+    }
+    Err(store.io(
+        INCOMING,
+        last.unwrap_or_else(|| std::io::Error::other("no temp file")),
+    ))
+}
+
+fn copy_into(src: &Path, mut held: store_fs::Held) -> Result<(store_fs::Held, String, i64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut reader = std::fs::File::open(src)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size: i64 = 0;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        held.file().write_all(&buf[..n])?;
+        size += n as i64;
+    }
+    held.file().sync_all()?;
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((held, hex, size))
 }
 
 /// A book's file in the store: copied from `src` while hashing, then put at its readable path.
 pub(crate) async fn add(
     storage: &Storage,
-    root: &Path,
+    location: &StoreLocation,
     book_id: i64,
     src: &Path,
     copied_from: Option<&str>,
@@ -278,185 +483,213 @@ pub(crate) async fn add(
             src.display()
         )));
     }
+    let store = open_for_write(storage, location).await?;
     let format = files::format_of(src);
-    let tmp_rel = format!(
-        "{INCOMING}/{}-{}.part",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let incoming = store_path::resolve(root, INCOMING).map_err(|why| refused(INCOMING, why))?;
-    std::fs::create_dir_all(&incoming)?;
-    let tmp = store_path::resolve(root, &tmp_rel).map_err(|why| refused(&tmp_rel, why))?;
-    let (from, to) = (src.to_path_buf(), tmp.clone());
-    let copied = tokio::task::spawn_blocking(move || files::copy_and_hash_into_new(&from, &to))
+    let (incoming, name, held) = new_temp(&store)?;
+    let temp_id = held_id(&incoming, &name);
+    let source = src.to_path_buf();
+    let copied = tokio::task::spawn_blocking(move || copy_into(&source, held))
         .await
-        .map_err(|e| EngineError::Other(format!("copy task: {e}")))?;
-    let (sha256, size) = copied?;
-    let original_name = src.file_name().map(|n| n.to_string_lossy().into_owned());
-
-    let result = async {
-        if let Some(existing) = storage.store_file_for(book_id, &sha256).await? {
-            let here = existing.place.as_ref().is_some_and(|p| {
-                p.pending_path.is_none() && p.damaged_at.is_none() && on_disk(root, &existing)
-            });
-            if here {
-                std::fs::remove_file(&tmp).ok();
-                return Ok((AddOutcome::AlreadyHeld, existing.id));
-            }
-            let current = existing.place.as_ref().map(|p| p.rel_path.as_str());
-            let dest = planned_path(
-                storage,
-                root,
-                &book,
-                Some(existing.id),
-                current,
-                &sha256,
-                &format,
-            )
-            .await?;
-            prepare(root, &dest)?;
-            storage
-                .replace_store_place(
-                    existing.id,
-                    &Arrival {
-                        rel_path: &tmp_rel,
-                        pending_path: &dest,
-                        copied_from,
-                    },
-                )
-                .await?;
-            let damaged = existing.place.as_ref().is_some_and(|p| p.rel_path == dest);
-            let replace = if damaged {
-                Replace::Damaged
-            } else {
-                Replace::Never
+        .map_err(|e| EngineError::Other(format!("copy task: {e}")));
+    let result = match copied {
+        Ok(Ok((held, sha256, size))) => {
+            let original_name = src.file_name().map(|n| n.to_string_lossy().into_owned());
+            let arriving = Arriving {
+                book: &book,
+                incoming: &incoming,
+                name: &name,
+                format: &format,
+                sha256: &sha256,
+                size,
+                original_name: original_name.as_deref(),
+                copied_from,
             };
-            finish_move_replacing(storage, root, existing.id, &tmp_rel, &dest, replace).await?;
-            return Ok((AddOutcome::Restored, existing.id));
+            let placed = place_new(storage, &store, &arriving).await;
+            drop(held);
+            placed
         }
-        let dest = planned_path(storage, root, &book, None, None, &sha256, &format).await?;
-        prepare(root, &dest)?;
-        let id = storage
+        Ok(Err(e)) | Err(e) => Err(e),
+    };
+    if let Some(id) = temp_id {
+        store_fs::remove_listed(&incoming, &name, id).ok();
+    }
+    store.dir.remove_dir(INCOMING).ok();
+    result
+}
+
+fn held_id(dir: &Dir, name: &str) -> Option<store_fs::FileId> {
+    dir.stat(name).ok().flatten().map(|s| s.id)
+}
+
+struct Arriving<'a> {
+    book: &'a Book,
+    incoming: &'a Dir,
+    name: &'a str,
+    format: &'a str,
+    sha256: &'a str,
+    size: i64,
+    original_name: Option<&'a str>,
+    copied_from: Option<&'a str>,
+}
+
+async fn place_new(
+    storage: &Storage,
+    store: &OpenStore,
+    a: &Arriving<'_>,
+) -> Result<(AddOutcome, i64)> {
+    let book_id = a.book.id.unwrap_or_default();
+    store.check_still_there()?;
+    if let Some(existing) = storage.store_file_for(book_id, a.sha256).await? {
+        let here = existing.place.as_ref().is_some_and(|p| {
+            p.pending_path.is_none() && p.damaged_at.is_none() && on_disk(&store.root, &existing)
+        });
+        if here {
+            return Ok((AddOutcome::AlreadyHeld, existing.id));
+        }
+        let current = existing.place.as_ref().map(|p| p.rel_path.as_str());
+        let dest = planned_path(
+            storage,
+            &store.root,
+            a.book,
+            Some(existing.id),
+            current,
+            a.sha256,
+            a.format,
+        )
+        .await?;
+        let replace = current == Some(dest.as_str());
+        place_into(store, a.incoming, a.name, &dest, replace)?;
+        storage
+            .set_store_place(existing.id, &dest, a.copied_from)
+            .await?;
+        return Ok((AddOutcome::Restored, existing.id));
+    }
+    let tmp_rel = format!("{INCOMING}/{}", a.name);
+    for _ in 0..3 {
+        let dest =
+            planned_path(storage, &store.root, a.book, None, None, a.sha256, a.format).await?;
+        let inserted = storage
             .insert_store_file(
                 &NewStoreFile {
                     book_id,
-                    format: &format,
-                    sha256: &sha256,
-                    size,
-                    original_name: original_name.as_deref(),
+                    format: a.format,
+                    sha256: a.sha256,
+                    size: a.size,
+                    original_name: a.original_name,
                 },
                 &Arrival {
                     rel_path: &tmp_rel,
                     pending_path: &dest,
-                    copied_from,
+                    copied_from: a.copied_from,
                 },
             )
-            .await?;
-        finish_move(storage, root, id, &tmp_rel, &dest).await?;
-        Ok((AddOutcome::Added, id))
+            .await;
+        let id = match inserted {
+            Ok(id) => id,
+            Err(EngineError::Db(sqlx::Error::Database(db))) if db.is_unique_violation() => {
+                if let Some(existing) = storage.store_file_for(book_id, a.sha256).await? {
+                    return Ok((AddOutcome::AlreadyHeld, existing.id));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let placed = store
+            .check_still_there()
+            .and_then(|()| place_into(store, a.incoming, a.name, &dest, false));
+        if let Err(e) = placed {
+            storage.delete_store_file(id).await?;
+            return Err(e);
+        }
+        storage.finish_store_move(id).await?;
+        return Ok((AddOutcome::Added, id));
     }
-    .await;
-    if result.is_err() && tmp.is_file() && !recorded_at(storage, &tmp_rel).await {
-        std::fs::remove_file(&tmp).ok();
-    }
-    result
-}
-
-async fn recorded_at(storage: &Storage, rel_path: &str) -> bool {
-    storage
-        .store_path_taken(&store_path::key(rel_path), None)
-        .await
-        .unwrap_or(true)
+    Err(EngineError::InvalidInput(format!(
+        "no free name in the book store for book id {book_id}"
+    )))
 }
 
 fn on_disk(root: &Path, file: &StoreFile) -> bool {
     file.place
         .as_ref()
         .and_then(|p| store_path::resolve(root, &p.rel_path).ok())
-        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|p| std::fs::symlink_metadata(p).ok())
         .is_some_and(|m| m.is_file() && m.len() as i64 == file.size)
 }
 
-/// Moves a recorded file from `from` to its pending path `to` and confirms it. On a failed rename
-/// the pending path is cleared and the file stays where it is recorded.
-async fn finish_move(
-    storage: &Storage,
-    root: &Path,
-    file_id: i64,
-    from: &str,
+/// Renames `from_name` in `from` to `to` (relative to the store), making its folders. Refused when
+/// anything is at `to`, unless `replace` and it is a regular file (the damaged file a re-add
+/// repairs), or it is the same file (a change of case on a disk that ignores case).
+fn place_into(
+    store: &OpenStore,
+    from: &Dir,
+    from_name: &str,
     to: &str,
+    replace: bool,
 ) -> Result<()> {
-    finish_move_replacing(storage, root, file_id, from, to, Replace::Never).await
-}
-
-/// Whether a move may land on a file already there: only on the damaged file it repairs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Replace {
-    Never,
-    Damaged,
-}
-
-async fn finish_move_replacing(
-    storage: &Storage,
-    root: &Path,
-    file_id: i64,
-    from: &str,
-    to: &str,
-    replace: Replace,
-) -> Result<()> {
-    let moved = move_file(root, from, to, replace);
-    if let Err(e) = moved {
-        storage.set_store_pending(file_id, None).await?;
-        return Err(e);
+    let (dest, name) = store.parent_of(to, true)?;
+    let source = from.stat(from_name).map_err(|e| store.io(to, e))?;
+    match dest.stat(name).map_err(|e| store.io(to, e))? {
+        None => {}
+        Some(s) if replace && s.kind == Kind::File => {}
+        Some(s) if source.is_some_and(|src| src.id == s.id && s.id != (0, 0)) => {}
+        Some(_) => {
+            return Err(EngineError::InvalidInput(format!(
+                "{} is already taken in the book store",
+                store.root.join(to).display()
+            )));
+        }
     }
-    storage.finish_store_move(file_id).await?;
-    remove_empty_folders(root, from);
+    store.check_still_there()?;
+    from.rename(from_name, &dest, name)
+        .map_err(|e| store.io(to, e))?;
+    dest.sync().ok();
+    from.sync().ok();
     Ok(())
 }
 
-/// The folders `to` needs, made, and the file it names, checked again once they exist.
-fn prepare(root: &Path, to: &str) -> Result<PathBuf> {
-    let dest = store_path::resolve(root, to).map_err(|why| refused(to, why))?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    store_path::resolve(root, to).map_err(|why| refused(to, why))
-}
-
-fn move_file(root: &Path, from: &str, to: &str, replace: Replace) -> Result<()> {
-    let src = store_path::resolve(root, from).map_err(|why| refused(from, why))?;
-    let dest = prepare(root, to)?;
-    let taken = match std::fs::symlink_metadata(&dest) {
-        Err(_) => false,
-        Ok(m) if same_file(&src, &dest) && !m.file_type().is_symlink() => false,
-        Ok(m) => replace == Replace::Never || !m.file_type().is_file(),
-    };
-    if taken {
-        return Err(EngineError::InvalidInput(format!(
-            "{} is already taken in the book store",
-            dest.display()
-        )));
-    }
-    std::fs::rename(&src, &dest)?;
+/// Moves a recorded file from `from` to `to`, both relative to the store.
+fn move_within(store: &OpenStore, from: &str, to: &str) -> Result<()> {
+    let (dir, name) = store.parent_of(from, false)?;
+    place_into(store, &dir, name, to, false)?;
+    remove_empty_folders(store, from);
     Ok(())
 }
 
 /// The folders `rel_path` sat in, from the deepest, while each is empty. Never the store itself
 /// nor `.incoming`.
-fn remove_empty_folders(root: &Path, rel_path: &str) {
+fn remove_empty_folders(store: &OpenStore, rel_path: &str) {
     let parts: Vec<&str> = rel_path.split('/').collect();
     for depth in (1..parts.len()).rev() {
         let folder = parts[..depth].join("/");
         if folder == INCOMING {
             break;
         }
-        let Ok(path) = store_path::resolve(root, &folder) else {
+        let parent = parts[..depth - 1].join("/");
+        let Ok(dir) = store.dir.walk(&parent, false) else {
             break;
         };
-        if std::fs::remove_dir(&path).is_err() {
+        if dir.remove_dir(parts[depth - 1]).is_err() {
             break;
         }
     }
+}
+
+/// Moves a recorded file to `to`, recording the move before and confirming it after. A failed
+/// move clears the pending path and leaves the file where it is recorded.
+async fn recorded_move(
+    storage: &Storage,
+    store: &OpenStore,
+    file_id: i64,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    storage.set_store_pending(file_id, Some(to)).await?;
+    if let Err(e) = move_within(store, from, to) {
+        storage.set_store_pending(file_id, None).await?;
+        return Err(e);
+    }
+    storage.finish_store_move(file_id).await
 }
 
 /// Where a file of `book` belongs: the book's folder, then its file name, each the first of a plain
@@ -537,13 +770,15 @@ pub(crate) async fn planned_path(
 /// left to [`reconcile`].
 pub(crate) async fn relocate(
     storage: &Storage,
-    root: &Path,
+    location: &StoreLocation,
     book_id: i64,
     dry_run: bool,
 ) -> Result<Vec<StoreMove>> {
     let Some(book) = storage.get_book(book_id).await? else {
         return Ok(Vec::new());
     };
+    let root = &location.root;
+    let mut store = None;
     let mut moves = Vec::new();
     for file in storage.store_files_for_book(book_id).await? {
         let Some(place) = &file.place else { continue };
@@ -566,8 +801,11 @@ pub(crate) async fn relocate(
         let outcome = if dry_run {
             MoveOutcome::WouldMove
         } else {
-            storage.set_store_pending(file.id, Some(&to)).await?;
-            match finish_move(storage, root, file.id, &place.rel_path, &to).await {
+            if store.is_none() {
+                store = Some(open_for_write(storage, location).await?);
+            }
+            let open = store.as_ref().expect("opened above");
+            match recorded_move(storage, open, file.id, &place.rel_path, &to).await {
                 Ok(()) => MoveOutcome::Moved,
                 Err(e) => MoveOutcome::Failed(e.to_string()),
             }
@@ -583,76 +821,89 @@ pub(crate) async fn relocate(
     Ok(moves)
 }
 
-/// Finishes what an interrupted add or move left: a file found at its pending path is recorded
-/// there, a file still at its old path is moved on, and a file at both or neither is left as
-/// recorded. Then removes temp files no record names that have been still for [`STRAY_AFTER`].
-/// Does nothing while the store's folder cannot be written.
-pub(crate) async fn reconcile(storage: &Storage, root: &Path) -> Result<()> {
+/// Finishes what an interrupted add or move left. A file at its pending path whose hash is the
+/// record's is recorded there; a file still at its old path whose hash is the record's is moved
+/// on; anything else is left as recorded (a file at both paths clears the pending one). Then
+/// removes temp files that no record names, no process holds, and that have been still for
+/// [`STRAY_AFTER`], and `.incoming` once it is empty. Does nothing, and writes nothing, when no
+/// move was left and there is no `.incoming`, or when the folder is not this library's store.
+pub(crate) async fn reconcile(storage: &Storage, location: &StoreLocation) -> Result<()> {
+    let root = &location.root;
     let moving = storage.moving_store_files().await?;
-    if moving.is_empty() && !root.join(INCOMING).is_dir() {
+    if moving.is_empty() && std::fs::symlink_metadata(root.join(INCOMING)).is_err() {
         return Ok(());
     }
-    if probed_state_of(root, false) != StoreState::Ready {
+    let home = storage.file_home().await?;
+    let Some(id) = home.store_id else {
+        return Ok(());
+    };
+    if state_of(root, location.is_default, Some(&id)) != StoreState::Ready {
         return Ok(());
     }
+    let store = OpenStore::open(root, &id)?;
     for file in moving {
         let Some(place) = &file.place else { continue };
         let Some(pending) = place.pending_path.as_deref() else {
             continue;
         };
-        let at = |rel: &str| {
-            store_path::resolve(root, rel)
-                .ok()
-                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+        if !store_path::is_plain(&place.rel_path) || !store_path::is_plain(pending) {
+            continue;
+        }
+        let ours = |at: &(Dir, String, store_fs::Stat)| {
+            at.2.len as i64 == file.size
+                && at.0.hash(&at.1).is_ok_and(|(sha, _)| sha == file.sha256)
         };
-        let size_ok = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() as i64 == file.size);
-        match (at(&place.rel_path), at(pending)) {
-            (None, Some(new)) if size_ok(&new) => {
+        match (store.file_at(&place.rel_path), store.file_at(pending)) {
+            (None, Some(new)) if ours(&new) => {
                 storage.finish_store_move(file.id).await?;
-                remove_empty_folders(root, &place.rel_path);
+                remove_empty_folders(&store, &place.rel_path);
             }
-            (Some(old), None) if size_ok(&old) => {
-                if let Err(e) = finish_move(storage, root, file.id, &place.rel_path, pending).await
-                {
+            (Some(old), None) if ours(&old) => {
+                if let Err(e) = move_within(&store, &place.rel_path, pending) {
                     tracing::warn!(file_id = file.id, error = %e, "could not finish a move in the book store");
+                } else {
+                    storage.finish_store_move(file.id).await?;
                 }
             }
-            (Some(old), Some(new)) if same_file(&old, &new) => {
+            (Some(old), Some(new)) if old.2.id == new.2.id && old.2.id != (0, 0) => {
                 storage.finish_store_move(file.id).await?;
             }
             (Some(_), Some(_)) => storage.set_store_pending(file.id, None).await?,
             _ => {}
         }
     }
-    remove_strays(storage, root).await
+    sweep(storage, &store).await;
+    Ok(())
 }
 
-async fn remove_strays(storage: &Storage, root: &Path) -> Result<()> {
-    let Ok(dir) = store_path::resolve(root, INCOMING) else {
-        return Ok(());
+async fn sweep(storage: &Storage, store: &OpenStore) {
+    let Ok(incoming) = store.dir.sub(INCOMING, false) else {
+        return;
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
+    for name in incoming.names().unwrap_or_default() {
+        if !name.ends_with(".part") {
+            continue;
+        }
+        let Ok(Some(stat)) = incoming.stat(&name) else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else { continue };
-        let still = meta
-            .modified()
-            .ok()
+        let still = stat
+            .modified
             .and_then(|m| m.elapsed().ok())
             .is_some_and(|age| age >= STRAY_AFTER);
-        if !meta.is_file() || !still || !name.ends_with(".part") {
+        if stat.kind != Kind::File || !still {
             continue;
         }
         let rel = format!("{INCOMING}/{name}");
-        if !recorded_at(storage, &rel).await {
-            std::fs::remove_file(entry.path()).ok();
+        let recorded = storage
+            .store_path_taken(&store_path::key(&rel), None)
+            .await
+            .unwrap_or(true);
+        if !recorded {
+            store_fs::remove_listed(&incoming, &name, stat.id).ok();
         }
     }
-    Ok(())
+    store.dir.remove_dir(INCOMING).ok();
 }
 
 /// What this device has of `file`, by metadata only.
@@ -663,13 +914,13 @@ pub(crate) fn presence(root: &Path, state: StoreState, file: &StoreFile) -> Pres
     if !readable_state(state) {
         return Presence::Unavailable;
     }
-    if place.pending_path.is_some() {
-        return Presence::Moving;
-    }
     let Ok(path) = store_path::resolve(root, &place.rel_path) else {
         return Presence::Refused;
     };
-    match std::fs::metadata(&path) {
+    if place.pending_path.is_some() {
+        return Presence::Moving;
+    }
+    match std::fs::symlink_metadata(&path) {
         Ok(m) if m.is_file() => {
             if m.len() as i64 != file.size || place.damaged_at.is_some() {
                 Presence::Damaged
@@ -780,9 +1031,10 @@ pub(crate) async fn verify(
 }
 
 /// The one copy of calibre's files into the store, owed since Bookmole became the home. Resumes
-/// where a stopped run left off; once every file is copied or reported it is done and calibre is
-/// not followed again. A dry run while calibre is the home lists what making Bookmole the home
-/// would copy.
+/// where a stopped run left off, and is done only once every file is copied: a file calibre's
+/// folder does not have now, or that no calibre import has recorded, keeps it owed. Once done it
+/// copies nothing: calibre is not followed. A dry run while calibre is the home lists what making
+/// Bookmole the home would copy.
 pub(crate) async fn copy_from_calibre(
     storage: &Storage,
     location: &StoreLocation,
@@ -804,30 +1056,55 @@ pub(crate) async fn copy_from_calibre(
     if report.done_at.is_some() {
         return Ok(report);
     }
-    let root = if dry_run {
-        location.root.clone()
-    } else {
-        writable(location)?.to_path_buf()
-    };
+    report.entries = copy_calibre_files(storage, location, dry_run, None).await?;
+    let complete = report.entries.iter().all(|e| {
+        matches!(
+            e.outcome,
+            CalibreCopyOutcome::Copied | CalibreCopyOutcome::AlreadyHeld
+        )
+    });
+    if !dry_run && complete {
+        let at = now_unix();
+        storage.set_calibre_copy_done(at).await?;
+        report.done_at = Some(at);
+    }
+    Ok(report)
+}
+
+/// Copies into the store the calibre files of `books` (all books when `None`) that it does not
+/// hold yet. The store's folder is opened again for each file, so one that goes away part-way
+/// stops the run with what was copied kept.
+pub(crate) async fn copy_calibre_files(
+    storage: &Storage,
+    location: &StoreLocation,
+    dry_run: bool,
+    books: Option<&[i64]>,
+) -> Result<Vec<CalibreCopyEntry>> {
+    let wanted = |id: i64| books.is_none_or(|b| b.contains(&id));
+    if !dry_run {
+        let home = storage.file_home().await?;
+        let state = state_of(
+            &location.root,
+            location.is_default,
+            home.store_id.as_deref(),
+        );
+        if !matches!(state, StoreState::Ready | StoreState::NotCreated) {
+            return Err(unavailable(&location.root, state));
+        }
+    }
+    let root = &location.root;
     let (files, bare) = storage.calibre_files().await?;
-    for row in files {
+    let mut entries = Vec::new();
+    for row in files.into_iter().filter(|r| wanted(r.book_id)) {
         let source = PathBuf::from(&row.path);
         let size = std::fs::metadata(&source)
             .ok()
             .filter(|m| m.is_file())
             .map(|m| m.len() as i64);
-        let entry = |outcome| CalibreCopyEntry {
-            book_id: row.book_id,
-            calibre_uuid: row.uuid.clone(),
-            format: Some(row.format.clone()),
-            source: Some(source.clone()),
-            size,
-            outcome,
-        };
         let held = storage
             .store_file_copied_from(row.book_id, &row.path)
             .await?
-            .is_some_and(|f| on_disk(&root, &f));
+            .is_some_and(|f| on_disk(root, &f));
         let outcome = if held {
             CalibreCopyOutcome::AlreadyHeld
         } else if size.is_none() {
@@ -835,17 +1112,24 @@ pub(crate) async fn copy_from_calibre(
         } else if dry_run {
             CalibreCopyOutcome::WouldCopy
         } else {
-            match add(storage, &root, row.book_id, &source, Some(&row.path)).await {
+            match add(storage, location, row.book_id, &source, Some(&row.path)).await {
                 Ok((AddOutcome::AlreadyHeld, _)) => CalibreCopyOutcome::AlreadyHeld,
                 Ok(_) => CalibreCopyOutcome::Copied,
                 Err(e @ EngineError::StoreUnavailable { .. }) => return Err(e),
                 Err(e) => CalibreCopyOutcome::Failed(e.to_string()),
             }
         };
-        report.entries.push(entry(outcome));
+        entries.push(CalibreCopyEntry {
+            book_id: row.book_id,
+            calibre_uuid: row.uuid.clone(),
+            format: Some(row.format.clone()),
+            source: Some(source),
+            size,
+            outcome,
+        });
     }
-    for (book_id, uuid) in bare {
-        report.entries.push(CalibreCopyEntry {
+    for (book_id, uuid) in bare.into_iter().filter(|(b, _)| wanted(*b)) {
+        entries.push(CalibreCopyEntry {
             book_id,
             calibre_uuid: uuid,
             format: None,
@@ -854,63 +1138,80 @@ pub(crate) async fn copy_from_calibre(
             outcome: CalibreCopyOutcome::NotRecorded,
         });
     }
-    let failed = report
-        .entries
-        .iter()
-        .any(|e| matches!(e.outcome, CalibreCopyOutcome::Failed(_)));
-    if !dry_run && !failed {
-        let at = now_unix();
-        storage.set_calibre_copy_done(at).await?;
-        report.done_at = Some(at);
-    }
-    Ok(report)
+    Ok(entries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ID: &str = "0123456789abcdef";
+
+    fn location(root: &Path) -> StoreLocation {
+        StoreLocation {
+            root: root.to_path_buf(),
+            is_default: false,
+            state: StoreState::Ready,
+        }
+    }
+
+    fn mark(root: &Path) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(MARKER), ID).unwrap();
+    }
+
     #[test]
     fn a_missing_chosen_folder_is_missing_and_the_default_is_not_created_yet() {
         let tmp = tempfile::tempdir().unwrap();
         let books = tmp.path().join("books");
-        assert_eq!(state_of(&books, true), StoreState::NotCreated);
-        assert_eq!(state_of(&books, false), StoreState::Missing);
+        assert_eq!(state_of(&books, true, None), StoreState::NotCreated);
+        assert_eq!(state_of(&books, false, Some(ID)), StoreState::Missing);
         assert_eq!(
-            state_of(&tmp.path().join("no/such/drive"), true),
+            state_of(&tmp.path().join("no/such/drive"), true, None),
             StoreState::Missing
         );
         std::fs::write(&books, b"").unwrap();
-        assert_eq!(state_of(&books, false), StoreState::NotAFolder);
+        assert_eq!(state_of(&books, false, Some(ID)), StoreState::NotAFolder);
     }
 
     #[test]
-    fn a_missing_chosen_folder_is_never_created() {
+    fn a_folder_without_this_librarys_marker_is_not_its_store() {
         let tmp = tempfile::tempdir().unwrap();
-        let chosen = StoreLocation {
-            root: tmp.path().join("Volumes/Books"),
-            is_default: false,
-            state: StoreState::Missing,
-        };
-        let err = writable(&chosen).unwrap_err();
-        assert!(matches!(
-            err,
-            EngineError::StoreUnavailable {
-                state: StoreState::Missing,
-                ..
-            }
-        ));
-        assert!(!chosen.root.exists());
+        let mount = tmp.path().join("media/Books");
+        std::fs::create_dir_all(&mount).unwrap();
+        assert_eq!(state_of(&mount, false, Some(ID)), StoreState::NotThisStore);
+        assert_eq!(
+            state_of(&mount, true, Some(ID)),
+            StoreState::NotCreated,
+            "an empty default folder is set up on first use"
+        );
+        std::fs::write(mount.join(MARKER), "another library").unwrap();
+        assert_eq!(state_of(&mount, false, Some(ID)), StoreState::NotThisStore);
+        assert_eq!(state_of(&mount, true, Some(ID)), StoreState::NotThisStore);
+        std::fs::write(mount.join(MARKER), ID).unwrap();
+        assert_eq!(state_of(&mount, false, Some(ID)), StoreState::Ready);
+        assert_eq!(state_of(&mount, false, None), StoreState::NotThisStore);
     }
 
     const OLD: &str = "George Eliot/Middlemarch/Middlemarch.epub";
     const NEW: &str = "George Eliot/Romola/Romola.epub";
+    const EPUB: &[u8] = b"epub";
 
-    /// A store with one recorded file at `OLD`, moving to `NEW`, and the bytes written where
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A marked store with one recorded file at `OLD`, moving to `NEW`, and the bytes written where
     /// `at` says.
-    async fn moving(at: &[&str]) -> (tempfile::TempDir, Storage, i64) {
+    async fn moving(at: &[(&str, &[u8])]) -> (tempfile::TempDir, Storage, i64) {
         let tmp = tempfile::tempdir().unwrap();
+        mark(tmp.path());
         let s = Storage::connect("sqlite::memory:").await.unwrap();
+        s.set_store_id(ID).await.unwrap();
         let book = s
             .upsert_book(
                 &Book {
@@ -926,8 +1227,8 @@ mod tests {
                 &NewStoreFile {
                     book_id: book,
                     format: "epub",
-                    sha256: "aa",
-                    size: 4,
+                    sha256: &sha(EPUB),
+                    size: EPUB.len() as i64,
                     original_name: None,
                 },
                 &Arrival {
@@ -938,10 +1239,10 @@ mod tests {
             )
             .await
             .unwrap();
-        for rel in at {
+        for (rel, bytes) in at {
             let p = tmp.path().join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"epub").unwrap();
+            std::fs::write(&p, bytes).unwrap();
         }
         (tmp, s, id)
     }
@@ -953,8 +1254,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_move_stopped_before_the_rename_is_carried_on() {
-        let (tmp, s, id) = moving(&[OLD]).await;
-        reconcile(&s, tmp.path()).await.unwrap();
+        let (tmp, s, id) = moving(&[(OLD, EPUB)]).await;
+        reconcile(&s, &location(tmp.path())).await.unwrap();
         assert_eq!(recorded(&s, id).await, (NEW.into(), None));
         assert!(tmp.path().join(NEW).is_file());
         assert!(!tmp.path().join(OLD).exists());
@@ -966,56 +1267,147 @@ mod tests {
 
     #[tokio::test]
     async fn a_move_stopped_after_the_rename_is_recorded_where_the_file_is() {
-        let (tmp, s, id) = moving(&[NEW]).await;
-        reconcile(&s, tmp.path()).await.unwrap();
+        let (tmp, s, id) = moving(&[(NEW, EPUB)]).await;
+        reconcile(&s, &location(tmp.path())).await.unwrap();
         assert_eq!(recorded(&s, id).await, (NEW.into(), None));
         assert!(tmp.path().join(NEW).is_file());
     }
 
     #[tokio::test]
     async fn a_stranger_at_the_new_path_is_not_adopted() {
-        let (tmp, s, id) = moving(&[OLD, NEW]).await;
-        reconcile(&s, tmp.path()).await.unwrap();
+        let (tmp, s, id) = moving(&[(OLD, EPUB), (NEW, EPUB)]).await;
+        reconcile(&s, &location(tmp.path())).await.unwrap();
         assert_eq!(recorded(&s, id).await, (OLD.into(), None));
         assert!(tmp.path().join(OLD).is_file() && tmp.path().join(NEW).is_file());
     }
 
     #[tokio::test]
+    async fn a_same_sized_stranger_is_neither_adopted_nor_moved() {
+        let (tmp, s, id) = moving(&[(NEW, b"abcd")]).await;
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert_eq!(recorded(&s, id).await, (OLD.into(), Some(NEW.into())));
+
+        let (tmp, s, id) = moving(&[(OLD, b"abcd")]).await;
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert_eq!(recorded(&s, id).await, (OLD.into(), Some(NEW.into())));
+        assert_eq!(std::fs::read(tmp.path().join(OLD)).unwrap(), b"abcd");
+        assert!(!tmp.path().join(NEW).exists(), "the stranger was not moved");
+    }
+
+    #[tokio::test]
     async fn a_file_at_neither_path_keeps_both_recorded() {
         let (tmp, s, id) = moving(&[]).await;
-        reconcile(&s, tmp.path()).await.unwrap();
+        reconcile(&s, &location(tmp.path())).await.unwrap();
         assert_eq!(recorded(&s, id).await, (OLD.into(), Some(NEW.into())));
     }
 
     #[tokio::test]
-    async fn an_unreachable_store_is_left_alone() {
-        let (tmp, s, id) = moving(&[OLD]).await;
-        reconcile(&s, &tmp.path().join("not mounted"))
+    async fn an_unreachable_or_unmarked_store_is_left_alone() {
+        let (tmp, s, id) = moving(&[(OLD, EPUB)]).await;
+        reconcile(&s, &location(&tmp.path().join("not mounted")))
             .await
             .unwrap();
+        assert_eq!(recorded(&s, id).await, (OLD.into(), Some(NEW.into())));
+        std::fs::remove_file(tmp.path().join(MARKER)).unwrap();
+        reconcile(&s, &location(tmp.path())).await.unwrap();
         assert_eq!(recorded(&s, id).await, (OLD.into(), Some(NEW.into())));
         assert!(tmp.path().join(OLD).is_file());
     }
 
     #[tokio::test]
     async fn a_temp_file_no_record_names_goes_once_it_is_still_and_a_recorded_one_stays() {
-        let (tmp, s, _) = moving(&[OLD]).await;
+        let (tmp, s, _) = moving(&[(OLD, EPUB)]).await;
+        s.set_store_pending(1, None).await.unwrap();
         let incoming = tmp.path().join(INCOMING);
         std::fs::create_dir_all(&incoming).unwrap();
         let stray = incoming.join("1-1.part");
         let fresh = incoming.join("1-2.part");
         std::fs::write(&stray, b"half").unwrap();
         std::fs::write(&fresh, b"half").unwrap();
+        age(&stray);
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert!(!stray.exists());
+        assert!(fresh.exists(), "a copy may still be writing it");
+    }
+
+    fn age(path: &Path) {
         let old = std::time::SystemTime::now() - STRAY_AFTER - std::time::Duration::from_secs(5);
         std::fs::File::options()
             .write(true)
-            .open(&stray)
+            .open(path)
             .unwrap()
             .set_modified(old)
             .unwrap();
-        reconcile(&s, tmp.path()).await.unwrap();
-        assert!(!stray.exists());
-        assert!(fresh.exists(), "a copy may still be writing it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_temp_file_another_process_is_writing_is_never_swept() {
+        let (tmp, s, _) = moving(&[(OLD, EPUB)]).await;
+        s.set_store_pending(1, None).await.unwrap();
+        let incoming = tmp.path().join(INCOMING);
+        std::fs::create_dir_all(&incoming).unwrap();
+        let slow = incoming.join("9-9.part");
+        let held = store_fs::hold(std::fs::File::create(&slow).unwrap());
+        age(&slow);
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert!(slow.exists(), "its writer still holds it");
+        drop(held);
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert!(!slow.exists());
+        assert!(!incoming.exists(), "an empty .incoming goes too");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_swapped_incoming_folder_never_redirects_the_sweep() {
+        let (tmp, s, _) = moving(&[(OLD, EPUB)]).await;
+        s.set_store_pending(1, None).await.unwrap();
+        let root = tmp.path().to_path_buf();
+        let incoming = root.join(INCOMING);
+        let outside = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            let name = format!("a{i:03}.part");
+            std::fs::create_dir_all(&incoming).unwrap();
+            std::fs::write(incoming.join(&name), b"x").unwrap();
+            age(&incoming.join(&name));
+            std::fs::write(outside.path().join(&name), b"precious").unwrap();
+        }
+        let (inc, out, rt) = (incoming.clone(), outside.path().to_path_buf(), root.clone());
+        let swapper = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while std::fs::read_dir(&inc).map(|d| d.count()).unwrap_or(200) >= 200 {
+                if start.elapsed().as_secs() > 20 {
+                    return false;
+                }
+            }
+            std::fs::rename(&inc, rt.join(".incoming-real")).unwrap();
+            std::os::unix::fs::symlink(&out, &inc).unwrap();
+            true
+        });
+        reconcile(&s, &location(&root)).await.unwrap();
+        assert!(
+            swapper.join().unwrap(),
+            "the folder was swapped during the sweep"
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            200,
+            "nothing outside the store was deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ro");
+        mark(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let state = state_of(&dir, false, Some(ID));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(state, StoreState::ReadOnly);
     }
 
     #[cfg(unix)]
@@ -1024,18 +1416,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("store");
         let outside = tmp.path().join("outside");
+        mark(&root);
         std::fs::create_dir_all(root.join("A")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(root.join("A/a.epub"), b"ours").unwrap();
         std::fs::write(outside.join("x.epub"), b"theirs").unwrap();
+        let store = OpenStore::open(&root, ID).unwrap();
 
         std::os::unix::fs::symlink(outside.join("x.epub"), root.join("A/b.epub")).unwrap();
-        for replace in [Replace::Never, Replace::Damaged] {
-            assert!(move_file(&root, "A/a.epub", "A/b.epub", replace).is_err());
-        }
+        assert!(move_within(&store, "A/a.epub", "A/b.epub").is_err());
+        let (dir, _) = store.parent_of("A/a.epub", false).unwrap();
+        assert!(place_into(&store, &dir, "a.epub", "A/b.epub", true).is_err());
         std::os::unix::fs::symlink(&outside, root.join("B")).unwrap();
-        assert!(move_file(&root, "A/a.epub", "B/a.epub", Replace::Never).is_err());
-        assert!(move_file(&root, "A/a.epub", "B/new/a.epub", Replace::Never).is_err());
+        assert!(move_within(&store, "A/a.epub", "B/a.epub").is_err());
+        assert!(move_within(&store, "A/a.epub", "B/new/a.epub").is_err());
 
         assert_eq!(std::fs::read(root.join("A/a.epub")).unwrap(), b"ours");
         assert_eq!(std::fs::read(outside.join("x.epub")).unwrap(), b"theirs");
@@ -1049,14 +1443,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_read_only_folder_says_so() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_temp_file_is_never_created_through_a_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("ro");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let state = probed_state_of(&dir, false);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(state, StoreState::ReadOnly);
+        let root = tmp.path().join("store");
+        mark(&root);
+        let store = OpenStore::open(&root, ID).unwrap();
+        let incoming = store.dir.sub(INCOMING, true).unwrap();
+        let outside = tmp.path().join("outside.epub");
+        std::fs::write(&outside, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(INCOMING).join("planted.part")).unwrap();
+        assert!(incoming.create_new("planted.part").is_err());
+        std::os::unix::fs::symlink(
+            tmp.path().join("made-through-link"),
+            root.join(INCOMING).join("dangling.part"),
+        )
+        .unwrap();
+        assert!(incoming.create_new("dangling.part").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+        assert!(!tmp.path().join("made-through-link").exists());
     }
 }

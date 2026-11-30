@@ -47,6 +47,7 @@ pub mod search;
 pub mod sort;
 pub mod spreadsheet;
 pub mod storage;
+mod store_fs;
 pub mod store_path;
 pub(crate) mod sync;
 pub(crate) mod volumes;
@@ -460,19 +461,71 @@ fn existing_file(path: &Path) -> Result<()> {
 }
 
 async fn reconcile_book_store(storage: &Storage, default_root: &Path) {
-    let root = match storage.file_home().await {
-        Ok(home) => home
-            .root
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_root.to_path_buf()),
-        Err(e) => {
-            tracing::warn!(class = ?ErrorClass::from(&e), "could not read the home of files");
-            return;
-        }
-    };
-    if let Err(e) = book_store::reconcile(storage, &root).await {
+    let reconciled = async {
+        let location = store_location_of(storage, default_root).await?;
+        book_store::reconcile(storage, &location).await
+    }
+    .await;
+    if let Err(e) = reconciled {
         tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
     }
+}
+
+/// The book store's folder and its state, by metadata only: nothing is written into it.
+async fn store_location_of(storage: &Storage, default_root: &Path) -> Result<StoreLocation> {
+    let home = storage.file_home().await?;
+    let is_default = home.root.is_none();
+    let root = home
+        .root
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_root.to_path_buf());
+    let state = book_store::state_of(&root, is_default, home.store_id.as_deref());
+    Ok(StoreLocation {
+        root,
+        is_default,
+        state,
+    })
+}
+
+/// `path` with `.` and `..` taken out by its text alone: the reader's spelling, links kept.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// [`lexical`], then with any part that exists resolved through its links, so two spellings of one
+/// folder compare equal.
+fn normalized(path: &Path) -> PathBuf {
+    let lexical = lexical(path);
+    let mut existing = lexical.clone();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match (
+            existing.file_name().map(|n| n.to_os_string()),
+            existing.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return lexical,
+        }
+    }
+    let mut out = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        out.push(name);
+    }
+    out
 }
 
 pub(crate) struct ReadableFile {
@@ -1633,7 +1686,7 @@ impl Engine {
     }
 
     async fn store_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
-        let location = self.store_location_unprobed().await?;
+        let location = self.store_location().await?;
         for file in self.storage.store_files_for_book(book_id).await? {
             if file.format != format
                 || book_store::presence(&location.root, location.state, &file) != Presence::Present
@@ -1731,36 +1784,18 @@ impl Engine {
         self.storage.set_file_home(home).await
     }
 
-    /// The book store's folder and what it is like now. Writes a probe file inside it and removes
-    /// it, to tell a read-only folder from a writable one.
+    /// The book store's folder and what it is like now, by metadata only: nothing is written into
+    /// it.
     pub async fn store_location(&self) -> Result<StoreLocation> {
-        let mut location = self.store_location_unprobed().await?;
-        if location.state == StoreState::Ready {
-            location.state = book_store::probed_state_of(&location.root, location.is_default);
-        }
-        Ok(location)
-    }
-
-    /// [`Engine::store_location`] by metadata only, for reading and listing: a read-only folder
-    /// shows as ready.
-    async fn store_location_unprobed(&self) -> Result<StoreLocation> {
-        let chosen = self.storage.file_home().await?.root;
-        let is_default = chosen.is_none();
-        let root = chosen
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.config.books_dir.clone());
-        let state = book_store::state_of(&root, is_default);
-        Ok(StoreLocation {
-            root,
-            is_default,
-            state,
-        })
+        store_location_of(&self.storage, &self.config.books_dir).await
     }
 
     /// Points the book store at another folder (`None`: the default beside the vault). Moves no
-    /// file: a reader who moved the folder points here at its new place and every file is found
-    /// again, since paths are kept relative. The folder need not exist yet; it must be absolute
-    /// and outside the vault and the data directory's own folders.
+    /// file. The folder must exist and be empty, or already be this library's store (a reader who
+    /// moved it points here at its new place and every file is found again, since paths are kept
+    /// relative); it then carries the marker that names it this library's store, the one file
+    /// choosing writes. It may not be inside the vault or the data directory (other than the
+    /// default `books` folder), nor hold either.
     pub async fn set_store_location(&self, root: Option<&Path>) -> Result<StoreLocation> {
         if let Some(root) = root {
             if !root.is_absolute() {
@@ -1769,26 +1804,36 @@ impl Engine {
                     root.display()
                 )));
             }
-            let inside = |dir: &Path| {
-                let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-                root.starts_with(&dir) || dir.starts_with(root)
-            };
-            if inside(&self.config.vault_dir)
-                || inside(&self.config.images_dir)
-                || inside(&self.config.files_dir)
-            {
+            let chosen = normalized(root);
+            let books = normalized(&self.config.books_dir);
+            let data = self
+                .config
+                .books_dir
+                .parent()
+                .map(normalized)
+                .unwrap_or_else(|| books.clone());
+            let vault = normalized(&self.config.vault_dir);
+            let overlaps = |dir: &Path| chosen.starts_with(dir) || dir.starts_with(&chosen);
+            if chosen != books && (overlaps(&data) || overlaps(&vault)) {
                 return Err(EngineError::InvalidInput(format!(
-                    "{} overlaps the notes vault or the library's own folders",
+                    "{} overlaps the notes vault or the library's data folder",
                     root.display()
                 )));
             }
+            if !chosen.is_dir() {
+                return Err(EngineError::InvalidInput(format!(
+                    "{} is not a folder that exists; choose one that does",
+                    root.display()
+                )));
+            }
+            book_store::adopt(&self.storage, &chosen).await?;
+            let text = lexical(root).display().to_string();
+            self.storage.set_store_root(Some(&text)).await?;
+        } else {
+            self.storage.set_store_root(None).await?;
         }
-        let text = root.map(|r| r.display().to_string());
-        self.storage.set_store_root(text.as_deref()).await?;
         let location = self.store_location().await?;
-        if location.state == StoreState::Ready
-            && let Err(e) = book_store::reconcile(&self.storage, &location.root).await
-        {
+        if let Err(e) = book_store::reconcile(&self.storage, &location).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
         }
         Ok(location)
@@ -1798,8 +1843,7 @@ impl Engine {
     /// for the same book again write nothing; if this device had lost the file, it is put back.
     pub async fn add_stored_file(&self, book_id: i64, path: &Path) -> Result<AddedFile> {
         let location = self.store_location().await?;
-        let root = book_store::writable(&location)?.to_path_buf();
-        let (outcome, id) = book_store::add(&self.storage, &root, book_id, path, None).await?;
+        let (outcome, id) = book_store::add(&self.storage, &location, book_id, path, None).await?;
         let file = self.describe_stored(id).await?;
         Ok(AddedFile { outcome, file })
     }
@@ -1832,7 +1876,7 @@ impl Engine {
             }
             None => self.storage.placed_store_files().await?,
         };
-        let location = self.store_location_unprobed().await?;
+        let location = self.store_location().await?;
         book_store::verify(&self.storage, &location.root, location.state, files.clone()).await?;
         let mut fresh = Vec::with_capacity(files.len());
         for f in files {
@@ -1856,11 +1900,6 @@ impl Engine {
     /// did not make through [`Engine::set_book_fields`] moves nothing until this is run.
     pub async fn tidy_stored_files(&self, dry_run: bool) -> Result<Vec<StoreMove>> {
         let location = self.store_location().await?;
-        let root = if dry_run {
-            location.root.clone()
-        } else {
-            book_store::writable(&location)?.to_path_buf()
-        };
         let mut books: Vec<i64> = self
             .storage
             .placed_store_files()
@@ -1872,7 +1911,7 @@ impl Engine {
         books.dedup();
         let mut moves = Vec::new();
         for book_id in books {
-            moves.extend(book_store::relocate(&self.storage, &root, book_id, dry_run).await?);
+            moves.extend(book_store::relocate(&self.storage, &location, book_id, dry_run).await?);
         }
         Ok(moves)
     }
@@ -1888,7 +1927,7 @@ impl Engine {
             if location.state != StoreState::Ready {
                 return Ok(Vec::new());
             }
-            book_store::relocate(&self.storage, &location.root, book_id, false).await
+            book_store::relocate(&self.storage, &location, book_id, false).await
         }
         .await;
         match moved {
@@ -1917,7 +1956,7 @@ impl Engine {
     }
 
     async fn describe_all(&self, files: Vec<storage::StoreFile>) -> Result<Vec<StoredFile>> {
-        let location = self.store_location_unprobed().await?;
+        let location = self.store_location().await?;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             out.push(book_store::describe(&self.storage, &location.root, location.state, f).await?);

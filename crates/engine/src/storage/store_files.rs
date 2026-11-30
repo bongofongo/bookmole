@@ -44,6 +44,8 @@ pub struct FileHomeRow {
     /// When Bookmole became the home, so the one copy from calibre is owed.
     pub calibre_copy_owed_since: Option<i64>,
     pub calibre_copy_done_at: Option<i64>,
+    /// The id the store's marker file must hold; `None` until a folder is first used.
+    pub store_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +108,7 @@ const SELECT: &str = "SELECT f.id, f.book_id, f.format, f.sha256, f.size, f.orig
 impl Storage {
     pub async fn file_home(&self) -> Result<FileHomeRow> {
         let row = sqlx::query(
-            "SELECT home, root, calibre_copy_owed_since, calibre_copy_done_at
+            "SELECT home, root, calibre_copy_owed_since, calibre_copy_done_at, store_id
                FROM file_home WHERE id = 1",
         )
         .fetch_optional(self.pool())
@@ -119,6 +121,7 @@ impl Storage {
             root: row.try_get("root")?,
             calibre_copy_owed_since: row.try_get("calibre_copy_owed_since")?,
             calibre_copy_done_at: row.try_get("calibre_copy_done_at")?,
+            store_id: row.try_get("store_id")?,
         })
     }
 
@@ -162,6 +165,54 @@ impl Storage {
         .bind(now_unix())
         .execute(self.pool())
         .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_store_id(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO file_home (id, home, store_id, updated_at) VALUES (1, 'calibre', ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET store_id = ?1, updated_at = ?2",
+        )
+        .bind(id)
+        .bind(now_unix())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets a file whose arrival was abandoned before it was confirmed.
+    pub(crate) async fn delete_store_file(&self, file_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM store_files WHERE id = ?")
+            .bind(file_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Records a file as at `rel_path` on this device, replacing any earlier place and its verify.
+    pub(crate) async fn set_store_place(
+        &self,
+        file_id: i64,
+        rel_path: &str,
+        copied_from: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO store_file_places (file_id, rel_path, path_key, folder_key, copied_from)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(file_id)
+        .bind(rel_path)
+        .bind(store_path::key(rel_path))
+        .bind(store_path::folder_key(rel_path))
+        .bind(copied_from)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -294,22 +345,6 @@ impl Storage {
         insert_place(&mut tx, id, arrival).await?;
         tx.commit().await?;
         Ok(id)
-    }
-
-    /// Gives a recorded file a fresh place on this device, forgetting any verify of the old one.
-    pub(crate) async fn replace_store_place(
-        &self,
-        file_id: i64,
-        arrival: &Arrival<'_>,
-    ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
-        sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
-            .bind(file_id)
-            .execute(&mut *tx)
-            .await?;
-        insert_place(&mut tx, file_id, arrival).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Records that `file_id` is moving to `pending`, without moving it.
