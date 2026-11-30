@@ -20,17 +20,17 @@ pub(crate) struct BookFiles {
     asked: Option<i64>,
 }
 
-fn store_error(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
+pub(super) fn store_error(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StoreError {
     StoreError::new(e)
 }
 
 /// One accept at a time in this process: two runs finishing one file must not both place it.
-fn accepting() -> &'static tokio::sync::Mutex<()> {
+pub(super) fn accepting() -> &'static tokio::sync::Mutex<()> {
     static ACCEPTING: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     ACCEPTING.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn blocking<R: Send + 'static>(
+pub(super) async fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> std::io::Result<R> + Send + 'static,
 ) -> std::result::Result<R, StoreError> {
     tokio::task::spawn_blocking(f)
@@ -108,6 +108,124 @@ impl BookFiles {
             store_fs::remove_listed(&incoming, name, stat.id)?;
         }
         Ok(())
+    }
+}
+
+impl BookFiles {
+    /// Whether `token`'s partial file of `file` is in the store's `.incoming/`.
+    async fn has_partial(&self, file: &FileRef, token: &PartialToken) -> bool {
+        let Ok(store) = book_store::open_for_read(&self.storage, &self.location).await else {
+            return false;
+        };
+        let name = Self::partial_name(&store, file, token);
+        store
+            .incoming(false)
+            .ok()
+            .and_then(|d| d.stat(&name).ok().flatten())
+            .is_some_and(|s| s.kind == Kind::File)
+    }
+
+    /// Whether a book's file record names `file`.
+    async fn names(&self, file: &FileRef) -> Result<bool> {
+        Ok(!self.storage.store_files_of(file).await?.is_empty())
+    }
+}
+
+/// Where a file's bytes go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Books,
+    Covers,
+}
+
+/// The one store the kernel takes, over every kind of file sync carries: book files in the book
+/// store (where this device keeps them there and its folder can be used now) and covers in the
+/// covers folder. A file is held if either holds it. A download goes where a partial file of its
+/// token already is, so that a resumed download stays in one place; otherwise to the book store
+/// when a book's file record names it, else to the covers folder when a cover names it, and
+/// otherwise nowhere.
+pub(crate) struct LibraryFiles {
+    pub(crate) books: Option<BookFiles>,
+    pub(crate) covers: super::cover_store::CoverFiles,
+}
+
+impl LibraryFiles {
+    async fn route(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> std::result::Result<Route, StoreError> {
+        if self.covers.has_partial(file, token) {
+            return Ok(Route::Covers);
+        }
+        if let Some(books) = &self.books
+            && (books.has_partial(file, token).await
+                || books.names(file).await.map_err(store_error)?)
+        {
+            return Ok(Route::Books);
+        }
+        if self.covers.names(file).await.map_err(store_error)? {
+            return Ok(Route::Covers);
+        }
+        Err(store_error("nothing on this device names this file"))
+    }
+
+    fn books(&self) -> std::result::Result<&BookFiles, StoreError> {
+        self.books
+            .as_ref()
+            .ok_or_else(|| store_error("the book store cannot be used now"))
+    }
+}
+
+impl FileStore for LibraryFiles {
+    type Reader = Reader;
+    type Partial = Partial;
+
+    async fn open(&self, file: &FileRef) -> std::result::Result<Option<Reader>, StoreError> {
+        if let Some(books) = &self.books
+            && let Some(reader) = books.open(file).await?
+        {
+            return Ok(Some(reader));
+        }
+        self.covers.open(file).await
+    }
+
+    async fn partial(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> std::result::Result<Partial, StoreError> {
+        match self.route(file, token).await? {
+            Route::Books => self.books()?.partial(file, token).await,
+            Route::Covers => self.covers.partial(file, token).await,
+        }
+    }
+
+    async fn accept(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> std::result::Result<(), StoreError> {
+        let route = match self.route(file, token).await {
+            Ok(route) => route,
+            Err(_) if self.open(file).await?.is_some() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match route {
+            Route::Books => self.books()?.accept(file, token).await,
+            Route::Covers => self.covers.accept(file, token).await,
+        }
+    }
+
+    async fn discard(
+        &self,
+        file: &FileRef,
+        token: &PartialToken,
+    ) -> std::result::Result<(), StoreError> {
+        if let Some(books) = &self.books {
+            books.discard(file, token).await?;
+        }
+        self.covers.discard(file, token).await
     }
 }
 
@@ -207,6 +325,12 @@ pub(crate) struct Reader {
     file: Option<std::fs::File>,
 }
 
+impl Reader {
+    pub(super) fn of(file: std::fs::File) -> Reader {
+        Reader { file: Some(file) }
+    }
+}
+
 impl FileReader for Reader {
     async fn read(&mut self, buf: &mut [u8]) -> std::result::Result<usize, StoreError> {
         let mut file = self
@@ -237,6 +361,13 @@ impl FileReader for Reader {
 pub(crate) struct Partial {
     file: Arc<std::fs::File>,
     _held: store_fs::Held,
+}
+
+impl Partial {
+    pub(super) fn of(file: Arc<std::fs::File>) -> std::io::Result<Partial> {
+        let held = store_fs::hold(file.try_clone()?);
+        Ok(Partial { file, _held: held })
+    }
 }
 
 #[cfg(unix)]

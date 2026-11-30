@@ -253,8 +253,8 @@ pub struct SyncOutcome {
     /// Notes from another device whose file path is not a markdown file inside the vault. They
     /// are kept as rows but never read from or written to disk, and are not searchable.
     pub refused_notes: Vec<i64>,
-    /// Books whose cover changed on another device. A sync downloads nothing; the caller fetches
-    /// these as it fetches any cover.
+    /// Books whose cover URL changed on another device, and which have no cover sync carries. A
+    /// sync downloads none of these; the caller fetches them as it fetches any cover.
     pub covers_to_fetch: Vec<i64>,
     /// A book, copy or reading this sync brought in or changed now makes a possible duplicate
     /// that was not one before: [`crate::Engine::possible_duplicates`] lists them. `None` when
@@ -277,6 +277,10 @@ pub struct SyncOutcome {
     /// server accepts; everything else was sent. [`Engine::sync_rows_too_large`] lists them
     /// until a sync sends them.
     pub too_large: Vec<SyncRowTooLarge>,
+    /// What happened to covers sync carries once the rows were synced: those no provider can
+    /// give back, which move between devices unasked whatever the file home. `None` where the
+    /// library names none.
+    pub covers: Option<super::FilesOutcome>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -923,7 +927,9 @@ impl Engine {
         receiver.vault = Some(self.config.vault_dir.clone());
         let (rows, identity, transport) = self.sync_rows(transport, receiver).await?;
         let mut outcome = rows?;
-        outcome.files = self.move_files(&transport, &identity).await;
+        let moved = self.move_files(&transport, &identity).await;
+        outcome.files = moved.books;
+        outcome.covers = moved.covers;
         Ok(outcome)
     }
 

@@ -42,11 +42,14 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("series_index")
             .field("created_at")
             .field_with("last_modified", Strategy::Max)
+            // A cover no provider can give back; every device fetches it unasked.
+            .file_fetched("cover_file", Fetch::Automatic)
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
             .local_dependent("book_files", "book_id")
-            .local_dependent("device_books", "book_id"),
+            .local_dependent("device_books", "book_id")
+            .local_dependent("cover_backfill", "book_id"),
         Collection::minted("rating_scales", "rating_scales", "id")
             .field("name")
             .field("min")
@@ -241,7 +244,7 @@ pub(crate) fn replica() -> Result<Replica> {
 pub(crate) async fn replica_of_tables(conn: &mut SqliteConnection) -> Replica {
     let tables: Vec<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .fetch_all(conn)
+            .fetch_all(&mut *conn)
             .await
             .unwrap();
     let collections = registry()
@@ -251,6 +254,30 @@ pub(crate) async fn replica_of_tables(conn: &mut SqliteConnection) -> Replica {
         .filter(|c| tables.contains(&c.table))
         .cloned()
         .collect();
+    replica_of_columns(conn, collections).await
+}
+
+/// The replica of `collections` with only the fields and local dependents whose columns and
+/// tables exist here, as an older build declared them.
+#[cfg(test)]
+pub(crate) async fn replica_of_columns(
+    conn: &mut SqliteConnection,
+    mut collections: Vec<Collection>,
+) -> Replica {
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    for c in &mut collections {
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+            .bind(&c.table)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        c.fields.retain(|f| columns.contains(&f.name));
+        c.local_dependents.retain(|(t, _)| tables.contains(t));
+    }
     Replica::new(Registry::new(collections).unwrap())
 }
 
@@ -619,12 +646,21 @@ pub(crate) async fn after_sync(
     images_dir: &Path,
     vault: &Path,
 ) -> Result<After> {
-    let used = storage.cover_file_names().await?;
+    let kept = crate::images::Kept {
+        names: storage.cover_file_names().await?,
+        hashes: storage
+            .synced_covers(None)
+            .await?
+            .iter()
+            .filter_map(|c| fongo_sync_client::protocol::FileRef::decode(&c.reference).ok())
+            .map(|f| crate::storage::sha256_hex(&f.hash))
+            .collect(),
+    };
     let notes = storage.note_files().await?;
     let images_dir = images_dir.to_owned();
     let vault = vault.to_owned();
     let refused_notes = tokio::task::spawn_blocking(move || {
-        crate::images::sweep_unused(&images_dir, &used, COVER_SETTLE)?;
+        crate::images::sweep_unused(&images_dir, &kept, COVER_SETTLE)?;
         Ok::<_, EngineError>(refused_notes(&vault, notes))
     })
     .await
@@ -747,6 +783,7 @@ pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
     }
 }
 
+mod cover_store;
 mod devices;
 mod file_store;
 mod files;
@@ -774,6 +811,8 @@ pub use session::{
 mod book_fold_tests;
 #[cfg(test)]
 mod clash_tests;
+#[cfg(test)]
+mod cover_tests;
 #[cfg(test)]
 mod devices_tests;
 #[cfg(test)]
@@ -1620,8 +1659,11 @@ mod tests {
                 .unwrap();
             file.set_modified(old).unwrap();
         }
-        let used = s.cover_file_names().await.unwrap();
-        crate::images::sweep_unused(dir, &used, COVER_SETTLE).unwrap();
+        let kept = crate::images::Kept {
+            names: s.cover_file_names().await.unwrap(),
+            ..Default::default()
+        };
+        crate::images::sweep_unused(dir, &kept, COVER_SETTLE).unwrap();
     }
 
     async fn set_cover_path(s: &Storage, book: i64, path: &std::path::Path) {

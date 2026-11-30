@@ -153,3 +153,4 @@ store_files.sha256
 store_files.size
 device_names.device_id
 device_names.name
+books.cover_file

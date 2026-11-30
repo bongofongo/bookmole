@@ -1144,13 +1144,21 @@ impl Engine {
         };
         let cover = self.download_cover_file(&url).await?;
         write_cover_onto(book, &cover);
+        // The URL's cover replaces any cover sync carried: every device downloads it again.
+        let provider = storage::CoverRef::Clear;
         match book.id {
             // Not `upsert_book`: with no ISBN it inserts a duplicate row, ignoring `Book::id`.
             // Not `enrich_book` either: its no-clobber merge would keep the old file. `set_cover` replaces.
-            Some(id) => self.storage.set_cover(id, &cover, None).await?,
+            Some(id) => {
+                self.storage
+                    .set_cover_as(id, &cover, None, provider)
+                    .await?
+            }
             None if book.isbn_10.is_some() || book.isbn_13.is_some() => {
                 let id = self.storage.upsert_book(book, None).await?;
-                self.storage.set_cover(id, &cover, None).await?;
+                self.storage
+                    .set_cover_as(id, &cover, None, provider)
+                    .await?;
             }
             None => {}
         }
@@ -1201,6 +1209,7 @@ impl Engine {
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
         if book.cover_path.is_none()
+            && self.storage.cover_file_of(book_id).await?.is_none()
             && let Some(url) = book.cover_url.as_deref()
         {
             match self.download_cover_file(url).await {
@@ -1247,6 +1256,51 @@ impl Engine {
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
         self.download_cover(&mut book).await
+    }
+
+    /// Makes the image at `path` the book's cover, as the reader's own: a copy is kept in the
+    /// covers folder, no provider's cover replaces it, and sync carries it to the reader's other
+    /// devices, which show it without being asked. Refused, with nothing written, for a file that
+    /// is not an image this version reads or is larger than a cover may be.
+    pub async fn set_book_cover(&self, book_id: i64, path: &Path) -> Result<Book> {
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        let path = path.to_owned();
+        let images_dir = self.config.images_dir.clone();
+        let (cover, reference) = tokio::task::spawn_blocking(move || {
+            let len = std::fs::metadata(&path)?.len();
+            if len > images::COVER_LIMIT as u64 {
+                return Err(EngineError::InvalidInput(format!(
+                    "a cover is at most {} MB; this file is larger",
+                    images::COVER_LIMIT >> 20
+                )));
+            }
+            let bytes = std::fs::read(&path)?;
+            if images::dimensions(&bytes).is_none() {
+                return Err(EngineError::InvalidInput(
+                    "this file is not an image Bookmole reads".into(),
+                ));
+            }
+            Ok((
+                images::store_cover(&bytes, &images_dir)?,
+                images::reference(&bytes),
+            ))
+        })
+        .await
+        .map_err(|e| EngineError::Other(format!("storing a cover: {e}")))??;
+        self.storage
+            .set_cover_as(
+                book_id,
+                &cover,
+                Some(Source::User),
+                storage::CoverRef::Set(&reference),
+            )
+            .await?;
+        self.storage
+            .get_book(book_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
     }
 
     /// Every reading of this book, oldest first; a reread is a row, not a flag.
@@ -1574,30 +1628,42 @@ impl Engine {
         let cover = match cover_bytes {
             Some(bytes) => {
                 let images_dir = self.config.images_dir.clone();
-                let stored =
-                    tokio::task::spawn_blocking(move || images::store_cover(&bytes, &images_dir))
-                        .await
-                        .map_err(|e| EngineError::Other(format!("storing a cover: {e}")))??;
+                let stored = tokio::task::spawn_blocking(move || {
+                    images::store_cover(&bytes, &images_dir)
+                        .map(|cover| (cover, images::reference(&bytes)))
+                })
+                .await
+                .map_err(|e| EngineError::Other(format!("storing a cover: {e}")))??;
                 Some(stored)
             }
             None => None,
         };
-        if let Some(cover) = &cover {
+        if let Some((cover, _)) = &cover {
             from_epub.cover_path = Some(cover.path.display().to_string());
         }
 
         let id = self.storage.upsert_book(&seed, None).await?;
+        if self.storage.cover_file_of(id).await?.is_some() {
+            // The book's cover is one sync carries, which may not have arrived yet.
+            from_epub.cover_path = None;
+        }
         self.storage
             .fill_book(id, &from_epub, Some(storage::Source::Epub))
             .await?;
         // Measurements are written only if the fill kept this cover (the stored row wins), read back
         // rather than predicted, else they would describe an image the row does not point at.
-        if let Some(cover) = &cover
+        // A cover taken from the book's own file is one no provider gives back, so sync carries it.
+        if let Some((cover, reference)) = &cover
             && let Some(stored) = self.storage.get_book(id).await?
             && stored.cover_path.as_deref() == Some(cover.path.display().to_string().as_str())
         {
             self.storage
-                .set_cover(id, cover, Some(storage::Source::Epub))
+                .set_cover_as(
+                    id,
+                    cover,
+                    Some(storage::Source::Epub),
+                    storage::CoverRef::Set(reference),
+                )
                 .await?;
         }
         let saved = self

@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 
 mod fetch;
 
-pub(crate) use fetch::CoverClient;
 pub use fetch::CoverRefusal;
+pub(crate) use fetch::{COVER_LIMIT, CoverClient};
 
 use crate::error::{EngineError, Result};
 
@@ -51,10 +51,7 @@ pub fn thumb_path_of(cover: &Path) -> PathBuf {
 
 fn filename_for(bytes: &[u8], origin: CoverOrigin) -> Result<String> {
     let hash = hex(Sha256::digest(bytes).as_slice());
-    let ext = image::guess_format(bytes)
-        .ok()
-        .and_then(|f| f.extensions_str().first().copied())
-        .unwrap_or("img");
+    let ext = extension_of(bytes);
     let prefix = match origin {
         CoverOrigin::File => "",
         CoverOrigin::Url => DOWNLOADED,
@@ -94,6 +91,29 @@ pub(crate) fn downloaded(path: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with(DOWNLOADED))
+}
+
+/// The SHA-256 in hex that names a cover file this module or a download of a synced cover
+/// wrote: `<hash>.<ext>`, `url-<hash>.<ext>`, or `<hash>.<n>.<ext>` beside another file.
+pub(crate) fn named_hash(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_prefix(DOWNLOADED).unwrap_or(name);
+    let (stem, ext) = name.split_once('.')?;
+    let hashed = stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (hashed && !ext.is_empty() && !ext.ends_with("thumb.jpg")).then_some(stem)
+}
+
+/// The reference sync names these bytes by.
+pub(crate) fn reference(bytes: &[u8]) -> Vec<u8> {
+    fongo_sync_client::protocol::FileRef::of(bytes).encode()
+}
+
+/// The extension a cover of these bytes is named with.
+pub(crate) fn extension_of(bytes: &[u8]) -> &'static str {
+    image::guess_format(bytes)
+        .ok()
+        .and_then(|f| f.extensions_str().first().copied())
+        .unwrap_or("img")
 }
 
 /// Stores a cover that came from a file on this device.
@@ -315,18 +335,6 @@ pub(crate) fn written(path: &Path) {
     }
 }
 
-/// Copies a file into the covers folder as written now: a copy can keep its source's
-/// modification time, which would make a cover just copied look old to a sweep.
-pub(crate) fn copy_in(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::copy(src, dst)?;
-    std::fs::File::options()
-        .write(true)
-        .open(dst)?
-        .set_modified(std::time::SystemTime::now())?;
-    written(dst);
-    Ok(())
-}
-
 /// Whether `name` is one this module gives a cover or its thumbnail: a sha256 in hex with an
 /// image extension, downloaded or not, or a calibre copy.
 fn generated_name(name: &str) -> bool {
@@ -340,13 +348,23 @@ fn generated_name(name: &str) -> bool {
     (hashed || calibre) && plain_ext
 }
 
+/// What a sweep of the covers folder keeps whatever its age.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// File names a book's cover or thumbnail uses.
+    pub names: std::collections::HashSet<String>,
+    /// SHA-256s, in hex, of covers sync carries: a file named for one may be the only copy of a
+    /// cover still to be sent, or one arrived and not yet shown.
+    pub hashes: std::collections::HashSet<String>,
+}
+
 /// Removes cover files in `images_dir` that no book uses: only names this module generates,
 /// only files last written more than `settled` ago (a cover is stored before its row points at
-/// it), and never anything in `used`. Returns how many went. One directory listing; a file that
-/// cannot be read or removed is left.
+/// it), and never anything `kept` names. Returns how many went. One directory listing; a file
+/// that cannot be read or removed is left.
 pub(crate) fn sweep_unused(
     images_dir: &Path,
-    used: &std::collections::HashSet<String>,
+    kept: &Kept,
     settled: std::time::Duration,
 ) -> Result<usize> {
     let entries = match std::fs::read_dir(images_dir) {
@@ -368,7 +386,11 @@ pub(crate) fn sweep_unused(
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if used.contains(name) || recent.contains(name) || !generated_name(name) {
+        if kept.names.contains(name)
+            || named_hash(Path::new(name)).is_some_and(|h| kept.hashes.contains(h))
+            || recent.contains(name)
+            || !generated_name(name)
+        {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -669,13 +691,24 @@ mod tests {
         let used_old = write(&named(3, "jpg"), true);
         let calibre_old = write("calibre-0f3c.jpg", true);
         let not_ours = write("notes.txt", true);
-        let used: std::collections::HashSet<String> = [named(3, "jpg")].into();
+        let synced_old = write(&named(4, "jpg"), true);
+        let synced_beside_old = write(&named(4, "1.png"), true);
+        let kept = Kept {
+            names: [named(3, "jpg")].into(),
+            hashes: ["04".repeat(32)].into(),
+        };
         let settled = std::time::Duration::from_secs(3600);
-        assert_eq!(sweep_unused(dir.path(), &used, settled).unwrap(), 3);
+        assert_eq!(sweep_unused(dir.path(), &kept, settled).unwrap(), 3);
         for gone in [&unused_old, &unused_old_thumb, &calibre_old] {
             assert!(!gone.exists(), "{}", gone.display());
         }
-        for kept in [&unused_fresh, &used_old, &not_ours] {
+        for kept in [
+            &unused_fresh,
+            &used_old,
+            &not_ours,
+            &synced_old,
+            &synced_beside_old,
+        ] {
             assert!(kept.exists(), "{}", kept.display());
         }
     }
@@ -717,18 +750,8 @@ mod tests {
             "a reused cover stayed old"
         );
 
-        let source = dir.path().join("cover.jpg");
-        std::fs::write(&source, &bytes).unwrap();
-        age(&source, 30 * 24 * hour);
-        let copied = images.join("calibre-0f3c-11aa.jpg");
-        copy_in(&source, &copied).unwrap();
-        let modified = std::fs::metadata(&copied).unwrap().modified().unwrap();
-        assert!(
-            modified + hour > std::time::SystemTime::now(),
-            "the copy kept its source's age"
-        );
-        sweep_unused(&images, &std::collections::HashSet::new(), hour).unwrap();
-        assert!(copied.exists() && again.path.exists());
+        sweep_unused(&images, &Kept::default(), hour).unwrap();
+        assert!(again.path.exists());
     }
 
     #[test]
@@ -738,7 +761,7 @@ mod tests {
         let stored = store_cover(&png(8, 8, 11), dir.path()).unwrap();
         // As if the wall clock had jumped a day ahead since the file was written.
         age(&stored.path, 24 * hour);
-        sweep_unused(dir.path(), &std::collections::HashSet::new(), hour).unwrap();
+        sweep_unused(dir.path(), &Kept::default(), hour).unwrap();
         assert!(stored.path.exists());
     }
 

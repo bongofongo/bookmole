@@ -7815,8 +7815,8 @@ pub struct SyncOutcomeDto {
     /// Notes from another device whose path is not a markdown file inside the vault: kept as
     /// rows, never written to or read from disk.
     pub refused_notes: Vec<i64>,
-    /// Books whose cover changed on another device. A sync downloads nothing; fetch these with
-    /// `FetchCover`.
+    /// Books whose cover URL changed on another device, and which have no cover sync carries. A
+    /// sync downloads none of these; fetch them with `FetchCover`.
     pub covers_to_fetch: Vec<i64>,
     /// A book, copy or reading this sync brought in or changed now makes a possible duplicate
     /// that was not one before; `PossibleDuplicates` lists them. `null` when that could not be
@@ -7854,6 +7854,13 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub too_large: Option<Vec<SyncRowTooLargeDto>>,
+    /// What happened to covers sync carries, those no provider can give back, once the rows were
+    /// synced: sent from here, or arrived from other devices (`fetched`), unasked and whatever
+    /// the file home. A failure here never fails the sync. `null` where the library names no
+    /// such cover, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub covers: Option<FilesOutcomeDto>,
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -7872,6 +7879,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             copied_elsewhere,
             files,
             too_large,
+            covers,
         } = o;
         SyncOutcomeDto {
             received,
@@ -7887,6 +7895,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             copied_other_device: Some(copied_elsewhere),
             files: files.map(Into::into),
             too_large: Some(map_vec(too_large)),
+            covers: covers.map(Into::into),
         }
     }
 }

@@ -815,7 +815,8 @@ async fn preview(
                 .get_book(id)
                 .await?
                 .and_then(|b| b.cover_path)
-                .is_some();
+                .is_some()
+                || storage.cover_file_of(id).await?.is_some();
             (
                 cb.tags
                     .iter()
@@ -881,21 +882,25 @@ async fn apply(
         ..Default::default()
     };
     let created = book_id.is_none();
-    let mut cover_copied = false;
-    // Calibre's cover is often another edition's, so it fills a gap and never replaces a cover.
+    let mut cover = None;
+    // Calibre's cover is often another edition's, so it fills a gap and never replaces a cover,
+    // nor one sync carries that has not arrived yet.
     let have_cover = match book_id {
-        Some(id) => storage
-            .get_book(id)
-            .await?
-            .and_then(|b| b.cover_path)
-            .is_some(),
+        Some(id) => {
+            storage
+                .get_book(id)
+                .await?
+                .and_then(|b| b.cover_path)
+                .is_some()
+                || storage.cover_file_of(id).await?.is_some()
+        }
         None => false,
     };
     if !have_cover && let Some(src) = &cb.cover {
-        match copy_cover(src, &engine.config.images_dir, cb) {
-            Ok(path) => {
-                book.cover_path = Some(path.display().to_string());
-                cover_copied = true;
+        match copy_cover(src, &engine.config.images_dir) {
+            Ok(copied) => {
+                book.cover_path = Some(copied.0.path.display().to_string());
+                cover = Some(copied);
             }
             Err(e) => warnings.push(Diagnostic {
                 kind: DiagnosticKind::CalibreCoverUnreadable { path: src.clone() },
@@ -926,6 +931,26 @@ async fn apply(
     if let Some(uuid) = &cb.uuid {
         storage.link_external_id(SOURCE, uuid, book_id).await?;
     }
+    // Kept only if the write took it; calibre's cover is not a provider's, so sync carries it.
+    let mut cover_copied = false;
+    if let Some((copied, reference)) = &cover
+        && storage
+            .get_book(book_id)
+            .await?
+            .and_then(|b| b.cover_path)
+            .as_deref()
+            == Some(copied.path.display().to_string().as_str())
+    {
+        storage
+            .set_cover_as(
+                book_id,
+                copied,
+                Some(Source::Calibre),
+                crate::storage::CoverRef::Set(reference),
+            )
+            .await?;
+        cover_copied = true;
+    }
     record_copy(storage, cb, book_id, root).await?;
     let tags: Vec<(String, String)> = cb.tags.iter().map(|t| (slug_tag(t), t.clone())).collect();
     let tags_added = storage.add_book_tags(book_id, SOURCE, &tags).await?;
@@ -949,22 +974,12 @@ async fn apply(
     })
 }
 
-/// Named from the uuid: every calibre cover is called `cover.jpg`, so the source name would
-/// collide.
-fn copy_cover(src: &Path, images_dir: &Path, cb: &CalibreBook) -> Result<PathBuf> {
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or("jpg");
-    let stem = cb
-        .uuid
-        .clone()
-        .unwrap_or_else(|| format!("id-{}", cb.calibre_id));
-    std::fs::create_dir_all(images_dir)?;
-    let dst = images_dir.join(format!("calibre-{stem}.{ext}"));
-    crate::images::copy_in(src, &dst)?;
-    Ok(dst)
+/// A copy of calibre's cover in the covers folder, named by its content as every cover from a
+/// file is, with the reference sync names it by.
+fn copy_cover(src: &Path, images_dir: &Path) -> Result<(crate::images::CoverFile, Vec<u8>)> {
+    let bytes = std::fs::read(src)?;
+    let cover = crate::images::store_cover(&bytes, images_dir)?;
+    Ok((cover, crate::images::reference(&bytes)))
 }
 
 /// Our normalization of a tag; the raw value is stored beside it, so this can change later.
