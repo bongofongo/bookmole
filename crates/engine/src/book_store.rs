@@ -95,7 +95,8 @@ pub enum Presence {
     Present,
     /// The store's folder is there and the file is not.
     Missing,
-    /// This device's last verify found other bytes in it.
+    /// This device's last verify found other bytes in it. Adding the book's file again stores a good
+    /// copy beside it; the damaged file stays, listed as unreferenced.
     Damaged,
     /// The file at the recorded path is not the recorded size, and no verify has looked at it: it
     /// may be another program's file. It is never replaced.
@@ -740,48 +741,50 @@ async fn place_new(
     let book_id = a.book.id.unwrap_or_default();
     store.check_still_there()?;
     if let Some(existing) = storage.store_file_for(book_id, a.sha256).await? {
-        let here = existing.place.as_ref().is_some_and(|p| {
-            p.pending_path.is_none() && p.damaged_at.is_none() && on_disk(&store.root, &existing)
-        });
-        if here {
-            return Ok((AddOutcome::AlreadyHeld, existing.id));
-        }
-        let replace = proven_damaged(store, &existing);
-        let occupied = existing
-            .place
-            .as_ref()
-            .and_then(|p| store.parent_of(&p.rel_path, false).ok())
-            .is_some_and(|(dir, name)| dir.stat(name).ok().flatten().is_some());
         let current = existing
             .place
             .as_ref()
-            .map(|p| p.rel_path.as_str())
-            .filter(|_| replace || !occupied);
-        let dest = match (replace, current) {
-            (true, Some(current)) => current.to_string(),
-            _ => {
-                planned_path(
-                    storage,
-                    &store.root,
-                    a.book,
-                    Some(existing.id),
-                    current,
-                    a.sha256,
-                    a.format,
-                )
-                .await?
+            .filter(|p| p.pending_path.is_none())
+            .map(|p| p.rel_path.clone());
+        let at_current = current.as_deref().and_then(|c| store.file_at(c));
+        let there = at_current
+            .as_ref()
+            .and_then(|(dir, name, _)| dir.hash(name).ok());
+        if there.as_ref().is_some_and(|(sha, _)| sha == a.sha256) {
+            if existing
+                .place
+                .as_ref()
+                .is_some_and(|p| p.damaged_at.is_some())
+            {
+                storage
+                    .set_store_verified(existing.id, now_unix(), false)
+                    .await?;
             }
-        };
-        place_into(
-            store,
-            a.incoming,
-            a.name,
-            &dest,
-            replace && current == Some(dest.as_str()),
-        )?;
+            return Ok((AddOutcome::AlreadyHeld, existing.id));
+        }
+        let occupied = current
+            .as_deref()
+            .and_then(|c| store.parent_of(c, false).ok())
+            .is_some_and(|(dir, name)| dir.stat(name).ok().flatten().is_some());
+        let dest = planned_path(
+            storage,
+            &store.root,
+            a.book,
+            Some(existing.id),
+            current.as_deref().filter(|_| !occupied),
+            a.sha256,
+            a.format,
+        )
+        .await?;
+        place_into(store, a.incoming, a.name, &dest)?;
         storage
             .set_store_place(existing.id, &dest, a.copied_from)
             .await?;
+        if let (Some(left), Some((sha, size))) = (current, there) {
+            storage
+                .record_left_behind(&existing.format, &sha, size, &left)
+                .await?;
+        }
         return Ok((AddOutcome::Restored, existing.id));
     }
     let tmp_rel = format!("{INCOMING}/{}", a.name);
@@ -816,7 +819,7 @@ async fn place_new(
         };
         let placed = store
             .check_still_there()
-            .and_then(|()| place_into(store, a.incoming, a.name, &dest, false));
+            .and_then(|()| place_into(store, a.incoming, a.name, &dest));
         if let Err(e) = placed {
             storage.delete_store_file(id).await?;
             return Err(e);
@@ -829,22 +832,6 @@ async fn place_new(
     )))
 }
 
-/// Whether the file at `file`'s recorded path is the one this device's own verify found damaged:
-/// it recorded the hash it found, and the file still has exactly that hash now. Nothing else is
-/// ever replaced in place.
-fn proven_damaged(store: &OpenStore, file: &StoreFile) -> bool {
-    let Some(place) = &file.place else {
-        return false;
-    };
-    let Some(found) = place.damaged_sha256.as_deref() else {
-        return false;
-    };
-    store
-        .file_at(&place.rel_path)
-        .and_then(|(dir, name, _)| dir.hash(&name).ok())
-        .is_some_and(|(sha, _)| sha == found)
-}
-
 fn on_disk(root: &Path, file: &StoreFile) -> bool {
     file.place
         .as_ref()
@@ -854,20 +841,13 @@ fn on_disk(root: &Path, file: &StoreFile) -> bool {
 }
 
 /// Renames `from_name` in `from` to `to` (relative to the store), making its folders. Refused when
-/// anything is at `to`, unless `replace` and it is a regular file (the damaged file a re-add
-/// repairs), or it is the same file (a change of case on a disk that ignores case).
-fn place_into(
-    store: &OpenStore,
-    from: &Dir,
-    from_name: &str,
-    to: &str,
-    replace: bool,
-) -> Result<()> {
+/// anything is at `to`, unless it is the same file (a change of case on a disk that ignores case):
+/// a book's file never replaces another.
+fn place_into(store: &OpenStore, from: &Dir, from_name: &str, to: &str) -> Result<()> {
     let (dest, name) = store.parent_of(to, true)?;
     let source = from.stat(from_name).map_err(|e| store.io(to, e))?;
     match dest.stat(name).map_err(|e| store.io(to, e))? {
         None => {}
-        Some(s) if replace && s.kind == Kind::File => {}
         Some(s) if source.is_some_and(|src| src.id == s.id && s.id != (0, 0)) => {}
         Some(_) => {
             return Err(EngineError::InvalidInput(format!(
@@ -887,7 +867,7 @@ fn place_into(
 /// Moves a recorded file from `from` to `to`, both relative to the store.
 fn move_within(store: &OpenStore, from: &str, to: &str) -> Result<()> {
     let (dir, name) = store.parent_of(from, false)?;
-    place_into(store, &dir, name, to, false)?;
+    place_into(store, &dir, name, to)?;
     remove_empty_folders(store, from);
     Ok(())
 }
@@ -1303,7 +1283,7 @@ pub(crate) async fn verify(
             Ok((sha, size)) => {
                 let damaged = sha != file.sha256 || size != file.size;
                 storage
-                    .set_store_verified(file.id, now_unix(), damaged.then_some(sha.as_str()))
+                    .set_store_verified(file.id, now_unix(), damaged)
                     .await?;
             }
             Err(e) => {
@@ -1832,6 +1812,24 @@ mod tests {
     }
 
     #[test]
+    fn a_book_file_never_lands_on_a_file_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("store");
+        mark(&root);
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        std::fs::write(root.join("A/new.epub"), b"new").unwrap();
+        std::fs::write(root.join("A/old.epub"), b"someone's").unwrap();
+        let store = OpenStore::open(&root, ID).unwrap();
+        let (dir, _) = store.parent_of("A/new.epub", false).unwrap();
+        assert!(place_into(&store, &dir, "new.epub", "A/old.epub").is_err());
+        assert_eq!(
+            std::fs::read(root.join("A/old.epub")).unwrap(),
+            b"someone's"
+        );
+        assert_eq!(std::fs::read(root.join("A/new.epub")).unwrap(), b"new");
+    }
+
+    #[test]
     fn a_store_ejected_mid_add_is_never_made_again_at_its_path() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Volumes/Books");
@@ -1841,14 +1839,8 @@ mod tests {
         drop(held);
         std::fs::rename(&root, tmp.path().join("ejected")).unwrap();
 
-        let err = place_into(
-            &store,
-            &incoming,
-            &name,
-            "George Eliot/Middlemarch/M.epub",
-            false,
-        )
-        .unwrap_err();
+        let err =
+            place_into(&store, &incoming, &name, "George Eliot/Middlemarch/M.epub").unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1892,7 +1884,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("x.epub"), root.join("A/b.epub")).unwrap();
         assert!(move_within(&store, "A/a.epub", "A/b.epub").is_err());
         let (dir, _) = store.parent_of("A/a.epub", false).unwrap();
-        assert!(place_into(&store, &dir, "a.epub", "A/b.epub", true).is_err());
+        assert!(place_into(&store, &dir, "a.epub", "A/b.epub").is_err());
         std::os::unix::fs::symlink(&outside, root.join("B")).unwrap();
         assert!(move_within(&store, "A/a.epub", "B/a.epub").is_err());
         assert!(move_within(&store, "A/a.epub", "B/new/a.epub").is_err());
