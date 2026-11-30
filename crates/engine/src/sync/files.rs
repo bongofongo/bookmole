@@ -344,7 +344,7 @@ impl Engine {
                     break;
                 }
             }
-            Ok(())
+            self.fill_asks().await.map_err(failure_of)
         }
         .await;
         conn.close().await.ok();
@@ -425,9 +425,10 @@ impl Engine {
         })
     }
 
-    /// Fetches a book's file that another device holds, now. A file this device already holds
-    /// under another book is copied from there. The request outlives a failure: later syncs carry
-    /// it on until the file is here.
+    /// Fetches a book's file that another device holds, now. Bytes this device already holds
+    /// under another book are copied from there once their hash is checked. The request is
+    /// recorded here and outlives a failure and a restart: later syncs carry it on until the file
+    /// is here, and a download is placed only as a record asked for. Never makes a record.
     pub async fn fetch_stored_file(&self, file_id: i64) -> Result<FetchOutcome> {
         self.fetch_stored_file_via(file_id, HttpTransport::new)
             .await
@@ -443,7 +444,7 @@ impl Engine {
         if book_store::presence(&location.root, location.state, &file) == Presence::Present {
             return Ok(FetchOutcome::Here(self.describe_stored(file_id).await?));
         }
-        let (Some(content), Some(book_id)) = (reference(&file), file.book_id) else {
+        let (Some(content), Some(_)) = (reference(&file), file.book_id) else {
             return Err(EngineError::InvalidInput(format!(
                 "stored file id {file_id} belongs to no book, so no device fetches it"
             )));
@@ -461,24 +462,16 @@ impl Engine {
                 state: location.state,
             });
         }
-        let copies = self.storage.store_files_of(&content).await?;
-        let here = copies.iter().find(|r| {
-            r.id != file_id
-                && book_store::presence(&location.root, location.state, r) == Presence::Present
-        });
-        if let Some(path) = here.and_then(|r| {
-            r.place
-                .as_ref()
-                .and_then(|p| crate::store_path::resolve(&location.root, &p.rel_path).ok())
-        }) {
-            book_store::add(&self.storage, &location, book_id, &path, None).await?;
+        let identity = self.file_identity().await?;
+        self.storage.ask_store_file(file_id).await?;
+        if self.fill_from_here(&location, &file, &content).await? {
+            self.storage.clear_store_file_ask(file_id).await?;
             return Ok(FetchOutcome::Here(self.describe_stored(file_id).await?));
         }
-        let identity = self.file_identity().await?;
         let transport = transport(identity.origin.clone())?;
         let replica = replica()?;
         let _turn = self.sync.files.lock().await;
-        let store = BookFiles::new(self.storage.clone(), location, Some(file_id));
+        let store = BookFiles::new(self.storage.clone(), location.clone(), Some(file_id));
         let mut conn = self.file_connection().await?;
         let fetched = fongo_sync_client::fetch(
             &mut conn,
@@ -491,6 +484,7 @@ impl Engine {
         )
         .await;
         conn.close().await.ok();
+        self.fill_asks().await?;
         let described = self.describe_stored(file_id).await?;
         if described.presence == Presence::Present {
             return Ok(FetchOutcome::Here(described));
@@ -523,7 +517,8 @@ impl Engine {
 
     /// Lets go of this device's copy of a book's file, to make room, only where sync can promise
     /// the file can be had again: the server holds it whole and nothing written here that names
-    /// it is unsent. Otherwise the copy is kept. The record stays, and fetching brings it back.
+    /// it is unsent. Otherwise the copy is kept. The record stays, and fetching brings it back;
+    /// a file whose book was removed is refused, since nothing could fetch it back.
     pub async fn drop_stored_file_copy(&self, file_id: i64) -> Result<DropOutcome> {
         self.drop_stored_file_copy_via(file_id, HttpTransport::new)
             .await
@@ -546,6 +541,11 @@ impl Engine {
                 "stored file id {file_id} is not carried by sync, so this copy may be the only one"
             )));
         };
+        if file.book_id.is_none() {
+            return Err(EngineError::InvalidInput(format!(
+                "stored file id {file_id} belongs to no book, so nothing could fetch it back"
+            )));
+        }
         let identity = self.file_identity().await?;
         let transport = transport(identity.origin.clone())?;
         let replica = replica()?;
@@ -566,6 +566,49 @@ impl Engine {
         }
         book_store::drop_copy(&self.storage, &location, &file).await?;
         Ok(DropOutcome::Dropped)
+    }
+
+    /// Gives `file` a copy of its bytes from another record this device holds, checked by hash
+    /// as it is copied; a held copy found not to be those bytes is marked damaged, so that it no
+    /// longer counts as held. Whether `file` holds its bytes now.
+    async fn fill_from_here(
+        &self,
+        location: &StoreLocation,
+        file: &StoreFile,
+        content: &FileRef,
+    ) -> Result<bool> {
+        for other in self.storage.store_files_of(content).await? {
+            if other.id == file.id
+                || book_store::presence(&location.root, location.state, &other) != Presence::Present
+            {
+                continue;
+            }
+            if book_store::copy_held(&self.storage, location, &other, file).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Settles what was asked for on this device: an ask whose record has its file, or whose
+    /// record no longer has a book, is forgotten; one whose bytes another record holds here is
+    /// filled by a checked copy, then forgotten.
+    async fn fill_asks(&self) -> Result<()> {
+        let location = &self.store_location().await?;
+        for asked in self.storage.asked_store_files().await? {
+            let held =
+                book_store::presence(&location.root, location.state, &asked) == Presence::Present;
+            let settled = match (asked.book_id, reference(&asked)) {
+                (Some(_), Some(content)) if !held => {
+                    self.fill_from_here(location, &asked, &content).await?
+                }
+                _ => true,
+            };
+            if settled {
+                self.storage.clear_store_file_ask(asked.id).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn carried_file(&self, file_id: i64) -> Result<StoreFile> {

@@ -320,26 +320,36 @@ async fn over_its_allowance_a_library_still_syncs_rows_and_sends_no_file() {
 
 #[tokio::test]
 async fn a_server_asking_to_wait_is_reported_as_temporary_not_as_the_allowance() {
-    let (server, a, _b) = pair().await;
-    server.refuse_files(Some((429, "rate_limited")));
-    let book = add_book(&a).await;
-    let src = a.root.join("Middlemarch.epub");
-    std::fs::write(&src, bytes_of(100)).unwrap();
-    a.engine.add_stored_file(book, &src).await.unwrap();
+    for (status, code) in [
+        (429, "rate_limited"),
+        (503, "unavailable"),
+        (400, "a_code_from_a_later_server"),
+    ] {
+        let (server, a, _b) = pair().await;
+        server.refuse_files(Some((status, code)));
+        let book = add_book(&a).await;
+        let src = a.root.join("Middlemarch.epub");
+        std::fs::write(&src, bytes_of(100)).unwrap();
+        a.engine.add_stored_file(book, &src).await.unwrap();
 
-    let files = sync(&a, &server).await.files.unwrap();
-    assert_eq!(files.failed, Some(FilesFailure::TryLater), "{files:?}");
-    assert_eq!(files.stopped, None);
-    assert!(files.waiting);
-    let on_a = only_file(&a, book).await;
-    assert_eq!(
-        transfer_of(&a, on_a.id).await,
-        FileTransfer::ToSend { refused: None }
-    );
+        let files = sync(&a, &server).await.files.unwrap();
+        assert_eq!(
+            files.failed,
+            Some(FilesFailure::TryLater),
+            "{status} {code}: {files:?}"
+        );
+        assert_eq!(files.stopped, None, "{status} {code}");
+        assert!(files.waiting);
+        let on_a = only_file(&a, book).await;
+        assert_eq!(
+            transfer_of(&a, on_a.id).await,
+            FileTransfer::ToSend { refused: None }
+        );
 
-    server.refuse_files(None);
-    let files = sync(&a, &server).await.files.unwrap();
-    assert!(files.sent && files.failed.is_none(), "{files:?}");
+        server.refuse_files(None);
+        let files = sync(&a, &server).await.files.unwrap();
+        assert!(files.sent && files.failed.is_none(), "{files:?}");
+    }
 }
 
 #[tokio::test]
@@ -521,4 +531,247 @@ async fn a_copy_whose_bytes_are_not_the_records_is_never_let_go() {
         .await;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(std::fs::read(&path).unwrap(), b"someone else's!!!!");
+}
+
+async fn book_titled(d: &Device, title: &str) -> i64 {
+    let book = Book {
+        title: Some(title.into()),
+        authors: vec!["George Eliot".into()],
+        ..Default::default()
+    };
+    d.engine.storage().upsert_book(&book, None).await.unwrap()
+}
+
+async fn add_file(d: &Device, book: i64, name: &str, bytes: &[u8]) {
+    let src = d.root.join(name);
+    std::fs::write(&src, bytes).unwrap();
+    d.engine.add_stored_file(book, &src).await.unwrap();
+}
+
+async fn records(d: &Device) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM store_files")
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// Two books on `a` with the same bytes, both records on `b`, in id order there.
+async fn twins(server: &TestServer, a: &Device, b: &Device, bytes: &[u8]) -> (i64, i64) {
+    let one = book_titled(a, "Middlemarch").await;
+    let two = book_titled(a, "Daniel Deronda").await;
+    add_file(a, one, "m.epub", bytes).await;
+    add_file(a, two, "d.epub", bytes).await;
+    sync(a, server).await;
+    sync(b, server).await;
+    let mut ids: Vec<i64> = b
+        .engine
+        .stored_file_sync(None)
+        .await
+        .unwrap()
+        .files
+        .iter()
+        .map(|f| f.file.id)
+        .collect();
+    ids.sort_unstable();
+    let [first, second] = ids[..] else {
+        panic!("{ids:?}");
+    };
+    (first, second)
+}
+
+async fn presence_of(d: &Device, file: i64) -> Presence {
+    d.engine
+        .stored_file_sync(None)
+        .await
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|f| f.file.id == file)
+        .unwrap()
+        .file
+        .presence
+}
+
+#[tokio::test]
+async fn a_copy_from_another_book_here_is_checked_and_never_makes_a_record() {
+    let (server, a, b) = pair().await;
+    let (first, second) = twins(&server, &a, &b, b"Dorothea Brooke").await;
+    let FetchOutcome::Here(here) = fetch(&b, &server, first).await else {
+        panic!("fetched");
+    };
+    std::fs::write(here.path.unwrap(), b"Rosamond Vincy!").unwrap();
+
+    let out = fetch(&b, &server, second).await;
+    let FetchOutcome::Here(second_here) = out else {
+        panic!("the damaged copy was refused and the file fetched instead: {out:?}");
+    };
+    assert_eq!(second_here.presence, Presence::Present);
+    assert_eq!(
+        std::fs::read(second_here.path.unwrap()).unwrap(),
+        b"Dorothea Brooke"
+    );
+    assert_eq!(records(&b).await, 2, "a fetch never makes a record");
+    assert_eq!(
+        presence_of(&b, first).await,
+        Presence::Damaged,
+        "the copy found to be other bytes is marked so"
+    );
+    sync(&b, &server).await;
+    assert_eq!(server.files(), 1, "no file was made from damaged bytes");
+}
+
+#[tokio::test]
+async fn a_fetch_resumed_by_a_sync_lands_under_the_record_asked_for_after_a_restart() {
+    let (server, a, mut b) = pair().await;
+    let (_, asked) = twins(&server, &a, &b, &bytes_of(TWO_CHUNKS)).await;
+    server.drop_at("chunk down", 2);
+    let cut = fetch(&b, &server, asked).await;
+    assert!(matches!(cut, FetchOutcome::Waiting { .. }), "{cut:?}");
+    b.engine = Engine::open(EngineConfig::rooted_at(&b.root))
+        .await
+        .unwrap();
+
+    sync(&b, &server).await;
+    let after = b.engine.stored_file_sync(None).await.unwrap().files;
+    for f in &after {
+        if f.file.id == asked {
+            assert_eq!(
+                f.file.presence,
+                Presence::Present,
+                "the asked record arrived"
+            );
+            let title = b
+                .engine
+                .get_book(f.file.book_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .unwrap();
+            assert_eq!(
+                f.file.rel_path,
+                Some(format!("George Eliot/{title}/{title}.epub")),
+                "in its own book's folder"
+            );
+        } else {
+            assert_eq!(f.file.presence, Presence::NotHere, "nothing placed unasked");
+        }
+        assert_eq!(f.transfer, FileTransfer::Idle);
+    }
+}
+
+#[tokio::test]
+async fn every_record_asked_for_one_content_is_filled_by_one_download() {
+    let (server, a, b) = pair().await;
+    let (first, second) = twins(&server, &a, &b, b"Gwendolen Harleth").await;
+    for file in [first, second] {
+        server.drop_at("chunk down", 1);
+        let cut = fetch(&b, &server, file).await;
+        assert!(matches!(cut, FetchOutcome::Waiting { .. }), "{cut:?}");
+    }
+    sync(&b, &server).await;
+    for file in [first, second] {
+        assert_eq!(presence_of(&b, file).await, Presence::Present);
+    }
+    assert_eq!(server.count("chunk down"), 3, "two lost, then one download");
+}
+
+#[tokio::test]
+async fn a_copy_of_a_removed_books_file_is_never_let_go() {
+    let (server, a, b) = pair().await;
+    shared(&server, &a, &b, b"Casaubon").await;
+    let book = book_on(&a).await;
+    let file = only_file(&a, book).await;
+    a.engine.delete_book(book).await.unwrap();
+    sync(&a, &server).await;
+    let refused = a
+        .engine
+        .drop_stored_file_copy_via(file.id, |_| Ok(server.clone()))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(std::fs::read(file.path.unwrap()).unwrap(), b"Casaubon");
+}
+
+#[tokio::test]
+async fn a_device_whose_files_live_in_calibre_fetches_nothing() {
+    let (server, a, b) = pair().await;
+    let (_, file) = shared(&server, &a, &b, b"Middlemarch").await;
+    b.engine.set_file_home(FileHome::Calibre).await.unwrap();
+    let refused = b
+        .engine
+        .fetch_stored_file_via(file, |_| Ok(server.clone()))
+        .await;
+    assert!(
+        matches!(refused, Err(crate::EngineError::InvalidInput(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sync(&b, &server).await.files, None);
+    assert_eq!(server.count("chunk down"), 0);
+}
+
+/// Folding two books keeps both files on the folding device and on the other, each fetchable.
+async fn fold_keeps_both_files(fold_on_b: bool) {
+    let (server, a, b) = pair().await;
+    let keep = book_titled(&a, "Middlemarch").await;
+    let goes = book_titled(&a, "Middlemarch (copy)").await;
+    add_file(&a, keep, "one.epub", b"first edition").await;
+    add_file(&a, goes, "two.epub", b"second edition").await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    if fold_on_b {
+        let kb = book_on(&b).await;
+        let gb: i64 = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch (copy)'")
+            .fetch_one(b.engine.storage().pool())
+            .await
+            .unwrap();
+        b.engine.merge_books(gb, kb).await.unwrap();
+    } else {
+        a.engine.merge_books(goes, keep).await.unwrap();
+    }
+    for _ in 0..2 {
+        sync(&a, &server).await;
+        sync(&b, &server).await;
+    }
+    let on_a = a.engine.stored_files(book_on(&a).await).await.unwrap();
+    assert_eq!(on_a.len(), 2, "{on_a:?}");
+    assert!(on_a.iter().all(|f| f.presence == Presence::Present));
+    let on_b = b.engine.stored_files(book_on(&b).await).await.unwrap();
+    assert_eq!(on_b.len(), 2, "{on_b:?}");
+    for f in on_b {
+        assert!(
+            matches!(fetch(&b, &server, f.id).await, FetchOutcome::Here(_)),
+            "{f:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn folding_two_books_here_keeps_both_files_on_every_device() {
+    fold_keeps_both_files(false).await;
+}
+
+#[tokio::test]
+async fn a_fold_from_another_device_keeps_both_files() {
+    fold_keeps_both_files(true).await;
+}
+
+#[tokio::test]
+async fn leaving_waits_for_a_transfer_under_way() {
+    let (server, a, _b) = pair().await;
+    let book = add_book(&a).await;
+    add_file(&a, book, "Middlemarch.epub", b"Middlemarch").await;
+    server.hold_on("whole");
+    let syncing = sync(&a, &server);
+    let leaving = async {
+        server.held().await;
+        let leave = a.engine.leave_sync_library();
+        tokio::pin!(leave);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut leave).await;
+        assert!(early.is_err(), "leaving did not wait for the upload");
+        server.release();
+        leave.await
+    };
+    let (synced, left) = tokio::join!(syncing, leaving);
+    assert!(synced.files.unwrap().sent);
+    left.unwrap();
 }

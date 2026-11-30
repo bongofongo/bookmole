@@ -528,11 +528,12 @@ pub(crate) fn open_recorded(store: &OpenStore, file: &StoreFile) -> Option<std::
     (meta.is_file() && meta.len() as i64 == file.size).then_some(opened)
 }
 
-/// Puts a download that was checked whole, the file `partial` in `.incoming/`, in the store as
-/// `file`'s copy, by the rules an add follows: at the path its book plans, never over another
-/// file. The path is recorded before the rename, so a stop between the two is finished by
-/// [`reconcile`]. Returns false, placing nothing, when this device already holds the book's
-/// file at its recorded path.
+/// Puts a file that was checked whole, `partial` in `.incoming/`, in the store as `file`'s copy,
+/// by the rules an add follows: at the path its book plans, never over another file. The arrival
+/// is recorded before the rename, so a stop between the two is finished by [`reconcile`]. A file
+/// of other bytes at the record's earlier path is left there and recorded as left behind.
+/// Returns false, placing nothing, when this device already holds the record's bytes at its
+/// recorded path.
 pub(crate) async fn place_download(
     storage: &Storage,
     store: &OpenStore,
@@ -547,20 +548,23 @@ pub(crate) async fn place_download(
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
     let incoming = store.incoming(false)?;
-    if file.place.is_some() {
-        let arriving = Arriving {
-            book: &book,
-            incoming: &incoming,
-            name: partial,
-            format: &file.format,
-            sha256: &file.sha256,
-            size: file.size,
-            original_name: file.original_name.as_deref(),
-            copied_from: None,
-        };
-        let (outcome, _) = place_new(storage, store, &arriving).await?;
-        return Ok(outcome != AddOutcome::AlreadyHeld);
+    store.check_still_there()?;
+    let current = file
+        .place
+        .as_ref()
+        .filter(|p| p.pending_path.is_none())
+        .map(|p| p.rel_path.clone());
+    let there = current
+        .as_deref()
+        .and_then(|c| store.file_at(c))
+        .and_then(|(dir, name, _)| dir.hash(&name).ok());
+    if there.as_ref().is_some_and(|(sha, _)| *sha == file.sha256) {
+        return Ok(false);
     }
+    let occupied = current
+        .as_deref()
+        .and_then(|c| store.parent_of(c, false).ok())
+        .is_some_and(|(dir, name)| dir.stat(name).ok().flatten().is_some());
     let tmp_rel = format!("{INCOMING}/{partial}");
     for _ in 0..3 {
         let dest = planned_path(
@@ -568,13 +572,13 @@ pub(crate) async fn place_download(
             &store.root,
             &book,
             Some(file.id),
-            None,
+            current.as_deref().filter(|_| !occupied),
             &file.sha256,
             &file.format,
         )
         .await?;
         let recorded = storage
-            .insert_store_place(
+            .replace_store_place(
                 file.id,
                 &Arrival {
                     rel_path: &tmp_rel,
@@ -590,11 +594,18 @@ pub(crate) async fn place_download(
             }
             Err(e) => return Err(e),
         }
+        if let (Some(left), Some((sha, size))) = (current.as_deref(), there.as_ref()) {
+            storage
+                .record_left_behind(&file.format, sha, *size, left)
+                .await?;
+        }
         let placed = store
             .check_still_there()
             .and_then(|()| place_into(store, &incoming, partial, &dest));
         if let Err(e) = placed {
-            storage.delete_store_place(file.id).await?;
+            storage
+                .delete_store_arrival(file.id, &tmp_rel, &dest)
+                .await?;
             return Err(e);
         }
         storage.finish_store_move(file.id).await?;
@@ -603,6 +614,45 @@ pub(crate) async fn place_download(
     Err(EngineError::InvalidInput(format!(
         "no free name in the book store for book id {book_id}"
     )))
+}
+
+/// Gives `to` a copy of the bytes `from` holds on this device, copied while hashing and placed
+/// only if they are `to`'s bytes, which are `from`'s own: other bytes mark `from` damaged. Returns
+/// whether `to` holds its file now.
+pub(crate) async fn copy_held(
+    storage: &Storage,
+    location: &StoreLocation,
+    from: &StoreFile,
+    to: &StoreFile,
+) -> Result<bool> {
+    let store = open_for_write(storage, location).await?;
+    let Some(source) = open_recorded(&store, from) else {
+        return Ok(false);
+    };
+    let (incoming, name, held) = new_temp(&store)?;
+    let temp_id = held_id(&incoming, &name);
+    let copied = tokio::task::spawn_blocking(move || copy_from(source, held))
+        .await
+        .map_err(|e| EngineError::Other(format!("copy task: {e}")))?;
+    let held_now = match copied {
+        Ok((held, sha256, size)) if sha256 == to.sha256 && size == to.size => {
+            let placed = place_download(storage, &store, to, &name).await;
+            drop(held);
+            placed.map(|_| true)
+        }
+        Ok(_) => {
+            storage
+                .set_store_verified(from.id, now_unix(), true)
+                .await?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    };
+    if let Some(id) = temp_id {
+        store_fs::remove_listed(&incoming, &name, id).ok();
+    }
+    store.dir.remove_dir(INCOMING).ok();
+    held_now
 }
 
 /// Deletes this device's copy of a recorded file and forgets where it was. Only the regular file
@@ -821,10 +871,16 @@ fn new_temp(store: &OpenStore) -> Result<(Dir, String, store_fs::Held)> {
     ))
 }
 
-fn copy_into(src: &Path, mut held: store_fs::Held) -> Result<(store_fs::Held, String, i64)> {
+fn copy_into(src: &Path, held: store_fs::Held) -> Result<(store_fs::Held, String, i64)> {
+    copy_from(std::fs::File::open(src)?, held)
+}
+
+fn copy_from(
+    mut reader: std::fs::File,
+    mut held: store_fs::Held,
+) -> Result<(store_fs::Held, String, i64)> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
-    let mut reader = std::fs::File::open(src)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut size: i64 = 0;
@@ -1855,6 +1911,121 @@ mod tests {
             200,
             "nothing outside the store was deleted"
         );
+    }
+
+    fn aged(path: &Path, by: std::time::Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - by)
+            .unwrap();
+    }
+
+    /// A marked store, a book, and a record of its file this device does not hold, with the
+    /// download's partial file written in `.incoming/`.
+    async fn arriving() -> (tempfile::TempDir, Storage, i64, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        mark(tmp.path());
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        s.set_store_id(ID).await.unwrap();
+        let book = s
+            .upsert_book(
+                &Book {
+                    title: Some("Middlemarch".into()),
+                    authors: vec!["George Eliot".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO store_files (book_id, format, sha256, size, added_at)
+             VALUES (?, 'epub', ?, ?, 0) RETURNING id",
+        )
+        .bind(book)
+        .bind(sha(EPUB))
+        .bind(EPUB.len() as i64)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        let store = OpenStore::open(tmp.path(), ID).unwrap();
+        let name = store.partial_name(&sha(EPUB), "00112233445566778899aabbccddeeff");
+        std::fs::create_dir_all(tmp.path().join(INCOMING)).unwrap();
+        std::fs::write(tmp.path().join(INCOMING).join(&name), EPUB).unwrap();
+        (tmp, s, id, name)
+    }
+
+    const PLANNED: &str = "George Eliot/Middlemarch/Middlemarch.epub";
+
+    #[tokio::test]
+    async fn a_download_stopped_between_recording_and_renaming_is_finished_at_the_next_open() {
+        for renamed in [false, true] {
+            let (tmp, s, id, name) = arriving().await;
+            let tmp_rel = format!("{INCOMING}/{name}");
+            s.replace_store_place(
+                id,
+                &Arrival {
+                    rel_path: &tmp_rel,
+                    pending_path: PLANNED,
+                    copied_from: None,
+                },
+            )
+            .await
+            .unwrap();
+            if renamed {
+                std::fs::create_dir_all(tmp.path().join("George Eliot/Middlemarch")).unwrap();
+                std::fs::rename(tmp.path().join(&tmp_rel), tmp.path().join(PLANNED)).unwrap();
+            }
+            reconcile(&s, &location(tmp.path())).await.unwrap();
+            assert_eq!(
+                recorded(&s, id).await,
+                (PLANNED.into(), None),
+                "renamed {renamed}"
+            );
+            assert_eq!(std::fs::read(tmp.path().join(PLANNED)).unwrap(), EPUB);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_is_placed_at_its_books_path_and_recorded() {
+        let (tmp, s, id, name) = arriving().await;
+        let store = OpenStore::open(tmp.path(), ID).unwrap();
+        let file = s.store_file(id).await.unwrap().unwrap();
+        assert!(place_download(&s, &store, &file, &name).await.unwrap());
+        assert_eq!(recorded(&s, id).await, (PLANNED.into(), None));
+        assert!(!tmp.path().join(INCOMING).join(&name).exists());
+    }
+
+    #[tokio::test]
+    async fn a_downloads_partial_file_is_swept_only_when_long_still_ours_and_free() {
+        let (tmp, s, _, _) = arriving().await;
+        let incoming = tmp.path().join(INCOMING);
+        for entry in std::fs::read_dir(&incoming).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let week = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        let old = incoming.join(format!("{}aaaa-1{FETCH_SUFFIX}", temp_prefix(ID)));
+        let paused = incoming.join(format!("{}aaaa-2{FETCH_SUFFIX}", temp_prefix(ID)));
+        let theirs = incoming.join(format!("fedcba9876543210-aaaa-3{FETCH_SUFFIX}"));
+        let busy = incoming.join(format!("{}aaaa-4{FETCH_SUFFIX}", temp_prefix(ID)));
+        for p in [&old, &paused, &theirs, &busy] {
+            std::fs::write(p, b"part").unwrap();
+        }
+        for p in [&old, &theirs, &busy] {
+            aged(p, week);
+        }
+        aged(&paused, STRAY_AFTER * 6);
+        let held = store_fs::hold(std::fs::File::options().write(true).open(&busy).unwrap());
+
+        reconcile(&s, &location(tmp.path())).await.unwrap();
+        assert!(!old.exists(), "a week still and free goes");
+        assert!(paused.exists(), "a paused download resumes from it");
+        assert!(theirs.exists(), "another library's is never swept");
+        #[cfg(unix)]
+        assert!(busy.exists(), "a download writing it holds it");
+        drop(held);
     }
 
     #[test]

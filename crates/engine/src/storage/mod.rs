@@ -958,6 +958,52 @@ mod tests {
         }
     }
 
+    /// The back-fill names no file where a row cannot honestly supply one: a hash not in the
+    /// engine's shape, a negative size, or no book.
+    #[tokio::test]
+    async fn the_back_fill_leaves_what_it_cannot_name() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let sql = include_str!("../../migrations/0040_store_file_sync.sql");
+        let update =
+            &sql[sql.find("UPDATE store_files").unwrap()..sql.find(";\n\n-- A device").unwrap()];
+        let book: i64 = sqlx::query_scalar(
+            "INSERT INTO books (title, created_at, last_modified) VALUES ('Middlemarch', 0, 0)
+             RETURNING id",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        let good = "0f".repeat(32);
+        let cases: [(Option<i64>, String, i64); 6] = [
+            (Some(book), "0F".repeat(32), 10),
+            (Some(book), "0f".repeat(31), 10),
+            (Some(book), format!("{}g", "0".repeat(63)), 10),
+            (Some(book), format!("{good}00"), 10),
+            (Some(book), "1f".repeat(32), -1),
+            (None, good.clone(), 10),
+        ];
+        for (book_id, sha, size) in &cases {
+            sqlx::query(
+                "INSERT INTO store_files (book_id, format, sha256, size, added_at)
+                 VALUES (?, 'epub', ?, ?, 0)",
+            )
+            .bind(book_id)
+            .bind(sha)
+            .bind(size)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query(update).execute(&mut *conn).await.unwrap();
+        let named: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM store_files WHERE content IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(named, 0);
+    }
+
     /// What was written before an update is collected before capture is paused for its
     /// migrations: the edit is sent once, and what a migration rewrites in the same row stays
     /// this device's own rather than going out with it.

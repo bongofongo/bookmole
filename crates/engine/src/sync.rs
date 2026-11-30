@@ -224,7 +224,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("added_at")
             .file_fetched("content", Fetch::OnDemand)
             .identity(&["book_id", "sha256"])
-            .local_dependent("store_file_places", "file_id"),
+            .local_dependent("store_file_places", "file_id")
+            .local_dependent("store_file_asks", "file_id"),
     ])
     .map_err(kernel)
 }

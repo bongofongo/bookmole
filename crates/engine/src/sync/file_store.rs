@@ -16,7 +16,7 @@ use crate::store_fs::{self, Kind};
 pub(crate) struct BookFiles {
     storage: Storage,
     location: StoreLocation,
-    /// The record a fetch asked for: a download it finishes is placed as that record's copy.
+    /// The record this run's fetch asked for, placed first when the download finishes.
     asked: Option<i64>,
 }
 
@@ -60,22 +60,29 @@ impl BookFiles {
             .find_map(|r| book_store::open_recorded(&store, r)))
     }
 
-    /// The record a download of `file` is placed as: the one a fetch asked for, else the first of
-    /// a book that this device does not hold.
+    /// The record a download of `file` is placed as: one asked for on this device and not held
+    /// here, the one this run's fetch asked for first. A record nobody asked for here is never
+    /// given a file.
     async fn target(&self, file: &FileRef) -> Result<Option<StoreFile>> {
-        let records = self.storage.store_files_of(file).await?;
+        let sha256 = sha256_hex(&file.hash);
         let (root, state) = (&self.location.root, self.location.state);
-        let wanted = |r: &StoreFile| {
-            r.book_id.is_some()
-                && r.content.is_some()
-                && book_store::presence(root, state, r) != Presence::Present
-        };
-        if let Some(asked) = self.asked
-            && let Some(r) = records.iter().find(|r| r.id == asked && wanted(r))
-        {
-            return Ok(Some(r.clone()));
+        let mut asked: Vec<StoreFile> = self
+            .storage
+            .asked_store_files()
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.sha256 == sha256
+                    && u64::try_from(r.size).ok() == Some(file.size)
+                    && r.book_id.is_some()
+                    && r.content.is_some()
+                    && book_store::presence(root, state, r) != Presence::Present
+            })
+            .collect();
+        if let Some(i) = asked.iter().position(|r| Some(r.id) == self.asked) {
+            return Ok(Some(asked.swap_remove(i)));
         }
-        Ok(records.into_iter().find(wanted))
+        Ok(asked.into_iter().next())
     }
 
     fn partial_name(store: &OpenStore, file: &FileRef, token: &PartialToken) -> String {
