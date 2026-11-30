@@ -618,6 +618,14 @@ async fn a_copy_from_another_book_here_is_checked_and_never_makes_a_record() {
     );
     sync(&b, &server).await;
     assert_eq!(server.files(), 1, "no file was made from damaged bytes");
+    assert_eq!(
+        files_under(&b.root.join("books"))
+            .iter()
+            .filter(|p| p.starts_with(".incoming"))
+            .count(),
+        0,
+        "the refused copy's temp file went at once"
+    );
 }
 
 #[tokio::test]
@@ -774,4 +782,104 @@ async fn leaving_waits_for_a_transfer_under_way() {
     let (synced, left) = tokio::join!(syncing, leaving);
     assert!(synced.files.unwrap().sent);
     left.unwrap();
+}
+
+/// A download asked for whose ask went away before it finished: the sync that finishes it keeps
+/// the verified bytes and ends it, and nothing is fetched again.
+async fn settled_within_two_syncs(d: &Device, server: &TestServer) {
+    let mut waiting = true;
+    for _ in 0..2 {
+        let files = sync(d, server).await.files.unwrap();
+        assert_eq!(files.failed, None);
+        waiting = files.waiting;
+        if !waiting {
+            break;
+        }
+    }
+    assert!(!waiting, "the download ended");
+    let partials: Vec<String> = files_under(&d.root.join("books"))
+        .into_iter()
+        .filter(|p| p.ends_with(".fetch"))
+        .collect();
+    assert!(partials.is_empty(), "{partials:?}");
+}
+
+async fn an_ask_whose_book_goes(removed_on_a: bool) {
+    let (server, a, b) = pair().await;
+    let bytes = bytes_of(TWO_CHUNKS);
+    let (book, file) = shared(&server, &a, &b, &bytes).await;
+    server.drop_at("chunk down", 2);
+    let cut = fetch(&b, &server, file).await;
+    assert!(matches!(cut, FetchOutcome::Waiting { .. }), "{cut:?}");
+    if removed_on_a {
+        a.engine.delete_book(book_on(&a).await).await.unwrap();
+        sync(&a, &server).await;
+    } else {
+        b.engine.delete_book(book).await.unwrap();
+    }
+    settled_within_two_syncs(&b, &server).await;
+    let unreferenced = b.engine.unreferenced_stored_files().await.unwrap();
+    let [kept] = unreferenced.as_slice() else {
+        panic!("{unreferenced:?}");
+    };
+    assert_eq!(kept.id, file);
+    assert_eq!(kept.presence, Presence::Present);
+    assert!(
+        kept.rel_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(crate::book_store::BOOKLESS)),
+        "{kept:?}"
+    );
+    assert_eq!(std::fs::read(kept.path.as_ref().unwrap()).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn a_download_whose_book_was_removed_here_is_kept_and_ends() {
+    an_ask_whose_book_goes(false).await;
+}
+
+#[tokio::test]
+async fn a_download_whose_book_was_removed_elsewhere_is_kept_and_ends() {
+    an_ask_whose_book_goes(true).await;
+}
+
+#[tokio::test]
+async fn a_download_asked_for_a_book_folded_away_goes_to_the_book_it_was_folded_into() {
+    let (server, a, b) = pair().await;
+    let bytes = bytes_of(TWO_CHUNKS);
+    let (_, asked) = twins(&server, &a, &b, &bytes).await;
+    server.drop_at("chunk down", 2);
+    let cut = fetch(&b, &server, asked).await;
+    assert!(matches!(cut, FetchOutcome::Waiting { .. }), "{cut:?}");
+    let records = b.engine.stored_file_sync(None).await.unwrap().files;
+    let book_of = |id: i64| {
+        records
+            .iter()
+            .find(|f| f.file.id == id)
+            .and_then(|f| f.file.book_id)
+            .unwrap()
+    };
+    let folded = book_of(asked);
+    let other = records.iter().find(|f| f.file.id != asked).unwrap().file.id;
+    let kept_book = book_of(other);
+    let kept_book = b
+        .engine
+        .merge_books(folded, kept_book)
+        .await
+        .unwrap()
+        .remains;
+
+    settled_within_two_syncs(&b, &server).await;
+    let held: Vec<StoredFile> = b
+        .engine
+        .stored_files(kept_book)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.presence == Presence::Present)
+        .collect();
+    let [here] = held.as_slice() else {
+        panic!("{held:?}");
+    };
+    assert_eq!(std::fs::read(here.path.as_ref().unwrap()).unwrap(), bytes);
 }

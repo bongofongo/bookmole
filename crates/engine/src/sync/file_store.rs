@@ -85,6 +85,14 @@ impl BookFiles {
         Ok(asked.into_iter().next())
     }
 
+    /// The record verified bytes nobody here still asks for are kept as, so the download ends
+    /// and nothing fetches them again: the first of a book, else the first of any.
+    async fn unasked(&self, file: &FileRef) -> Result<Option<StoreFile>> {
+        let records = self.storage.store_files_of(file).await?;
+        let first_of_a_book = records.iter().find(|r| r.book_id.is_some()).cloned();
+        Ok(first_of_a_book.or_else(|| records.into_iter().next()))
+    }
+
     fn partial_name(store: &OpenStore, file: &FileRef, token: &PartialToken) -> String {
         store.partial_name(&sha256_hex(&file.hash), &token.to_hex())
     }
@@ -149,25 +157,30 @@ impl FileStore for BookFiles {
             .ok()
             .and_then(|d| d.stat(&name).ok().flatten())
             .is_some_and(|s| s.kind == Kind::File);
-        let held = async { self.held(file).await.map(|h| h.is_some()) };
+        let held = || async { self.held(file).await.map(|h| h.is_some()) };
         if !there {
-            return if held.await.map_err(store_error)? {
+            return if held().await.map_err(store_error)? {
                 Ok(())
             } else {
                 Err(store_error("the download's partial file is gone"))
             };
         }
-        let Some(target) = self.target(file).await.map_err(store_error)? else {
-            if held.await.map_err(store_error)? {
+        let target = match self.target(file).await.map_err(store_error)? {
+            Some(target) => target,
+            None if held().await.map_err(store_error)? => {
                 return Self::remove_partial(&store, &name).map_err(store_error);
             }
-            return Err(store_error("no book's file names these bytes"));
+            None => self
+                .unasked(file)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| store_error("no record names these bytes"))?,
         };
         match book_store::place_download(&self.storage, &store, &target, &name).await {
             Ok(true) => Ok(()),
             Ok(false) => Self::remove_partial(&store, &name).map_err(store_error),
             Err(e) => {
-                if held.await.map_err(store_error)? {
+                if held().await.map_err(store_error)? {
                     Ok(())
                 } else {
                     Err(store_error(e))
