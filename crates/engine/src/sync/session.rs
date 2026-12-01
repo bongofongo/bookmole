@@ -176,6 +176,18 @@ pub enum SyncError {
     /// `invalid_request`. An update of the app may be needed.
     #[error("the site refused the request ({code}); this version of the app may need an update")]
     SiteRefused { code: String },
+    /// A link is already under way here: a code waiting for the reader, or a link the reader
+    /// confirmed whose grant this device holds. Polling carries it on; abandoning it first lets
+    /// a new one start.
+    #[error(
+        "a link to the site is already under way on this device; finish it, or abandon it before \
+         starting another"
+    )]
+    LinkUnderWay,
+    /// Which site hosts the named sync server is not known: none is stored for this library, and
+    /// the server is not the one the default site hosts. Name the site.
+    #[error("the site that hosts that sync server is not known here; name the site")]
+    SiteNeeded,
 }
 
 /// What a sync server may not offer, carried by [`SyncError::NotOffered`].
@@ -376,6 +388,8 @@ pub(crate) struct Slot {
     pub(crate) keychain: std::sync::RwLock<Option<Arc<dyn Keychain>>>,
     /// The link to a hosted site being confirmed, which lives in memory only.
     pub(crate) link: tokio::sync::Mutex<Option<super::hosted::PendingLink>>,
+    /// What the status shows of that link while a poll holds it.
+    pub(crate) link_shown: std::sync::Mutex<Option<super::hosted::LinkShown>>,
     /// The turn of the one finish of a hosted link at a time.
     pub(crate) finishing: tokio::sync::Mutex<()>,
     /// What the keychain answered when it last did not take this device's secrets, in this

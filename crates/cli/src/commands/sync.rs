@@ -6,10 +6,10 @@ use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
-    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, HostedLink, NoteFileNotice,
-    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SecretsKept, SyncDevices, SyncDue,
-    SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
-    SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
+    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, HostedLink, HostedLinkStage,
+    HostedLinkStatus, NoteFileNotice, NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike,
+    SecretsKept, SyncDevices, SyncDue, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome,
+    SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
 };
 use clap::{Subcommand, ValueEnum};
 
@@ -70,6 +70,10 @@ pub enum SyncCmd {
         /// Only finish a link already confirmed on the site, as after a failure once it was
         #[arg(long)]
         finish: bool,
+        /// Drop a link under way instead, with the credentials it stored while sync is off;
+        /// nothing is sent to the site
+        #[arg(long, conflicts_with_all = ["finish", "label", "site", "server"])]
+        abandon: bool,
     },
     /// What the sync server says of the library: whether its subscription is current, and the
     /// file storage it counts
@@ -220,7 +224,9 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             site,
             server,
             finish,
+            abandon: false,
         } => link(engine, label, site, server, finish, quiet).await,
+        SyncCmd::Link { abandon: true, .. } => abandon_link(engine).await,
         SyncCmd::ServerStatus => server_status(engine).await,
         SyncCmd::Renew { token } => renew(engine, token).await,
         SyncCmd::Devices { cmd } => match cmd.unwrap_or(DevicesCmd::List) {
@@ -330,6 +336,11 @@ fn explain(e: EngineError) -> anyhow::Error {
             "check the connection, then run the same command again; nothing is lost"
         }
         SyncError::SiteRefused { .. } => "update bookmole, then try again",
+        SyncError::LinkUnderWay => {
+            "`bookmole sync status` shows it; `bookmole sync link --finish` carries it on, \
+             `bookmole sync link --abandon` drops it"
+        }
+        SyncError::SiteNeeded => "name the site with `--site <address>`",
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")
@@ -345,10 +356,18 @@ const NEEDS_CREDENTIALS: &str = "`bookmole sync leave` stops syncing here and ke
 
 async fn status(engine: &Engine) -> Result<()> {
     match engine.sync_status().await? {
-        SyncStatus::Off => println!(
-            "sync is off for this library.\nturn it on with `bookmole sync create <server>`, \
-             or join a synced library with `bookmole sync join <server>`."
-        ),
+        SyncStatus::Off => match engine.hosted_link_status().await? {
+            Some(hosted) => {
+                println!("sync is off for this library.");
+                for line in hosted_lines(&hosted, unix_now()) {
+                    println!("{line}");
+                }
+            }
+            None => println!(
+                "sync is off for this library.\nturn it on with `bookmole sync create <server>`, \
+                 or join a synced library with `bookmole sync join <server>`."
+            ),
+        },
         SyncStatus::NeedsCredentials => println!(
             "this library syncs, but this device's sync identity is missing from the data \
              directory, so nothing syncs.\n{NEEDS_CREDENTIALS}."
@@ -394,6 +413,11 @@ async fn status(engine: &Engine) -> Result<()> {
                 ),
                 _ => {}
             }
+            if let Some(hosted) = engine.hosted_link_status().await? {
+                for line in hosted_lines(&hosted, unix_now()) {
+                    println!("{line}");
+                }
+            }
             for line in too_large_lines(&engine.sync_rows_too_large().await?) {
                 println!("{line}");
             }
@@ -404,6 +428,41 @@ async fn status(engine: &Engine) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What `sync status` says of this device's link to a hosted site.
+fn hosted_lines(hosted: &HostedLinkStatus, now: i64) -> Vec<String> {
+    let site = &hosted.site;
+    let mut lines = match &hosted.stage {
+        Some(HostedLinkStage::Waiting {
+            user_code,
+            verification_uri,
+            expires_at,
+        }) => vec![format!(
+            "a link to {site} is waiting: open {verification_uri}, sign in, and type {user_code}; \
+             it expires in {}. `bookmole sync link --finish` waits for it, `bookmole sync link \
+             --abandon` drops it",
+            wait_words(*expires_at, now)
+        )],
+        Some(HostedLinkStage::Confirmed) => vec![format!(
+            "the link to {site} was confirmed and is not finished: `bookmole sync link --finish` \
+             creates the library"
+        )],
+        Some(HostedLinkStage::Linked) => vec![format!("linked to a subscription at {site}")],
+        Some(HostedLinkStage::Unfinished) => vec![format!(
+            "a link to {site} was started and not confirmed here: `bookmole sync link` starts \
+             again for the same library (if you confirmed the earlier code, choose the \
+             subscription already paying for this library), or `bookmole sync link --abandon` \
+             drops it"
+        )],
+        Some(_) => Vec::new(),
+        None => vec![format!(
+            "a link to {site} is recorded, but the system keychain holding it could not be read \
+             just now"
+        )],
+    };
+    lines.push(format!("account page: {}", hosted.account_page));
+    lines
 }
 
 fn unix_now() -> i64 {
@@ -727,6 +786,21 @@ async fn link(
         );
     }
     println!("{}", code.as_str());
+    Ok(())
+}
+
+async fn abandon_link(engine: &Engine) -> Result<()> {
+    let abandoned = engine.abandon_hosted_link().await.map_err(explain)?;
+    match (abandoned.account_page, abandoned.was_confirmed) {
+        (None, _) => println!("no link to a site was under way; nothing was changed."),
+        (Some(page), true) => println!(
+            "the link was dropped here. you had confirmed it on the site, which still lists this \
+             device and keeps the library on the subscription you chose: undo that at {page}"
+        ),
+        (Some(page), false) => println!(
+            "the link was dropped here. if you confirmed its code on the site, undo that at {page}"
+        ),
+    }
     Ok(())
 }
 

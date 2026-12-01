@@ -173,10 +173,11 @@ pub use sync::test_site;
 pub use sync::{
     DEFAULT_SERVER as DEFAULT_HOSTED_SERVER, DEFAULT_SITE as DEFAULT_HOSTED_SITE, DeviceProof,
     DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
-    FilesPaused, HostedLink, HostedLinkStarted, LetGo, RecoveryCode, SecretsKept, SyncBackoff,
-    SyncConflict, SyncDevice, SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue,
-    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
-    SyncSchedule, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
+    FilesPaused, HostedLink, HostedLinkAbandoned, HostedLinkStage, HostedLinkStarted,
+    HostedLinkStatus, LetGo, RecoveryCode, SecretsKept, SyncBackoff, SyncConflict, SyncDevice,
+    SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue, SyncLibraryStatus,
+    SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStanding,
+    SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
 };
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,

@@ -1204,7 +1204,11 @@ impl Api {
     }
 
     pub async fn sync_status(&self) -> ApiResult<SyncStatusDto> {
-        Ok(self.engine.sync_status().await?.into())
+        let mut status = SyncStatusDto::from(self.engine.sync_status().await?);
+        if let SyncStatusDto::Off { hosted } | SyncStatusDto::On { hosted, .. } = &mut status {
+            *hosted = self.engine.hosted_link_status().await?.map(Into::into);
+        }
+        Ok(status)
     }
 
     pub async fn create_sync_library(
@@ -1290,6 +1294,10 @@ impl Api {
 
     pub async fn renew_hosted_library(&self) -> ApiResult<SyncStandingDto> {
         Ok(self.engine.renew_hosted_library().await?.into())
+    }
+
+    pub async fn abandon_hosted_link(&self) -> ApiResult<HostedLinkAbandonedDto> {
+        Ok(self.engine.abandon_hosted_link().await?.into())
     }
 
     pub async fn sync_devices(&self) -> ApiResult<SyncDevicesDto> {
@@ -2206,6 +2214,9 @@ impl Api {
             ),
             R::PollHostedLink => Response::HostedLink(self.poll_hosted_link().await?),
             R::RenewHostedLibrary => Response::SyncStanding(self.renew_hosted_library().await?),
+            R::AbandonHostedLink => {
+                Response::HostedLinkAbandoned(self.abandon_hosted_link().await?)
+            }
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),

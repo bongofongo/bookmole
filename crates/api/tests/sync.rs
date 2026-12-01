@@ -5,10 +5,10 @@ use bookmole::test_server::{HttpServer, TestServer};
 use bookmole::test_site::TestSite;
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
-    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, HostedLinkDto, NewCopyDto, NewNoteDto,
-    NoteFileNoticeKindDto, Outcome, PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto,
-    Reply, Request, Response, SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto,
-    TenureDto,
+    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, HostedLinkAbandonedDto, HostedLinkDto,
+    HostedLinkStageDto, NewCopyDto, NewNoteDto, NoteFileNoticeKindDto, Outcome,
+    PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response,
+    SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto, TenureDto,
 };
 
 struct Device {
@@ -142,7 +142,10 @@ async fn two_libraries_sync_through_the_api_and_one_leaves_and_joins_again() {
     save(&a, "Middlemarch", "9780141439549").await;
     save(&b, "Romola", "9780140434705").await;
 
-    assert_eq!(a.api.sync_status().await.unwrap(), SyncStatusDto::Off);
+    assert_eq!(
+        a.api.sync_status().await.unwrap(),
+        SyncStatusDto::Off { hosted: None }
+    );
     assert_eq!(
         code_of(wire(&a, Request::SyncNow).await),
         ErrorCode::SyncOff
@@ -216,7 +219,7 @@ async fn two_libraries_sync_through_the_api_and_one_leaves_and_joins_again() {
     assert_eq!(server.requests(), requests);
     assert_eq!(
         wire(&b, Request::SyncStatus).await.unwrap(),
-        Response::SyncStatus(SyncStatusDto::Off)
+        Response::SyncStatus(SyncStatusDto::Off { hosted: None })
     );
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
     for refused in [Request::SyncNow, Request::SyncRecoveryCode] {
@@ -313,7 +316,10 @@ async fn a_recovery_code_is_on_the_wire_only_where_it_must_be_and_never_in_debug
     assert_eq!(refused.code, ErrorCode::SyncCodeInvalid);
     assert!(!shown(&refused.message), "{}", refused.message);
     assert!(!shown(&format!("{refused:?}")));
-    assert_eq!(b.api.sync_status().await.unwrap(), SyncStatusDto::Off);
+    assert_eq!(
+        b.api.sync_status().await.unwrap(),
+        SyncStatusDto::Off { hosted: None }
+    );
 }
 
 /// Each failure a reader can act on arrives as its own code, and no message names the server's
@@ -367,7 +373,10 @@ async fn a_sync_failure_arrives_as_a_code_a_frontend_can_act_on() {
     for named in [library_id.as_str(), code.expose(), "127.0.0.1"] {
         assert!(!unknown.message.contains(named), "{unknown:?}");
     }
-    assert_eq!(a.api.sync_status().await.unwrap(), SyncStatusDto::Off);
+    assert_eq!(
+        a.api.sync_status().await.unwrap(),
+        SyncStatusDto::Off { hosted: None }
+    );
 
     drop(elsewhere);
     let gone = b.api.sync_now().await.unwrap_err();
@@ -1549,4 +1558,106 @@ async fn a_hosted_link_crosses_the_wire_without_its_secrets() {
             assert!(!line.contains(&secret), "{secret} in {line}");
         }
     }
+}
+
+/// A status from a build without hosted links reads as one with none, and one with none is
+/// written as before.
+#[test]
+fn a_status_without_a_hosted_link_reads_and_writes_as_before() {
+    let off: SyncStatusDto = serde_json::from_str(r#"{"state":"off"}"#).unwrap();
+    assert_eq!(off, SyncStatusDto::Off { hosted: None });
+    assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"state":"off"}"#);
+}
+
+/// The sync status tells a hosted link before, during and after it, with the site's account
+/// page; a second start is refused while one is under way; a relink with no site named goes to
+/// the stored one, and abandoning it keeps the earlier link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sync_status_tells_the_hosted_link_and_a_link_is_abandoned() {
+    let site = TestSite::default();
+    site.pace(1, 600);
+    let site_served = site.serve().unwrap();
+    let server = TestServer::default();
+    server.require_entitlement(&site.token());
+    let http = server.serve().unwrap();
+    let a = device().await;
+    let account_page = format!("{}/account", site_served.url());
+    let start = || Request::StartHostedLink {
+        device_label: "Study".into(),
+        site: None,
+        server: Some(http.url()),
+    };
+    let status = async || match wire(&a, Request::SyncStatus).await.unwrap() {
+        Response::SyncStatus(SyncStatusDto::Off { hosted } | SyncStatusDto::On { hosted, .. }) => {
+            hosted
+        }
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(status().await, None);
+    assert_eq!(
+        code_of(wire(&a, start()).await),
+        ErrorCode::HostedSiteNeeded
+    );
+    let Response::HostedLinkStarted(started) = wire(
+        &a,
+        Request::StartHostedLink {
+            device_label: "Study".into(),
+            site: Some(site_served.url()),
+            server: Some(http.url()),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("not started");
+    };
+    let hosted = status().await.unwrap();
+    assert_eq!(hosted.site, site_served.url());
+    assert_eq!(hosted.server, http.url());
+    assert_eq!(hosted.account_page, account_page);
+    assert!(matches!(
+        hosted.stage,
+        Some(HostedLinkStageDto::Waiting { ref user_code, .. }) if *user_code == started.user_code
+    ));
+    assert_eq!(
+        code_of(wire(&a, start()).await),
+        ErrorCode::HostedLinkUnderWay
+    );
+
+    site.approve();
+    for _ in 0..20 {
+        match wire(&a, Request::PollHostedLink).await.unwrap() {
+            Response::HostedLink(HostedLinkDto::Pending) => {}
+            Response::HostedLink(HostedLinkDto::Linked { .. }) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let Response::SyncStatus(SyncStatusDto::On {
+        hosted: Some(hosted),
+        ..
+    }) = wire(&a, Request::SyncStatus).await.unwrap()
+    else {
+        panic!("not linked");
+    };
+    assert_eq!(hosted.stage, Some(HostedLinkStageDto::Linked));
+    assert_eq!(hosted.account_page, account_page);
+
+    site.revoke();
+    let Response::HostedLinkStarted(_) = wire(&a, start()).await.unwrap() else {
+        panic!("not started at the stored site");
+    };
+    assert_eq!(
+        wire(&a, Request::AbandonHostedLink).await.unwrap(),
+        Response::HostedLinkAbandoned(HostedLinkAbandonedDto {
+            was_confirmed: false,
+            account_page: Some(account_page),
+        })
+    );
+    assert_eq!(
+        status().await.and_then(|h| h.stage),
+        Some(HostedLinkStageDto::Linked)
+    );
+
+    wire(&a, Request::LeaveSyncLibrary).await.unwrap();
+    assert_eq!(status().await, None);
 }

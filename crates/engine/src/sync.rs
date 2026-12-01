@@ -839,7 +839,10 @@ pub use devices::{
     DeviceProof, SyncDevice, SyncDevices, SyncLibraryStatus, SyncRemoval, SyncStanding,
     default_device_name,
 };
-pub use hosted::{DEFAULT_SERVER, DEFAULT_SITE, HostedLink, HostedLinkStarted};
+pub use hosted::{
+    DEFAULT_SERVER, DEFAULT_SITE, HostedLink, HostedLinkAbandoned, HostedLinkStage,
+    HostedLinkStarted, HostedLinkStatus,
+};
 pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{

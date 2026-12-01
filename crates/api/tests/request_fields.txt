@@ -234,6 +234,7 @@ DropStoredFileCopy file_id
 StartHostedLink device_label site server
 PollHostedLink
 RenewHostedLibrary
+AbandonHostedLink
 SyncRowsTooLarge
 SetBookCover book_id path
 ClearBookCover book_id

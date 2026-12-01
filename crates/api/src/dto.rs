@@ -7503,7 +7503,13 @@ impl From<RecoveryCode> for RecoveryCodeDto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SyncStatusDto {
-    Off,
+    Off {
+        /// A link to a hosted site under way on this device: a code waiting for the reader, a
+        /// confirmed link to finish, or one to start again. `null` when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        hosted: Option<HostedLinkStatusDto>,
+    },
     /// The library syncs, but this device's identity is missing from the data directory, as when
     /// a database is copied without it. Nothing syncs. `LeaveSyncLibrary`, then
     /// `JoinSyncLibrary`, puts it right.
@@ -7548,7 +7554,119 @@ pub enum SyncStatusDto {
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         secrets_kept: Option<SecretsKeptDto>,
+        /// This device's link to the hosted site the library is paid through: offer
+        /// `RenewHostedLibrary` only when its stage is `linked`. `null` when this device holds
+        /// no link and none is under way, or from a build that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        hosted: Option<HostedLinkStatusDto>,
     },
+}
+
+/// This device's link to a hosted site.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedLinkStatusDto {
+    /// The site's origin, `scheme://host[:port]`. `StartHostedLink` with no `site` goes to it.
+    pub site: String,
+    /// The origin of the sync server the link is for.
+    pub server: String,
+    /// The site's account page: the subscription, unlinking the library, revoking devices.
+    /// Open it in the reader's browser; never build it.
+    pub account_page: String,
+    /// Where the link stands; `null` when the system keychain holding it could not be read just
+    /// now: ask again later.
+    pub stage: Option<HostedLinkStageDto>,
+}
+
+/// Where this device's link to a hosted site stands.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HostedLinkStageDto {
+    /// A code is waiting for the reader on the site: show it again and keep polling
+    /// (`PollHostedLink`). `expires_at` is in unix seconds.
+    Waiting {
+        user_code: String,
+        verification_uri: String,
+        expires_at: i64,
+    },
+    /// The reader confirmed it and sync is not on yet: `PollHostedLink` finishes it, also after
+    /// a restart.
+    Confirmed,
+    /// Sync is on through this link: `RenewHostedLibrary` can work.
+    Linked,
+    /// Started here and not confirmed while the app waited (expired, refused, or forgotten by a
+    /// restart, since the polling secret is never stored): `StartHostedLink` again, for the same
+    /// library. A reader who confirmed the earlier code chooses the subscription already paying
+    /// for this library.
+    Unfinished,
+}
+
+impl From<bookmole::HostedLinkStatus> for HostedLinkStatusDto {
+    fn from(s: bookmole::HostedLinkStatus) -> Self {
+        let bookmole::HostedLinkStatus {
+            site,
+            server,
+            account_page,
+            stage,
+        } = s;
+        HostedLinkStatusDto {
+            site,
+            server,
+            account_page,
+            stage: stage.map(|stage| match stage {
+                bookmole::HostedLinkStage::Waiting {
+                    user_code,
+                    verification_uri,
+                    expires_at,
+                } => HostedLinkStageDto::Waiting {
+                    user_code,
+                    verification_uri,
+                    expires_at,
+                },
+                bookmole::HostedLinkStage::Confirmed => HostedLinkStageDto::Confirmed,
+                bookmole::HostedLinkStage::Linked => HostedLinkStageDto::Linked,
+                _ => HostedLinkStageDto::Unfinished,
+            }),
+        }
+    }
+}
+
+/// What abandoning a hosted link left behind.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedLinkAbandonedDto {
+    /// The reader had confirmed it: the site keeps listing this device and the library stays
+    /// paid for by the subscription chosen until they undo it on `account_page`. Say so.
+    pub was_confirmed: bool,
+    /// The site's account page; `null` when no link was under way.
+    pub account_page: Option<String>,
+}
+
+impl From<bookmole::HostedLinkAbandoned> for HostedLinkAbandonedDto {
+    fn from(a: bookmole::HostedLinkAbandoned) -> Self {
+        let bookmole::HostedLinkAbandoned {
+            was_confirmed,
+            account_page,
+        } = a;
+        HostedLinkAbandonedDto {
+            was_confirmed,
+            account_page,
+        }
+    }
 }
 
 /// Where this device's sync secret, and its link to a hosted site, are kept.
@@ -7861,7 +7979,7 @@ impl From<SyncRemoval> for SyncRemovalDto {
 impl From<SyncStatus> for SyncStatusDto {
     fn from(s: SyncStatus) -> Self {
         match s {
-            SyncStatus::Off => SyncStatusDto::Off,
+            SyncStatus::Off => SyncStatusDto::Off { hosted: None },
             SyncStatus::NeedsCredentials => SyncStatusDto::NeedsCredentials,
             SyncStatus::On(SyncState {
                 library_id,
@@ -7884,6 +8002,7 @@ impl From<SyncStatus> for SyncStatusDto {
                 last_sync_succeeded: last_sync.map(|l| l.succeeded),
                 last_succeeded_at,
                 secrets_kept: Some(secrets_kept.into()),
+                hosted: None,
             },
         }
     }
