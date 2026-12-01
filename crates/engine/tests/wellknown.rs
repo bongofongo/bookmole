@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 const DISK: u64 = 100 * 1024 * 1024;
 const EMBEDDED: usize = 12 * 1024 * 1024;
-/// Most bytes one lookup reads. The largest reads up to about 1.6 MB, with a cold cache; a scan of
-/// any table or index but `ol` reads more than this.
+/// Most bytes one lookup asks the file system for, whether or not its page cache serves them, so
+/// SQLite's own cache is what keeps this down. The largest, on a connection that has not read
+/// its pages yet, asks for about 1.6 MB; a scan of any table or index but `ol` asks for more.
 const LOOKUP_READ: u64 = 3 * 1024 * 1024;
 /// Building writes the file about four times over.
 const BUILD_WRITES: u64 = 8;
