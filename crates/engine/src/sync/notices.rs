@@ -556,8 +556,31 @@ impl Engine {
             Ok(kept) => outcome.notices = kept.unwrap_or_default(),
             Err(error) => {
                 tracing::warn!(%error, "could not keep what the sync told");
-                super::session::carry_conflicts(self.data_dir(), &outcome.conflicts);
+                carry_conflicts(self.data_dir(), &outcome.conflicts);
             }
         }
+    }
+}
+
+/// Keeps `conflicts` for the next sync that succeeds to report, as those of a sync that failed
+/// are kept: what could not be kept as notices is not lost. A failure to keep is logged.
+fn carry_conflicts(dir: &std::path::Path, conflicts: &[super::SyncConflict]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let mut kept = report::read(dir);
+    for c in conflicts {
+        let k = report::KeptConflict {
+            collection: c.row.collection.clone(),
+            key: c.row.key.clone(),
+            field: c.field.clone(),
+            remote_won: c.remote_won,
+        };
+        kept.conflicts
+            .retain(|o| (&o.collection, &o.key, &o.field) != (&k.collection, &k.key, &k.field));
+        kept.conflicts.push(k);
+    }
+    if let Err(error) = report::write(dir, &kept) {
+        tracing::warn!(%error, "could not keep the conflicts a sync could not record");
     }
 }

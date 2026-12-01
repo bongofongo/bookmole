@@ -574,11 +574,11 @@ async fn a_write_of_the_index_waits_while_a_based_save_holds_its_check() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!apply.is_finished(), "a write landed inside the save");
         release.send(()).unwrap();
-        apply
+        apply.await
     };
-    let (saved, apply) = tokio::join!(save, meanwhile);
+    let (saved, applied) = tokio::join!(save, meanwhile);
     saved.unwrap();
-    apply.await.unwrap().unwrap();
+    applied.unwrap().unwrap();
     let indexed = d.engine.storage().indexed_body(note.id).await.unwrap();
     assert_eq!(
         indexed.as_deref(),

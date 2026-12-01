@@ -128,13 +128,15 @@ impl Standing {
 
 /// Holds a based save after its check, until the test answers.
 #[cfg(test)]
-pub(crate) static SAVE_PAUSE: std::sync::Mutex<
-    Option<(
-        String,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(None);
+pub(crate) static SAVE_PAUSE: std::sync::Mutex<Option<SavePause>> = std::sync::Mutex::new(None);
+
+/// The note's path, told when the save reaches its pause, and the answer that ends it.
+#[cfg(test)]
+pub(crate) type SavePause = (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 impl Engine {
     /// A note's body as its file holds it, and the base a save from it names. While another
