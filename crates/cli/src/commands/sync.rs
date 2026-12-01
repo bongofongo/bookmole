@@ -365,7 +365,9 @@ fn wait_words(at: i64, now: i64) -> String {
     format!("in {n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// When the app or `bookmoled` syncs next on its own, as one line.
+/// Whether and when the app or `bookmoled`, while one has this library open, syncs on its own,
+/// as one line. This command syncs only when asked, so it says what the schedule kept: a
+/// back-off or a stop.
 fn schedule_line(schedule: &SyncSchedule, now: i64) -> String {
     if !schedule.automatic {
         return "automatic sync is off on this device; it syncs only when asked \
@@ -373,21 +375,23 @@ fn schedule_line(schedule: &SyncSchedule, now: i64) -> String {
             .into();
     }
     if let Some(stopped) = &schedule.stopped_by {
-        return format!(
-            "automatic sync stopped: {stopped}; a `bookmole sync now` that succeeds starts it again"
-        );
+        let why = explain(EngineError::Sync(stopped.clone()));
+        return match schedule.next_at {
+            Some(at) => format!(
+                "automatic sync stopped: {why}; the app checks again {}",
+                wait_words(at, now)
+            ),
+            None => format!("automatic sync stopped: {why}"),
+        };
     }
-    let Some(at) = schedule.next_at else {
-        return "automatic sync is on".into();
-    };
-    let when = wait_words(at, now);
-    match schedule.why {
-        Some(SyncDue::Retry) => format!("the last sync failed; the app tries again {when}"),
-        Some(SyncDue::LocalChanges) => {
-            format!("changes here wait to be sent; the app syncs them {when}")
-        }
-        Some(SyncDue::Open) => "the app syncs as soon as it opens this library".into(),
-        _ => format!("the app syncs on its own {when}"),
+    match (schedule.why, schedule.next_at) {
+        (Some(SyncDue::Retry), Some(at)) => format!(
+            "the last sync failed; the app or bookmoled tries again {}",
+            wait_words(at, now)
+        ),
+        _ => "automatic sync is on: the app or bookmoled syncs on its own while it has this \
+              library open, soon after changes here and every 15 minutes otherwise"
+            .into(),
     }
 }
 

@@ -96,6 +96,9 @@ tempfile = "3"
 # over the connection sqlx already holds. MIT OR Apache-2.0. It links the same
 # `libsqlite3-sys` 0.30.1 that sqlx does, so the workspace patch below vendors
 # one SQLite for both. Pinned by commit: the kernel is not on crates.io.
+# Moving this pin: check `src/sync/auto.rs` again. It reads the kernel's private tables: `at`
+# and `seq` of `fongo_dirty` as the time and number of each row's last local write, and the
+# write count `written` in `fongo_meta`.
 fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "3d29d6706cd053c85a03a5c86c03d6e614ba2ec0" }
 # The kernel's client: creating and joining a library, and a sync round with the server over a
 # transport the engine supplies. Same repository and commit as the adapter above; MIT OR
