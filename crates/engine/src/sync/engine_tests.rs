@@ -1414,8 +1414,12 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         .await
         .unwrap();
     sync(&a, &server).await;
-    // One call reads at most 1,000 pages of the test server's two envelopes.
-    server.repeat_last(2_100);
+    // One call reads at most 1,000 pages of the test server's two envelopes. Unreadable ones are
+    // refused without being opened, which keeps the second call cheap.
+    server.repeat_last(100);
+    for _ in 0..2_000 {
+        server.append_raw(&[0; 8]);
+    }
     join(&b, &server, &code).await;
     let joined = b.engine.sync.held.lock().await.last.unwrap().0;
 
@@ -1426,19 +1430,26 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
     let (opened, wait) = tokio::sync::oneshot::channel();
     let (landed, gap) = tokio::sync::oneshot::channel::<()>();
     let mut receiver = Receiver::default();
-    // The pull never pauses, and the next call always carries what the one before held, however
-    // slowly the machine runs: the reader's write gets its turn only in the gap.
+    // The pull never pauses unless a round is retried for a busy database, which is asserted
+    // against below, and the next call always carries what the one before held, however slowly
+    // the machine runs: the reader's write gets its turn only in the gap.
     receiver.faults.pace = Some(fongo_sync_client::Pace {
+        apply: 100,
         hold: Duration::MAX,
-        pause: Duration::MAX,
+        pause: Duration::from_secs(20),
         ..Receiver::default().pace()
     });
     receiver.faults.timings = Some(timings.clone());
     receiver.faults.paces = Some(paces.clone());
     receiver.faults.in_first_apply = Some(Box::new(move || opened.send(()).unwrap()));
-    // The limit only lets a write that cannot land in the gap fail the asserts below, not hang.
-    receiver.faults.after_first_apply = Some(Box::pin(async {
-        let _ = tokio::time::timeout(Duration::from_secs(60), gap).await;
+    let waited = Arc::new(Mutex::new(None));
+    let wait_out = waited.clone();
+    receiver.faults.after_first_apply = Some(Box::pin(async move {
+        let started = std::time::Instant::now();
+        let landed = tokio::time::timeout(Duration::from_secs(10), gap)
+            .await
+            .is_ok();
+        *wait_out.lock().unwrap() = Some((landed, started.elapsed()));
     }));
     let applies = timings.clone();
     let write = async {
@@ -1470,7 +1481,17 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         .collect();
     assert!(sizes.len() >= 3, "{sizes:?}");
     assert!(sizes.iter().all(|&n| n <= limit), "{sizes:?}");
+    let waited = waited.lock().unwrap().take();
+    assert!(
+        waited.is_none_or(|(landed, _)| landed),
+        "the write did not land in the gap: {waited:?}"
+    );
     assert_eq!(before, 1, "the write landed after {before} of {sizes:?}");
+    assert_eq!(
+        b.engine.sync.held.lock().await.busy_retries,
+        0,
+        "a round was retried"
+    );
     let paces = paces.lock().unwrap().clone();
     assert_eq!(paces.len(), 2, "{paces:?}");
     assert_eq!(
