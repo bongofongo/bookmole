@@ -33,7 +33,10 @@ pub(crate) async fn catch_up(engine: &Engine) {
 pub async fn resolve_one(engine: &Engine, selector: &str) -> Result<Book> {
     let mut candidates = engine.resolve_books(selector).await?;
     match candidates.len() {
-        0 => bail!("no book matches '{selector}' — try `bookmole list`"),
+        0 => bail!(
+            "no book in the library matches '{selector}' — try `bookmole list`, or \
+             `bookmole removed` for Recently deleted"
+        ),
         1 => Ok(candidates.remove(0)),
         _ => {
             let mut msg = format!("'{selector}' is ambiguous:\n");
