@@ -46,6 +46,7 @@ pub(crate) fn registry() -> Result<Registry> {
             .file_fetched("reader_cover", Fetch::Automatic)
             .file_fetched("file_cover", Fetch::Automatic)
             .field("removed_at")
+            .field("held_isbn")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])

@@ -43,6 +43,9 @@ pub struct RemovedBook {
     pub goes_after: i64,
     /// Work on the book was written or arrived after it was removed.
     pub newer_work: bool,
+    /// The ISBN a book of rescued work keeps without claiming it; restoring the book makes it
+    /// its ISBN again.
+    pub held_isbn: Option<String>,
 }
 
 /// This device's end of a book's 30 days: `since` (its start here, `None` meaning not yet
@@ -72,11 +75,13 @@ fn row_to_removed(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<RemovedBook
             goes_after(since, now)
         },
         newer_work,
+        held_isbn: row.try_get("rm_held_isbn")?,
     })
 }
 
 const REMOVED_SELECT: &str = "books.removed_at AS rm_removed_at, br.since AS rm_since, \
-     br.newer_work AS rm_newer_work, br.now_asked AS rm_now_asked";
+     br.newer_work AS rm_newer_work, br.now_asked AS rm_now_asked, \
+     books.held_isbn AS rm_held_isbn";
 
 /// A file of the content store whose book was removed for good. It stays on disk until the
 /// reader removes it.
@@ -299,12 +304,26 @@ impl Storage {
 
     /// Brings a book back from Recently deleted. False when it was not there.
     pub async fn restore_book(&self, id: i64) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
         let done = sqlx::query(
             "UPDATE books SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL",
         )
         .bind(id)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        // A rescued book's ISBN is its own again, where no other book has it.
+        for (column, length) in [("isbn_13", 13), ("isbn_10", 10)] {
+            sqlx::query(&format!(
+                "UPDATE books SET {column} = held_isbn, held_isbn = NULL
+                  WHERE id = ?1 AND removed_at IS NULL AND {column} IS NULL
+                    AND length(held_isbn) = {length}
+                    AND NOT EXISTS (SELECT 1 FROM books o WHERE o.{column} = books.held_isbn)"
+            ))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         if done.rows_affected() == 0 && self.get_book(id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {id}")));
         }
@@ -525,6 +544,26 @@ impl Storage {
             .collect())
     }
 
+    /// Whether a record of the book store that has a book names the same bytes as `file`, or
+    /// the same place.
+    pub(crate) async fn booked_file_shares(
+        &self,
+        file: &super::store_files::StoreFile,
+    ) -> Result<bool> {
+        let rel = file.place.as_ref().map(|p| p.rel_path.clone());
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM store_files f LEFT JOIN store_file_places p ON p.file_id = f.id
+                 WHERE f.book_id IS NOT NULL AND f.id <> ?1
+                   AND (f.sha256 = ?2 OR p.rel_path = ?3 OR p.pending_path = ?3))",
+        )
+        .bind(file.id)
+        .bind(&file.sha256)
+        .bind(rel)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
     pub(crate) async fn forget_left_book_file(&self, sha256: &str) -> Result<()> {
         sqlx::query("DELETE FROM book_files_left WHERE sha256 = ?")
             .bind(sha256)
@@ -634,8 +673,6 @@ const WORK: [(&str, &str); 6] = [
 #[derive(Debug, Default)]
 pub(crate) struct BeforeApply {
     removed: Vec<i64>,
-    /// The highest book id before the apply: a book above it is one the apply brought.
-    max_book: i64,
     existing: std::collections::HashSet<(&'static str, i64)>,
 }
 
@@ -664,14 +701,7 @@ pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<Be
             existing.extend(ids.into_iter().map(|id| (collection, id)));
         }
     }
-    let max_book: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM books")
-        .fetch_one(&mut *conn)
-        .await?;
-    Ok(BeforeApply {
-        removed,
-        max_book,
-        existing,
-    })
+    Ok(BeforeApply { removed, existing })
 }
 
 /// What another device sent: rows of work an apply wrote are newer work on their books if those
@@ -693,13 +723,11 @@ pub(crate) async fn arrived_in(
             .collect();
     let mut books = Vec::new();
     if !removed.is_empty() {
-        // A book removed before this apply takes any new work; one removed by it, as the trigger
-        // that recorded the removal judges, only work recorded after its removal. A book that
-        // first arrives already removed, with work, is work a device moved out of a book removed
-        // for good that it had not seen go.
+        // A book removed before this apply takes any new work; one removed by it, or first known
+        // here by it, as the trigger that recorded the removal judges, only work recorded after
+        // its removal.
         let mut judge = |book: i64, at: Option<i64>| {
             let newer = before.removed.contains(&book)
-                || book > before.max_book
                 || matches!((removed.get(&book), at), (Some(r), Some(at)) if at > *r);
             if newer && !books.contains(&book) {
                 books.push(book);

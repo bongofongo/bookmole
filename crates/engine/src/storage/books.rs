@@ -1651,7 +1651,11 @@ impl Storage {
     }
 
     /// Removes a book for good at once, as a removal for good does, wherever it is; returns its
-    /// cover path only when no other book uses it, since covers are shared by content hash.
+    /// cover path only when no other book uses it, since covers are shared by content hash. For
+    /// tests, behind `internals`: a shipped build removes a book for good only through the
+    /// engine's removal, which syncs first.
+    #[cfg(any(test, feature = "internals"))]
+    #[doc(hidden)]
     pub async fn delete_book(&self, id: i64) -> Result<Option<String>> {
         let mut tx = self.pool().begin().await?;
         let removed = super::removals::remove_for_good_in(&mut tx, id, self.removal_now()).await?;

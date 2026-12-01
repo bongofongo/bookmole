@@ -9282,6 +9282,12 @@ pub struct RemovedBookDto {
     /// Work on the book (a highlight, a note, a reading, a day read, a card, a copy) was written
     /// or arrived after it was removed; its 30 days started again then.
     pub newer_work: bool,
+    /// A book holding work rescued from a book removed for good keeps that book's ISBN here
+    /// rather than as its ISBN; restoring it makes it its ISBN again where no other book has it.
+    /// `null` otherwise, and from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub held_isbn: Option<String>,
 }
 
 impl From<bookmole::RemovedBook> for RemovedBookDto {
@@ -9291,12 +9297,14 @@ impl From<bookmole::RemovedBook> for RemovedBookDto {
             removed_at,
             goes_after,
             newer_work,
+            held_isbn,
         } = r;
         RemovedBookDto {
             book: book.into(),
             removed_at,
             goes_after,
             newer_work,
+            held_isbn,
         }
     }
 }

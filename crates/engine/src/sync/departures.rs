@@ -6,6 +6,26 @@
 //! here once the deletion arrives, and not named by it, is work the remover never saw. What of
 //! it this device wrote is moved, before the deletion is merged over it, to a new book in
 //! Recently deleted. Work another device wrote is left to that device.
+//!
+//! A fold and a removal for good can meet. Where the book here is one record with another book
+//! still in the library (two books folded into one by a fold made here, or arriving, before the
+//! removal reached this device), the record outlives the removal: the deletion takes only what
+//! the remover deleted, and everything else stays under the book in the library. So nothing is
+//! moved out of a book that stays. Only where the book's row goes with the deletion is the work
+//! the remover never saw moved to a new book. A fold that arrives after the removal was applied
+//! joins the removed book's id to the other book, and work of the removed book the remover never
+//! saw shows again under it.
+//!
+//! `books_gone` tells a removal for good from a fold's deletion, which takes what was under the
+//! folded book with it. It grows by one row for each book ever removed for good and is never
+//! pruned: a device can stay away for any time, and when it returns its pull reads the deletion
+//! with no other way to know it is a removal for good.
+//!
+//! A device on a build from before removals for good applies one as a plain deletion: work it
+//! wrote that the remover never saw is hidden with the book, kept in the sync state but no longer
+//! shown, and nothing moves it once the device is updated, since the deletion is already merged.
+//! Updated before its first sync after the removal, it moves that work at that sync, as any
+//! device does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -42,14 +62,14 @@ struct DepartingBook {
     book: GoneBook,
     /// In the library here, not in Recently deleted.
     shown: bool,
-    isbn_10: Option<String>,
-    isbn_13: Option<String>,
+    /// When it was removed, by the remover's clock, as this device holds it.
+    removed_at: Option<i64>,
     /// The new book this device's unseen work was moved to.
     moved_to: Option<i64>,
 }
 
-/// A book's title, authors, removal and ISBNs.
-type BookRow = (String, String, Option<i64>, Option<String>, Option<String>);
+/// A book's title, authors and removal.
+type BookRow = (String, String, Option<i64>);
 
 type NoteShape = (
     Option<i64>,
@@ -98,15 +118,25 @@ pub(crate) async fn before(
         if !removed_for_good(conn, changes, &names).await? {
             continue;
         }
-        let row: Option<BookRow> = sqlx::query_as(
-            "SELECT title, authors, removed_at, isbn_10, isbn_13 FROM books WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some((title, authors, removed_at, isbn_10, isbn_13)) = row else {
+        let row: Option<BookRow> =
+            sqlx::query_as("SELECT title, authors, removed_at FROM books WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((title, authors, removed_at)) = row else {
             continue;
         };
+        // When it was removed: as held here, or as the changes that remove it for good carry it.
+        let arriving = changes.iter().find_map(|c| match &c.value {
+            Value::Int(at)
+                if c.collection == "books"
+                    && c.field == "removed_at"
+                    && names.contains(&c.gid.to_hex()) =>
+            {
+                Some(*at)
+            }
+            _ => None,
+        });
         books.push(DepartingBook {
             id,
             book: GoneBook {
@@ -114,22 +144,22 @@ pub(crate) async fn before(
                 authors: serde_json::from_str(&authors).unwrap_or_default(),
             },
             shown: removed_at.is_none(),
-            isbn_10,
-            isbn_13,
+            removed_at: removed_at.or(arriving),
             moved_to: None,
         });
     }
     if books.is_empty() {
         return Ok(Departing::default());
     }
+    let stay = staying(conn, replica, changes, &books).await?;
     let named = named_by(conn, replica, changes).await?;
-    for book in &mut books {
+    for book in books.iter_mut().filter(|b| !stay.contains(&b.id)) {
         let unseen = unseen_work(conn, replica, book.id, &named).await?;
         let days = unseen_days(conn, replica, book.id, &named).await?;
         if unseen.values().all(Vec::is_empty) && days.is_empty() {
             continue;
         }
-        let new = new_book_from(conn, book.id, now).await?;
+        let new = new_book_from(conn, book.id, book.removed_at.unwrap_or(now), now).await?;
         for (table, ids) in &unseen {
             if ids.is_empty() {
                 continue;
@@ -166,19 +196,6 @@ pub(crate) async fn after(
             .fetch_one(&mut *conn)
             .await?;
         if let Some(new) = book.moved_to {
-            if gone {
-                for (column, isbn) in [("isbn_10", &book.isbn_10), ("isbn_13", &book.isbn_13)] {
-                    let Some(isbn) = isbn else { continue };
-                    sqlx::query(&format!(
-                        "UPDATE books SET {column} = ?1 WHERE id = ?2
-                            AND NOT EXISTS (SELECT 1 FROM books WHERE {column} = ?1)"
-                    ))
-                    .bind(isbn)
-                    .bind(new)
-                    .execute(&mut *conn)
-                    .await?;
-                }
-            }
             crate::storage::add_removal_notice(
                 &mut *conn,
                 RemovalNoticeKind::Moved,
@@ -405,27 +422,72 @@ async fn other_columns(
         .join(", "))
 }
 
-/// A new book in Recently deleted with `from`'s title and details, and no ISBN yet: `from` still
-/// holds them until the apply deletes it, and sharing one would join the two.
+/// A new book in Recently deleted with `from`'s title and details, removed at `removed_at`. Its
+/// ISBNs are kept in `held_isbn`, not as ISBNs: on another device a book the reader added again
+/// with that ISBN would be joined to it, and hidden with it in Recently deleted.
 async fn new_book_from(
     conn: &mut SqliteConnection,
     from: i64,
+    removed_at: i64,
     now: i64,
 ) -> Result<i64, ClientError> {
     let columns = other_columns(
         conn,
         "books",
-        &["id", "isbn_10", "isbn_13", "removed_at", "last_modified"],
+        &[
+            "id",
+            "isbn_10",
+            "isbn_13",
+            "held_isbn",
+            "removed_at",
+            "last_modified",
+        ],
     )
     .await?;
     Ok(sqlx::query_scalar(&format!(
-        "INSERT INTO books ({columns}, removed_at, last_modified)
-         SELECT {columns}, ?1, ?1 FROM books WHERE id = ?2 RETURNING id"
+        "INSERT INTO books ({columns}, held_isbn, removed_at, last_modified)
+         SELECT {columns}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2 FROM books WHERE id = ?3
+         RETURNING id"
     ))
+    .bind(removed_at)
     .bind(now)
     .bind(from)
     .fetch_one(&mut *conn)
     .await?)
+}
+
+/// Those of `books` whose row the apply of `changes` leaves standing, as one record with a book
+/// that stays: found by applying in a savepoint that is then rolled back.
+async fn staying(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    changes: &[Change],
+    books: &[DepartingBook],
+) -> Result<HashSet<i64>, ClientError> {
+    sqlx::query("SAVEPOINT bookmole_departures")
+        .execute(&mut *conn)
+        .await?;
+    let tried = replica.apply(&mut *conn, changes).await;
+    let mut stay = HashSet::new();
+    if tried.is_ok() {
+        for book in books {
+            let left: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM books WHERE id = ?)")
+                .bind(book.id)
+                .fetch_one(&mut *conn)
+                .await?;
+            if left {
+                stay.insert(book.id);
+            }
+        }
+    }
+    sqlx::query("ROLLBACK TO bookmole_departures")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("RELEASE bookmole_departures")
+        .execute(&mut *conn)
+        .await?;
+    tried?;
+    Ok(stay)
 }
 
 /// Notes linked to `books`, their passages or their readings, whose files are not due.

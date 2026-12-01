@@ -24,6 +24,7 @@ books.description
 books.first_published
 books.first_sentence
 books.googlebooks_id
+books.held_isbn
 books.isbn_10
 books.isbn_13
 books.language
