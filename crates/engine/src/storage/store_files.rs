@@ -421,9 +421,12 @@ impl Storage {
         rows.iter().map(row_to_file).collect()
     }
 
-    /// Every file recorded, held here or not, by id.
-    pub(crate) async fn all_store_files(&self) -> Result<Vec<StoreFile>> {
-        let rows = sqlx::query(&format!("{SELECT} ORDER BY f.id"))
+    /// The files recorded, held here or not, by id: `limit` of them (every one when negative)
+    /// from `offset`.
+    pub(crate) async fn store_files_page(&self, limit: i64, offset: i64) -> Result<Vec<StoreFile>> {
+        let rows = sqlx::query(&format!("{SELECT} ORDER BY f.id LIMIT ? OFFSET ?"))
+            .bind(limit.max(-1))
+            .bind(offset.max(0))
             .fetch_all(self.pool())
             .await?;
         rows.iter().map(row_to_file).collect()

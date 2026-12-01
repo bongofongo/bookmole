@@ -2093,25 +2093,13 @@ impl Engine {
 
     /// Every file the book store records, whether this device holds it or not, each with its
     /// book's title and the presence a listing finds by sizes alone: no file's contents are read.
-    /// Problems first ([`book_store::problems_first`]), then by record; `limit` files from
-    /// `offset`, every file for a negative `limit`.
+    /// Paged by record: `limit` files from `offset`, every file for a negative `limit`. Each page
+    /// lists its problems first ([`book_store::problems_first`]), then by record, so the whole
+    /// store is in that order only when one page asks for every file; only the files of the page
+    /// asked for are looked at on disk.
     pub async fn all_stored_files(&self, limit: i64, offset: i64) -> Result<Vec<StoredFile>> {
-        let location = self.store_location().await?;
-        let mut files: Vec<(Presence, storage::StoreFile)> = self
-            .storage
-            .all_store_files()
-            .await?
-            .into_iter()
-            .map(|f| (book_store::presence(&location.root, location.state, &f), f))
-            .collect();
-        book_store::problems_first(&mut files, |(presence, _)| *presence);
-        let skip = usize::try_from(offset).unwrap_or(0);
-        let take = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut out = Vec::new();
-        for (presence, f) in files.into_iter().skip(skip).take(take) {
-            out.push(book_store::describe_as(&self.storage, &location.root, f, presence).await?);
-        }
-        Ok(out)
+        let page = self.storage.store_files_page(limit, offset).await?;
+        self.listed(page).await
     }
 
     /// Hashes the files this device holds (one book's, or all) and records any that no longer

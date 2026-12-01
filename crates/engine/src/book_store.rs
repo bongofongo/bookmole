@@ -207,10 +207,23 @@ pub struct CalibreCopyReport {
     /// any reason keeps the copy owed, and running it again carries on.
     pub done_at: Option<i64>,
     pub entries: Vec<CalibreCopyEntry>,
-    /// The files this run copied, or in a dry run would copy, and their bytes as they are on disk
-    /// now. Zero once the copy is done.
+    /// The files this run copied, or in a dry run would copy. Zero once the copy is done.
     pub total_files: usize,
-    pub total_bytes: i64,
+    /// Their bytes as they are on disk now; `None` when the size of any of them is unknown.
+    pub total_bytes: Option<i64>,
+}
+
+/// [`CalibreCopyReport::total_files`] and [`CalibreCopyReport::total_bytes`] for `entries`.
+fn copy_totals(entries: &[CalibreCopyEntry]) -> (usize, Option<i64>) {
+    let counted = entries.iter().filter(|e| {
+        matches!(
+            e.outcome,
+            CalibreCopyOutcome::WouldCopy | CalibreCopyOutcome::Copied
+        )
+    });
+    let files = counted.clone().count();
+    let bytes = counted.map(|e| e.size).sum();
+    (files, bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -835,9 +848,22 @@ pub struct StoreCheck {
     pub adoption: Option<Adoption>,
 }
 
-/// What [`adopt`] would do with `root`, by the same checks, writing nothing. `marks_empty`: an
-/// empty folder would get the marker, so one the marker cannot be written into fails as that
-/// write would.
+/// Whether the marker can be written into `dir`, as [`adopt`] writes it: a file made in the folder
+/// and renamed over whatever is named as the marker. Fails as that write would, before anything
+/// is written.
+fn can_mark(dir: &Dir, root: &Path) -> Result<()> {
+    if !store_fs::can_create_in(root) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+    }
+    if dir.stat(MARKER)?.is_some_and(|s| s.kind == Kind::Dir) {
+        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
+    }
+    Ok(())
+}
+
+/// What [`adopt`] would do with `root`, by the same checks, writing nothing. A folder it would
+/// write the marker into but could not fails as that write would; `marks_empty` says whether an
+/// empty folder gets the marker without the reader's word.
 pub(crate) async fn check(
     storage: &Storage,
     root: &Path,
@@ -847,14 +873,19 @@ pub(crate) async fn check(
     let dir = Dir::open_root(root)?;
     match standing(storage, &dir, root, recorded).await?.0 {
         Standing::Ours => Ok(StoreCheck::default()),
-        Standing::Empty if marks_empty && !store_fs::writable(root) => {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+        Standing::Empty => {
+            if marks_empty {
+                can_mark(&dir, root)?;
+            }
+            Ok(StoreCheck::default())
         }
-        Standing::Empty => Ok(StoreCheck::default()),
-        Standing::NeedsTaking(reason) => Ok(StoreCheck {
-            needs_taking: Some(reason),
-            adoption: Some(taking(storage, root, reason).await?),
-        }),
+        Standing::NeedsTaking(reason) => {
+            can_mark(&dir, root)?;
+            Ok(StoreCheck {
+                needs_taking: Some(reason),
+                adoption: Some(taking(storage, root, reason).await?),
+            })
+        }
     }
 }
 
@@ -884,6 +915,7 @@ pub(crate) async fn adopt(
             reason,
         });
     }
+    can_mark(&dir, root)?;
     let found = match refusal {
         Some(reason) => Some(taking(storage, root, reason).await?),
         None => None,
@@ -1710,21 +1742,13 @@ pub(crate) async fn copy_from_calibre(
         done_at: home.calibre_copy_done_at.filter(|_| is_home),
         entries: Vec::new(),
         total_files: 0,
-        total_bytes: 0,
+        total_bytes: Some(0),
     };
     if report.done_at.is_some() {
         return Ok(report);
     }
     report.entries = copy_calibre_files(storage, location, dry_run, None).await?;
-    for e in &report.entries {
-        if matches!(
-            e.outcome,
-            CalibreCopyOutcome::WouldCopy | CalibreCopyOutcome::Copied
-        ) {
-            report.total_files += 1;
-            report.total_bytes += e.size.unwrap_or(0);
-        }
-    }
+    (report.total_files, report.total_bytes) = copy_totals(&report.entries);
     let complete = report.entries.iter().all(|e| {
         matches!(
             e.outcome,
@@ -2320,6 +2344,27 @@ mod tests {
             there.sort();
             assert_eq!(there, ["store"], "{what}: nothing beside the store");
         }
+    }
+
+    #[test]
+    fn a_copy_total_of_bytes_is_unknown_when_one_files_size_is() {
+        let entry = |outcome, size| CalibreCopyEntry {
+            book_id: 1,
+            calibre_uuid: "uuid-m".into(),
+            format: Some("epub".into()),
+            source: None,
+            size,
+            outcome,
+        };
+        let mut entries = vec![
+            entry(CalibreCopyOutcome::Copied, Some(3)),
+            entry(CalibreCopyOutcome::AlreadyHeld, None),
+            entry(CalibreCopyOutcome::SourceMissing, None),
+        ];
+        assert_eq!(copy_totals(&entries), (1, Some(3)));
+        entries.push(entry(CalibreCopyOutcome::Copied, None));
+        assert_eq!(copy_totals(&entries), (2, None));
+        assert_eq!(copy_totals(&[]), (0, Some(0)));
     }
 
     #[test]

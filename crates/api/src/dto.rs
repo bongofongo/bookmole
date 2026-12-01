@@ -7338,7 +7338,8 @@ pub struct CalibreCopyReportDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub total_files: Option<usize>,
-    /// Their bytes, as the files are on disk now. `null` from a build that does not say.
+    /// Their bytes, as the files are on disk now. `null` when the size of any of them is
+    /// unknown, or from a build that does not say.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub total_bytes: Option<i64>,
@@ -7360,7 +7361,7 @@ impl From<bookmole::CalibreCopyReport> for CalibreCopyReportDto {
             done_at,
             entries: entries.into_iter().map(Into::into).collect(),
             total_files: Some(total_files),
-            total_bytes: Some(total_bytes),
+            total_bytes,
         }
     }
 }

@@ -432,16 +432,17 @@ fn print_copy(report: &CalibreCopyReport) {
         println!("{what:<13} #{:<5} {source}", e.book_id);
     }
     if report.total_files > 0 {
-        let (verb, files) = if report.dry_run {
-            ("would copy", "file(s), taking")
+        let verb = if report.dry_run {
+            "would copy"
         } else {
-            ("copied", "file(s), which took")
+            "copied"
         };
-        println!(
-            "{verb} {} {files} {} more disk",
-            report.total_files,
-            size(report.total_bytes)
-        );
+        let disk = match report.total_bytes {
+            Some(bytes) if report.dry_run => format!(", taking {} more disk", size(bytes)),
+            Some(bytes) => format!(", which took {} more disk", size(bytes)),
+            None => String::new(),
+        };
+        println!("{verb} {} file(s){disk}", report.total_files);
     }
     if !report.dry_run && report.done_at.is_none() && !report.entries.is_empty() {
         println!(
