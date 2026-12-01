@@ -8786,6 +8786,7 @@ impl From<SyncSchedule> for SyncScheduleDto {
 }
 
 /// What `SyncIfDue` did.
+#[allow(clippy::large_enum_variant)]
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
