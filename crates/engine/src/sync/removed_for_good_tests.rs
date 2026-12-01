@@ -1437,3 +1437,63 @@ async fn a_file_of_no_book_that_a_book_records_again_is_left() {
     );
     assert!(path.is_file());
 }
+
+#[tokio::test]
+async fn rescued_work_reads_as_newer_work_wherever_it_arrives_however_it_is_dated() {
+    let (server, devices) = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    a.engine.save_book(&middlemarch()).await.unwrap();
+    for d in [a, b, c] {
+        sync(d, &server).await;
+    }
+    // C, offline from here, writes a passage an hour before A removes the book.
+    let on_c = book_on(c).await.unwrap();
+    c.engine
+        .storage()
+        .insert_highlight(
+            on_c,
+            &passage("Her finely touched spirit had still its fine issues."),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE highlights SET created_at = created_at - 3600 WHERE book_id = ?")
+        .bind(on_c)
+        .execute(c.engine.storage().pool())
+        .await
+        .unwrap();
+    a.engine
+        .remove_book(book_on(a).await.unwrap())
+        .await
+        .unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_none());
+
+    let outcome = sync(c, &server).await;
+    assert_eq!(outcome.late_work_moved.len(), 1);
+    let rescued = c
+        .engine
+        .book_removal(outcome.late_work_moved[0].book_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rescued.newer_work);
+
+    pass(b, 12);
+    for d in [a, b] {
+        sync(d, &server).await;
+        let listed = d.engine.removed_books().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].newer_work, "{listed:?}");
+        assert_eq!(listed[0].rescued_from.as_deref(), Some("Middlemarch"));
+        // Its 30 days start when it arrived here, as for any removal.
+        let now = d.engine.removal_now();
+        assert!(
+            (now + 30 * DAY - 60..=now + 30 * DAY).contains(&listed[0].goes_after),
+            "{listed:?}"
+        );
+    }
+}
