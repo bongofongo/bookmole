@@ -786,7 +786,7 @@ async fn import_into(
     );
     let added = stats.inserted + stats.updated + stats.flashcards > 0;
     if let Some(said) = storage
-        .pulled_into(book_id, added, dry_run, crate::storage::now_unix())
+        .pulled_into(book_id, added, dry_run, storage.removal_now())
         .await?
     {
         warnings.push(said);

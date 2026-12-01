@@ -385,10 +385,6 @@ pub struct Engine {
     apple_books_root: Option<PathBuf>,
     sync: sync::Slot,
     covers: images::CoverClient,
-    /// Seconds this engine's removal clock runs ahead of the wall clock, for tests that let
-    /// days pass.
-    #[cfg(test)]
-    clock_ahead: std::sync::atomic::AtomicI64,
 }
 
 async fn reroot_covers(storage: &Storage, images_dir: &Path) {
@@ -622,8 +618,6 @@ impl Engine {
             apple_books_root: apple_books::default_root(),
             sync: sync::Slot::with_keychain(keychain),
             covers: images::CoverClient::new()?,
-            #[cfg(test)]
-            clock_ahead: std::sync::atomic::AtomicI64::new(0),
         };
         engine.move_sync_secret_to_keychain().await;
         Ok(engine)

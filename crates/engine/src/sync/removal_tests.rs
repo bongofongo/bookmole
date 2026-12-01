@@ -69,6 +69,7 @@ async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
 /// Lets `days` pass on `d`'s clock for removals.
 fn pass(d: &Device, days: i64) {
     d.engine
+        .storage()
         .clock_ahead
         .fetch_add(days * DAY, Ordering::Relaxed);
 }
@@ -694,4 +695,66 @@ async fn a_clock_set_back_never_moves_the_end_earlier() {
             .goes_after
             >= after_work
     );
+}
+
+/// Work and the removal reaching a device in one apply. A removes Middlemarch; C, not yet aware,
+/// writes a highlight or a note; then A, C, B and A sync. Work recorded after the removal is
+/// newer work on all three; work recorded before it is newer work only on A, where it arrived
+/// after the removal.
+#[tokio::test]
+async fn work_arriving_with_the_removal_is_judged_by_its_own_time() {
+    for kind in ["highlight", "note"] {
+        for after in [true, false] {
+            let (server, devices) = library(3).await;
+            let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+            let on_a = furnished(&server, &devices).await;
+            let removed = a.engine.remove_book(on_a).await.unwrap();
+            let on_c = book_on(c).await;
+            let at = if after {
+                removed.removed_at + 60
+            } else {
+                removed.removed_at - 60
+            };
+            let s = c.engine.storage();
+            if kind == "highlight" {
+                let id = s
+                    .insert_highlight(on_c, &passage("Written on the train."))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sqlx::query("UPDATE highlights SET created_at = ? WHERE id = ?")
+                    .bind(at)
+                    .bind(id)
+                    .execute(s.pool())
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query(
+                    "INSERT INTO notes (book_id, file_path, title, kind, created_at, last_modified)
+                     VALUES (?, 'Middlemarch/train.md', 'On the train', 'note', ?, ?)",
+                )
+                .bind(on_c)
+                .bind(at)
+                .bind(at)
+                .execute(s.pool())
+                .await
+                .unwrap();
+            }
+            sync(a, &server).await;
+            sync(c, &server).await;
+            sync(b, &server).await;
+            sync(a, &server).await;
+            let newer = async |d: &Device| {
+                d.engine
+                    .book_removal(book_on(d).await)
+                    .await
+                    .unwrap()
+                    .expect("still removed")
+                    .newer_work
+            };
+            assert!(newer(a).await, "{kind} {after}: A");
+            assert_eq!(newer(b).await, after, "{kind} {after}: B");
+            assert_eq!(newer(c).await, after, "{kind} {after}: C");
+        }
+    }
 }

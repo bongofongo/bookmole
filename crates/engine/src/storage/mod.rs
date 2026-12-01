@@ -111,6 +111,10 @@ pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Debug, Clone)]
 pub struct Storage {
     pool: SqlitePool,
+    /// Seconds this library's clock for removals runs ahead of the wall clock, for tests that
+    /// let days pass. Shared by every clone, so the engine, its syncs and its listener agree.
+    #[cfg(test)]
+    pub(crate) clock_ahead: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Storage {
@@ -151,7 +155,11 @@ impl Storage {
             }
         }
         tracing::info!(max_connections = max, "storage connected and migrated");
-        Ok(Storage { pool })
+        Ok(Storage {
+            pool,
+            #[cfg(test)]
+            clock_ahead: std::sync::Arc::default(),
+        })
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
