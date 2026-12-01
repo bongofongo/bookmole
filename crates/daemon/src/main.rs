@@ -57,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
 
     let data_dir = bookmole::data_dir::resolve(cli.data_dir.as_deref())?;
     let mut config = EngineConfig::rooted_at(&data_dir);
+    config.system_keychain = bookmole::system_keychain_wanted();
     if cli.google_api_key.is_some() {
         config.google_api_key = cli.google_api_key.clone();
     }

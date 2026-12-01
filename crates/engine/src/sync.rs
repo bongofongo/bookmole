@@ -821,8 +821,10 @@ mod cover_store;
 mod devices;
 mod file_store;
 mod files;
+mod hosted;
 pub(crate) mod http;
 pub(crate) mod identity;
+pub(crate) mod keychain;
 mod queue_hold;
 mod report;
 mod session;
@@ -837,6 +839,7 @@ pub use devices::{
     DeviceProof, SyncDevice, SyncDevices, SyncLibraryStatus, SyncRemoval, SyncStanding,
     default_device_name,
 };
+pub use hosted::{DEFAULT_SERVER, DEFAULT_SITE, HostedLink, HostedLinkStarted};
 pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{
@@ -856,6 +859,8 @@ mod engine_tests;
 #[cfg(test)]
 mod file_tests;
 #[cfg(test)]
+mod hosted_tests;
+#[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]
 mod note_file_tests;
@@ -863,6 +868,8 @@ mod note_file_tests;
 mod notice_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
+#[cfg(any(test, feature = "internals"))]
+pub mod test_site;
 
 #[cfg(test)]
 mod tests {

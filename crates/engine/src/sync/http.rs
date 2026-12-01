@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use fongo_sync_client::protocol::api::Route;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
-use url::Url;
+use url::{Host, Url};
 
+use super::session::SyncError;
 use crate::error::{EngineError, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,6 +75,38 @@ impl Origin {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Refuses plain `http://` to a host that is neither this computer nor on a private
+    /// network, judged by the address as written: `localhost`, or an IP address that is loopback,
+    /// private (RFC 1918), link-local, an IPv6 unique local address (fc00::/7) or IPv6 link-local
+    /// (fe80::/10). A name is not resolved, so `http://` to any other name is refused.
+    pub(crate) fn require_secure(&self) -> Result<()> {
+        let Ok(url) = Url::parse(&self.0) else {
+            return Err(SyncError::NeedsHttps.into());
+        };
+        let local = match url.host() {
+            _ if url.scheme() == "https" => true,
+            Some(Host::Domain(name)) => name == "localhost",
+            Some(Host::Ipv4(ip)) => local_v4(ip),
+            Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+                Some(ip) => local_v4(ip),
+                None => {
+                    let first = ip.segments()[0];
+                    ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+                }
+            },
+            None => false,
+        };
+        if local {
+            Ok(())
+        } else {
+            Err(SyncError::NeedsHttps.into())
+        }
+    }
+}
+
+fn local_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
 
 /// No retries: the client decides what a failed request means, and the next sync tries again.
@@ -84,7 +117,9 @@ pub(crate) struct HttpTransport {
 }
 
 impl HttpTransport {
+    /// Refuses an origin [`Origin::require_secure`] refuses.
     pub(crate) fn new(origin: Origin) -> Result<HttpTransport> {
+        origin.require_secure()?;
         let client = builder(CONNECT_TIMEOUT, READ_TIMEOUT, REQUEST_TIMEOUT).build()?;
         Ok(HttpTransport {
             client,
@@ -118,7 +153,11 @@ impl HttpTransport {
 /// A redirect would carry the signed headers to a target they were not signed for, perhaps on
 /// another host, so none is followed: a 3xx is handed to the client as the answer. Responses are
 /// never decompressed (reqwest is built without gzip), so a body's size on the wire is its size.
-fn builder(connect: Duration, read: Duration, request: Duration) -> reqwest::ClientBuilder {
+pub(super) fn builder(
+    connect: Duration,
+    read: Duration,
+    request: Duration,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("bookmole/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(connect)
@@ -173,7 +212,7 @@ fn endpoint(target: &str) -> &'static str {
 }
 
 /// The body, refused once it passes `limit` bytes whatever its `Content-Length` said.
-async fn read_body(
+pub(super) async fn read_body(
     mut response: reqwest::Response,
     limit: usize,
 ) -> std::result::Result<Vec<u8>, HttpFailure> {
@@ -304,6 +343,72 @@ mod tests {
                 !refused.contains("hunter2") && !refused.contains("example.test"),
                 "{refused}"
             );
+        }
+    }
+
+    /// Plain http only to this computer and private networks, judged by the address: each range's
+    /// edges inside and just outside it.
+    #[test]
+    fn plain_http_is_accepted_only_for_this_computer_and_private_networks() {
+        use std::net::Ipv4Addr;
+        let v4 = |a, b, c, d| format!("http://{}:8080", Ipv4Addr::new(a, b, c, d));
+        let accepted = [
+            "https://sync.example.test".to_owned(),
+            "https://192.0.2.7".to_owned(),
+            "http://localhost:8080".to_owned(),
+            "http://LOCALHOST".to_owned(),
+            v4(127, 0, 0, 1),
+            v4(127, 255, 255, 254),
+            v4(10, 0, 0, 0),
+            v4(10, 255, 255, 255),
+            v4(172, 16, 0, 0),
+            v4(172, 31, 255, 255),
+            v4(192, 168, 0, 0),
+            v4(192, 168, 255, 255),
+            v4(169, 254, 0, 1),
+            "http://[::1]:8080".to_owned(),
+            "http://[fc00::1]".to_owned(),
+            "http://[fdff:ffff::1]".to_owned(),
+            "http://[fe80::1]".to_owned(),
+            "http://[febf::1]".to_owned(),
+            format!("http://[::ffff:{}]", Ipv4Addr::new(10, 1, 2, 3)),
+        ];
+        let refused = [
+            "http://sync.example.test".to_owned(),
+            "http://localhost.example.test".to_owned(),
+            "http://192.0.2.7".to_owned(),
+            "http://198.51.100.7:8080".to_owned(),
+            v4(11, 0, 0, 1),
+            v4(9, 255, 255, 255),
+            v4(172, 15, 255, 255),
+            v4(172, 32, 0, 0),
+            v4(192, 167, 255, 255),
+            v4(192, 169, 0, 0),
+            v4(169, 253, 255, 255),
+            v4(169, 255, 0, 0),
+            v4(0, 0, 0, 0),
+            v4(128, 0, 0, 1),
+            "http://[2001:db8::1]".to_owned(),
+            "http://[fbff::1]".to_owned(),
+            "http://[fe00::1]".to_owned(),
+            "http://[fec0::1]".to_owned(),
+            "http://[::]".to_owned(),
+            "http://[::ffff:192.0.2.1]".to_owned(),
+        ];
+        for given in &accepted {
+            let origin = Origin::parse(given).unwrap();
+            assert!(origin.require_secure().is_ok(), "{given}");
+            assert!(HttpTransport::new(origin).is_ok(), "{given}");
+        }
+        for given in &refused {
+            let origin = Origin::parse(given).unwrap();
+            let refusal = origin.require_secure().unwrap_err();
+            assert!(
+                matches!(refusal, EngineError::Sync(SyncError::NeedsHttps)),
+                "{given}"
+            );
+            assert!(refusal.to_string().contains("https://"));
+            assert!(HttpTransport::new(origin).is_err(), "{given}");
         }
     }
 

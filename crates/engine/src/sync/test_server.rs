@@ -326,28 +326,36 @@ impl TestServer {
 
     /// This server on a loopback port, over HTTP/1.1, until the returned handle is dropped.
     pub fn serve(&self) -> std::io::Result<HttpServer> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
         let server = self.clone();
-        let accepting = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let Ok(stream) = stream {
-                    let server = server.clone();
-                    std::thread::spawn(move || answer(&server, stream));
-                }
-            }
-        });
-        Ok(HttpServer {
-            addr,
-            stop,
-            accepting: Some(accepting),
-        })
+        serve_with(Arc::new(move |stream| answer(&server, stream)))
     }
+}
+
+/// `answer` on a loopback port, each connection on a thread of its own, until the returned
+/// handle is dropped.
+pub(crate) fn serve_with(
+    answer: Arc<dyn Fn(TcpStream) + Send + Sync>,
+) -> std::io::Result<HttpServer> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let accepting = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(stream) = stream {
+                let answer = answer.clone();
+                std::thread::spawn(move || answer(stream));
+            }
+        }
+    });
+    Ok(HttpServer {
+        addr,
+        stop,
+        accepting: Some(accepting),
+    })
 }
 
 /// A [`TestServer`] served on a loopback port. Each connection carries one request and is closed
@@ -398,7 +406,45 @@ fn answer(server: &TestServer, mut stream: TcpStream) {
     let _ = stream.write_all(&response.body);
 }
 
+/// A request's method, target, headers and body, as sent.
+pub(crate) struct RawRequest {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let raw = read_raw(stream)?;
+    let method = match raw.method.as_str() {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        _ => return None,
+    };
+    let known = [
+        HEADER_DEVICE,
+        HEADER_TIMESTAMP,
+        HEADER_NONCE,
+        HEADER_SIGNATURE,
+        "content-type",
+    ];
+    let headers = raw
+        .headers
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = known.into_iter().find(|k| name.eq_ignore_ascii_case(k))?;
+            Some((name, value))
+        })
+        .collect();
+    Some(Request {
+        method,
+        target: raw.target,
+        headers,
+        body: raw.body,
+    })
+}
+
+pub(crate) fn read_raw(stream: &mut TcpStream) -> Option<RawRequest> {
     let mut seen = Vec::new();
     let mut buf = [0u8; 8192];
     let head_end = loop {
@@ -416,11 +462,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let head = std::str::from_utf8(&seen[..head_end]).ok()?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
-    let method = match first.next()? {
-        "GET" => Method::Get,
-        "POST" => Method::Post,
-        _ => return None,
-    };
+    let method = first.next()?.to_owned();
     let target = first.next()?.to_owned();
     let mut headers = Vec::new();
     let mut length = 0usize;
@@ -430,16 +472,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         if name.eq_ignore_ascii_case("content-length") {
             length = value.parse().ok()?;
         }
-        let known = [
-            HEADER_DEVICE,
-            HEADER_TIMESTAMP,
-            HEADER_NONCE,
-            HEADER_SIGNATURE,
-            "content-type",
-        ];
-        if let Some(name) = known.into_iter().find(|k| name.eq_ignore_ascii_case(k)) {
-            headers.push((name, value.to_owned()));
-        }
+        headers.push((name.to_ascii_lowercase(), value.to_owned()));
     }
     let mut body = seen[head_end + 4..].to_vec();
     while body.len() < length {
@@ -449,7 +482,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         }
     }
     body.truncate(length);
-    Some(Request {
+    Some(RawRequest {
         method,
         target,
         headers,

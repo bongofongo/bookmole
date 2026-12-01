@@ -18,7 +18,7 @@ use fongo_sync_client::Transport;
 use serde::{Deserialize, Serialize};
 
 use super::http::{HttpTransport, Origin};
-use super::identity::{self, Stored};
+use super::identity::Stored;
 use super::{Receiver, SyncError, SyncOutcome};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -345,10 +345,7 @@ impl Engine {
             Err(EngineError::Sync(SyncError::Busy)) => return Ok(SyncIfDue::Running),
             lock => lock?,
         };
-        if !matches!(
-            identity::read(&self.config.sync_identity)?,
-            Stored::Found(_)
-        ) {
+        if !matches!(self.identities().peek()?, Stored::Found(_)) {
             return Ok(SyncIfDue::Off);
         }
         let now = self.sync.auto.now();

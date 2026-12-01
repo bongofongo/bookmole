@@ -2,9 +2,10 @@
 //! a loopback port, driven by typed methods and by dispatch as a frontend would.
 
 use bookmole::test_server::{HttpServer, TestServer};
+use bookmole::test_site::TestSite;
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
-    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto,
+    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, HostedLinkDto, NewCopyDto, NewNoteDto,
     NoteFileNoticeKindDto, Outcome, PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto,
     Reply, Request, Response, SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto,
     TenureDto,
@@ -1456,4 +1457,96 @@ async fn sync_if_due_runs_once_and_then_says_when() {
         automatic, next_at, ..
     } = a.api.sync_schedule().await.unwrap();
     assert!(!automatic && next_at.is_none());
+}
+
+/// A hosted link across the seam: the frontend gets the code and the page, polls until linked,
+/// is answered the recovery code, and renews through the link; no polling code, grant or token
+/// crosses the wire, and each refusal arrives as its own code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_link_crosses_the_wire_without_its_secrets() {
+    let site = TestSite::default();
+    site.pace(1, 600);
+    let site_served = site.serve().unwrap();
+    let server = TestServer::default();
+    server.require_entitlement(&site.token());
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let a = device().await;
+    let mut lines = Vec::new();
+    let mut call = async |request: Request| {
+        let line = serde_json::to_string(&Call { id: 1, request }).unwrap();
+        let reply = a
+            .api
+            .call(serde_json::from_str(&line).unwrap())
+            .await
+            .to_line();
+        lines.push(reply.clone());
+        let reply: Reply = serde_json::from_str(reply.trim_end()).unwrap();
+        match reply.outcome {
+            Outcome::Ok { response } => Ok(response),
+            Outcome::Error { error } => Err(error),
+        }
+    };
+
+    assert_eq!(
+        code_of(call(Request::PollHostedLink).await),
+        ErrorCode::HostedNotLinked
+    );
+    assert_eq!(
+        code_of(call(Request::RenewHostedLibrary).await),
+        ErrorCode::SyncOff
+    );
+    assert_eq!(
+        code_of(
+            call(Request::StartHostedLink {
+                device_label: "Study".into(),
+                site: Some("http://site.example.test".into()),
+                server: Some(http.url()),
+            })
+            .await
+        ),
+        ErrorCode::SyncNeedsHttps
+    );
+    let Response::HostedLinkStarted(started) = call(Request::StartHostedLink {
+        device_label: "Study".into(),
+        site: Some(site_served.url()),
+        server: Some(http.url()),
+    })
+    .await
+    .unwrap() else {
+        panic!("not started");
+    };
+    assert_eq!(
+        started.verification_uri,
+        format!("{}/link", site_served.url())
+    );
+    assert_eq!(
+        call(Request::PollHostedLink).await.unwrap(),
+        Response::HostedLink(HostedLinkDto::Pending)
+    );
+    site.approve();
+    let Response::HostedLink(HostedLinkDto::Linked { recovery_code }) =
+        call(Request::PollHostedLink).await.unwrap()
+    else {
+        panic!("not linked");
+    };
+    assert_eq!(
+        recovery_code.expose(),
+        a.api.sync_recovery_code().await.unwrap().expose()
+    );
+    server.lapse();
+    let Response::SyncStanding(standing) = call(Request::RenewHostedLibrary).await.unwrap() else {
+        panic!("no standing");
+    };
+    assert!(standing.entitled);
+    site.revoke();
+    assert_eq!(
+        code_of(call(Request::RenewHostedLibrary).await),
+        ErrorCode::HostedLinkRevoked
+    );
+    for line in &lines {
+        for secret in site.secrets() {
+            assert!(!line.contains(&secret), "{secret} in {line}");
+        }
+    }
 }

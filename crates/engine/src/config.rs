@@ -26,6 +26,17 @@ pub struct EngineConfig {
     /// Searched before `PATH` and the known install dirs; lets tests use fake binaries without
     /// mutating `PATH`.
     pub calibre_bin_dir: Option<PathBuf>,
+    /// Keep this device's sync secrets in the system keychain where there is one, rather than in
+    /// the 0600 identity file. Off unless a frontend turns it on (see [`system_keychain_wanted`]),
+    /// so a library opened by a test never touches the reader's keychain.
+    pub system_keychain: bool,
+}
+
+/// Whether a frontend should keep sync secrets in the system keychain: yes, unless
+/// `BOOKMOLE_KEYCHAIN` is `off`, as for a test that starts a binary, or a system whose keychain
+/// should not be used.
+pub fn system_keychain_wanted() -> bool {
+    std::env::var("BOOKMOLE_KEYCHAIN").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off"))
 }
 
 impl EngineConfig {
@@ -53,6 +64,7 @@ impl EngineConfig {
             sync_identity: root.join(crate::sync::identity::FILE_NAME),
             google_api_key,
             calibre_bin_dir: None,
+            system_keychain: false,
         }
     }
 }

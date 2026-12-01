@@ -31,6 +31,8 @@ pub fn command(root: &Path) -> Command {
         // A key would let a search reach the network.
         .env_remove("GOOGLE_BOOKS_API_KEY")
         .env_remove("RUST_LOG")
+        // A sync secret goes to the identity file in the sandbox, never the reader's keychain.
+        .env("BOOKMOLE_KEYCHAIN", "off")
         .stdin(Stdio::null());
     cmd
 }

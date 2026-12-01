@@ -38,6 +38,16 @@ impl Api {
         Ok(Api::new(Arc::new(engine)))
     }
 
+    /// [`Api::open`] for an app a reader runs: this device's sync secrets go to the system
+    /// keychain where there is one (unless `BOOKMOLE_KEYCHAIN=off`), and an identity file an
+    /// earlier version wrote has its secret moved there. `Api::open` keeps them in the 0600
+    /// identity file, so a test never touches the reader's keychain.
+    pub async fn open_with_keychain(data_dir: &Path) -> ApiResult<Api> {
+        let mut config = bookmole::EngineConfig::rooted_at(data_dir);
+        config.system_keychain = bookmole::system_keychain_wanted();
+        Ok(Api::new(Arc::new(Engine::open(config).await?)))
+    }
+
     /// The engine underneath, for a host that also drives the mount and vault watchers, which stay
     /// off the wire.
     pub fn engine(&self) -> &Arc<Engine> {
@@ -1261,6 +1271,27 @@ impl Api {
             .into())
     }
 
+    pub async fn start_hosted_link(
+        &self,
+        device_label: &str,
+        site: Option<&str>,
+        server: Option<&str>,
+    ) -> ApiResult<HostedLinkStartedDto> {
+        Ok(self
+            .engine
+            .start_hosted_link(device_label, site, server)
+            .await?
+            .into())
+    }
+
+    pub async fn poll_hosted_link(&self) -> ApiResult<HostedLinkDto> {
+        Ok(self.engine.poll_hosted_link().await?.into())
+    }
+
+    pub async fn renew_hosted_library(&self) -> ApiResult<SyncStandingDto> {
+        Ok(self.engine.renew_hosted_library().await?.into())
+    }
+
     pub async fn sync_devices(&self) -> ApiResult<SyncDevicesDto> {
         Ok(self.engine.sync_devices().await?.into())
     }
@@ -2165,6 +2196,16 @@ impl Api {
             R::PresentSyncEntitlement { entitlement } => {
                 Response::SyncStanding(self.present_sync_entitlement(&entitlement).await?)
             }
+            R::StartHostedLink {
+                device_label,
+                site,
+                server,
+            } => Response::HostedLinkStarted(
+                self.start_hosted_link(&device_label, site.as_deref(), server.as_deref())
+                    .await?,
+            ),
+            R::PollHostedLink => Response::HostedLink(self.poll_hosted_link().await?),
+            R::RenewHostedLibrary => Response::SyncStanding(self.renew_hosted_library().await?),
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
