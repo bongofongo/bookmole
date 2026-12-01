@@ -7943,7 +7943,7 @@ impl From<bookmole::NoteFileNotice> for NoteFileNoticeDto {
 wire_enum! {
     /// Why a note's file was not written: `too_large`, its text is longer than a note may be;
     /// `not_a_file`, a folder or link is where the file or one of its folders would be;
-    /// `refused`, the disk refused. Later syncs try again.
+    /// `refused`, the disk refused.
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     UnwrittenReasonDto <=> bookmole::UnwrittenReason { TooLarge, NotAFile, Refused }
 }
@@ -7971,7 +7971,8 @@ pub struct NoteFilesOutcomeDto {
     pub written: Vec<i64>,
     /// Files this sync kept or left for the reader; `NoteFileNotices` lists them until settled.
     pub attention: Vec<NoteFileNoticeDto>,
-    /// Notes whose file could not be written; later syncs try again.
+    /// Notes whose file could not be written; later syncs try again. One `too_large` is said
+    /// once, and looked at again when the note changes.
     pub unwritten: Vec<NoteFileUnwrittenDto>,
     /// Work on notes' files stopped; the rows synced all the same, and the next sync carries on.
     #[serde(default)]

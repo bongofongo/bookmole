@@ -126,36 +126,69 @@ const RECORD: &str = "SELECT path, note_id, title, file_sha256, body_sha256 FROM
 const NOTICE: &str =
     "SELECT id, kind, note_id, title, path, copy_path, moved_to, at FROM note_file_notices";
 
+/// A note row an apply deleted, as it stood before: id, path and title.
+pub(crate) type GoneNote = (i64, String, String);
+
 /// Marks notes another device changed, or brought in, as due for their files, and lets go of
-/// the files of notes it deleted: a record keeps its note only while that note is at its path.
-/// Called in the transaction that applied the change, so a reused id never inherits a file.
+/// the files of notes it deleted. A deleted note's file is no other note's, even one that
+/// arrived at its path or under its id in the same apply: its record loses its note, and a
+/// path with no record gets one, so the file left there is reported. Called in the
+/// transaction that applied the change.
 pub(super) async fn note_rows_arrived(
     conn: &mut SqliteConnection,
     present: &[i64],
-    gone: &[i64],
+    gone: &[GoneNote],
 ) -> Result<()> {
+    for (id, path, title) in gone {
+        sqlx::query("UPDATE note_files SET note_id = NULL WHERE note_id = ?")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO note_files (path, note_id, title, file_sha256, body_sha256, at)
+             VALUES (?1, NULL, ?2, NULL, '', ?3)",
+        )
+        .bind(path)
+        .bind(title)
+        .bind(now_unix())
+        .execute(&mut *conn)
+        .await?;
+        for sql in [
+            "DELETE FROM note_files_due WHERE note_id = ?",
+            "DELETE FROM note_files_looked WHERE note_id = ?",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *conn).await?;
+        }
+    }
     for &id in present {
         sqlx::query("INSERT OR IGNORE INTO note_files_due (note_id) VALUES (?)")
             .bind(id)
             .execute(&mut *conn)
             .await?;
     }
-    for &id in gone {
+    Ok(())
+}
+
+/// Marks notes whose body another device's edit won over one made here, in the transaction
+/// that applied it: their files are kept whatever their hash.
+pub(crate) async fn note_bodies_contested(
+    conn: &mut SqliteConnection,
+    notes: &[i64],
+) -> Result<()> {
+    for &id in notes {
         sqlx::query(
-            "UPDATE note_files
-                SET note_id = (SELECT n.id FROM notes n WHERE n.file_path = note_files.path)
-              WHERE note_id = ?1",
+            "INSERT INTO note_files_due (note_id, contested) VALUES (?, 1)
+             ON CONFLICT(note_id) DO UPDATE SET contested = 1",
         )
         .bind(id)
         .execute(&mut *conn)
         .await?;
-        sqlx::query("DELETE FROM note_files_due WHERE note_id = ?")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
     }
     Ok(())
 }
+
+/// A file as last looked at: its size and modification time in nanoseconds, or nothing there.
+pub(crate) type Looked = Option<(i64, Option<i64>)>;
 
 impl Storage {
     /// Records that the file at `path` holds, for `note_id`, bytes hashing to `file_sha256` and
@@ -183,7 +216,49 @@ impl Storage {
         .bind(now_unix())
         .execute(self.pool())
         .await?;
+        sqlx::query("DELETE FROM note_files_looked WHERE note_id = ?")
+            .bind(note_id)
+            .execute(self.pool())
+            .await?;
         Ok(())
+    }
+
+    /// Records that note `note_id`'s file at `path` was looked at and left as it was.
+    pub(crate) async fn note_file_looked(
+        &self,
+        note_id: i64,
+        path: &str,
+        seen: Looked,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO note_files_looked (note_id, path, size, modified) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(note_id) DO UPDATE SET path = excluded.path, size = excluded.size,
+                 modified = excluded.modified",
+        )
+        .bind(note_id)
+        .bind(path)
+        .bind(seen.map(|(size, _)| size))
+        .bind(seen.and_then(|(_, modified)| modified))
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Notes looked at before, not due, and still at the path they were looked at under, with
+    /// what was seen: those to look at again only if their file changed.
+    pub(crate) async fn looked_notes(&self) -> Result<Vec<(i64, String, Looked)>> {
+        let rows: Vec<(i64, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT l.note_id, l.path, l.size, l.modified
+               FROM note_files_looked l JOIN notes n ON n.id = l.note_id AND n.file_path = l.path
+              WHERE l.note_id NOT IN (SELECT note_id FROM note_files_due)
+              ORDER BY l.note_id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, path, size, modified)| (id, path, size.map(|s| (s, modified))))
+            .collect())
     }
 
     pub(crate) async fn forget_note_file(&self, path: &str) -> Result<()> {
@@ -238,14 +313,16 @@ impl Storage {
         rows.iter().map(record_of).collect()
     }
 
-    /// The notes whose files to look at: those due, those with no record at their path, and
-    /// those with a record elsewhere.
+    /// The notes whose files to look at: those due, those with a record elsewhere, and those
+    /// with no record at their path that were not looked at under that path before.
     pub(crate) async fn notes_to_write(&self) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT n.id FROM notes n
               WHERE n.id IN (SELECT note_id FROM note_files_due)
-                 OR NOT EXISTS (SELECT 1 FROM note_files f
-                                 WHERE f.path = n.file_path AND f.note_id = n.id)
+                 OR (NOT EXISTS (SELECT 1 FROM note_files f
+                                  WHERE f.path = n.file_path AND f.note_id = n.id)
+                     AND NOT EXISTS (SELECT 1 FROM note_files_looked l
+                                      WHERE l.note_id = n.id AND l.path = n.file_path))
                  OR EXISTS (SELECT 1 FROM note_files f
                              WHERE f.note_id = n.id AND f.path <> n.file_path)
               ORDER BY n.id",
@@ -254,13 +331,14 @@ impl Storage {
         .await?)
     }
 
-    pub(crate) async fn is_note_file_due(&self, note_id: i64) -> Result<bool> {
+    /// `Some(contested)` when the note is due.
+    pub(crate) async fn note_file_due(&self, note_id: i64) -> Result<Option<bool>> {
         let found: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM note_files_due WHERE note_id = ?")
+            sqlx::query_scalar("SELECT contested FROM note_files_due WHERE note_id = ?")
                 .bind(note_id)
                 .fetch_optional(self.pool())
                 .await?;
-        Ok(found.is_some())
+        Ok(found.map(|c| c != 0))
     }
 
     pub(crate) async fn note_file_done(&self, note_id: i64) -> Result<()> {
@@ -377,12 +455,14 @@ impl Storage {
     }
 
     /// The notes with no record at their path whose file may already be this device's own:
-    /// id, path, title and the indexed body.
+    /// id, path, title and the indexed body. Those looked at under that path are left out.
     pub(crate) async fn unrecorded_note_files(&self) -> Result<Vec<(i64, String, String, String)>> {
         Ok(sqlx::query_as(
             "SELECT n.id, n.file_path, n.title, b.body
                FROM notes n JOIN note_bodies b ON b.note_id = n.id
               WHERE NOT EXISTS (SELECT 1 FROM note_files f WHERE f.path = n.file_path)
+                AND NOT EXISTS (SELECT 1 FROM note_files_looked l
+                                 WHERE l.note_id = n.id AND l.path = n.file_path)
               ORDER BY n.id",
         )
         .fetch_all(self.pool())

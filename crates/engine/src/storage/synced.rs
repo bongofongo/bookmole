@@ -38,6 +38,12 @@ const WATCH_COVERS: &[&str] = &[
             old.cover_thumb_path, old.cover_width, old.cover_height, old.cover_accent);
      END",
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_note_path_before (file_path TEXT NOT NULL)",
+    "CREATE TEMP TABLE IF NOT EXISTS bookmole_note_rows_gone (
+        id INTEGER NOT NULL, file_path TEXT NOT NULL, title TEXT NOT NULL)",
+    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_note_row_gone BEFORE DELETE ON main.notes
+     BEGIN
+        INSERT INTO bookmole_note_rows_gone VALUES (old.id, old.file_path, old.title);
+     END",
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_note_gone BEFORE DELETE ON main.notes
      BEGIN
         INSERT INTO bookmole_note_path_before VALUES (old.file_path);
@@ -127,6 +133,20 @@ async fn paths_before(conn: &mut SqliteConnection) -> Result<Vec<String>> {
         sqlx::query(sql).execute(&mut *conn).await?;
     }
     Ok(paths)
+}
+
+/// The note rows the apply deleted, as [`watch_covers`] recorded them.
+async fn notes_gone(conn: &mut SqliteConnection) -> Result<Vec<super::note_files::GoneNote>> {
+    let gone = sqlx::query_as("SELECT id, file_path, title FROM temp.bookmole_note_rows_gone")
+        .fetch_all(&mut *conn)
+        .await?;
+    for sql in [
+        "DROP TRIGGER IF EXISTS temp.bookmole_note_row_gone",
+        "DROP TABLE IF EXISTS temp.bookmole_note_rows_gone",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await?;
+    }
+    Ok(gone)
 }
 
 /// A row of `temp.bookmole_arrived`: table, id, whether inserted, and its keys before.
@@ -341,7 +361,7 @@ pub(crate) async fn repair(
         .map(|p| super::notes::path_key(p))
         .collect();
     let mut titles = super::notes::Titles::read();
-    let (mut present, mut gone) = (Vec::new(), Vec::new());
+    let mut present = Vec::new();
     for &note in &notes {
         let path: Option<String> = sqlx::query_scalar("SELECT file_path FROM notes WHERE id = ?")
             .bind(note)
@@ -352,12 +372,10 @@ pub(crate) async fn repair(
                 keys.insert(super::notes::path_key(&path));
                 present.push(note);
             }
-            None => {
-                super::notes::reindex_stored(conn, note, &mut titles).await?;
-                gone.push(note);
-            }
+            None => super::notes::reindex_stored(conn, note, &mut titles).await?,
         }
     }
+    let gone = notes_gone(conn).await?;
     super::note_files::note_rows_arrived(conn, &present, &gone).await?;
     let refused_notes =
         super::notes::settle_groups(conn, &keys, |path| acceptable(vault, path), &mut titles)

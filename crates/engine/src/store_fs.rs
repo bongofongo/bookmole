@@ -180,11 +180,7 @@ mod imp {
                 Ok(()) => Ok(true),
                 Err(Errno::EEXIST) => Ok(false),
                 Err(Errno::EPERM | Errno::ENOTSUP | Errno::EMLINK | Errno::ENOSYS) => {
-                    if to.stat(to_name)?.is_some() {
-                        return Ok(false);
-                    }
-                    self.rename(name, to, to_name)?;
-                    Ok(true)
+                    self.rename_new(name, to, to_name)
                 }
                 Err(e) => Err(e.into()),
             }
@@ -484,6 +480,17 @@ mod imp {
 pub(crate) use imp::{Held, hold, remove_listed, writable};
 
 impl Dir {
+    /// [`Dir::link_new`] on a disk that keeps one name per file: a rename after a check that
+    /// nothing is at `to_name`, which leaves the window between check and use.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn rename_new(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<bool> {
+        if to.stat(to_name)?.is_some() {
+            return Ok(false);
+        }
+        self.rename(name, to, to_name)?;
+        Ok(true)
+    }
+
     /// The folder at `rel_dir` (plain names joined with `/`, or empty for this one).
     pub(crate) fn walk(&self, rel_dir: &str, create: bool) -> io::Result<Dir> {
         let mut parts = rel_dir.split('/').filter(|p| !p.is_empty());
