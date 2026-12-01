@@ -770,12 +770,29 @@ impl Engine {
         entitlement: Option<&str>,
         transport: &T,
     ) -> Result<RecoveryCode> {
+        self.create_via(origin, device_label, entitlement, transport, false)
+            .await
+    }
+
+    /// A create; `finishing_link` when it finishes a hosted link with the grant stored for it,
+    /// which any other create would replace.
+    pub(super) async fn create_via<T: Transport>(
+        &self,
+        origin: Origin,
+        device_label: &str,
+        entitlement: Option<&str>,
+        transport: &T,
+        finishing_link: bool,
+    ) -> Result<RecoveryCode> {
         self.refuse_in_memory()?;
         let device_label = label(device_label)?;
         let mut held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
+        }
+        if !finishing_link {
+            self.refuse_link_under_way().await?;
         }
         let (credentials, hosted) = match self.unfinished(&origin, Purpose::Create).await? {
             Some(stored) => stored,
@@ -853,6 +870,7 @@ impl Engine {
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
         }
+        self.refuse_link_under_way().await?;
         let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
         let credentials = match self.unfinished(&origin, Purpose::Join).await? {
             Some((stored, _)) if stored.recovery_code() == fresh.recovery_code() => stored,
@@ -1012,7 +1030,6 @@ impl Engine {
     /// keeps listing it until the reader revokes it on the account page.
     pub async fn leave_sync_library(&self) -> Result<()> {
         let mut link = self.sync.link.lock().await;
-        *link = None;
         let mut held = self.sync.held.lock().await;
         let _files = self.sync.files.lock().await;
         #[cfg(test)]
@@ -1024,6 +1041,7 @@ impl Engine {
         if matches!(self.identities().peek()?, Stored::Newer) {
             return Err(SyncError::SchemaMismatch.into());
         }
+        *link = None;
         // Identity first: a stop between the two leaves `NeedsCredentials`, which syncs nothing
         // and which leaving again finishes, never a secret on disk under a status of off.
         self.identities().remove().await?;

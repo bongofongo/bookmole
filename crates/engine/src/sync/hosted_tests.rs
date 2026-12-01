@@ -847,3 +847,149 @@ async fn a_relink_goes_to_the_stored_site_and_no_site_is_guessed() {
     assert!(!off.engine.config.sync_identity.exists());
     assert_eq!(h.site.started().len(), 2);
 }
+
+/// Confirmed on the site, the grant stored, and the library not yet created: the status says so.
+async fn confirmed_not_created(d: &Device, h: &Hosting) {
+    start(d, h).await.unwrap();
+    h.site.approve();
+    h.site
+        .refuse(SiteEndpoint::Entitlement, 503, "unavailable", Some(300));
+    assert_eq!(sync_error(poll(d, h).await), SyncError::SiteUnavailable);
+    assert_eq!(stage(d).await, Some(HostedLinkStage::Confirmed));
+}
+
+/// A start for another server while a confirmed link's grant is stored is refused, and the
+/// grant is kept: polling still finishes the link.
+#[tokio::test]
+async fn a_start_for_another_server_keeps_a_stored_grant() {
+    let h = Hosting::new();
+    let d = device().await;
+    confirmed_not_created(&d, &h).await;
+    let other = d
+        .engine
+        .start_hosted_link("Study", Some(&h.url()), Some("https://sync2.example.test"))
+        .await;
+    assert_eq!(sync_error(other), SyncError::LinkUnderWay);
+    assert_eq!(h.site.started().len(), 1);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+}
+
+/// Creating or joining a library while sync is off and a confirmed link's grant is stored, or a
+/// code is waiting, is refused: either would replace the link.
+#[tokio::test]
+async fn create_and_join_never_replace_a_link_under_way() {
+    let h = Hosting::new();
+    let free = TestServer::default();
+    let elsewhere = device().await;
+    let code = super::engine_tests::create(&elsewhere, &free).await;
+
+    let d = device().await;
+    start(&d, &h).await.unwrap();
+    let waiting = d
+        .engine
+        .create_sync_library_via(super::engine_tests::origin(), "Study", &free)
+        .await;
+    assert_eq!(sync_error(waiting), SyncError::LinkUnderWay);
+
+    let d = device().await;
+    confirmed_not_created(&d, &h).await;
+    for server in [SERVER, "https://sync2.example.test"] {
+        let created = d
+            .engine
+            .create_sync_library_via(super::http::Origin::parse(server).unwrap(), "Study", &free)
+            .await;
+        assert_eq!(sync_error(created), SyncError::LinkUnderWay, "{server}");
+    }
+    let joined = d
+        .engine
+        .join_sync_library_via(super::engine_tests::origin(), code.as_str(), "Study", &free)
+        .await;
+    assert_eq!(sync_error(joined), SyncError::LinkUnderWay);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+}
+
+/// Whether a grant is stored is read from the identity file, never the keychain: with a
+/// keychain that stalls, five status calls take none of its time.
+#[tokio::test]
+async fn the_status_never_waits_on_the_keychain() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    confirmed_not_created(&d, &h).await;
+    assert!(!keychain.names().is_empty(), "the grant is in the keychain");
+    *keychain.stall.lock().unwrap() = Some(std::time::Duration::from_secs(2));
+    let began = std::time::Instant::now();
+    for _ in 0..5 {
+        assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+        assert_eq!(d.engine.sync_status().await.unwrap(), SyncStatus::Off);
+    }
+    assert!(
+        began.elapsed() < std::time::Duration::from_millis(250),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// A library created on the link's server with no grant stored is not linked: the status says
+/// the link is unfinished, as renewing does.
+#[tokio::test]
+async fn a_library_with_a_site_but_no_grant_is_not_linked() {
+    let h = Hosting::new();
+    let d = device().await;
+    start(&d, &h).await.unwrap();
+    let d = super::engine_tests::reopen(d).await;
+    let free = TestServer::default();
+    d.engine
+        .create_sync_library_via(super::http::Origin::parse(SERVER).unwrap(), "Study", &free)
+        .await
+        .unwrap();
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Unfinished));
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::NotLinked);
+}
+
+/// A leave that gives up busy keeps a grant held in memory.
+#[tokio::test]
+async fn a_busy_leave_keeps_a_held_grant() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    keychain.fail(Some(super::keychain::KeychainError::Failed));
+    assert_eq!(
+        sync_error(poll(&d, &h).await),
+        SyncError::KeychainUnavailable
+    );
+    d.engine.sync.held.lock().await.leave_wait = Some(std::time::Duration::from_millis(300));
+    let other = crate::Engine::open(crate::EngineConfig::rooted_at(&d.root))
+        .await
+        .unwrap();
+    let lock = other.sync_lock().unwrap();
+    assert_eq!(
+        sync_error(d.engine.leave_sync_library().await),
+        SyncError::Busy
+    );
+    drop(lock);
+    assert!(d.engine.hosted_grant_waiting().await);
+    keychain.fail(None);
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+}
+
+/// Abandoning needs the keychain to remove the secrets it holds: one that cannot be asked
+/// leaves everything as it was.
+#[tokio::test]
+async fn an_abandon_the_keychain_refuses_changes_nothing() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    confirmed_not_created(&d, &h).await;
+    keychain.fail(Some(super::keychain::KeychainError::Failed));
+    assert_eq!(
+        sync_error(d.engine.abandon_hosted_link().await),
+        SyncError::KeychainUnavailable
+    );
+    assert!(d.engine.config.sync_identity.exists());
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    keychain.fail(None);
+    assert!(d.engine.abandon_hosted_link().await.unwrap().was_confirmed);
+    assert!(keychain.names().is_empty());
+}
