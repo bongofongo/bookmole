@@ -1258,9 +1258,10 @@ pub enum Request {
     },
     /// Every file the book store records, held on this device or not, each with its book's id and
     /// title and the presence found by sizes alone: `present`, `missing`, `differs`, and `damaged`
-    /// only where a verify already found it. No file's contents are read. Problems first as
-    /// `StoredFiles` orders them, each group by record. `limit` files from `offset`; a negative
-    /// `limit` is every file. Answered with `StoredFiles`.
+    /// only where a verify already found it. No file's contents are read. Paged by record:
+    /// `limit` files from `offset`, a negative `limit` being every file. Each page lists its
+    /// problems first as `StoredFiles` orders them, then by record, so the whole store is in that
+    /// order only when one page asks for every file. Answered with `StoredFiles`.
     AllStoredFiles {
         limit: i64,
         #[serde(default)]

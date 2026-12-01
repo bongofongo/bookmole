@@ -660,7 +660,7 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
     assert_eq!(outcome(silas, &preview), CalibreCopyOutcome::NotRecorded);
     assert_eq!(
         (preview.total_files, preview.total_bytes),
-        (2, 2),
+        (2, Some(2)),
         "Middlemarch and Romola would be copied; Adam Bede is not on disk"
     );
     assert!(
@@ -729,7 +729,7 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
     assert_eq!(outcome(rom, &done), CalibreCopyOutcome::AlreadyHeld);
     assert_eq!(
         (done.total_files, done.total_bytes),
-        (2, 2),
+        (2, Some(2)),
         "what this run copied, not what earlier runs did"
     );
     assert_eq!(
@@ -751,7 +751,7 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
         "calibre is not followed once the copy is done"
     );
     assert_eq!(after.done_at, done.done_at);
-    assert_eq!((after.total_files, after.total_bytes), (0, 0));
+    assert_eq!((after.total_files, after.total_bytes), (0, Some(0)));
     let held = &engine.stored_files(mid).await.unwrap()[0];
     assert_eq!(std::fs::read(held.path.as_ref().unwrap()).unwrap(), b"m");
 
@@ -1662,11 +1662,15 @@ async fn the_whole_store_is_listed_problems_first_by_sizes_alone_with_each_books
     );
     let ids = |page: Vec<bookmole::StoredFile>| page.iter().map(|f| f.id).collect::<Vec<_>>();
     assert_eq!(
-        ids(engine.all_stored_files(2, 1).await.unwrap()),
-        [m.id, r2.id]
+        ids(engine.all_stored_files(2, 0).await.unwrap()),
+        [r.id, m.id],
+        "a page is the next records, problems first within it"
     );
-    assert_eq!(ids(engine.all_stored_files(2, 3).await.unwrap()), [a.id]);
-    assert!(engine.all_stored_files(2, 9).await.unwrap().is_empty());
+    assert_eq!(
+        ids(engine.all_stored_files(2, 2).await.unwrap()),
+        [r2.id, a.id]
+    );
+    assert!(engine.all_stored_files(2, 4).await.unwrap().is_empty());
     assert_eq!(
         engine.stored_files(mid).await.unwrap()[0]
             .book_title
@@ -1717,12 +1721,21 @@ async fn dry_run_then_choose(
         "the dry run for {folder:?} wrote something"
     );
     let plain = engine.set_store_location(path, false).await;
+    let same =
+        |a: &EngineError, b: &EngineError| std::mem::discriminant(a) == std::mem::discriminant(b);
     match (&checked, &plain) {
-        (Err(dry), Err(real)) => assert_eq!(
-            std::mem::discriminant(dry),
-            std::mem::discriminant(real),
-            "{dry:?} / {real:?}"
-        ),
+        (Err(dry), Err(real)) if same(dry, real) => {}
+        (Err(dry), Err(EngineError::StoreNeedsAdopting { .. }) | Ok(_)) => {
+            assert!(
+                path.is_none() || plain.is_err(),
+                "a chosen folder taking would fail on is not taken as it is"
+            );
+            let taken = engine.set_store_location(path, true).await;
+            assert!(
+                taken.as_ref().is_err_and(|real| same(dry, real)),
+                "for {folder:?} the dry run said {dry:?} and taking it {taken:?}"
+            );
+        }
         (Ok(dry), Err(EngineError::StoreNeedsAdopting { reason, .. })) => {
             assert!(path.is_some(), "the default folder is never refused");
             assert_eq!(dry.needs_taking, Some(*reason));
@@ -1839,17 +1852,6 @@ async fn a_dry_run_of_choosing_a_folder_says_what_choosing_it_does_and_writes_no
         "the conflicted copy of the marker is a file the records do not know"
     );
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let ro = tmp.path().join("Read Only");
-        std::fs::create_dir(&ro).unwrap();
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let checked = dry(Some(&ro)).await;
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(checked, Err(EngineError::Io(_))), "{checked:?}");
-    }
-
     let (tmp, engine) = self::engine().await;
     let default = tmp.path().join("data/books");
     let id = book(&engine, "Middlemarch", "George Eliot").await;
@@ -1863,4 +1865,44 @@ async fn a_dry_run_of_choosing_a_folder_says_what_choosing_it_does_and_writes_no
         taken(AdoptRefusal::MarkerMissing, found(1, 0, 0, false)),
         "the default folder is pointed at without the reader's word, and taken with it"
     );
+}
+
+#[tokio::test]
+async fn a_dry_run_says_taking_fails_where_the_marker_cannot_be_written() {
+    let (tmp, engine) = engine().await;
+    let default = tmp.path().join("data/books");
+    let dry = async |path: Option<&Path>| dry_run_then_choose(&engine, path, &default).await;
+
+    let walled = tmp.path().join("Walled");
+    std::fs::create_dir_all(walled.join(MARKER)).unwrap();
+    write(&walled, "Romola.epub", b"romola");
+    let checked = dry(Some(&walled)).await;
+    assert!(
+        matches!(&checked, Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::IsADirectory),
+        "a folder where the marker goes cannot be taken: {checked:?}"
+    );
+    assert!(walled.join(MARKER).is_dir() && walled.join("Romola.epub").is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = tmp.path().join("Read Only");
+        let ro_busy = tmp.path().join("Read Only Books");
+        std::fs::create_dir(&ro).unwrap();
+        write(&ro_busy, "Romola.epub", b"romola");
+        for folder in [&ro, &ro_busy] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let empty = dry(Some(&ro)).await;
+        let busy = dry(Some(&ro_busy)).await;
+        for folder in [&ro, &ro_busy] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(matches!(empty, Err(EngineError::Io(_))), "{empty:?}");
+        assert!(
+            matches!(busy, Err(EngineError::Io(_))),
+            "a folder that needs taking and cannot take the marker: {busy:?}"
+        );
+        assert!(!ro_busy.join(MARKER).exists());
+    }
 }

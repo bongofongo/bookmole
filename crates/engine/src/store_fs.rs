@@ -270,6 +270,12 @@ mod imp {
         nix::unistd::access(path, nix::unistd::AccessFlags::W_OK).is_ok()
     }
 
+    /// Whether a file may be made in the folder at `path`: what creating and renaming one needs.
+    pub(crate) fn can_create_in(path: &Path) -> bool {
+        use nix::unistd::AccessFlags;
+        nix::unistd::access(path, AccessFlags::W_OK | AccessFlags::X_OK).is_ok()
+    }
+
     pub(crate) fn remove_listed(dir: &Dir, name: &str, listed: FileId) -> io::Result<bool> {
         let Some(st) = dir.stat(name)? else {
             return Ok(false);
@@ -465,6 +471,10 @@ mod imp {
         std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
     }
 
+    pub(crate) fn can_create_in(path: &Path) -> bool {
+        writable(path)
+    }
+
     pub(crate) fn remove_listed(dir: &Dir, name: &str, _listed: FileId) -> io::Result<bool> {
         let path = dir.path.join(name);
         match dir.stat(name)? {
@@ -477,7 +487,7 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{Held, hold, remove_listed, writable};
+pub(crate) use imp::{Held, can_create_in, hold, remove_listed, writable};
 
 impl Dir {
     /// [`Dir::link_new`] on a disk that keeps one name per file: a rename after a check that
