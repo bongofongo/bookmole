@@ -152,6 +152,9 @@ pub(crate) struct Header {
     pub(crate) hosted: Option<(Origin, Origin)>,
     /// Whether the secrets are in the keychain rather than the file.
     pub(crate) in_keychain: bool,
+    /// Whether a hosted site's grant is stored with the secrets, known without reading them;
+    /// `None` for secrets in the keychain written by a build that did not record it.
+    pub(crate) grant_stored: Option<bool>,
 }
 
 /// What the data directory holds.
@@ -369,6 +372,27 @@ impl Identities {
         }
         remove(&self.path)
     }
+
+    /// Removes the identity only where its keychain item goes too: a keychain that cannot be
+    /// asked keeps both, and [`SyncError::KeychainUnavailable`] says nothing was changed.
+    pub(crate) async fn remove_whole(&self) -> Result<()> {
+        if let Stored::Found(Decoded {
+            header,
+            secrets: Secrets::InKeychain,
+            ..
+        }) = read_file(&self.path)?
+        {
+            let keychain = self
+                .keychain
+                .clone()
+                .ok_or(SyncError::KeychainUnavailable)?;
+            let name = item_name(header.library, header.device);
+            blocking(move || keychain.delete(&name))
+                .await
+                .map_err(|_| SyncError::KeychainUnavailable)?;
+        }
+        remove(&self.path)
+    }
 }
 
 /// Runs a keychain call off the executor: one may wait on the reader, or on a bus.
@@ -460,6 +484,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
                 device: credentials.device_id(),
                 hosted: None,
                 in_keychain: false,
+                grant_stored: Some(false),
             },
             purpose,
             format,
@@ -480,7 +505,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
     };
     let (library, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
     let (device, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
-    let header = Header {
+    let mut header = Header {
         origin,
         device_label,
         registration,
@@ -488,17 +513,22 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
         device: DeviceId(*device),
         hosted,
         in_keychain: keychain,
+        grant_stored: None,
     };
     let secrets = if keychain {
-        if !rest.is_empty() {
-            return Err(Unread::Unreadable);
-        }
+        header.grant_stored = match rest {
+            [] => None,
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => return Err(Unread::Unreadable),
+        };
         Secrets::InKeychain
     } else {
         let (grant, credentials) = secrets_of(rest).ok_or(Unread::Unreadable)?;
         if credentials.library_id() != header.library || credentials.device_id() != header.device {
             return Err(Unread::Unreadable);
         }
+        header.grant_stored = Some(grant.is_some());
         Secrets::Here {
             grant,
             credentials: Box::new(credentials),
@@ -586,9 +616,10 @@ fn encode(identity: &Identity, place: Place) -> Option<Zeroizing<Vec<u8>>> {
     }
     out.extend_from_slice(&identity.credentials.library_id().0);
     out.extend_from_slice(&identity.credentials.device_id().0);
-    if let Place::File = place {
-        let grant = identity.hosted.as_ref().and_then(|h| h.grant.as_ref());
-        push_secrets(&mut out, grant, &identity.credentials)?;
+    let grant = identity.hosted.as_ref().and_then(|h| h.grant.as_ref());
+    match place {
+        Place::File => push_secrets(&mut out, grant, &identity.credentials)?,
+        Place::Keychain => out.push(u8::from(grant.is_some())),
     }
     Some(out)
 }

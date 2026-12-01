@@ -174,6 +174,11 @@ pub(crate) struct LinkShown {
 }
 
 impl PendingLink {
+    /// A code still waiting for the reader, or a grant the site gave and that is not stored yet.
+    fn under_way(&self) -> bool {
+        self.granted.is_some() || Instant::now() < self.expires
+    }
+
     fn shown(&self) -> LinkShown {
         LinkShown {
             site: self.site.clone(),
@@ -515,10 +520,7 @@ impl Engine {
             named.require_secure()?;
         }
         let mut link = self.sync.link.lock().await;
-        if link
-            .as_ref()
-            .is_some_and(|l| l.granted.is_some() || Instant::now() < l.expires)
-        {
+        if link.as_ref().is_some_and(PendingLink::under_way) {
             return Err(SyncError::LinkUnderWay.into());
         }
         *self
@@ -540,12 +542,13 @@ impl Engine {
                 if server != identity.origin {
                     return Err(SyncError::AlreadyOn.into());
                 }
-                // Not written until the site gives a grant, so a stored site with a library
-                // that syncs always means a grant held.
                 let stored = linked(&identity).map(|h| h.site);
                 let site = Site::new(site_for(named, stored, &server)?)?;
                 (site, identity.credentials.library_id())
             } else {
+                if self.grant_stored().await? {
+                    return Err(SyncError::LinkUnderWay.into());
+                }
                 let (credentials, hosted) = match self.unfinished(&server, Purpose::Create).await? {
                     Some(stored) => stored,
                     None => (
@@ -554,9 +557,6 @@ impl Engine {
                     ),
                 };
                 let stored = hosted.filter(|h| h.server == server);
-                if stored.as_ref().is_some_and(|h| h.grant.is_some()) {
-                    return Err(SyncError::LinkUnderWay.into());
-                }
                 let site = Site::new(site_for(named, stored.map(|h| h.site), &server)?)?;
                 let identity = Identity {
                     hosted: Some(Hosted {
@@ -694,8 +694,8 @@ impl Engine {
 
     /// This device's link to a hosted site, if it has one or one is under way: the site, its
     /// account page, and where the link stands. `None` when nothing was linked here. Never waits
-    /// for a poll in progress. It reads the system keychain only while sync is off and a link
-    /// was started, to tell a confirmed link from one that was not.
+    /// for a poll in progress, and never reads the system keychain: whether a grant is stored is
+    /// marked in the identity file beside the secrets.
     pub async fn hosted_link_status(&self) -> Result<Option<HostedLinkStatus>> {
         let header = match self.identities().peek()? {
             Stored::Found(header) => header,
@@ -741,20 +741,12 @@ impl Engine {
         else {
             return Ok(None);
         };
-        if self.sync_installed().await? {
-            return Ok(status(site, server, Some(HostedLinkStage::Linked)));
-        }
-        let stage = match self.identities().read().await {
-            Ok(Stored::Found(identity)) => Some(
-                if identity.hosted.as_ref().is_some_and(|h| h.grant.is_some()) {
-                    HostedLinkStage::Confirmed
-                } else {
-                    HostedLinkStage::Unfinished
-                },
-            ),
-            Ok(_) | Err(EngineError::Sync(SyncError::KeychainUnavailable)) => None,
-            Err(e) => return Err(e),
-        };
+        let installed = self.sync_installed().await?;
+        let stage = header.grant_stored.map(|stored| match (stored, installed) {
+            (true, true) => HostedLinkStage::Linked,
+            (true, false) => HostedLinkStage::Confirmed,
+            (false, _) => HostedLinkStage::Unfinished,
+        });
         Ok(status(site, server, stage))
     }
 
@@ -764,8 +756,8 @@ impl Engine {
     /// the site, which has no way to be told: a link the reader confirmed stays listed there,
     /// and the library stays paid for by the subscription they chose, until they undo it on the
     /// account page ([`HostedLinkAbandoned::was_confirmed`]). While sync is on, the library
-    /// and any earlier grant are kept. [`SyncError::KeychainUnavailable`] when a stored grant
-    /// cannot be read: nothing was changed.
+    /// and any earlier grant are kept. [`SyncError::KeychainUnavailable`] when the keychain
+    /// holding the stored secrets cannot be asked to remove them: nothing was changed.
     pub async fn abandon_hosted_link(&self) -> Result<HostedLinkAbandoned> {
         let mut link = self.sync.link.lock().await;
         let _finishing = self.sync.finishing.lock().await;
@@ -778,15 +770,9 @@ impl Engine {
                 Stored::Found(header)
                     if header.registration == Registration::Pending && header.hosted.is_some() =>
                 {
-                    stored = match self.identities().read().await? {
-                        Stored::Found(identity) => identity.hosted,
-                        _ => header.hosted.map(|(site, server)| Hosted {
-                            site,
-                            server,
-                            grant: None,
-                        }),
-                    };
-                    self.identities().remove().await?;
+                    let grant_stored = self.grant_stored().await?;
+                    self.identities().remove_whole().await?;
+                    stored = header.hosted.map(|(site, _)| (site, grant_stored));
                 }
                 _ => {}
             }
@@ -798,8 +784,8 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let was_confirmed = pending.as_ref().is_some_and(|l| l.granted.is_some())
-            || stored.as_ref().is_some_and(|h| h.grant.is_some());
-        let site = pending.map(|l| l.site).or(stored.map(|h| h.site));
+            || stored.as_ref().is_some_and(|(_, grant)| *grant);
+        let site = pending.map(|l| l.site).or(stored.map(|(site, _)| site));
         Ok(HostedLinkAbandoned {
             was_confirmed,
             account_page: site.as_ref().map(account_page),
@@ -829,6 +815,36 @@ impl Engine {
         }
         hosted.grant = None;
         self.identities().write(&identity).await
+    }
+
+    /// Whether the identity stored here holds a hosted site's grant. Reads the keychain only
+    /// for a file written without that mark.
+    async fn grant_stored(&self) -> Result<bool> {
+        Ok(match self.identities().peek()? {
+            Stored::Found(header) => match header.grant_stored {
+                Some(stored) => stored,
+                None => matches!(
+                    self.identities().read().await?,
+                    Stored::Found(identity)
+                        if identity.hosted.as_ref().is_some_and(|h| h.grant.is_some())
+                ),
+            },
+            _ => false,
+        })
+    }
+
+    /// [`SyncError::LinkUnderWay`] while a link is under way in this engine, or a confirmed
+    /// link's grant is stored, whatever server it is for: a create or join while sync is off
+    /// would replace it. Asked under the sync lock.
+    pub(super) async fn refuse_link_under_way(&self) -> Result<()> {
+        let in_memory = match self.sync.link.try_lock() {
+            Ok(link) => link.as_ref().is_some_and(PendingLink::under_way),
+            Err(_) => true,
+        };
+        if in_memory || self.grant_stored().await? {
+            return Err(SyncError::LinkUnderWay.into());
+        }
+        Ok(())
     }
 
     /// Stores the grant with the identity it was given for, under the sync lock.
@@ -897,11 +913,12 @@ impl Engine {
         };
         let transport = transport(identity.origin.clone())?;
         let code = self
-            .create_entitled_via(
+            .create_via(
                 identity.origin.clone(),
                 &identity.device_label,
                 Some(&token),
                 &transport,
+                true,
             )
             .await?;
         Ok(HostedLink::Linked(code))
