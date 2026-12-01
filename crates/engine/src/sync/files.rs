@@ -696,7 +696,8 @@ impl Engine {
     }
 
     /// The files sync carries, one book's or every book's, with whether this device holds each
-    /// and what waits to move. An unknown book is `NotFound`.
+    /// and what waits to move: problems first ([`book_store::problems_first`]), then by book and
+    /// the order they were added. An unknown book is `NotFound`.
     pub async fn stored_file_sync(&self, book_id: Option<i64>) -> Result<FileSync> {
         if let Some(id) = book_id
             && self.storage.get_book(id).await?.is_none()
@@ -740,14 +741,13 @@ impl Engine {
                 }
             }
         }
-        Ok(FileSync {
-            paused,
-            files: files
-                .into_iter()
-                .zip(transfers)
-                .map(|(file, transfer)| SyncedFile { file, transfer })
-                .collect(),
-        })
+        let mut files: Vec<SyncedFile> = files
+            .into_iter()
+            .zip(transfers)
+            .map(|(file, transfer)| SyncedFile { file, transfer })
+            .collect();
+        book_store::problems_first(&mut files, |f| f.file.presence);
+        Ok(FileSync { paused, files })
     }
 
     /// Fetches a book's file that another device holds, now. Bytes this device already holds

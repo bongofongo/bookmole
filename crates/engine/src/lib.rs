@@ -2041,24 +2041,27 @@ impl Engine {
         Ok(AddedFile { outcome, file })
     }
 
-    /// A book's files in the book store, with whether this device holds each. An unknown book is
+    /// A book's files in the book store, with whether this device holds each, problems first
+    /// ([`book_store::problems_first`]), then in the order they were added. An unknown book is
     /// `NotFound`.
     pub async fn stored_files(&self, book_id: i64) -> Result<Vec<StoredFile>> {
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
         let files = self.storage.store_files_for_book(book_id).await?;
-        self.describe_all(files).await
+        self.listed(files).await
     }
 
-    /// Files whose book was removed. They stay on disk until the reader removes them.
+    /// Files whose book was removed, problems first, then oldest first. They stay on disk until
+    /// the reader removes them.
     pub async fn unreferenced_stored_files(&self) -> Result<Vec<StoredFile>> {
         let files = self.storage.unreferenced_store_files().await?;
-        self.describe_all(files).await
+        self.listed(files).await
     }
 
     /// Hashes the files this device holds (one book's, or all) and records any that no longer
-    /// match, then lists them. Reads every byte, so only on the reader's word.
+    /// match, then lists them, problems first, then by book's files in the order they were added
+    /// (all: by record). Reads every byte, so only on the reader's word.
     pub async fn verify_stored_files(&self, book_id: Option<i64>) -> Result<Vec<StoredFile>> {
         let files = match book_id {
             Some(id) => {
@@ -2077,7 +2080,7 @@ impl Engine {
                 fresh.push(f);
             }
         }
-        self.describe_all(fresh).await
+        self.listed(fresh).await
     }
 
     /// The one copy of calibre's files into the book store, owed since Bookmole became the home.
@@ -2148,12 +2151,20 @@ impl Engine {
             .ok_or_else(|| EngineError::Other("a described file".into()))
     }
 
+    /// `files` as a listing shows them, in the order given.
     async fn describe_all(&self, files: Vec<storage::StoreFile>) -> Result<Vec<StoredFile>> {
         let location = self.store_location().await?;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             out.push(book_store::describe(&self.storage, &location.root, location.state, f).await?);
         }
+        Ok(out)
+    }
+
+    /// `files` as a listing shows them, problems first.
+    async fn listed(&self, files: Vec<storage::StoreFile>) -> Result<Vec<StoredFile>> {
+        let mut out = self.describe_all(files).await?;
+        book_store::problems_first(&mut out, |f| f.presence);
         Ok(out)
     }
 
