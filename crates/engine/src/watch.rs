@@ -397,9 +397,7 @@ impl VaultWatcher {
             Settled::Moving => return Ok(Decision::StillWriting),
             Settled::Content(content) => content,
         };
-        let (_, body) = notes::frontmatter_and_body(&body);
-
-        if notes::reindex_from_body(&self.storage, note.id, &note.title, body).await? {
+        if notes::take_in(&self.storage, note.id, &note.file_path, &note.title, &body).await? {
             Ok(Decision::Settled(Some(VaultEvent::Reindexed {
                 note_id: note.id,
             })))

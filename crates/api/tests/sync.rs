@@ -4,9 +4,10 @@
 use bookmole::test_server::{HttpServer, TestServer};
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
-    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto, Outcome,
-    PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto, Reply, Request, Response,
-    SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto, TenureDto,
+    EntitlementDto, EntryShowDto, EntrySortDto, ErrorCode, NewCopyDto, NewNoteDto,
+    NoteFileNoticeKindDto, Outcome, PossibleDuplicatesDto, ReadingsAlikeDto, RecoveryCodeDto,
+    Reply, Request, Response, SyncDevicesDto, SyncLibraryStatusDto, SyncRemovalDto, SyncStatusDto,
+    TenureDto,
 };
 
 struct Device {
@@ -1339,5 +1340,64 @@ async fn a_note_too_long_to_sync_is_listed_with_its_book() {
     assert_eq!(
         wire(&a, Request::SyncRowsTooLarge).await.unwrap(),
         Response::SyncRowsTooLarge(Vec::new())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_s_file_kept_over_another_device_s_text_is_listed_until_dismissed() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let url = format!("{}/", http.url());
+    let (a, b) = (device().await, device().await);
+    let code = a.api.create_sync_library(&url, "Study").await.unwrap();
+    b.api
+        .join_sync_library(&url, &code, "Reading chair")
+        .await
+        .unwrap();
+    let made = a
+        .api
+        .create_note(NewNoteDto {
+            title: Some("Prelude".into()),
+            body: "Who that cares much to know the history of man".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    a.api.sync_now().await.unwrap();
+    let got = b.api.sync_now().await.unwrap();
+    let written = got.note_files.expect("a file was written").written;
+    assert_eq!(written.len(), 1);
+    let path = b.api.note_path(written[0]).await.unwrap();
+    std::fs::write(&path, "an edit made in another editor\n").unwrap();
+
+    a.api
+        .update_note_body(made.id, "Here and there is born a Saint Theresa")
+        .await
+        .unwrap();
+    a.api.sync_now().await.unwrap();
+    let got = b.api.sync_now().await.unwrap();
+    let attention = got.note_files.expect("a file was kept").attention;
+    assert_eq!(attention.len(), 1);
+    assert_eq!(attention[0].kind, NoteFileNoticeKindDto::Conflict);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "an edit made in another editor\n"
+    );
+
+    let Ok(Response::NoteFileNotices(listed)) = wire(&b, Request::NoteFileNotices).await else {
+        panic!("not listed");
+    };
+    assert_eq!(listed, attention);
+    assert_eq!(b.api.note_file_notices().await.unwrap(), listed);
+    assert_eq!(
+        wire(&b, Request::DismissNoteFileNotice { id: listed[0].id })
+            .await
+            .unwrap(),
+        Response::Unit
+    );
+    assert!(b.api.note_file_notices().await.unwrap().is_empty());
+    assert_eq!(
+        code_of(wire(&b, Request::DismissNoteFileNotice { id: listed[0].id }).await),
+        ErrorCode::NotFound
     );
 }

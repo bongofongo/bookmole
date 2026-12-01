@@ -341,6 +341,7 @@ pub(crate) async fn repair(
         .map(|p| super::notes::path_key(p))
         .collect();
     let mut titles = super::notes::Titles::read();
+    let (mut present, mut gone) = (Vec::new(), Vec::new());
     for &note in &notes {
         let path: Option<String> = sqlx::query_scalar("SELECT file_path FROM notes WHERE id = ?")
             .bind(note)
@@ -349,10 +350,15 @@ pub(crate) async fn repair(
         match path {
             Some(path) => {
                 keys.insert(super::notes::path_key(&path));
+                present.push(note);
             }
-            None => super::notes::reindex_stored(conn, note, &mut titles).await?,
+            None => {
+                super::notes::reindex_stored(conn, note, &mut titles).await?;
+                gone.push(note);
+            }
         }
     }
+    super::note_files::note_rows_arrived(conn, &present, &gone).await?;
     let refused_notes =
         super::notes::settle_groups(conn, &keys, |path| acceptable(vault, path), &mut titles)
             .await?;

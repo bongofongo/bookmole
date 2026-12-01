@@ -7869,6 +7869,136 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub covers: Option<FilesOutcomeDto>,
+    /// What happened to notes' files once the rows were synced: written from what other devices
+    /// sent, or kept and left for the reader. A failure here never fails the sync. `null` when no
+    /// file was written, kept or left, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub note_files: Option<NoteFilesOutcomeDto>,
+}
+
+wire_enum! {
+    /// What a file sync left for the reader is: `conflict`, the reader's edit kept with another
+    /// device's text beside it; `left_after_move`, the old file of a note moved on another
+    /// device, which held the reader's edit; `left_after_delete`, the file of a note deleted on
+    /// another device.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    NoteFileNoticeKindDto <=> bookmole::NoteFileNoticeKind { Conflict, LeftAfterMove, LeftAfterDelete }
+}
+
+/// A file in the vault that sync did not write over or remove, so the reader decides what
+/// becomes of it. Paths are relative to the vault (`Paths`). It is listed until the file it is
+/// about is gone (for a conflict, the copy beside the kept file) or it is dismissed.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFileNoticeDto {
+    pub id: i64,
+    pub kind: NoteFileNoticeKindDto,
+    /// `null` for a note that is gone.
+    #[serde(default)]
+    pub note_id: Option<i64>,
+    /// The note's title when its file was kept or left.
+    pub title: String,
+    /// The file kept or left.
+    pub file_path: String,
+    /// `conflict`: the other device's text, beside `file_path`.
+    #[serde(default)]
+    pub copy_path: Option<String>,
+    /// `left_after_move`: where the note's file is now.
+    #[serde(default)]
+    pub moved_to: Option<String>,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+impl From<bookmole::NoteFileNotice> for NoteFileNoticeDto {
+    fn from(n: bookmole::NoteFileNotice) -> Self {
+        let bookmole::NoteFileNotice {
+            id,
+            kind,
+            note_id,
+            title,
+            file,
+            copy,
+            moved_to,
+            at,
+        } = n;
+        NoteFileNoticeDto {
+            id,
+            kind: kind.into(),
+            note_id,
+            title,
+            file_path: file,
+            copy_path: copy,
+            moved_to,
+            at,
+        }
+    }
+}
+
+wire_enum! {
+    /// Why a note's file was not written: `too_large`, its text is longer than a note may be;
+    /// `not_a_file`, a folder or link is where the file or one of its folders would be;
+    /// `refused`, the disk refused. Later syncs try again.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    UnwrittenReasonDto <=> bookmole::UnwrittenReason { TooLarge, NotAFile, Refused }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFileUnwrittenDto {
+    pub note_id: i64,
+    pub reason: UnwrittenReasonDto,
+}
+
+/// What one sync did with notes' files: whether things happened, never how many.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFilesOutcomeDto {
+    /// Notes whose file was written or brought up to date here.
+    pub written: Vec<i64>,
+    /// Files this sync kept or left for the reader; `NoteFileNotices` lists them until settled.
+    pub attention: Vec<NoteFileNoticeDto>,
+    /// Notes whose file could not be written; later syncs try again.
+    pub unwritten: Vec<NoteFileUnwrittenDto>,
+    /// Work on notes' files stopped; the rows synced all the same, and the next sync carries on.
+    #[serde(default)]
+    pub failed: Option<ApiError>,
+}
+
+impl From<bookmole::NoteFilesOutcome> for NoteFilesOutcomeDto {
+    fn from(o: bookmole::NoteFilesOutcome) -> Self {
+        let bookmole::NoteFilesOutcome {
+            written,
+            attention,
+            unwritten,
+            failed,
+        } = o;
+        NoteFilesOutcomeDto {
+            written,
+            attention: map_vec(attention),
+            unwritten: unwritten
+                .into_iter()
+                .map(|u| NoteFileUnwrittenDto {
+                    note_id: u.note_id,
+                    reason: u.reason.into(),
+                })
+                .collect(),
+            failed: failed.map(files_failure),
+        }
+    }
 }
 
 impl From<SyncOutcome> for SyncOutcomeDto {
@@ -7888,6 +8018,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             files,
             too_large,
             covers,
+            note_files,
         } = o;
         SyncOutcomeDto {
             received,
@@ -7904,6 +8035,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             files: files.map(Into::into),
             too_large: Some(map_vec(too_large)),
             covers: covers.map(Into::into),
+            note_files: note_files.map(Into::into),
         }
     }
 }

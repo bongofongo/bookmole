@@ -1275,6 +1275,27 @@ impl Api {
             .collect())
     }
 
+    pub async fn note_file_notices(&self) -> ApiResult<Vec<NoteFileNoticeDto>> {
+        Ok(self
+            .engine
+            .note_file_notices()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn dismiss_note_file_notice(&self, id: i64) -> ApiResult<()> {
+        if self.engine.dismiss_note_file_notice(id).await? {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!("no note file notice {id}"),
+            ))
+        }
+    }
+
     pub async fn rename_sync_device(&self, device: &str, name: &str) -> ApiResult<()> {
         Ok(self.engine.rename_sync_device(device, name).await?)
     }
@@ -2134,6 +2155,11 @@ impl Api {
             }
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
+            R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
+            R::DismissNoteFileNotice { id } => {
+                self.dismiss_note_file_notice(id).await?;
+                Response::Unit
+            }
             R::RenameSyncDevice { device, name } => {
                 self.rename_sync_device(&device, &name).await?;
                 Response::Unit
