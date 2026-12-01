@@ -821,14 +821,14 @@ impl Engine {
     /// for a file written without that mark.
     async fn grant_stored(&self) -> Result<bool> {
         Ok(match self.identities().peek()? {
-            Stored::Found(header) => match header.grant_stored {
-                Some(stored) => stored,
-                None => matches!(
-                    self.identities().read().await?,
-                    Stored::Found(identity)
-                        if identity.hosted.as_ref().is_some_and(|h| h.grant.is_some())
-                ),
-            },
+            // The mark is written after the keychain item, so a stop between the two leaves it
+            // saying no grant while the item holds one: only "yes" is trusted without a read.
+            Stored::Found(header) if header.grant_stored == Some(true) => true,
+            Stored::Found(_) => matches!(
+                self.identities().read().await?,
+                Stored::Found(identity)
+                    if identity.hosted.as_ref().is_some_and(|h| h.grant.is_some())
+            ),
             _ => false,
         })
     }
