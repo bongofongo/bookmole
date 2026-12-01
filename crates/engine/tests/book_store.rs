@@ -658,6 +658,11 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
     };
     assert_eq!(outcome(mid, &preview), CalibreCopyOutcome::WouldCopy);
     assert_eq!(outcome(silas, &preview), CalibreCopyOutcome::NotRecorded);
+    assert_eq!(
+        (preview.total_files, preview.total_bytes),
+        (2, 2),
+        "Middlemarch and Romola would be copied; Adam Bede is not on disk"
+    );
     assert!(
         !tmp.path().join("data/books").exists(),
         "a preview writes nothing"
@@ -723,6 +728,11 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
     assert_eq!(outcome(silas, &done), CalibreCopyOutcome::Copied);
     assert_eq!(outcome(rom, &done), CalibreCopyOutcome::AlreadyHeld);
     assert_eq!(
+        (done.total_files, done.total_bytes),
+        (2, 2),
+        "what this run copied, not what earlier runs did"
+    );
+    assert_eq!(
         files_under(&tmp.path().join("data/books")),
         [
             "George Eliot/Adam Bede/Adam Bede.epub",
@@ -741,6 +751,7 @@ async fn the_copy_from_calibre_happens_once_leaves_calibre_untouched_and_resumes
         "calibre is not followed once the copy is done"
     );
     assert_eq!(after.done_at, done.done_at);
+    assert_eq!((after.total_files, after.total_bytes), (0, 0));
     let held = &engine.stored_files(mid).await.unwrap()[0];
     assert_eq!(std::fs::read(held.path.as_ref().unwrap()).unwrap(), b"m");
 

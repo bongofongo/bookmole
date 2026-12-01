@@ -400,7 +400,6 @@ fn print_copy(report: &CalibreCopyReport) {
             return;
         }
     }
-    let mut bytes: i64 = 0;
     for e in &report.entries {
         let what = match &e.outcome {
             CalibreCopyOutcome::WouldCopy => "would copy".to_string(),
@@ -412,12 +411,6 @@ fn print_copy(report: &CalibreCopyReport) {
             }
             CalibreCopyOutcome::Failed(why) => format!("failed ({why})"),
         };
-        if matches!(
-            e.outcome,
-            CalibreCopyOutcome::WouldCopy | CalibreCopyOutcome::Copied
-        ) {
-            bytes += e.size.unwrap_or(0);
-        }
         let source = e
             .source
             .as_ref()
@@ -425,9 +418,17 @@ fn print_copy(report: &CalibreCopyReport) {
             .unwrap_or_else(|| format!("calibre book {}", e.calibre_uuid));
         println!("{what:<13} #{:<5} {source}", e.book_id);
     }
-    if bytes > 0 {
-        let verb = if report.dry_run { "would take" } else { "took" };
-        println!("{verb} {} more disk", size(bytes));
+    if report.total_files > 0 {
+        let (verb, files) = if report.dry_run {
+            ("would copy", "file(s), taking")
+        } else {
+            ("copied", "file(s), which took")
+        };
+        println!(
+            "{verb} {} {files} {} more disk",
+            report.total_files,
+            size(report.total_bytes)
+        );
     }
     if !report.dry_run && report.done_at.is_none() && !report.entries.is_empty() {
         println!(
