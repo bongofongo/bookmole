@@ -169,9 +169,9 @@ pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 pub use sync::test_server;
 pub use sync::{
     DeviceProof, DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure,
-    FilesOutcome, FilesPaused, RecoveryCode, SyncConflict, SyncDevice, SyncDevices, SyncEnded,
-    SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
-    SyncRowTooLarge, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile,
+    FilesOutcome, FilesPaused, LetGo, RecoveryCode, SyncConflict, SyncDevice, SyncDevices,
+    SyncEnded, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
+    SyncRowPlace, SyncRowTooLarge, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile,
     default_device_name,
 };
 pub use watch::{

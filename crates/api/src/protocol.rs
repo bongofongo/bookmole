@@ -1203,7 +1203,8 @@ pub enum Request {
         dry_run: bool,
     },
     /// The book files sync carries (one book's, or all with `null`): whether this device holds
-    /// each, and what waits to be sent or fetched and why. Problems first as `StoredFiles` orders
+    /// each, what waits to be sent or fetched and why, and (`let_go`) what is known here, without
+    /// asking the server, about letting this device's copy go. Problems first as `StoredFiles` orders
     /// them, each group by book, then in the order the files were added. `not_found` for an
     /// unknown book. Answered with `FileSync`.
     StoredFileSync {

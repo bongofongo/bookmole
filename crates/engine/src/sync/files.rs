@@ -76,10 +76,56 @@ pub enum FilesPaused {
     CalibreHome,
 }
 
+/// What this device knows, without asking the sync server, about letting go of its copy of a
+/// book's file: why it may not, or that only the server can say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGo {
+    /// Sync does not carry the file, so this copy may be the only one.
+    NotCarried,
+    /// The file belongs to no book, so nothing could fetch it back.
+    NoBook,
+    /// The bytes on disk are not the record's: found damaged, or not its size.
+    BytesDiffer,
+    /// The server does not have it: this device has not sent it yet.
+    NotSent,
+    /// No file moves between this device and the others ([`FileSync::paused`] says why).
+    FilesDoNotMove,
+    /// Only the server can say; [`Engine::drop_stored_file_copy`] asks it.
+    Ask,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedFile {
     pub file: StoredFile,
     pub transfer: FileTransfer,
+    /// `None` when this device holds no copy to let go.
+    pub let_go: Option<LetGo>,
+}
+
+/// [`LetGo`] for `file`, from what this device knows: whether sync carries it, whether it waits
+/// to be sent, and why files do not move here, if they do not.
+fn let_go(
+    file: &StoredFile,
+    carried: bool,
+    transfer: FileTransfer,
+    paused: Option<FilesPaused>,
+) -> Option<LetGo> {
+    match file.presence {
+        Presence::Present => {}
+        Presence::Damaged | Presence::Differs => return Some(LetGo::BytesDiffer),
+        _ => return None,
+    }
+    Some(if !carried {
+        LetGo::NotCarried
+    } else if file.book_id.is_none() {
+        LetGo::NoBook
+    } else if paused.is_some() {
+        LetGo::FilesDoNotMove
+    } else if matches!(transfer, FileTransfer::ToSend { .. }) {
+        LetGo::NotSent
+    } else {
+        LetGo::Ask
+    })
 }
 
 /// The files sync carries, with where each stands.
@@ -696,7 +742,7 @@ impl Engine {
     }
 
     /// The files sync carries, one book's or every book's, with whether this device holds each
-    /// and what waits to move: problems first ([`book_store::problems_first`]), then by book and
+    /// and what waits to move, and what is known here about letting each copy go: problems first ([`book_store::problems_first`]), then by book and
     /// the order they were added. An unknown book is `NotFound`.
     pub async fn stored_file_sync(&self, book_id: Option<i64>) -> Result<FileSync> {
         if let Some(id) = book_id
@@ -744,7 +790,12 @@ impl Engine {
         let mut files: Vec<SyncedFile> = files
             .into_iter()
             .zip(transfers)
-            .map(|(file, transfer)| SyncedFile { file, transfer })
+            .zip(&refs)
+            .map(|((file, transfer), r)| SyncedFile {
+                let_go: let_go(&file, r.is_some(), transfer, paused),
+                file,
+                transfer,
+            })
             .collect();
         book_store::problems_first(&mut files, |f| f.file.presence);
         Ok(FileSync { paused, files })

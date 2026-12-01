@@ -7066,6 +7066,20 @@ impl From<bookmole::FileTransfer> for FileTransferDto {
     }
 }
 
+wire_enum! {
+    /// What this device knows, without asking the sync server, about letting go of its copy of a
+    /// book's file. `not_carried`: sync does not carry the file, so this copy may be the only one.
+    /// `no_book`: the file belongs to no book, so nothing could fetch it back. `bytes_differ`: the
+    /// bytes on disk are not the record's (`damaged` or `differs`). `not_sent`: the server does
+    /// not have it; this device has not sent it yet. `files_do_not_move`: no file moves between
+    /// this device and the others, as `paused` says. `ask`: only the server can say;
+    /// `DropStoredFileCopy` asks it and keeps the copy when the answer is no.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    LetGoDto <=> bookmole::LetGo {
+        NotCarried, NoBook, BytesDiffer, NotSent, FilesDoNotMove, Ask
+    }
+}
+
 /// A book's file sync carries, with where it stands.
 #[cfg_attr(
     feature = "ts",
@@ -7077,6 +7091,11 @@ pub struct SyncedFileDto {
     /// `presence` says whether this device holds it: `not_here` is a file only other devices hold.
     pub file: StoredFileDto,
     pub transfer: FileTransferDto,
+    /// Whether this device's copy may be let go, as far as is known here without the server.
+    /// `null` when this device holds no copy, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub let_go: Option<LetGoDto>,
 }
 
 #[cfg_attr(
@@ -7102,6 +7121,7 @@ impl From<bookmole::FileSync> for FileSyncDto {
                 .map(|f| SyncedFileDto {
                     file: f.file.into(),
                     transfer: f.transfer.into(),
+                    let_go: f.let_go.map(Into::into),
                 })
                 .collect(),
         }
