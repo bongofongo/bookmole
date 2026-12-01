@@ -1,0 +1,1055 @@
+//! Removal for good between real engines through [`TestServer`]: each device has its own data
+//! directory, database, vault and book store, and its own clock for removals.
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+use super::Receiver;
+use super::http::Origin;
+use super::test_server::TestServer;
+use crate::config::EngineConfig;
+use crate::notes::{NewNoteInput, NoteKind};
+use crate::storage::{FileHome, NewHighlight};
+use crate::{Book, Engine, Presence, RecoveryCode, RemovalNoticeKind, RemovedNow, SyncOutcome};
+
+const DAY: i64 = 86_400;
+
+struct Device {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    engine: Engine,
+}
+
+async fn device() -> Device {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();
+    engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    Device {
+        _dir: dir,
+        root,
+        engine,
+    }
+}
+
+fn origin() -> Origin {
+    Origin::parse("https://sync.example.test").unwrap()
+}
+
+/// `n` devices of one library and a server that takes files.
+async fn library(n: usize) -> (TestServer, Vec<Device>) {
+    let server = TestServer::default();
+    server.offer_files(true);
+    let first = device().await;
+    let code: RecoveryCode = first
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await
+        .unwrap();
+    let mut devices = vec![first];
+    for i in 1..n {
+        let d = device().await;
+        d.engine
+            .join_sync_library_via(origin(), code.as_str(), &format!("Device {i}"), &server)
+            .await
+            .unwrap();
+        devices.push(d);
+    }
+    (server, devices)
+}
+
+async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
+    d.engine
+        .sync_now_with(|_| Ok(server.clone()), Receiver::default())
+        .await
+        .unwrap()
+}
+
+/// Lets `days` pass on `d`'s clock for removals.
+fn pass(d: &Device, days: i64) {
+    d.engine
+        .storage()
+        .clock_ahead
+        .fetch_add(days * DAY, Ordering::Relaxed);
+}
+
+fn middlemarch() -> Book {
+    Book {
+        title: Some("Middlemarch".into()),
+        authors: vec!["George Eliot".into()],
+        isbn_13: Some("9780141439549".into()),
+        ..Default::default()
+    }
+}
+
+fn passage(text: &str) -> NewHighlight {
+    NewHighlight {
+        text: text.into(),
+        chapter: None,
+        page: None,
+        pos0: None,
+        pos1: None,
+        ko_datetime: None,
+        ko_datetime_updated: None,
+        color: None,
+        note: None,
+        source: "manual".into(),
+    }
+}
+
+async fn scalar(d: &Device, sql: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+async fn book_on(d: &Device) -> Option<i64> {
+    sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch' ORDER BY id LIMIT 1")
+        .fetch_optional(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+async fn note_on(d: &Device, book: i64, title: &str) -> i64 {
+    d.engine
+        .create_note(NewNoteInput {
+            book_id: Some(book),
+            reading_id: None,
+            highlight_id: None,
+            page: None,
+            location: None,
+            kind: NoteKind::Note,
+            title: Some(title.into()),
+            body: format!("{title}: a provincial life, carefully observed."),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+/// Middlemarch on the first device with a copy, a reading, a passage, a card, a day read, a
+/// note, a place on a list and a file in the book store, synced to every device; every device
+/// holds the stored file.
+async fn furnished(server: &TestServer, devices: &[Device]) -> i64 {
+    let a = &devices[0];
+    let book = a
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    a.engine.ensure_unrecorded_copy(book).await.unwrap();
+    a.engine
+        .update_progress(book, Some(40), None)
+        .await
+        .unwrap();
+    a.engine
+        .storage()
+        .insert_highlight(
+            book,
+            &passage("A provincial town is a place of small events."),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO flashcards (book_id, word, context, created_at) VALUES (?, 'ardent', '', 1)",
+    )
+    .bind(book)
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reading_events (book_id, day, source, confidence, created_at)
+         VALUES (?, '2026-11-02', 'local', 'measured', 1)",
+    )
+    .bind(book)
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    note_on(a, book, "On Dorothea").await;
+    let list = a.engine.create_list("Eliot", None).await.unwrap();
+    a.engine.add_to_list(list.id, book, None).await.unwrap();
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the whole of Middlemarch").unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    sync(a, server).await;
+    for d in &devices[1..] {
+        sync(d, server).await;
+        let on_d = book_on(d).await.unwrap();
+        let file = d.engine.stored_files(on_d).await.unwrap()[0].id;
+        d.engine
+            .fetch_stored_file_via(file, |_| Ok(server.clone()))
+            .await
+            .unwrap();
+    }
+    book
+}
+
+/// Rows of the book's own work left on `d`, by table.
+async fn work_left(d: &Device) -> Vec<(&'static str, i64)> {
+    let mut out = Vec::new();
+    for table in [
+        "highlights",
+        "readings",
+        "copies",
+        "flashcards",
+        "reading_events",
+        "book_list_entries",
+    ] {
+        let n = scalar(d, &format!("SELECT count(*) FROM {table}")).await;
+        if n > 0 {
+            out.push((table, n));
+        }
+    }
+    out
+}
+
+/// A note file's bytes and modification time.
+fn file_state(path: &std::path::Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        std::fs::read(path).unwrap(),
+        std::fs::metadata(path).unwrap().modified().unwrap(),
+    )
+}
+
+fn note_path(d: &Device, rel: &str) -> PathBuf {
+    d.engine.vault_dir().join(rel)
+}
+
+async fn note_file_of(d: &Device, title: &str) -> String {
+    sqlx::query_scalar("SELECT file_path FROM notes WHERE title = ?")
+        .bind(title)
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn thirty_days_on_one_device_remove_the_book_for_good_on_both() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    // A file of the content store, which an older version kept there.
+    let kept = crate::storage::BookFile {
+        sha256: "ab".repeat(32),
+        book_id: on_a,
+        format: "epub".into(),
+        original_name: Some("Middlemarch.epub".into()),
+        size: 8,
+        added_at: 1,
+    };
+    a.engine.storage().add_book_file(&kept).await.unwrap();
+    let kept_path = a.engine.file_path(&kept);
+    std::fs::create_dir_all(kept_path.parent().unwrap()).unwrap();
+    std::fs::write(&kept_path, b"the book").unwrap();
+    let rel = note_file_of(a, "On Dorothea").await;
+    let note_a = file_state(&note_path(a, &rel));
+    let note_b = file_state(&note_path(b, &rel));
+
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 29);
+    pass(b, 29);
+    assert!(sync(a, &server).await.removed_for_good.is_empty());
+    assert!(book_on(a).await.is_some(), "not before its 30 days");
+
+    pass(a, 1);
+    let outcome = sync(a, &server).await;
+    assert_eq!(outcome.removed_for_good.len(), 1);
+    assert_eq!(outcome.removed_for_good[0].title, "Middlemarch");
+    assert!(book_on(a).await.is_none());
+    assert!(book_on(b).await.is_some(), "B has not synced");
+    let outcome = sync(b, &server).await;
+    assert!(outcome.removed_for_good.is_empty());
+    assert!(
+        outcome.removed_elsewhere.is_empty(),
+        "it was in Recently deleted on B"
+    );
+
+    for d in [a, b] {
+        assert!(book_on(d).await.is_none());
+        assert_eq!(work_left(d).await, Vec::new());
+        // The note stays a note, with no book.
+        let notes: Vec<(String, Option<i64>, String)> =
+            sqlx::query_as("SELECT title, book_id, kind FROM notes")
+                .fetch_all(d.engine.storage().pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            scalar(d, "SELECT count(*) FROM notes WHERE book_id IS NULL").await,
+            1,
+            "{notes:?}"
+        );
+        // The stored file stays on disk, a file of no book that no synced field names.
+        let files = d.engine.unreferenced_stored_files().await.unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let held = files
+            .iter()
+            .find(|f| f.original_name.as_deref() == Some("Middlemarch.epub"))
+            .unwrap();
+        assert_eq!(held.presence, Presence::Present);
+        assert!(held.path.as_ref().unwrap().is_file());
+        assert_eq!(
+            scalar(
+                d,
+                "SELECT count(*) FROM store_files WHERE content IS NOT NULL"
+            )
+            .await,
+            0
+        );
+    }
+    assert_eq!(
+        file_state(&note_path(a, &rel)),
+        note_a,
+        "A's note file untouched"
+    );
+    assert_eq!(
+        file_state(&note_path(b, &rel)),
+        note_b,
+        "B's note file untouched"
+    );
+    // The content store's file stays on disk, listed.
+    let left = a.engine.left_book_files().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].sha256, kept.sha256);
+    assert_eq!(left[0].title, "Middlemarch");
+    assert_eq!(a.engine.left_book_file_path(&left[0]), kept_path);
+    assert_eq!(std::fs::read(&kept_path).unwrap(), b"the book");
+    // A said what it did.
+    let notices = a.engine.removal_notices().await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, RemovalNoticeKind::Removed);
+    assert!(b.engine.removal_notices().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_clock_a_month_ahead_cannot_remove_a_book_restored_a_minute_ago() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+
+    b.engine
+        .restore_book(book_on(b).await.unwrap())
+        .await
+        .unwrap();
+    sync(b, &server).await;
+    pass(a, 31);
+    let outcome = sync(a, &server).await;
+    assert!(outcome.removed_for_good.is_empty());
+    assert!(a.engine.removed_books().await.unwrap().is_empty());
+    assert_eq!(
+        book_on(a).await,
+        Some(on_a),
+        "the sync before it showed the restore"
+    );
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_some());
+}
+
+#[tokio::test]
+async fn newer_work_on_day_29_keeps_the_book_past_day_30_everywhere() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 29);
+    pass(b, 29);
+    // B's e-reader, which had not heard of the removal, brings a passage.
+    let on_b = book_on(b).await.unwrap();
+    b.engine
+        .storage()
+        .insert_highlight(
+            on_b,
+            &passage("Who can quit young lives after being long in company with them?"),
+        )
+        .await
+        .unwrap();
+    b.engine
+        .storage()
+        .newer_work_on(on_b, b.engine.removal_now())
+        .await
+        .unwrap();
+    sync(b, &server).await;
+    sync(a, &server).await;
+    pass(a, 1);
+    pass(b, 1);
+    for d in [a, b, a] {
+        assert!(sync(d, &server).await.removed_for_good.is_empty());
+        assert!(book_on(d).await.is_some());
+    }
+    pass(a, 29);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_none());
+}
+
+#[tokio::test]
+async fn a_restore_that_reaches_the_server_after_the_removal_loses_and_says_which_book() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 30);
+    b.engine
+        .restore_book(book_on(b).await.unwrap())
+        .await
+        .unwrap();
+    let log = server.log_len();
+    let outcome = sync(a, &server).await;
+    assert_eq!(outcome.removed_for_good.len(), 1);
+    assert!(
+        server.log_len() > log,
+        "the removal was sent in the same sync"
+    );
+
+    let outcome = sync(b, &server).await;
+    assert!(book_on(b).await.is_none(), "the removal wins");
+    assert_eq!(outcome.removed_elsewhere.len(), 1);
+    assert_eq!(outcome.removed_elsewhere[0].title, "Middlemarch");
+    let notices = b.engine.removal_notices().await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, RemovalNoticeKind::RemovedElsewhere);
+    assert_eq!(notices[0].book.title, "Middlemarch");
+    assert!(
+        b.engine
+            .dismiss_removal_notice(notices[0].id)
+            .await
+            .unwrap()
+    );
+    assert!(b.engine.removal_notices().await.unwrap().is_empty());
+    sync(a, &server).await;
+    assert!(book_on(a).await.is_none());
+}
+
+#[tokio::test]
+async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
+    let (server, devices) = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let on_a = furnished(&server, &devices).await;
+    let romola = c
+        .engine
+        .save_book(&Book {
+            title: Some("Romola".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    c.engine
+        .storage()
+        .insert_highlight(romola, &passage("Florence in the spring of 1492."))
+        .await
+        .unwrap();
+    // A passage and a note C wrote that A sees before removing the book: the passage goes with
+    // the book, and the note stays with no book.
+    c.engine
+        .storage()
+        .insert_highlight(book_on(c).await.unwrap(), &passage("A finer kind of hope."))
+        .await
+        .unwrap();
+    note_on(c, book_on(c).await.unwrap(), "Seen everywhere").await;
+    sync(c, &server).await;
+    sync(a, &server).await;
+    sync(b, &server).await;
+
+    // C goes offline; A removes Middlemarch, and C, unaware, writes about it.
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let on_c = book_on(c).await.unwrap();
+    c.engine
+        .storage()
+        .insert_highlight(on_c, &passage("Her full nature spent itself in channels."))
+        .await
+        .unwrap();
+    note_on(c, on_c, "Finale").await;
+    pass(a, 30);
+    pass(b, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(b, &server).await;
+
+    let outcome = sync(c, &server).await;
+    assert_eq!(outcome.late_work_moved.len(), 1);
+    let moved = outcome.late_work_moved[0];
+    let removed = c.engine.book_removal(moved).await.unwrap().unwrap();
+    assert!(removed.newer_work);
+    assert_eq!(removed.book.title.as_deref(), Some("Middlemarch"));
+    assert_eq!(removed.book.isbn_13.as_deref(), Some("9780141439549"));
+    let highlights = c.engine.list_highlights(moved).await.unwrap();
+    assert_eq!(
+        highlights.len(),
+        1,
+        "only the work A never saw: {highlights:?}"
+    );
+    assert_eq!(
+        highlights[0].text,
+        "Her full nature spent itself in channels."
+    );
+    assert_eq!(
+        scalar(
+            c,
+            &format!("SELECT count(*) FROM notes WHERE book_id = {moved}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            c,
+            "SELECT count(*) FROM notes WHERE title = 'Seen everywhere' AND book_id IS NULL"
+        )
+        .await,
+        1
+    );
+    for table in [
+        "copies",
+        "readings",
+        "flashcards",
+        "reading_events",
+        "book_list_entries",
+    ] {
+        assert_eq!(
+            scalar(
+                c,
+                &format!("SELECT count(*) FROM {table} WHERE book_id = {moved}")
+            )
+            .await,
+            0,
+            "{table}"
+        );
+    }
+    let notices = c.engine.removal_notices().await.unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.kind == RemovalNoticeKind::Moved && n.book_id == Some(moved))
+    );
+    // C's other book is untouched.
+    assert_eq!(c.engine.list_highlights(romola).await.unwrap().len(), 1);
+    assert!(!c.engine.storage().is_removed(romola).await.unwrap());
+
+    // The others see the new book in Recently deleted, as newer work, not yet due by their
+    // clocks a month ahead.
+    for d in [a, b] {
+        sync(d, &server).await;
+        let listed = d.engine.removed_books().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].newer_work);
+        let id = listed[0].book.id.unwrap();
+        assert_eq!(d.engine.list_highlights(id).await.unwrap().len(), 1);
+        assert!(sync(d, &server).await.removed_for_good.is_empty());
+        assert!(d.engine.storage().get_book(id).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn remove_now_ends_the_thirty_days_by_the_same_removal_on_every_device() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    let rel = note_file_of(b, "On Dorothea").await;
+    let note_b = file_state(&note_path(b, &rel));
+    // Not in Recently deleted yet: an older frontend's DeleteBook.
+    let done = a
+        .engine
+        .delete_book_via(on_a, |_| Ok(server.clone()))
+        .await
+        .unwrap();
+    assert_eq!(done, RemovedNow::Removed);
+    sync(b, &server).await;
+    for d in [a, b] {
+        assert!(book_on(d).await.is_none());
+        assert_eq!(work_left(d).await, Vec::new());
+        assert_eq!(
+            scalar(d, "SELECT count(*) FROM notes WHERE book_id IS NULL").await,
+            1
+        );
+        assert_eq!(d.engine.unreferenced_stored_files().await.unwrap().len(), 1);
+    }
+    assert_eq!(file_state(&note_path(b, &rel)), note_b);
+    assert!(matches!(
+        a.engine.delete_book_via(on_a, |_| Ok(server.clone())).await,
+        Err(crate::EngineError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn remove_now_waits_for_a_sync_that_reads_the_whole_log() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    server.refuse_appends(Some(super::test_server::RefusalCode::RateLimited));
+    let done = a
+        .engine
+        .delete_book_via(on_a, |_| Ok(server.clone()))
+        .await
+        .unwrap();
+    assert_eq!(done, RemovedNow::AfterSync);
+    assert!(a.engine.storage().is_removed(on_a).await.unwrap());
+    server.refuse_appends(None);
+    sync(a, &server).await;
+    assert!(book_on(a).await.is_none());
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_none());
+}
+
+#[tokio::test]
+async fn a_library_that_does_not_sync_removes_at_open_and_on_the_tick() {
+    let d = device().await;
+    let book = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.engine.remove_book(book).await.unwrap();
+    pass(&d, 29);
+    assert!(matches!(
+        d.engine.sync_if_due().await.unwrap(),
+        crate::SyncIfDue::Off
+    ));
+    assert!(book_on(&d).await.is_some());
+    pass(&d, 1);
+    d.engine.sync_if_due().await.unwrap();
+    assert!(book_on(&d).await.is_none());
+
+    // At open, by the real clock: a book whose 30 days began 31 days ago.
+    let second = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.engine.remove_book(second).await.unwrap();
+    sqlx::query("UPDATE book_removals SET since = unixepoch() - 31 * 86400")
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+    let again = Engine::open(EngineConfig::rooted_at(&d.root))
+        .await
+        .unwrap();
+    assert!(again.storage().get_book(second).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn two_engines_on_one_data_directory_remove_a_book_once() {
+    let d = device().await;
+    let book = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.engine.remove_book(book).await.unwrap();
+    let other = Engine::open(EngineConfig::rooted_at(&d.root))
+        .await
+        .unwrap();
+    pass(&d, 30);
+    other
+        .storage()
+        .clock_ahead
+        .fetch_add(30 * DAY, Ordering::Relaxed);
+    let (x, y) = tokio::join!(d.engine.remove_due_unsynced(), other.remove_due_unsynced());
+    assert_eq!(x.unwrap().len() + y.unwrap().len(), 1);
+    assert!(book_on(&d).await.is_none());
+    assert_eq!(d.engine.removal_notices().await.unwrap().len(), 1);
+    // And again, nothing.
+    assert!(d.engine.remove_due_unsynced().await.unwrap().is_empty());
+    assert!(other.remove_due_unsynced().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_removal_stopped_before_its_sync_is_sent_by_the_next() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 30);
+
+    // A stop inside the removal's transaction leaves the book as it was.
+    sqlx::query(
+        "CREATE TRIGGER stop_here BEFORE DELETE ON books BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+    )
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    let outcome = sync(a, &server).await;
+    assert!(outcome.removed_for_good.is_empty());
+    assert_eq!(book_on(a).await, Some(on_a));
+    assert_eq!(work_left(a).await.len(), 6, "nothing of it went");
+    sqlx::query("DROP TRIGGER stop_here")
+        .execute(a.engine.storage().pool())
+        .await
+        .unwrap();
+
+    // A stop after the local removal and before the sync that sends it.
+    {
+        let _lock = a.engine.sync_lock().unwrap();
+        assert_eq!(a.engine.remove_due().await.unwrap().len(), 1);
+    }
+    assert!(book_on(a).await.is_none());
+    assert!(a.engine.storage().purge_owed().await.unwrap());
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_some(), "not sent yet");
+    let outcome = sync(a, &server).await;
+    assert!(
+        outcome.removed_for_good.is_empty(),
+        "removed before this sync"
+    );
+    assert!(
+        !a.engine.storage().purge_owed().await.unwrap(),
+        "and purged after it"
+    );
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_none());
+
+    // A sync that fails after the removal keeps it, and the next sends it.
+    let second = a
+        .engine
+        .save_book(&Book {
+            title: Some("Silas Marner".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    a.engine.remove_book(second).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    a.engine
+        .storage()
+        .ask_removal_now(second, a.engine.removal_now())
+        .await
+        .unwrap();
+    server.refuse_appends(Some(super::test_server::RefusalCode::RateLimited));
+    let outcome = sync(a, &server).await;
+    assert_eq!(outcome.removed_for_good.len(), 1);
+    assert!(a.engine.storage().get_book(second).await.unwrap().is_none());
+    sync(b, &server).await;
+    assert_eq!(
+        scalar(b, "SELECT count(*) FROM books WHERE title = 'Silas Marner'").await,
+        1,
+        "its removal is not sent yet"
+    );
+    server.refuse_appends(None);
+    sync(a, &server).await;
+    assert!(a.engine.storage().get_book(second).await.unwrap().is_none());
+    sync(b, &server).await;
+    assert_eq!(
+        scalar(b, "SELECT count(*) FROM books WHERE title = 'Silas Marner'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_servers_copy_goes_only_once_both_devices_settled_and_the_wait_passed() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    for d in [a, b, a, b] {
+        sync(d, &server).await;
+    }
+    assert_eq!(
+        server.sweep(),
+        0,
+        "a book in Recently deleted keeps its file"
+    );
+    assert_eq!(server.files(), 1);
+
+    pass(a, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(a, &server).await;
+    assert_eq!(server.sweep(), 0, "B has not settled past the removal");
+    assert_eq!(server.files(), 1);
+    for d in [b, a, b, a] {
+        sync(d, &server).await;
+    }
+    assert_eq!(server.sweep(), 1);
+    assert_eq!(server.files(), 0);
+    // Each device's own copy stays.
+    for d in [a, b] {
+        let files = d.engine.unreferenced_stored_files().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.as_ref().unwrap().is_file());
+    }
+}
+
+#[tokio::test]
+async fn the_covers_a_removed_book_named_are_cleared_so_the_server_can_let_them_go() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    let cover = fongo_sync_client::protocol::FileRef::of(b"a cover of Middlemarch").encode();
+    sqlx::query("UPDATE books SET reader_cover = ? WHERE id = ?")
+        .bind(&cover)
+        .bind(on_a)
+        .execute(a.engine.storage().pool())
+        .await
+        .unwrap();
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let named = "SELECT count(*) FROM fongo_shadow
+                  WHERE collection = 'books' AND field = 'reader_cover' AND value IS NOT NULL";
+    assert_eq!(scalar(a, named).await, 1);
+    pass(a, 30);
+    sync(a, &server).await;
+    assert_eq!(scalar(a, named).await, 0, "cleared on the remover");
+    sync(b, &server).await;
+    assert_eq!(scalar(b, named).await, 0, "and the clearing sent");
+}
+
+#[tokio::test]
+async fn each_device_counts_from_when_it_learned_of_the_removal() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    // A's clock runs forty days behind: its removal is dated long before B hears of it.
+    a.engine
+        .storage()
+        .clock_ahead
+        .fetch_sub(40 * DAY, Ordering::Relaxed);
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(b, 10);
+    assert!(sync(b, &server).await.removed_for_good.is_empty());
+    assert!(book_on(b).await.is_some());
+    let listed = b.engine.removed_books().await.unwrap();
+    assert!(listed[0].goes_after > b.engine.removal_now());
+    pass(b, 20);
+    assert_eq!(sync(b, &server).await.removed_for_good.len(), 1);
+}
+
+#[tokio::test]
+async fn work_another_device_wrote_is_left_to_that_device() {
+    let (server, devices) = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    for d in [a, b, c] {
+        sync(d, &server).await;
+    }
+    pass(a, 30);
+    // A reads the whole log, but its removal is stopped there.
+    sqlx::query(
+        "CREATE TRIGGER stop_here BEFORE DELETE ON books BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+    )
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    sync(a, &server).await;
+    sqlx::query("DROP TRIGGER stop_here")
+        .execute(a.engine.storage().pool())
+        .await
+        .unwrap();
+    // Meanwhile B's e-reader brings a passage, which C receives and A never reads.
+    let on_b = book_on(b).await.unwrap();
+    b.engine
+        .storage()
+        .insert_highlight(
+            on_b,
+            &passage("Every limit is a beginning as well as an ending."),
+        )
+        .await
+        .unwrap();
+    b.engine
+        .storage()
+        .newer_work_on(on_b, b.engine.removal_now())
+        .await
+        .unwrap();
+    sync(b, &server).await;
+    sync(c, &server).await;
+    {
+        let _lock = a.engine.sync_lock().unwrap();
+        assert_eq!(a.engine.remove_due().await.unwrap().len(), 1);
+    }
+    sync(a, &server).await;
+
+    let outcome = sync(c, &server).await;
+    assert!(outcome.late_work_moved.is_empty(), "C wrote none of it");
+    assert!(book_on(c).await.is_none());
+    let outcome = sync(b, &server).await;
+    assert_eq!(outcome.late_work_moved.len(), 1, "B wrote it");
+    let moved = outcome.late_work_moved[0];
+    assert_eq!(b.engine.list_highlights(moved).await.unwrap().len(), 1);
+    for d in [a, c] {
+        sync(d, &server).await;
+        let listed = d.engine.removed_books().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let id = listed[0].book.id.unwrap();
+        let texts: Vec<String> = d
+            .engine
+            .list_highlights(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Every limit is a beginning as well as an ending."]
+        );
+    }
+}
+
+/// A device that does not sync, with Middlemarch removed for good and its stored file left as a
+/// file of no book; the file's id and path.
+async fn a_file_of_no_book() -> (Device, i64, PathBuf) {
+    let d = device().await;
+    let book = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let src = d.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the whole of Middlemarch").unwrap();
+    let file = d.engine.add_stored_file(book, &src).await.unwrap().file;
+    assert_eq!(
+        d.engine.delete_book(book).await.unwrap(),
+        RemovedNow::Removed
+    );
+    let listed = d.engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let path = listed[0].path.clone().unwrap();
+    assert!(path.is_file());
+    (d, file.id, path)
+}
+
+#[tokio::test]
+async fn the_reader_removes_a_file_of_no_book_only_when_its_bytes_are_the_recorded_ones() {
+    let (d, file, path) = a_file_of_no_book().await;
+    std::fs::write(&path, b"another book altogether!").unwrap();
+    let refused = d.engine.remove_file_of_no_book(file).await;
+    assert!(
+        matches!(refused, Err(crate::EngineError::InvalidInput(_))),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"another book altogether!");
+
+    std::fs::write(&path, b"the whole of Middlemarch").unwrap();
+    let removed = d.engine.remove_file_of_no_book(file).await.unwrap();
+    assert_eq!(removed.path, path);
+    assert!(!removed.still_named);
+    assert!(!path.exists());
+    // The record stays, held nowhere here; asking again is refused.
+    let listed = d.engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].presence, Presence::Present);
+    assert!(d.engine.remove_file_of_no_book(file).await.is_err());
+}
+
+#[tokio::test]
+async fn the_reader_never_removes_a_file_the_store_did_not_record_or_one_of_a_book() {
+    let (d, file, path) = a_file_of_no_book().await;
+    assert!(matches!(
+        d.engine.remove_file_of_no_book(file + 100).await,
+        Err(crate::EngineError::NotFound(_))
+    ));
+    // A file beside it with the same bytes, which the store did not record, is left.
+    let beside = path.with_file_name("Middlemarch (a copy).epub");
+    std::fs::write(&beside, b"the whole of Middlemarch").unwrap();
+    d.engine.remove_file_of_no_book(file).await.unwrap();
+    assert!(!path.exists());
+    assert!(beside.is_file());
+
+    let book = d
+        .engine
+        .save_book(&Book {
+            title: Some("Romola".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let src = d.root.join("Romola.epub");
+    std::fs::write(&src, b"Romola").unwrap();
+    let of_book = d.engine.add_stored_file(book, &src).await.unwrap().file;
+    assert!(matches!(
+        d.engine.remove_file_of_no_book(of_book.id).await,
+        Err(crate::EngineError::InvalidInput(_))
+    ));
+    assert!(of_book.path.unwrap().is_file());
+}
+
+#[tokio::test]
+async fn a_content_store_file_left_by_a_removed_book_goes_only_with_its_recorded_bytes() {
+    let d = device().await;
+    let book = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let kept = crate::storage::BookFile {
+        sha256: crate::storage::sha256_hex(
+            &fongo_sync_client::protocol::FileRef::of(b"the book").hash,
+        ),
+        book_id: book,
+        format: "epub".into(),
+        original_name: None,
+        size: 8,
+        added_at: 1,
+    };
+    d.engine.storage().add_book_file(&kept).await.unwrap();
+    let path = d.engine.file_path(&kept);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the bool").unwrap();
+    d.engine.delete_book(book).await.unwrap();
+    assert!(path.is_file(), "left on disk");
+    assert!(d.engine.remove_left_book_file(&kept.sha256).await.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"the bool");
+    std::fs::write(&path, b"the book").unwrap();
+    assert_eq!(
+        d.engine.remove_left_book_file(&kept.sha256).await.unwrap(),
+        path
+    );
+    assert!(!path.exists());
+    assert!(d.engine.left_book_files().await.unwrap().is_empty());
+    assert!(matches!(
+        d.engine.remove_left_book_file(&kept.sha256).await,
+        Err(crate::EngineError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_sync_whose_pull_stops_short_removes_nothing() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    // A change only a newer version reads: the log past it cannot be read here.
+    let mut later = server.envelopes()[0].clone();
+    later[0] = fongo_sync_client::protocol::ENVELOPE_FORMAT + 1;
+    server.append_raw(&later);
+    pass(a, 31);
+    let outcome = sync(a, &server).await;
+    assert!(outcome.needs_update);
+    assert!(outcome.removed_for_good.is_empty());
+    assert_eq!(book_on(a).await, Some(on_a));
+}

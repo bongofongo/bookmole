@@ -1,4 +1,4 @@
-api_version 2
+api_version 3
 ApiVersion
 Paths
 LibraryLocation
@@ -249,3 +249,8 @@ RemoveBook id
 RestoreBook id
 RemovedBooks
 BookRemoval id
+RemovalNotices
+DismissRemovalNotice id
+LeftBookFiles
+RemoveFileOfNoBook file_id
+RemoveLeftBookFile sha256

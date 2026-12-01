@@ -1010,6 +1010,24 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             c.field
         ));
     }
+    for b in &o.removed_for_good {
+        lines.push(format!(
+            "removed {} for good: its 30 days in Recently deleted were over; its notes stay.",
+            b.title
+        ));
+    }
+    for b in &o.removed_elsewhere {
+        lines.push(format!(
+            "another device removed {} for good, so it is gone here too; its notes stay.",
+            b.title
+        ));
+    }
+    for id in &o.late_work_moved {
+        lines.push(format!(
+            "work written here on a book another device removed for good is in Recently \
+             deleted as book #{id}: bookmole restore {id}"
+        ));
+    }
     if !o.refused_notes.is_empty() {
         let ids: Vec<String> = o.refused_notes.iter().map(|id| format!("#{id}")).collect();
         lines.push(format!(

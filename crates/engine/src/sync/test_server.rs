@@ -16,8 +16,8 @@ use fongo_sync_client::protocol::api::SignedWrapKey;
 use fongo_sync_client::protocol::api::{
     AddDevice, Appended, BatchPage, BlobDigest, BlobIds, BlobInfo, BlobState, Capabilities,
     ClaimingAppend, CompleteBlob, CompleteBlobs, CreateLibrary, DeviceRecord, Devices, Entitlement,
-    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RemoveDevice, Route,
-    StoredBatch,
+    ErrorBody, ErrorCode, HaveChunk, LibraryStatus, MissingBlobs, ReadBatches, RemoveDevice,
+    RetireBlobs, Route, Settled, StoredBatch,
 };
 use fongo_sync_client::protocol::{BlobId, SEALED_CHUNK_LEN};
 use fongo_sync_client::protocol::{
@@ -36,6 +36,12 @@ struct Library {
     blobs: HashMap<BlobId, Blob>,
     /// The library's entitlement lapsed: it takes no new envelopes until a token renews it.
     lapsed: bool,
+    /// Each file's latest claim, by log position.
+    claims: HashMap<BlobId, u64>,
+    /// Retirements of complete files, each as of a log position.
+    retirements: Vec<(BlobId, u64)>,
+    /// How far each device has settled, by its key.
+    settled: HashMap<[u8; 32], u64>,
 }
 
 /// A file's stored chunks, complete or still being uploaded.
@@ -221,6 +227,47 @@ impl TestServer {
     /// Refuses every request to a file's route with `status` and `code` from now on, or no longer.
     pub fn refuse_files(&self, refusal: Option<(u16, &'static str)>) {
         self.with(|s| s.refuse_files = refusal);
+    }
+
+    /// Deletes each complete file the protocol lets a server delete once its wait has passed: one
+    /// with a retirement through a position above its latest claim, that every device neither
+    /// removed nor the recovery key has settled at or past. The wait itself is not kept: calling
+    /// this is its passing. How many it deleted.
+    pub fn sweep(&self) -> usize {
+        self.with(|s| {
+            let mut deleted = 0;
+            for library in s.libraries.values_mut() {
+                let floor = library
+                    .devices
+                    .iter()
+                    .filter(|d| !d.recovery && !d.removed)
+                    .map(|d| {
+                        library
+                            .settled
+                            .get(&d.public_key.to_bytes())
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .min()
+                    .unwrap_or(0);
+                let due: Vec<BlobId> = library
+                    .retirements
+                    .iter()
+                    .filter(|(id, through)| {
+                        library.claims.get(id).copied().unwrap_or(0) < *through && *through <= floor
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in due {
+                    if library.blobs.remove(&id).is_some() {
+                        deleted += 1;
+                    }
+                    library.retirements.retain(|(r, _)| *r != id);
+                    library.claims.remove(&id);
+                }
+            }
+            deleted
+        })
     }
 
     /// Files every library holds complete.
@@ -841,6 +888,42 @@ impl State {
         Ok(record)
     }
 
+    /// Records a retirement of each of the files named that the library holds complete.
+    fn retire(&mut self, id: LibraryId, body: &[u8]) -> Result<Response, ErrorCode> {
+        let retired: RetireBlobs =
+            serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedRequest)?;
+        let library = self.libraries.get_mut(&id).unwrap();
+        if retired.through > library.log.len() as u64 {
+            return Err(ErrorCode::MalformedRequest);
+        }
+        for blob in retired.ids {
+            if library.blobs.get(&blob).is_some_and(|b| b.complete) {
+                library.retirements.push((blob, retired.through));
+            }
+        }
+        Ok(no_content())
+    }
+
+    /// Records how far `device` has settled; it only ever moves forward.
+    fn settle(
+        &mut self,
+        id: LibraryId,
+        device: &DeviceRecord,
+        body: &[u8],
+    ) -> Result<Response, ErrorCode> {
+        let settled: Settled =
+            serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedRequest)?;
+        let at = self
+            .libraries
+            .get_mut(&id)
+            .unwrap()
+            .settled
+            .entry(device.public_key.to_bytes())
+            .or_default();
+        *at = (*at).max(settled.seq);
+        Ok(no_content())
+    }
+
     fn handle_file(&mut self, request: &Request, route: Route) -> Result<Response, ErrorCode> {
         match (route, request.method) {
             (Route::BatchesClaiming(id), Method::Post) => {
@@ -853,14 +936,13 @@ impl State {
                 }
                 let claiming = ClaimingAppend::decode(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
-                let log = &mut self.libraries.get_mut(&id).unwrap().log;
-                log.push(claiming.envelope);
-                Ok(json(
-                    200,
-                    &Appended {
-                        seq: log.len() as u64,
-                    },
-                ))
+                let library = self.libraries.get_mut(&id).unwrap();
+                library.log.push(claiming.envelope);
+                let seq = library.log.len() as u64;
+                for blob in claiming.ids {
+                    library.claims.insert(blob, seq);
+                }
+                Ok(json(200, &Appended { seq }))
             }
             (Route::Blob(id, blob), Method::Post) => {
                 self.device(request, id)?;
@@ -904,11 +986,20 @@ impl State {
                 let asked: BlobIds = serde_json::from_slice(&request.body)
                     .map_err(|_| ErrorCode::MalformedRequest)?;
                 let missing = self.complete_of(id, &asked.ids, false);
+                let library = self.libraries.get_mut(&id).unwrap();
+                let head = library.log.len() as u64;
+                for blob in asked.ids {
+                    library.claims.insert(blob, head);
+                }
                 Ok(json(200, &MissingBlobs { missing }))
             }
-            (Route::BlobsRetire(id) | Route::Settled(id), Method::Post) => {
+            (Route::BlobsRetire(id), Method::Post) => {
                 self.device(request, id)?;
-                Ok(no_content())
+                self.retire(id, &request.body)
+            }
+            (Route::Settled(id), Method::Post) => {
+                let device = self.device(request, id)?;
+                self.settle(id, &device, &request.body)
             }
             (Route::Status(id), Method::Get) => {
                 self.device(request, id)?;
@@ -1069,9 +1160,7 @@ impl State {
                     create.library,
                     Library {
                         devices: devices.clone(),
-                        log: Vec::new(),
-                        blobs: HashMap::new(),
-                        lapsed: false,
+                        ..Library::default()
                     },
                 );
                 Ok(json(201, &Devices { devices }))

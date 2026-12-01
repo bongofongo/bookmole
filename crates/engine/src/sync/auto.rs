@@ -332,6 +332,11 @@ impl Engine {
         receiver: Receiver,
     ) -> Result<SyncIfDue> {
         if !self.sync_installed().await? {
+            // A library that does not sync removes what is due here; one that syncs removes only
+            // right after a sync.
+            if let Err(error) = self.remove_due_unsynced().await {
+                tracing::warn!(class = ?crate::ErrorClass::from(&error), "could not remove books for good");
+            }
             return Ok(SyncIfDue::Off);
         }
         let kept = read(self.data_dir());

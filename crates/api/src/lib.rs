@@ -170,8 +170,56 @@ impl Api {
         Ok(map(self.engine.currently_reading(limit).await?))
     }
 
-    pub async fn delete_book(&self, id: i64) -> ApiResult<()> {
-        Ok(self.engine.delete_book(id).await?)
+    pub async fn delete_book(&self, id: i64) -> ApiResult<RemovedNowDto> {
+        Ok(self.engine.delete_book(id).await?.into())
+    }
+
+    pub async fn remove_file_of_no_book(&self, file_id: i64) -> ApiResult<RemovedFileDto> {
+        Ok(self.engine.remove_file_of_no_book(file_id).await?.into())
+    }
+
+    pub async fn remove_left_book_file(&self, sha256: &str) -> ApiResult<Option<String>> {
+        let path = self.engine.remove_left_book_file(sha256).await?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
+    pub async fn removal_notices(&self) -> ApiResult<Vec<RemovalNoticeDto>> {
+        Ok(map(self.engine.removal_notices().await?))
+    }
+
+    pub async fn dismiss_removal_notice(&self, id: i64) -> ApiResult<bool> {
+        Ok(self.engine.dismiss_removal_notice(id).await?)
+    }
+
+    pub async fn left_book_files(&self) -> ApiResult<Vec<LeftBookFileDto>> {
+        let files = self.engine.left_book_files().await?;
+        Ok(files
+            .into_iter()
+            .map(|f| {
+                let path = self
+                    .engine
+                    .left_book_file_path(&f)
+                    .to_string_lossy()
+                    .into_owned();
+                let bookmole::LeftBookFile {
+                    sha256,
+                    format,
+                    original_name,
+                    size,
+                    title,
+                    left_at,
+                } = f;
+                LeftBookFileDto {
+                    sha256,
+                    format,
+                    original_name,
+                    size,
+                    title,
+                    left_at,
+                    path,
+                }
+            })
+            .collect())
     }
 
     pub async fn remove_book(&self, id: i64) -> ApiResult<RemovedBookDto> {
@@ -1500,10 +1548,7 @@ impl Api {
             R::CurrentlyReading { limit } => {
                 Response::OpenReadings(self.currently_reading(limit).await?)
             }
-            R::DeleteBook { id } => {
-                self.delete_book(id).await?;
-                Response::Unit
-            }
+            R::DeleteBook { id } => Response::RemovedNow(self.delete_book(id).await?),
             R::FetchCover { book_id } => Response::MaybePath(self.fetch_cover(book_id).await?),
             R::SetBookCover { book_id, path } => {
                 Response::Book(Some(self.set_book_cover(book_id, &path).await?))
@@ -2303,6 +2348,17 @@ impl Api {
             R::RestoreBook { id } => Response::Bool(self.restore_book(id).await?),
             R::RemovedBooks => Response::RemovedBooks(self.removed_books().await?),
             R::BookRemoval { id } => Response::BookRemoval(self.book_removal(id).await?),
+            R::RemovalNotices => Response::RemovalNotices(self.removal_notices().await?),
+            R::DismissRemovalNotice { id } => {
+                Response::Bool(self.dismiss_removal_notice(id).await?)
+            }
+            R::LeftBookFiles => Response::LeftBookFiles(self.left_book_files().await?),
+            R::RemoveFileOfNoBook { file_id } => {
+                Response::RemovedFile(self.remove_file_of_no_book(file_id).await?)
+            }
+            R::RemoveLeftBookFile { sha256 } => {
+                Response::MaybePath(self.remove_left_book_file(&sha256).await?)
+            }
             R::StoredFileSync { book_id } => {
                 Response::FileSync(self.stored_file_sync(book_id).await?)
             }

@@ -101,12 +101,17 @@ enum Cmd {
     Enrich { book: String },
     /// Correct a book's metadata, and record that you are the one who said so
     Set(commands::enrich::SetArgs),
-    /// Move a book to Recently deleted, on every device, for 30 days
+    /// Move a book to Recently deleted, on every device, for 30 days; with --now, remove it for
+    /// good at once
     Rm {
         book: String,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+        /// Remove it for good now, from the library or Recently deleted, on every device. Shows
+        /// what goes and asks for the title, unless --yes
+        #[arg(long)]
+        now: bool,
     },
     /// Bring a book back from Recently deleted, with everything it had
     Restore { book: String },
@@ -362,6 +367,13 @@ enum FilesCmd {
     Verify { book: Option<String> },
     /// Files whose book was removed; they stay on disk
     Unreferenced,
+    /// Remove this computer's copy of a file of no book: a stored file's id, or a content-store
+    /// file's hash, as `files unreferenced` lists them. Previews unless --yes
+    Remove {
+        file: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Copy calibre's files into the book store, once. Previews unless --yes
     CopyFromCalibre {
         #[arg(long)]
@@ -618,7 +630,10 @@ async fn main() -> Result<()> {
         Cmd::SortKeys => commands::sort_keys::rebuild(&engine).await?,
         Cmd::Enrich { book } => commands::enrich::enrich(&engine, &book).await?,
         Cmd::Set(args) => commands::enrich::set(&engine, &args).await?,
-        Cmd::Rm { book, yes } => commands::book::remove(&engine, &book, yes).await?,
+        Cmd::Rm { book, yes, now } if now => {
+            commands::book::remove_now(&engine, &book, yes).await?;
+        }
+        Cmd::Rm { book, yes, .. } => commands::book::remove(&engine, &book, yes).await?,
         Cmd::Restore { book } => commands::book::restore(&engine, &book).await?,
         Cmd::Removed => commands::book::removed(&engine).await?,
         Cmd::Progress {
@@ -721,6 +736,9 @@ async fn main() -> Result<()> {
             FilesCmd::List { book } => commands::files::list(&engine, book.as_deref()).await?,
             FilesCmd::Verify { book } => commands::files::verify(&engine, book.as_deref()).await?,
             FilesCmd::Unreferenced => commands::files::unreferenced(&engine).await?,
+            FilesCmd::Remove { file, yes } => {
+                commands::files::remove_of_no_book(&engine, &file, yes).await?;
+            }
             FilesCmd::CopyFromCalibre { yes } => commands::files::copy(&engine, yes).await?,
             FilesCmd::Tidy { yes } => commands::files::tidy(&engine, yes).await?,
             FilesCmd::Transfers { book } => {

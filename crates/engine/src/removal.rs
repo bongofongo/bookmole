@@ -4,7 +4,35 @@
 use crate::Engine;
 use crate::diagnostic::Diagnostic;
 use crate::error::{EngineError, Result};
-use crate::storage::RemovedBook;
+use crate::storage::{GoneBook, LeftBookFile, RemovalNotice, RemovedBook};
+
+/// What removing a file of no book from this device did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedFile {
+    /// Where the file was.
+    pub path: std::path::PathBuf,
+    /// A synced field still names the file, as one may for a record kept from before removals
+    /// for good cleared it: the server keeps its copy while one does. Otherwise the server's copy
+    /// goes once every device has let go of the file and settled.
+    pub still_named: bool,
+}
+
+/// Books one step of a removal looks at, each removed in a transaction of its own.
+const REMOVAL_STEP: i64 = 50;
+
+/// What [`Engine::delete_book`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovedNow {
+    /// The book is gone for good here; other devices follow at their next sync.
+    Removed,
+    /// The book waits in Recently deleted, asked to go: the library syncs, and a book goes for
+    /// good only right after a sync that read the whole log, which could not be had now. It goes
+    /// after the next one.
+    AfterSync,
+    /// Another device brought the book back before this one could remove it, and the sync that
+    /// had to come first showed it: it is in the library.
+    RestoredElsewhere,
+}
 
 impl Engine {
     /// This device's time for counting removals, in unix seconds.
@@ -22,6 +50,129 @@ impl Engine {
             .book_removal(id, now)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))
+    }
+
+    /// Removes for good every book due by this device's count: 30 days after it learned of the
+    /// removal or of newer work, or asked to go now. One book per transaction, and a book's cover
+    /// file no other book uses is removed from disk, as covers always were; nothing else is.
+    /// Called only with the data directory's sync lock held, right after a sync that read the
+    /// whole log, or for a library that does not sync.
+    pub(crate) async fn remove_due(&self) -> Result<Vec<GoneBook>> {
+        let now = self.removal_now();
+        self.storage.settle_removals(now).await?;
+        let mut gone = Vec::new();
+        let mut after = 0;
+        loop {
+            let due = self.storage.due_removals(now, after, REMOVAL_STEP).await?;
+            let Some(&last) = due.last() else { break };
+            after = last;
+            for id in due {
+                if let Some(removed) = self.storage.remove_if_due(id, now).await? {
+                    if let Some(cover) = removed.orphaned_cover {
+                        crate::drop_cover_file(&cover);
+                    }
+                    gone.push(removed.book);
+                }
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Notices of what removals for good did, kept until dismissed, oldest first.
+    pub async fn removal_notices(&self) -> Result<Vec<RemovalNotice>> {
+        self.storage.removal_notices().await
+    }
+
+    /// Forgets a notice of a removal for good. False when there was none of that id.
+    pub async fn dismiss_removal_notice(&self, id: i64) -> Result<bool> {
+        self.storage.dismiss_removal_notice(id).await
+    }
+
+    /// Files of the content store whose book was removed for good. They stay on disk, at
+    /// [`Engine::left_book_file_path`], until the reader removes them.
+    pub async fn left_book_files(&self) -> Result<Vec<LeftBookFile>> {
+        self.storage.left_book_files().await
+    }
+
+    /// Removes this device's copy of a file of no book in the book store, as the reader asks: only
+    /// a file the store records, belonging to no book, held here, whose bytes are the recorded
+    /// ones; anything else is refused and left as it is. Its record stays, so another device's
+    /// copy stays listed there.
+    pub async fn remove_file_of_no_book(&self, file_id: i64) -> Result<RemovedFile> {
+        let file = self
+            .storage
+            .store_file(file_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("stored file id {file_id}")))?;
+        if file.book_id.is_some() {
+            return Err(EngineError::InvalidInput(format!(
+                "stored file id {file_id} belongs to a book; only a file of no book is removed"
+            )));
+        }
+        let location = self.store_location().await?;
+        let path = file
+            .place
+            .as_ref()
+            .map(|p| location.root.join(&p.rel_path))
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "this device does not hold stored file id {file_id}"
+                ))
+            })?;
+        crate::book_store::drop_copy(&self.storage, &location, &file).await?;
+        Ok(RemovedFile {
+            path,
+            still_named: file.content.is_some(),
+        })
+    }
+
+    /// Removes a file of [`Engine::left_book_files`] from disk, as the reader asks, when its bytes
+    /// are the recorded ones; otherwise it is refused and left as it is. Its record goes with it.
+    pub async fn remove_left_book_file(&self, sha256: &str) -> Result<std::path::PathBuf> {
+        let file = self
+            .storage
+            .left_book_files()
+            .await?
+            .into_iter()
+            .find(|f| f.sha256 == sha256)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!("no file of a removed book has hash {sha256}"))
+            })?;
+        let path = self.left_book_file_path(&file);
+        let at = path.clone();
+        let (sha, size) = (file.sha256.clone(), file.size);
+        let ours = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::symlink_metadata(&at).ok()?;
+            if !meta.file_type().is_file() || i64::try_from(meta.len()).ok()? != size {
+                return Some(false);
+            }
+            Some(crate::files::sha256_of(&at).ok()? == sha)
+        })
+        .await
+        .map_err(|e| EngineError::Other(format!("hash task: {e}")))?;
+        match ours {
+            Some(true) => {
+                std::fs::remove_file(&path)?;
+                self.storage.forget_left_book_file(sha256).await?;
+                Ok(path)
+            }
+            Some(false) => Err(EngineError::InvalidInput(format!(
+                "{} is not the recorded file; it is left as it is",
+                path.display()
+            ))),
+            None => {
+                self.storage.forget_left_book_file(sha256).await?;
+                Err(EngineError::InvalidInput(format!(
+                    "{} is no longer there",
+                    path.display()
+                )))
+            }
+        }
+    }
+
+    /// Where a file of [`Engine::left_book_files`] lies.
+    pub fn left_book_file_path(&self, file: &LeftBookFile) -> std::path::PathBuf {
+        crate::files::content_path(&self.config.files_dir, &file.sha256, &file.format)
     }
 
     /// Brings a book back from Recently deleted, with everything it had. False when it was not

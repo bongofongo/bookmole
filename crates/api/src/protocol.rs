@@ -8,7 +8,7 @@ use crate::error::ApiError;
 
 /// Bumped when an existing request's fields or meaning change, or a request is removed. A new
 /// request does not bump it.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 /// The build, for a human reading a log. Never branch on it.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,8 +105,15 @@ pub enum Request {
     CurrentlyReading {
         limit: i64,
     },
-    /// Deletes a book at once, with its cover and the ebook files it owned in the content store.
-    /// A reader removing a book asks `RemoveBook`, which keeps it in Recently deleted.
+    /// Removes a book for good now, ending its 30 days in Recently deleted; a book in the
+    /// library goes to Recently deleted first. It goes by the same removal as a book whose 30
+    /// days are over: where the library syncs, only right after a sync that read the whole log,
+    /// so this syncs first and again after. Its highlights, readings, copies, cards and list
+    /// places go on every device; its notes stay, with no book, their files untouched; no file is
+    /// deleted from disk (stored files stay as files of no book, `UnreferencedStoredFiles`; the
+    /// content store's, `LeftBookFiles`). Answered with `RemovedNow`, or `not_found`. A reader
+    /// removing a book asks `RemoveBook`, which keeps it in Recently deleted. (Before API version
+    /// 3 this deleted at once, removing the content store's files, and answered `Unit`.)
     DeleteBook {
         id: i64,
     },
@@ -1352,6 +1359,32 @@ pub enum Request {
     BookRemoval {
         id: i64,
     },
+    /// What removals for good did that the reader should hear of, oldest first: books removed
+    /// here, books another device removed while this one showed them, and work moved to a new
+    /// book. Kept until dismissed. Answered with `RemovalNotices`.
+    RemovalNotices,
+    /// Forgets one notice of `RemovalNotices`. Answered with `Bool`: false when there was none.
+    DismissRemovalNotice {
+        id: i64,
+    },
+    /// Files of the content store whose book was removed for good; each stays on disk at its
+    /// path until the reader removes it. Answered with `LeftBookFiles`.
+    LeftBookFiles,
+    /// Removes this device's copy of a file of no book in the book store
+    /// (`UnreferencedStoredFiles` lists them, which is the preview): only a file the store
+    /// records, belonging to no book, held here, whose bytes are the recorded ones; anything else
+    /// is refused (`invalid_input`) and left as it is. Its record stays. The server's copy goes
+    /// once every device has let go of the file, unless `still_named`. Answered with
+    /// `RemovedFile`, or `not_found`.
+    RemoveFileOfNoBook {
+        file_id: i64,
+    },
+    /// Removes a file of `LeftBookFiles` from disk when its bytes are the recorded ones, and its
+    /// record with it; otherwise it is refused (`invalid_input`) and left as it is. Answered with
+    /// `MaybePath`, the path it was at, or `not_found`.
+    RemoveLeftBookFile {
+        sha256: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1544,6 +1577,10 @@ pub enum Response {
     RemovedBook(RemovedBookDto),
     RemovedBooks(Vec<RemovedBookDto>),
     BookRemoval(Option<RemovedBookDto>),
+    RemovedNow(RemovedNowDto),
+    RemovalNotices(Vec<RemovalNoticeDto>),
+    LeftBookFiles(Vec<LeftBookFileDto>),
+    RemovedFile(RemovedFileDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

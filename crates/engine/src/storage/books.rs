@@ -1650,33 +1650,13 @@ impl Storage {
         Ok(stale.len())
     }
 
-    /// Deletes a book; returns its cover path only when no other book uses it, since covers are shared
-    /// by content hash.
+    /// Removes a book for good at once, as a removal for good does, wherever it is; returns its
+    /// cover path only when no other book uses it, since covers are shared by content hash.
     pub async fn delete_book(&self, id: i64) -> Result<Option<String>> {
         let mut tx = self.pool().begin().await?;
-        // The cascade removes list entries but cannot close the gap: note the lists first, renumber after.
-        let on_lists = super::lists::lists_of_book(&mut tx, id).await?;
-        let cover: Option<Option<String>> =
-            sqlx::query_scalar("DELETE FROM books WHERE id = ? RETURNING cover_path")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(cover) = cover else {
-            return Err(EngineError::NotFound(format!("book id {id}")));
-        };
-        super::lists::compact_lists(&mut tx, &on_lists).await?;
-        let mut orphaned = None;
-        if let Some(path) = cover {
-            let others: i64 = sqlx::query_scalar("SELECT count(*) FROM books WHERE cover_path = ?")
-                .bind(&path)
-                .fetch_one(&mut *tx)
-                .await?;
-            if others == 0 {
-                orphaned = Some(path);
-            }
-        }
+        let removed = super::removals::remove_for_good_in(&mut tx, id, self.removal_now()).await?;
         tx.commit().await?;
-        Ok(orphaned)
+        Ok(removed.orphaned_cover)
     }
 }
 
