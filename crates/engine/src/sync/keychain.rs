@@ -116,6 +116,8 @@ pub(crate) struct MemoryKeychain {
     pub(crate) failing: Mutex<Option<KeychainError>>,
     /// Fail every `set` after this many have succeeded, as a process stopped part-way would.
     pub(crate) sets_left: Mutex<Option<usize>>,
+    /// Every call waits this long first, as a keychain showing an unlock prompt nobody answers.
+    pub(crate) stall: Mutex<Option<std::time::Duration>>,
 }
 
 #[cfg(test)]
@@ -129,6 +131,10 @@ impl MemoryKeychain {
     }
 
     fn check(&self) -> Result<(), KeychainError> {
+        let stall = *self.stall.lock().unwrap();
+        if let Some(stall) = stall {
+            std::thread::sleep(stall);
+        }
         match *self.failing.lock().unwrap() {
             Some(e) => Err(e),
             None => Ok(()),

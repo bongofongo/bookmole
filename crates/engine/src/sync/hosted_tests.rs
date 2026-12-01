@@ -481,3 +481,162 @@ async fn plain_http_to_a_public_site_or_server_is_refused() {
         .await
         .unwrap();
 }
+
+/// With no server named, the link is for the hosted server: a library syncing with another is
+/// refused before the site is asked, and a token is presented to no server but the one the link
+/// was made for.
+#[tokio::test]
+async fn a_library_on_another_server_is_not_linked_and_gets_no_token() {
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    let elsewhere = TestServer::default();
+    d.engine
+        .create_sync_library_via(
+            super::http::Origin::parse("https://self-hosted.example.test").unwrap(),
+            "Study",
+            &elsewhere,
+        )
+        .await
+        .unwrap();
+    let refused = d
+        .engine
+        .start_hosted_link("Study", Some(&h.url()), None)
+        .await;
+    assert_eq!(sync_error(refused), SyncError::AlreadyOn);
+    assert!(h.site.started().is_empty());
+
+    let linked = device().await;
+    linked_at_default(&linked, &h).await;
+    let mut identity = match linked.engine.identities().read().await.unwrap() {
+        super::identity::Stored::Found(identity) => identity,
+        other => panic!("{other:?}"),
+    };
+    identity.hosted.as_mut().unwrap().server =
+        super::http::Origin::parse("https://other.example.test").unwrap();
+    linked.engine.identities().write(&identity).await.unwrap();
+    let presented = std::sync::atomic::AtomicUsize::new(0);
+    let server = h.server.clone();
+    let renewed = linked
+        .engine
+        .renew_hosted_library_with(|_| {
+            presented.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(server)
+        })
+        .await;
+    assert_eq!(sync_error(renewed), SyncError::NotLinked);
+    assert_eq!(presented.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(h.site.count(SiteEndpoint::Entitlement), 1);
+}
+
+/// Links with no server named, as the CLI does without `--server`, to the default server.
+async fn linked_at_default(d: &Device, h: &Hosting) {
+    let started = d
+        .engine
+        .start_hosted_link("Study", Some(&h.url()), None)
+        .await;
+    started.unwrap();
+    h.site.approve();
+    for _ in 0..20 {
+        match poll(d, h).await.unwrap() {
+            HostedLink::Pending => {}
+            HostedLink::Linked(_) => {
+                let SyncStatus::On(state) = d.engine.sync_status().await.unwrap() else {
+                    panic!("not on");
+                };
+                assert_eq!(state.server, crate::DEFAULT_HOSTED_SERVER);
+                return;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("still pending");
+}
+
+/// A grant that came while the keychain refused is held, said to be held, and stored by the
+/// next poll, which then creates the library.
+#[tokio::test]
+async fn a_grant_that_could_not_be_stored_is_held_and_stored_later() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    start(&d, &h).await.unwrap();
+    assert!(!d.engine.hosted_grant_waiting().await);
+    h.site.approve();
+    keychain.fail(Some(super::keychain::KeychainError::Failed));
+    assert_eq!(
+        sync_error(poll(&d, &h).await),
+        SyncError::KeychainUnavailable
+    );
+    assert!(d.engine.hosted_grant_waiting().await);
+    assert_eq!(
+        sync_error(poll(&d, &h).await),
+        SyncError::KeychainUnavailable
+    );
+    keychain.fail(None);
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+    assert!(!d.engine.hosted_grant_waiting().await);
+    assert_eq!(
+        h.site.count(SiteEndpoint::Poll),
+        1,
+        "the grant was asked for once"
+    );
+    assert_eq!(h.server.devices(), 1);
+}
+
+/// A restart after the grant is stored and before the library is created: polling finishes it.
+#[tokio::test]
+async fn a_restart_after_the_grant_is_stored_finishes_by_polling() {
+    let h = Hosting::new();
+    let d = device().await;
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    h.site
+        .refuse(SiteEndpoint::Entitlement, 503, "unavailable", Some(300));
+    assert_eq!(sync_error(poll(&d, &h).await), SyncError::SiteUnavailable);
+    let d = super::engine_tests::reopen(d).await;
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+    assert_eq!(h.server.devices(), 1);
+}
+
+/// Two polls at once once the reader confirmed: both answer linked, one token is fetched and
+/// one device registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_polls_at_once_both_answer_linked() {
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    let (a, b) = tokio::join!(poll(&d, &h), poll(&d, &h));
+    assert!(matches!(a.unwrap(), HostedLink::Linked(_)));
+    assert!(matches!(b.unwrap(), HostedLink::Linked(_)));
+    assert_eq!(h.site.count(SiteEndpoint::Entitlement), 1);
+    assert_eq!(h.server.devices(), 1);
+}
+
+/// The status says where the secret is kept, and why it is in the file when a keychain was
+/// wanted.
+#[tokio::test]
+async fn the_status_says_where_the_secret_is_kept() {
+    let kept = async |d: &Device| match d.engine.sync_status().await.unwrap() {
+        SyncStatus::On(state) => state.secrets_kept,
+        other => panic!("{other:?}"),
+    };
+    let server = TestServer::default();
+    let plain = device().await;
+    super::engine_tests::create(&plain, &server).await;
+    assert_eq!(kept(&plain).await, crate::SecretsKept::File);
+
+    let (d, keychain) = keyed().await;
+    super::engine_tests::create(&d, &server).await;
+    assert_eq!(kept(&d).await, crate::SecretsKept::Keychain);
+
+    let (d, keychain_refusing) = keyed().await;
+    keychain_refusing.fail(Some(super::keychain::KeychainError::Failed));
+    super::engine_tests::create(&d, &server).await;
+    assert_eq!(kept(&d).await, crate::SecretsKept::FileKeychainRefused);
+
+    let (d, none) = keyed().await;
+    none.fail(Some(super::keychain::KeychainError::Unavailable));
+    super::engine_tests::create(&d, &server).await;
+    assert_eq!(kept(&d).await, crate::SecretsKept::FileNoKeychain);
+    drop(keychain);
+}

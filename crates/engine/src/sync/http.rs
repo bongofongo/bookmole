@@ -49,11 +49,16 @@ impl Origin {
     /// requests are signed over their target as written, so a server under a further path
     /// cannot verify them. The error never repeats the address, which may hold anything typed.
     pub(crate) fn parse(server_url: &str) -> Result<Origin> {
-        let refuse = |why: &str| {
-            Err(EngineError::InvalidInput(format!(
-                "the sync server's address {why}"
-            )))
-        };
+        Origin::parse_named(server_url, "the sync server's address")
+    }
+
+    /// [`Origin::parse`] for the hosted site's address, whose refusals name the site.
+    pub(crate) fn parse_site(site_url: &str) -> Result<Origin> {
+        Origin::parse_named(site_url, "the site's address")
+    }
+
+    fn parse_named(server_url: &str, what: &str) -> Result<Origin> {
+        let refuse = |why: &str| Err(EngineError::InvalidInput(format!("{what} {why}")));
         let Ok(url) = Url::parse(server_url.trim()) else {
             return refuse("is not a web address");
         };
@@ -105,6 +110,18 @@ impl Origin {
     }
 }
 
+impl Origin {
+    /// `builder`, with no proxy for plain `http://`: such an address is on this computer or a
+    /// private network, and a proxy would carry what is sent, unencrypted, out of it.
+    pub(crate) fn client(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.0.starts_with("http://") {
+            builder.no_proxy()
+        } else {
+            builder
+        }
+    }
+}
+
 fn local_v4(ip: std::net::Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
@@ -120,7 +137,9 @@ impl HttpTransport {
     /// Refuses an origin [`Origin::require_secure`] refuses.
     pub(crate) fn new(origin: Origin) -> Result<HttpTransport> {
         origin.require_secure()?;
-        let client = builder(CONNECT_TIMEOUT, READ_TIMEOUT, REQUEST_TIMEOUT).build()?;
+        let client = origin
+            .client(builder(CONNECT_TIMEOUT, READ_TIMEOUT, REQUEST_TIMEOUT))
+            .build()?;
         Ok(HttpTransport {
             client,
             origin,

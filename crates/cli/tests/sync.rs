@@ -888,3 +888,119 @@ fn sync_link_creates_a_hosted_library_and_renew_uses_the_link() {
         code.as_str()
     );
 }
+
+/// A proxy that counts the connections made to it and answers none.
+struct Proxy {
+    url: String,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn proxy() -> Proxy {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    Proxy { url, connections }
+}
+
+/// Plain http goes only to this computer and private networks, so a proxy set in the
+/// environment is never used for it: neither the sync server nor the site (which is sent the
+/// grant) is reached through one.
+#[test]
+fn plain_http_never_goes_through_a_proxy() {
+    let proxy = proxy();
+    let site = TestSite::default();
+    site.pace(1, 600);
+    site.approve_after(1);
+    let site_served = site.serve().unwrap();
+    let server = TestServer::default();
+    server.require_entitlement(&site.token());
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let a = Device::new();
+    let with_proxy = |args: &[&str]| {
+        let mut cmd = a.command(args);
+        for name in PROXIES {
+            if !name.starts_with("ALL") && !name.starts_with("all") {
+                cmd.env(name, &proxy.url);
+            }
+        }
+        out(cmd.output().unwrap())
+    };
+    let linked = with_proxy(&[
+        "sync",
+        "link",
+        "--site",
+        &site_served.url(),
+        "--server",
+        &http.url(),
+    ]);
+    assert!(linked.ok, "{}", linked.text());
+    let synced = with_proxy(&["sync", "now"]);
+    assert!(synced.ok, "{}", synced.text());
+    let renewed = with_proxy(&["sync", "renew"]);
+    assert!(renewed.ok, "{}", renewed.text());
+    assert_eq!(
+        proxy.connections.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// The site gives a grant once. One that could not be stored when it came (the data directory
+/// would not take it) is kept by the waiting `sync link`, which says so and stores it once it
+/// can, then creates the library.
+#[cfg(unix)]
+#[test]
+fn sync_link_keeps_a_grant_it_could_not_store_yet() {
+    use std::os::unix::fs::PermissionsExt;
+    let site = TestSite::default();
+    site.pace(1, 600);
+    let site_served = site.serve().unwrap();
+    let server = TestServer::default();
+    server.require_entitlement(&site.token());
+    let http = server.serve().unwrap();
+    let a = Device::new();
+    let child = a
+        .command(&[
+            "sync",
+            "link",
+            "--site",
+            &site_served.url(),
+            "--server",
+            &http.url(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_for = |done: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("waited too long");
+    };
+    wait_for(&|| site.count(bookmole::test_site::SiteEndpoint::Poll) >= 1);
+    let data = a.data_dir();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let blocked = std::fs::File::create(data.join("probe")).is_err();
+    site.approve();
+    wait_for(&|| site.secrets().len() >= 3);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let linked = out(child.wait_with_output().unwrap());
+    assert!(linked.ok, "{}", linked.text());
+    the_code(&linked);
+    if blocked {
+        assert!(linked.stderr.contains("kept"), "{}", linked.text());
+    }
+    assert_eq!(server.devices(), 1);
+}

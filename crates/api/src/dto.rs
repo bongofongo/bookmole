@@ -7542,7 +7542,48 @@ pub enum SyncStatusDto {
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         last_succeeded_at: Option<i64>,
+        /// Where this device's sync secret is kept. Show the two `file_*` answers as a quiet
+        /// note in the device's sync details, never as an error. `null` from a build that does
+        /// not say.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        secrets_kept: Option<SecretsKeptDto>,
     },
+}
+
+/// Where this device's sync secret, and its link to a hosted site, are kept.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretsKeptDto {
+    /// In the system keychain.
+    Keychain,
+    /// In the data directory's identity file, readable by this user only, as this app keeps it.
+    File,
+    /// In the identity file: no system keychain answered.
+    FileNoKeychain,
+    /// In the identity file: the system keychain refused it (locked, or access denied); it
+    /// moves there at a later start once the keychain takes it.
+    FileKeychainRefused,
+    /// Anything a client's build is too old to name.
+    #[serde(other)]
+    Other,
+}
+
+impl From<bookmole::SecretsKept> for SecretsKeptDto {
+    fn from(k: bookmole::SecretsKept) -> Self {
+        match k {
+            bookmole::SecretsKept::Keychain => SecretsKeptDto::Keychain,
+            bookmole::SecretsKept::File => SecretsKeptDto::File,
+            bookmole::SecretsKept::FileNoKeychain => SecretsKeptDto::FileNoKeychain,
+            bookmole::SecretsKept::FileKeychainRefused => SecretsKeptDto::FileKeychainRefused,
+            _ => SecretsKeptDto::Other,
+        }
+    }
 }
 
 /// An entitlement token the sync service's operator issued for one library. A bearer secret: it
@@ -7831,6 +7872,7 @@ impl From<SyncStatus> for SyncStatusDto {
                 rejoin_at_secret_change,
                 last_sync,
                 last_succeeded_at,
+                secrets_kept,
             }) => SyncStatusDto::On {
                 library_id,
                 server,
@@ -7841,6 +7883,7 @@ impl From<SyncStatus> for SyncStatusDto {
                 last_sync_at: last_sync.map(|l| l.ended_at),
                 last_sync_succeeded: last_sync.map(|l| l.succeeded),
                 last_succeeded_at,
+                secrets_kept: Some(secrets_kept.into()),
             },
         }
     }
