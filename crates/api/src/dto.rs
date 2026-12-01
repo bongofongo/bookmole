@@ -7530,6 +7530,7 @@ impl From<RecoveryCode> for RecoveryCodeDto {
     derive(ts_rs::TS),
     ts(export, export_to = "bindings.ts")
 )]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SyncStatusDto {

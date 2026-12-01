@@ -153,6 +153,8 @@ mod tests {
         let both = both_versions("Dorothea, here.", "Dorothea, there.");
         assert!(both.contains("Dorothea, here.") && both.contains("Dorothea, there."));
         assert!(holds_version_markers(&both));
-        assert!(!holds_version_markers("Dorothea\n=======\nA heading underline stays prose."));
+        assert!(!holds_version_markers(
+            "Dorothea\n=======\nA heading underline stays prose."
+        ));
     }
 }

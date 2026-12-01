@@ -291,10 +291,16 @@ fn stops_of(outcome: &SyncOutcome, at: i64) -> SyncStops {
     }
 }
 
+type StopsRow = (i64, bool, bool, Option<String>, Option<String>);
+
 impl Storage {
     /// Keeps what a sync that succeeded told, and what it found standing; answers the ids of
     /// the notices it kept.
-    pub(crate) async fn keep_sync_notices(&self, outcome: &SyncOutcome, at: i64) -> Result<Vec<i64>> {
+    pub(crate) async fn keep_sync_notices(
+        &self,
+        outcome: &SyncOutcome,
+        at: i64,
+    ) -> Result<Vec<i64>> {
         let mut conn = self.pool().acquire().await?;
         let tellings = tellings(&mut conn, outcome).await?;
         drop(conn);
@@ -355,19 +361,21 @@ impl Storage {
     }
 
     pub(crate) async fn sync_stops(&self) -> Result<Option<SyncStops>> {
-        let row: Option<(i64, bool, bool, Option<String>, Option<String>)> = sqlx::query_as(
+        let row: Option<StopsRow> = sqlx::query_as(
             "SELECT at, needs_update, blocked, files_stopped, covers_stopped
                FROM sync_standing WHERE id = 1",
         )
         .fetch_optional(self.pool())
         .await?;
-        Ok(row.map(|(at, needs_update, blocked, files, covers)| SyncStops {
-            at,
-            needs_update,
-            blocked,
-            files_stopped: files.as_deref().map(refusal_from),
-            covers_stopped: covers.as_deref().map(refusal_from),
-        }))
+        Ok(
+            row.map(|(at, needs_update, blocked, files, covers)| SyncStops {
+                at,
+                needs_update,
+                blocked,
+                files_stopped: files.as_deref().map(refusal_from),
+                covers_stopped: covers.as_deref().map(refusal_from),
+            }),
+        )
     }
 
     pub(crate) async fn forget_sync_notices(&self) -> Result<()> {
@@ -426,8 +434,8 @@ async fn place_now(
         }
         _ => return Ok((then, false)),
     };
-    let removed = (then.book.is_some() && now.book.is_none())
-        || (then.note.is_some() && now.note.is_none());
+    let removed =
+        (then.book.is_some() && now.book.is_none()) || (then.note.is_some() && now.note.is_none());
     Ok((
         SyncRowPlace {
             book: now.book.or(then.book),
@@ -437,7 +445,10 @@ async fn place_now(
     ))
 }
 
-fn place_then(book: Option<(i64, Option<String>)>, note: Option<(i64, Option<String>)>) -> SyncRowPlace {
+fn place_then(
+    book: Option<(i64, Option<String>)>,
+    note: Option<(i64, Option<String>)>,
+) -> SyncRowPlace {
     let t = |(id, title)| SyncTitled { id, title };
     SyncRowPlace {
         book: book.map(t),
@@ -446,6 +457,13 @@ fn place_then(book: Option<(i64, Option<String>)>, note: Option<(i64, Option<Str
 }
 
 impl Engine {
+    /// What the last sync that succeeded found standing, until a later one finds otherwise,
+    /// also after a restart: told as the current state, beside [`Engine::sync_status`]. `None`
+    /// before a sync has succeeded, and after leaving.
+    pub async fn sync_stops(&self) -> Result<Option<SyncStops>> {
+        self.storage.sync_stops().await
+    }
+
     /// What syncs on this device told and the reader has not yet been shown, newest first, each
     /// until marked seen; a sync that tells the same thing again keeps its id. Each kind keeps
     /// its newest [`KEPT_PER_KIND`]. Empty when sync is off. A conflict whose book or note was

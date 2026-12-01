@@ -62,11 +62,7 @@ async fn run(engine: &Engine, opts: ReflectOpts<'_>, kind: NoteKind) -> Result<(
     }
 
     if !opts.no_edit {
-        let body = engine.note_body(&record)?;
-        let edited = prompt::edit_in_editor(&body)?;
-        if edited.trim() != body.trim() {
-            engine.update_note_body(&record, &edited).await?;
-        }
+        prompt::edit_note(engine, &record, kind.as_str()).await?;
     }
 
     if let Some(value) = opts.rating {

@@ -895,6 +895,8 @@ mod file_tests;
 #[cfg(test)]
 mod hosted_tests;
 #[cfg(test)]
+mod kept_notice_tests;
+#[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]
 mod note_file_tests;

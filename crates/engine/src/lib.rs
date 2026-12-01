@@ -67,6 +67,7 @@ pub use apple_books::{
     AppleBooksBook, AppleBooksReport, AssetMatch, AssetOutcome, import_apple_books,
     link_apple_books_asset,
 };
+pub use based::{BasedBody, StoredNow, both_versions, holds_version_markers};
 pub use book::{Book, ReadingState, isbn10_to_13, normalize_isbn, series_index_text};
 pub use book_store::{
     AddOutcome, AddedFile, AdoptRefusal, Adoption, CalibreCopyEntry, CalibreCopyOutcome,
@@ -126,7 +127,6 @@ pub use lists::{
     BookList, EntryShow, EntrySort, ListEntry, ListMembership, ListSort, ListSummary, ListTimeline,
     ShelfSuggestion, TIMELINE_MIN_DATED,
 };
-pub use based::{BasedBody, StoredNow, both_versions, holds_version_markers};
 pub use note_files::{NoteFileUnwritten, NoteFilesOutcome, UnwrittenReason};
 pub use note_graph::{GraphEdgeKind, GraphScope};
 pub use notebook::{
@@ -174,7 +174,6 @@ pub use sync::test_server;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_site;
-pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
 pub use sync::{
     DEFAULT_SERVER as DEFAULT_HOSTED_SERVER, DEFAULT_SITE as DEFAULT_HOSTED_SITE, DeviceProof,
     DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
@@ -184,6 +183,7 @@ pub use sync::{
     SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStanding,
     SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
 };
+pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
     VaultWatcher, watch_mounts,

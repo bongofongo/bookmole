@@ -11,6 +11,7 @@ use bookmole::{
     SecretsKept, SyncDevices, SyncDue, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome,
     SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
 };
+use bookmole::{SyncNotice, SyncStops, SyncTold};
 use clap::{Subcommand, ValueEnum};
 
 use crate::prompt;
@@ -114,6 +115,17 @@ pub enum SyncCmd {
         /// Stop listing this notice; its files stay as they are
         #[arg(long, value_name = "ID")]
         dismiss: Option<i64>,
+    },
+    /// What syncs on this device told that you have not seen, newest first
+    ///
+    /// Conflicts, a copied data directory, notes refused or not written, files that stopped:
+    /// what a sync that ran on its own told with no one reading. Each is listed until marked
+    /// seen, the newest 200 of each kind. What still stands (an update needed, files stopped)
+    /// is in `sync status`.
+    Unseen {
+        /// Mark what is listed as seen, after listing it
+        #[arg(long)]
+        mark_seen: bool,
     },
     /// Whether this device syncs on its own, or turn that on or off
     ///
@@ -237,6 +249,7 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         SyncCmd::Rejoin => rejoin(engine).await,
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
         SyncCmd::Notes { dismiss } => notes(engine, dismiss).await,
+        SyncCmd::Unseen { mark_seen } => unseen(engine, mark_seen).await,
         SyncCmd::Auto { state } => auto(engine, state).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
@@ -420,6 +433,11 @@ async fn status(engine: &Engine) -> Result<()> {
             }
             for line in too_large_lines(&engine.sync_rows_too_large().await?) {
                 println!("{line}");
+            }
+            if let Some(stops) = engine.sync_stops().await? {
+                for line in stops_lines(&stops) {
+                    println!("{line}");
+                }
             }
             println!(
                 "{}",
@@ -967,6 +985,134 @@ async fn now(engine: &Engine, no_cover: bool, quiet: bool) -> Result<()> {
         for line in warnings(&outcome) {
             eprintln!("{line}");
         }
+        engine.mark_sync_notices_seen(&outcome.notices).await?;
+        if !engine.sync_notices().await?.is_empty() {
+            eprintln!("earlier syncs told things you have not seen: `bookmole sync unseen`.");
+        }
+    }
+    Ok(())
+}
+
+/// What the last sync that succeeded found standing.
+fn stops_lines(stops: &SyncStops) -> Vec<String> {
+    let mut lines = Vec::new();
+    if stops.needs_update {
+        lines.push(
+            "the last sync stopped reading at a change a newer version of bookmole wrote; \
+             update bookmole to bring in the rest."
+                .to_string(),
+        );
+    }
+    if stops.blocked {
+        lines.push(
+            "the last sync stopped reading at a change from a device the server does not list \
+             yet; the next sync tries again."
+                .to_string(),
+        );
+    }
+    if let Some(stopped) = stops.files_stopped {
+        lines.push(format!(
+            "book files are not sent: {}.",
+            super::files::refusal_words(stopped)
+        ));
+    }
+    if let Some(stopped) = stops.covers_stopped {
+        lines.push(format!(
+            "covers are not sent: {}.",
+            super::files::refusal_words(stopped)
+        ));
+    }
+    lines
+}
+
+/// One thing a sync told, as the reader is told it.
+fn told_line(n: &SyncNotice) -> String {
+    let note = |id: i64| match &n.place.note {
+        Some(t) => match &t.title {
+            Some(title) => format!("note \"{title}\""),
+            None => format!("note #{id}"),
+        },
+        None => format!("note #{id}"),
+    };
+    let mut line = match &n.told {
+        SyncTold::Conflict {
+            row,
+            field,
+            remote_won,
+        } => {
+            let kept = if *remote_won {
+                "another device's"
+            } else {
+                "this device's"
+            };
+            format!(
+                "{} `{field}` was edited here and on another device; the newer edit, {kept}, \
+                 was kept.",
+                row_words(row, &n.place)
+            )
+        }
+        SyncTold::Held { row } => format!(
+            "a change to {} from another device waits on others that have not arrived; later \
+             syncs try it again.",
+            row_words(row, &n.place)
+        ),
+        SyncTold::RefusedNote { note_id } => format!(
+            "{} from another device has a path that leaves the vault: it is kept, but never \
+             written to disk.",
+            note(*note_id)
+        ),
+        SyncTold::CopiedHere => "another copy of this library, such as a copied data directory \
+             or a restored backup, syncs as this device; on one of the two, `bookmole sync \
+             leave`, then join again."
+            .to_string(),
+        SyncTold::CopiedElsewhere => "two copies of another device's library sync as that one \
+             device; on one of the two, leave and join again."
+            .to_string(),
+        SyncTold::CoverDeclined => "a cover another device named was refused here and is not \
+             shown: it is larger than a cover may be, or not an image bookmole reads."
+            .to_string(),
+        SyncTold::FilesFailed { covers, message } => format!(
+            "work on {} stopped ({message}); everything else synced, and later syncs carry on.",
+            if *covers { "covers" } else { "book files" }
+        ),
+        SyncTold::NoteFileUnwritten { note_id, reason } => format!(
+            "the file of {} was not written: {}; later syncs try again.",
+            note(*note_id),
+            match reason {
+                UnwrittenReason::TooLarge => "its text is longer than a note may be",
+                UnwrittenReason::NotAFile => {
+                    "a folder or link is where the file or one of its folders would be"
+                }
+                UnwrittenReason::Refused => "the disk refused the write",
+            }
+        ),
+        SyncTold::NoteFilesFailed { message } => format!(
+            "work on notes' files stopped ({message}); the notes synced all the same, and later \
+             syncs carry on."
+        ),
+    };
+    if n.place_removed {
+        line.push_str(" (removed since)");
+    }
+    line
+}
+
+async fn unseen(engine: &Engine, mark_seen: bool) -> Result<()> {
+    let notices = engine.sync_notices().await?;
+    if notices.is_empty() {
+        println!(
+            "nothing a sync told waits for you; `bookmole sync status` says how syncing stands."
+        );
+        return Ok(());
+    }
+    for n in &notices {
+        println!("{}  {}", crate::render::date(n.at), told_line(n));
+    }
+    if mark_seen {
+        let ids: Vec<i64> = notices.iter().map(|n| n.id).collect();
+        engine.mark_sync_notices_seen(&ids).await?;
+    } else {
+        println!("`bookmole sync unseen --mark-seen` marks these seen.");
     }
     Ok(())
 }
@@ -1632,5 +1778,41 @@ mod tests {
         assert!(lines.contains("syncs as this device"), "{lines}");
         assert!(lines.contains("another device's library"), "{lines}");
         assert!(!lines.chars().any(|c| c.is_ascii_digit()), "{lines}");
+    }
+
+    #[test]
+    fn a_kept_conflict_names_its_note_and_says_when_the_note_is_gone() {
+        let n = SyncNotice {
+            id: 4,
+            at: 0,
+            told: SyncTold::Conflict {
+                row: SyncRow {
+                    collection: "note_bodies".into(),
+                    key: Some("[9]".into()),
+                },
+                field: "body".into(),
+                remote_won: false,
+            },
+            place: SyncRowPlace {
+                book: None,
+                note: Some(bookmole::SyncTitled {
+                    id: 9,
+                    title: Some("Prelude".into()),
+                }),
+            },
+            place_removed: true,
+        };
+        let line = told_line(&n);
+        assert!(line.starts_with("note \"Prelude\" `body`"), "{line}");
+        assert!(line.contains("this device's"), "{line}");
+        assert!(line.ends_with("(removed since)"), "{line}");
+        let stops = SyncStops {
+            at: 0,
+            needs_update: true,
+            blocked: false,
+            files_stopped: None,
+            covers_stopped: None,
+        };
+        assert_eq!(stops_lines(&stops).len(), 1);
     }
 }

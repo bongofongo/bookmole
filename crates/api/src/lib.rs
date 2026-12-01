@@ -642,7 +642,12 @@ impl Api {
         let Some(note) = self.engine.get_note(id).await? else {
             return Ok(None);
         };
-        let base = self.engine.note_body_based(&note).await.ok().map(|b| b.base);
+        let base = self
+            .engine
+            .note_body_based(&note)
+            .await
+            .ok()
+            .map(|b| b.base);
         let mut dto = NoteDto::from(note);
         dto.body_base = base;
         Ok(Some(dto))
@@ -1298,6 +1303,9 @@ impl Api {
                 .await?
                 .map(Into::into);
         }
+        if let SyncStatusDto::On { stops, .. } = &mut status {
+            *stops = self.engine.sync_stops().await?.map(Into::into);
+        }
         Ok(status)
     }
 
@@ -1326,7 +1334,8 @@ impl Api {
     }
 
     pub async fn sync_now(&self) -> ApiResult<SyncOutcomeDto> {
-        Ok(self.engine.sync_now().await?.into())
+        // Boxed: a sync's future is large, and inline it would size every dispatch.
+        Ok(Box::pin(self.engine.sync_now()).await?.into())
     }
 
     pub async fn sync_recovery_code(&self) -> ApiResult<RecoveryCodeDto> {
@@ -1395,7 +1404,7 @@ impl Api {
     }
 
     pub async fn sync_if_due(&self) -> ApiResult<SyncIfDueDto> {
-        Ok(self.engine.sync_if_due().await?.into())
+        Ok(Box::pin(self.engine.sync_if_due()).await?.into())
     }
 
     pub async fn sync_schedule(&self) -> ApiResult<SyncScheduleDto> {
@@ -2321,7 +2330,9 @@ impl Api {
                 self.mark_all_sync_notices_seen().await?;
                 Response::Unit
             }
-            R::NoteBodyBased { note_id } => Response::BasedBody(self.note_body_based(note_id).await?),
+            R::NoteBodyBased { note_id } => {
+                Response::BasedBody(self.note_body_based(note_id).await?)
+            }
             R::UpdateNoteBodyFrom {
                 note_id,
                 base,
@@ -2333,8 +2344,7 @@ impl Api {
                 base,
                 body,
             } => Response::BasedNoteParts(
-                self.update_note_part_from(note_id, n, &base, &body)
-                    .await?,
+                self.update_note_part_from(note_id, n, &base, &body).await?,
             ),
             R::SetAnnotationFrom {
                 highlight_id,
