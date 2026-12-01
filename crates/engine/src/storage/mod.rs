@@ -85,7 +85,8 @@ pub use readings::{
 };
 pub use removals::{REMOVAL_WAIT_SECS, RemovedBook, present_sql, removed_sql};
 pub(crate) use removals::{
-    arrived_in as removals_arrived, removed_in, settle_in as settle_removals_in,
+    arrived_in as removals_arrived, before_apply as removals_before_apply,
+    settle_in as settle_removals_in,
 };
 pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};

@@ -503,3 +503,42 @@ async fn a_month_the_device_never_measured_has_absent_minutes_not_zero() {
     assert_eq!(sum.pages, None);
     assert_eq!(sum.activity_days, 0);
 }
+
+/// Days read that a reader's device measured for a book in Recently deleted are kept under it;
+/// it stays there, the report says so, and new days are newer work.
+#[tokio::test]
+async fn days_read_of_a_removed_book_are_kept_and_said() {
+    let (tmp, engine) = engine().await;
+    let exp = expected();
+    let db = install(tmp.path());
+    build_db(&db).await;
+    let books = seed_library(&engine, &exp).await;
+    let (_, id) = books[0];
+    engine.remove_book(id).await.unwrap();
+
+    let report = bookmole::ko_statistics::import_statistics(engine.storage(), &db)
+        .await
+        .unwrap();
+    let said = |r: &bookmole::ko_statistics::StatsImportReport| {
+        r.warnings.iter().any(|d| {
+            matches!(d.kind, bookmole::DiagnosticKind::BookInRecentlyDeleted { book_id, .. } if book_id == id)
+        })
+    };
+    assert!(said(&report), "{:?}", report.warnings);
+    assert!(!engine.reading_events(id).await.unwrap().is_empty());
+    let removal = engine
+        .book_removal(id)
+        .await
+        .unwrap()
+        .expect("still removed");
+    assert!(removal.newer_work);
+
+    let again = bookmole::ko_statistics::import_statistics(engine.storage(), &db)
+        .await
+        .unwrap();
+    assert!(said(&again));
+    assert_eq!(
+        engine.book_removal(id).await.unwrap().unwrap().goes_after,
+        removal.goes_after
+    );
+}

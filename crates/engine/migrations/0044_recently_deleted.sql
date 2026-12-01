@@ -19,6 +19,9 @@ CREATE INDEX idx_books_removed ON books(removed_at) WHERE removed_at IS NOT NULL
 --   not heard of the removal (another device, or a reader's device pulled
 --   here). The triggers below cannot read the engine's clock, so they leave it
 --   NULL, and the engine writes it in the same transaction.
+-- * `restart`: 1 when the 30 days begin again (a later removal arrived) and the
+--   engine has not yet written when; it keeps `since` as it was, so a clock set
+--   back cannot move the start earlier.
 -- * `newer_work`: 1 once such work arrived: a highlight, a note, a reading, a
 --   day read, a card or a copy. What this device writes itself while it knows
 --   of the removal is not newer work.
@@ -28,6 +31,7 @@ CREATE INDEX idx_books_removed ON books(removed_at) WHERE removed_at IS NOT NULL
 CREATE TABLE book_removals (
     book_id    INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
     since      INTEGER,
+    restart    INTEGER NOT NULL DEFAULT 0,
     newer_work INTEGER NOT NULL DEFAULT 0
 );
 
@@ -46,7 +50,7 @@ BEGIN
             OR EXISTS (SELECT 1 FROM copies WHERE book_id = NEW.id AND updated_at > NEW.removed_at)
             OR EXISTS (SELECT 1 FROM notes WHERE book_id = NEW.id AND created_at > NEW.removed_at))
     ON CONFLICT (book_id) DO UPDATE
-        SET since = NULL, newer_work = max(book_removals.newer_work, excluded.newer_work);
+        SET restart = 1, newer_work = max(book_removals.newer_work, excluded.newer_work);
 END;
 
 CREATE TRIGGER book_removals_arrived AFTER INSERT ON books

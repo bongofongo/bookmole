@@ -126,6 +126,9 @@ async fn writes_to_a_removed_book_are_refused_and_its_notes_stay_editable() {
         .unwrap();
     let list = engine.create_list("Eliot", None).await.unwrap();
     engine.add_to_list(list.id, id, None).await.unwrap();
+    let copy = engine.ensure_unrecorded_copy(id).await.unwrap().unwrap();
+    engine.update_progress(id, Some(2), None).await.unwrap();
+    let reading = engine.active_reading(id).await.unwrap().unwrap().id;
     let before = engine.remove_book(id).await.unwrap();
 
     let refused = |r: bookmole::Result<()>| match r {
@@ -135,6 +138,21 @@ async fn writes_to_a_removed_book_are_refused_and_its_notes_stay_editable() {
         other => panic!("{other:?}"),
     };
     refused(engine.update_progress(id, Some(3), None).await.map(drop));
+    refused(engine.open_reflection(id, None).await.map(drop));
+    refused(engine.open_review(id, None).await.map(drop));
+    refused(engine.open_reflection_record(id, None).await.map(drop));
+    refused(
+        engine
+            .create_highlight(id, "Written while it was removed.", None, None)
+            .await
+            .map(drop),
+    );
+    refused(engine.set_card_passage(reading, None).await);
+    refused(engine.merge_readings(reading, reading).await.map(drop));
+    refused(engine.update_copy(&copy).await.map(drop));
+    refused(engine.delete_copy(copy.id).await.map(drop));
+    refused(engine.keep_copy_here(copy.id).await.map(drop));
+    refused(engine.merge_copies(copy.id, copy.id).await.map(drop));
     refused(engine.reread(id).await.map(drop));
     refused(engine.finish_reading_on(id, None).await.map(drop));
     refused(engine.put_down(id).await.map(drop));
@@ -171,4 +189,36 @@ async fn writes_to_a_removed_book_are_refused_and_its_notes_stay_editable() {
         "this device's own edit is not newer work"
     );
     assert_eq!(after.goes_after, before.goes_after);
+}
+
+/// A wireless push from KOReader reaches the same rule as a pull over USB: it is the one import
+/// both take.
+#[tokio::test]
+async fn a_wireless_push_into_a_removed_book_keeps_it_there_and_says_so() {
+    let (_tmp, engine) = common::engine().await;
+    let id = common::seed_book(&engine, "A Study of Provincial Life").await;
+    engine
+        .storage()
+        .link_device_book("0d6ba6c47caf63b8b3d1a2b3c4d5e6f7", id, LinkedBy::Manual)
+        .await
+        .unwrap();
+    engine.remove_book(id).await.unwrap();
+    let src = std::fs::read_to_string(
+        std::path::Path::new(common::SYNTHETIC).join("Middlemarch.sdr/metadata.epub.lua"),
+    )
+    .unwrap();
+
+    let pushed = bookmole::koreader::import_book_from_sidecar_src_for_device(
+        engine.storage(),
+        &src,
+        std::path::Path::new("Middlemarch.sdr"),
+        Some("0123456789abcdef0123456789abcdef"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pushed.stats.book_id, id);
+    assert!(pushed.stats.inserted > 0);
+    assert!(says_removed(&pushed.warnings, id), "{:?}", pushed.warnings);
+    assert!(engine.book_removal(id).await.unwrap().unwrap().newer_work);
+    assert_eq!(books(&engine).await, 1);
 }

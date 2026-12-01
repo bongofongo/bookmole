@@ -611,3 +611,87 @@ async fn a_later_removal_arriving_keeps_newer_work() {
     assert!(now.newer_work);
     assert_eq!(now.goes_after, 3_000 + REMOVAL_WAIT_SECS);
 }
+
+/// An edit to a note already there is not newer work: it may come from a device that knew of the
+/// removal. A note new to the book is.
+#[tokio::test]
+async fn an_edited_note_arriving_is_not_newer_work_and_a_new_note_is() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    let removed = a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let on_b = book_on(b).await;
+    let note = b
+        .engine
+        .list_notes(NoteScope::of_book(Some(on_b)), None)
+        .await
+        .unwrap()
+        .remove(0);
+    b.engine
+        .update_note_body(&note, "Her ardour, reconsidered.")
+        .await
+        .unwrap();
+    sync(b, &server).await;
+    sync(a, &server).await;
+    let after = a.engine.book_removal(on_a).await.unwrap().unwrap();
+    assert!(!after.newer_work, "an edit is not newer work");
+    assert_eq!(after.goes_after, removed.goes_after);
+
+    sqlx::query(
+        "INSERT INTO notes (book_id, file_path, title, kind, created_at, last_modified)
+         VALUES (?, 'Middlemarch/later.md', 'Later', 'note', 0, 0)",
+    )
+    .bind(on_b)
+    .execute(b.engine.storage().pool())
+    .await
+    .unwrap();
+    sync(b, &server).await;
+    sync(a, &server).await;
+    assert!(
+        a.engine
+            .book_removal(on_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .newer_work
+    );
+}
+
+/// A clock set back never moves the end of a book's 30 days earlier: not by newer work, not by
+/// a later removal arriving.
+#[tokio::test]
+async fn a_clock_set_back_never_moves_the_end_earlier() {
+    let s = crate::Storage::open("sqlite::memory:").await.unwrap();
+    let book = s.upsert_book(&middlemarch(), None).await.unwrap();
+    s.remove_book(book, 10_000).await.unwrap();
+    let end = s
+        .book_removal(book, 10_000)
+        .await
+        .unwrap()
+        .unwrap()
+        .goes_after;
+    s.newer_work_on(book, 5_000).await.unwrap();
+    let after_work = s
+        .book_removal(book, 5_000)
+        .await
+        .unwrap()
+        .unwrap()
+        .goes_after;
+    assert!(after_work >= end, "{after_work} < {end}");
+    sqlx::query("UPDATE books SET removed_at = 12000 WHERE id = ?")
+        .bind(book)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    s.settle_removals(4_000).await.unwrap();
+    assert!(
+        s.book_removal(book, 4_000)
+            .await
+            .unwrap()
+            .unwrap()
+            .goes_after
+            >= after_work
+    );
+}

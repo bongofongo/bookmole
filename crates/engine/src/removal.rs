@@ -66,7 +66,7 @@ impl Engine {
             self.storage.restore_book(book_id).await?;
         }
         let title = self.removed_title(book_id).await?;
-        Ok(Some(Diagnostic::book_restored(book_id, &title)))
+        Ok(Some(Diagnostic::book_restored(book_id, &title, !dry_run)))
     }
 
     /// A pull from a reader's device (KOReader, a Kindle, Apple Books) matched `book_id`: a book
@@ -78,32 +78,9 @@ impl Engine {
         added: bool,
         dry_run: bool,
     ) -> Result<Option<Diagnostic>> {
-        if !self.storage.is_removed(book_id).await? {
-            return Ok(None);
-        }
-        if added && !dry_run {
-            self.storage
-                .newer_work_on(book_id, self.removal_now())
-                .await?;
-        }
-        let title = self.removed_title(book_id).await?;
-        Ok(Some(Diagnostic::book_in_recently_deleted(
-            book_id, &title, added,
-        )))
-    }
-
-    /// [`Engine::pulled_into`] for each book a KOReader pull wrote to, said in its warnings.
-    pub(crate) async fn koreader_pulled(
-        &self,
-        stats: &crate::koreader::BookImportStats,
-        dry_run: bool,
-        warnings: &mut Vec<Diagnostic>,
-    ) -> Result<()> {
-        let added = stats.inserted + stats.updated + stats.flashcards > 0;
-        if let Some(said) = self.pulled_into(stats.book_id, added, dry_run).await? {
-            warnings.push(said);
-        }
-        Ok(())
+        self.storage
+            .pulled_into(book_id, added, dry_run, self.removal_now())
+            .await
     }
 
     /// [`Engine::pulled_into`] for each book a Kindle clippings file wrote to.
@@ -134,6 +111,23 @@ impl Engine {
             )));
         }
         Ok(())
+    }
+
+    /// [`Engine::refuse_removed`] for the book a copy is of. An unknown copy is left to the
+    /// write itself to refuse.
+    pub(crate) async fn refuse_removed_copy(&self, copy_id: i64) -> Result<()> {
+        match self.storage.get_copy(copy_id).await? {
+            Some(copy) => self.refuse_removed(copy.book_id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// [`Engine::refuse_removed`] for the book a reading is of.
+    pub(crate) async fn refuse_removed_reading(&self, reading_id: i64) -> Result<()> {
+        match self.storage.get_reading(reading_id).await? {
+            Some(reading) => self.refuse_removed(reading.book_id).await,
+            None => Ok(()),
+        }
     }
 
     async fn removed_title(&self, book_id: i64) -> Result<String> {

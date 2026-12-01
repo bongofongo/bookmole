@@ -567,7 +567,7 @@ async fn apply_and_repair(
 ) -> std::result::Result<(Applied, Timing, Arrived), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
-    let removed_before = crate::storage::removed_in(conn)
+    let before = crate::storage::removals_before_apply(conn)
         .await
         .map_err(application)?;
     let mut applied = replica.apply(conn, changes).await?;
@@ -589,7 +589,7 @@ async fn apply_and_repair(
     let repaired = synced::repair(conn, &touched, vault)
         .await
         .map_err(application)?;
-    crate::storage::removals_arrived(conn, &touched, &removed_before, now)
+    crate::storage::removals_arrived(conn, &touched, &before, now)
         .await
         .map_err(application)?;
     let contested: Vec<i64> = applied

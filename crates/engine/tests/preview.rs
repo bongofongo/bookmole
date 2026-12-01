@@ -1136,3 +1136,25 @@ async fn finding_a_moved_pdf_reads_its_annotations_into_the_same_copy() {
     assert_eq!(preview.copy_id, Some(copy));
     assert!(preview.last_read_at.is_some());
 }
+
+/// Annotations read from a PDF of a book in Recently deleted are kept under it; it stays
+/// there, the summary says so, and they are newer work.
+#[tokio::test]
+async fn a_pdf_of_a_removed_book_keeps_its_annotations_there() {
+    let (tmp, e) = engine().await;
+    let book = seed_book(&e, "A").await;
+    e.remove_book(book).await.unwrap();
+    let p = write(tmp.path(), "a.pdf", &fixture("remember this"));
+
+    let sum = e.import_preview_file(book, &p).await.unwrap();
+    assert_eq!(sum.inserted, 7);
+    assert!(
+        sum.diagnostics.iter().any(|d| matches!(
+            d.kind,
+            bookmole::DiagnosticKind::BookInRecentlyDeleted { book_id, .. } if book_id == book
+        )),
+        "{:?}",
+        sum.diagnostics
+    );
+    assert!(e.book_removal(book).await.unwrap().unwrap().newer_work);
+}

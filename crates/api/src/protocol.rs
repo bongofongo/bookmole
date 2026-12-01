@@ -233,9 +233,12 @@ pub enum Request {
         text: String,
     },
 
+    /// A book in Recently deleted that the file is (by its ISBN, by the file itself, or by title
+    /// and author) is brought back with all it had, rather than a second book being made.
     ImportEpub {
         path: String,
     },
+    /// A book in Recently deleted that the file matches is brought back with all it had.
     ImportFile {
         path: String,
         /// Create a book even over a near-miss candidate; otherwise an ambiguous file is `Unmatched` and
