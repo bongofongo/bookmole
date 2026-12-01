@@ -1032,7 +1032,7 @@ fn the_replaced_method_is_gone_from_the_wire() {
         serde_json::from_str::<Request>(old).is_err(),
         "search_notes still parses, so nothing was actually replaced"
     );
-    assert_eq!(bookmole_api::API_VERSION, 2);
+    assert_eq!(bookmole_api::API_VERSION, 3);
 }
 
 #[test]
@@ -1680,7 +1680,7 @@ fn the_year_request_parses_from_the_smallest_honest_payload() {
     let count: Request =
         serde_json::from_str(r#"{"method":"count_readings","params":{}}"#).unwrap();
     assert_eq!(count, Request::CountReadings { filter: None });
-    assert_eq!(bookmole_api::API_VERSION, 2);
+    assert_eq!(bookmole_api::API_VERSION, 3);
 }
 
 #[tokio::test]
@@ -2002,7 +2002,7 @@ fn a_payload_written_before_the_devices_page_still_parses() {
     assert!(matches!(before, Request::PairedDevices));
     assert_eq!(
         bookmole_api::API_VERSION,
-        2,
+        3,
         "these added methods and reshaped none"
     );
 }
@@ -2046,7 +2046,7 @@ async fn pairing_over_wifi_is_additive_and_refuses_what_is_not_a_code() {
 
     assert_eq!(
         bookmole_api::API_VERSION,
-        2,
+        3,
         "pairing over wifi added a method and reshaped none"
     );
 }

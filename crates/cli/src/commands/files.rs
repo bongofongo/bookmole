@@ -194,11 +194,65 @@ fn hint_beside(files: &[StoredFile]) {
 
 pub async fn unreferenced(engine: &Engine) -> Result<()> {
     let files = engine.unreferenced_stored_files().await?;
-    if files.is_empty() {
+    let left = engine.left_book_files().await?;
+    if files.is_empty() && left.is_empty() {
         println!("every file in the book store belongs to a book.");
         return Ok(());
     }
     print_files(&files);
+    for f in &left {
+        println!(
+            "{}  {} bytes  {}  of {}, removed for good",
+            f.sha256,
+            f.size,
+            engine.left_book_file_path(f).display(),
+            f.title
+        );
+    }
+    println!("    bookmole files remove <id or hash>");
+    Ok(())
+}
+
+/// Removes this computer's copy of a file of no book, after a preview.
+pub async fn remove_of_no_book(engine: &Engine, file: &str, yes: bool) -> Result<()> {
+    if let Ok(id) = file.trim_start_matches('#').parse::<i64>() {
+        let listed = engine.unreferenced_stored_files().await?;
+        let Some(f) = listed.iter().find(|f| f.id == id) else {
+            bail!("no file of no book has id {id} — try `bookmole files unreferenced`");
+        };
+        let at = f.path.as_ref().map_or_else(
+            || "(not on this computer)".to_string(),
+            |p| p.display().to_string(),
+        );
+        if !yes {
+            println!("would remove {at} from this computer, if its bytes are the recorded ones");
+            println!("remove: bookmole files remove {id} --yes");
+            return Ok(());
+        }
+        let removed = engine.remove_file_of_no_book(id).await?;
+        println!("removed {}", removed.path.display());
+        if removed.still_named {
+            println!("sync still names this file, so the server keeps its copy");
+        } else {
+            println!("the server's copy goes once every device has let go of it");
+        }
+        return Ok(());
+    }
+    let left = engine.left_book_files().await?;
+    let Some(f) = left.iter().find(|f| f.sha256 == file) else {
+        bail!("no file of no book is '{file}' — try `bookmole files unreferenced`");
+    };
+    if !yes {
+        println!(
+            "would remove {} (of {}) from this computer, if its bytes are the recorded ones",
+            engine.left_book_file_path(f).display(),
+            f.title
+        );
+        println!("remove: bookmole files remove {file} --yes");
+        return Ok(());
+    }
+    let path = engine.remove_left_book_file(file).await?;
+    println!("removed {}", path.display());
     Ok(())
 }
 

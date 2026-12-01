@@ -40,6 +40,8 @@ pub enum Action {
     CycleSort,
     /// The library's Recently deleted, and back.
     ShowRemoved,
+    /// Remove the book selected in Recently deleted for good, now.
+    RemoveNow,
     Mark,
     Sync,
     Link,
@@ -169,6 +171,7 @@ pub fn map_key(key: KeyEvent) -> Option<Action> {
         // first.
         KeyCode::Char('s') => Some(Action::CycleSort),
         KeyCode::Char('z') => Some(Action::ShowRemoved),
+        KeyCode::Char('X') => Some(Action::RemoveNow),
         _ => None,
     }
 }

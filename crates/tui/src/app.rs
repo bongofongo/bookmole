@@ -445,6 +445,11 @@ pub enum Confirm {
         id: i64,
         title: String,
     },
+    /// Remove a book in Recently deleted for good, now.
+    RemoveNow {
+        id: i64,
+        title: String,
+    },
     DeleteNote(NoteRecord),
     DiscardDraft,
     /// Asked, not done: the fallback reaches the network and adds books.
@@ -940,6 +945,10 @@ impl App {
             }
             (Screen::Library, Action::CycleSort) => self.cycle_library_sort().await?,
             (Screen::Library, Action::Delete) => self.ask_remove_selected(),
+            // Only from Recently deleted: a book in the library goes there first.
+            (Screen::Library, Action::RemoveNow) if self.library_removed => {
+                self.ask_remove_now_selected();
+            }
             // A book in Recently deleted is restored, not opened.
             (Screen::Library, Action::Select) if self.library_removed => {}
             (Screen::Library, Action::Select) => {
@@ -2866,6 +2875,20 @@ impl App {
         }
     }
 
+    fn ask_remove_now_selected(&mut self) {
+        if let Some(book) = self
+            .library_state
+            .selected()
+            .and_then(|i| self.library.get(i))
+            && let Some(id) = book.id
+        {
+            self.confirm = Some(Confirm::RemoveNow {
+                id,
+                title: book.display_title().to_string(),
+            });
+        }
+    }
+
     /// Lists Recently deleted on the library screen (`on`), or the library again.
     async fn show_removed(&mut self, on: bool) -> Result<()> {
         self.library_removed = on;
@@ -2881,6 +2904,19 @@ impl App {
                 self.engine.restore_book(id).await?;
                 self.refresh_library().await?;
                 self.status = Some(format!("restored {title}"));
+            }
+            Some(Confirm::RemoveNow { id, title }) if yes => {
+                let done = self.engine.delete_book(id).await?;
+                self.refresh_library().await?;
+                self.status = Some(match done {
+                    bookmole::RemovedNow::Removed => format!("removed {title} for good"),
+                    bookmole::RemovedNow::AfterSync => {
+                        format!("{title} goes for good after the next sync")
+                    }
+                    bookmole::RemovedNow::RestoredElsewhere => {
+                        format!("another device brought {title} back")
+                    }
+                });
             }
             Some(Confirm::RemoveBook { id, title }) if yes => {
                 self.engine.remove_book(id).await?;
@@ -7161,5 +7197,37 @@ mod tests {
         assert!(!app.library_removed);
         assert_eq!(app.screen, Screen::Library);
         assert_eq!(app.library.len(), 1);
+    }
+
+    /// `X` removes a book for good only from Recently deleted.
+    #[tokio::test]
+    async fn a_book_is_removed_for_good_only_from_recently_deleted() {
+        let mut app = test_app().await;
+        app.menu_index = menu_row(MenuItem::Library);
+        app.handle(Action::Select).await.expect("library");
+        press(&mut app, KeyCode::Char('X')).await;
+        assert!(app.confirm.is_none(), "not from the library");
+        press(&mut app, KeyCode::Char('d')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        press(&mut app, KeyCode::Char('z')).await;
+        press(&mut app, KeyCode::Char('X')).await;
+        assert!(screen_text(&mut app, 100, 24).contains("for good"));
+        press(&mut app, KeyCode::Char('n')).await;
+        assert_eq!(app.library.len(), 1, "declined");
+        press(&mut app, KeyCode::Char('X')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.library.is_empty());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("removed Station Eleven for good")
+        );
+        assert!(app.engine.removed_books().await.unwrap().is_empty());
+        assert!(
+            app.engine
+                .list_books(&BookQuery::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

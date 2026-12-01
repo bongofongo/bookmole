@@ -581,7 +581,7 @@ async fn merging_two_books_carries_their_files_across() {
 }
 
 #[tokio::test]
-async fn deleting_a_book_removes_the_files_it_owned() {
+async fn removing_a_book_for_good_leaves_its_files_on_disk_and_lists_them() {
     let (tmp, engine) = engine().await;
     let src = tmp.path().join("A Book With No ISBN.epub");
     write_isbnless_epub(&src, "A Book With No ISBN");
@@ -594,8 +594,10 @@ async fn deleting_a_book_removes_the_files_it_owned() {
 
     engine.delete_book(report.book_id.unwrap()).await.unwrap();
 
-    assert!(!stored.exists(), "the bytes go with the book");
-    assert!(stored_files(&files_dir(&tmp)).is_empty());
+    assert!(
+        stored.is_file(),
+        "the bytes stay on disk when the book goes for good"
+    );
     assert!(
         engine
             .storage()
@@ -604,6 +606,9 @@ async fn deleting_a_book_removes_the_files_it_owned() {
             .unwrap()
             .is_none()
     );
+    let left = engine.left_book_files().await.unwrap();
+    assert_eq!(left.len(), 1, "listed so the reader can find them");
+    assert_eq!(engine.left_book_file_path(&left[0]), stored);
 }
 
 #[tokio::test]

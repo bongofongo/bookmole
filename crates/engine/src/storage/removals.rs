@@ -35,40 +35,233 @@ pub struct RemovedBook {
     pub book: Book,
     /// When it was removed, by the clock of the device that removed it.
     pub removed_at: i64,
-    /// The earliest this device expects the book to go for good: 30 days after the removal, or
-    /// after the newer work that came since. Another device decides by its own clock, never
-    /// sooner than 30 days after it learned of the removal, so this is a lower bound.
+    /// When this device removes the book for good, by its own clock: 30 days after it learned of
+    /// the removal, or of the newer work that came since, at the first removal after a sync that
+    /// read the whole log. Another device counts by its own clock and may remove it sooner; that
+    /// removal then reaches this device. A book the reader asked to remove now goes at the next
+    /// removal, so this is now.
     pub goes_after: i64,
     /// Work on the book was written or arrived after it was removed.
     pub newer_work: bool,
 }
 
-/// When `since` (this device's start of the 30 days, `None` meaning now) and the removal's own
-/// time put the book's end, by this device's best reckoning.
-fn goes_after(removed_at: i64, since: Option<i64>, newer_work: bool, now: i64) -> i64 {
-    let since = since.unwrap_or(now);
-    let start = if newer_work {
-        since
-    } else {
-        removed_at.min(since)
-    };
-    start.saturating_add(REMOVAL_WAIT_SECS)
+/// This device's end of a book's 30 days: `since` (its start here, `None` meaning not yet
+/// written, so now) plus the wait. The removal's own time is another device's clock and takes no
+/// part, so a clock set wrong elsewhere cannot bring the end here sooner.
+fn goes_after(since: Option<i64>, now: i64) -> i64 {
+    since.unwrap_or(now).saturating_add(REMOVAL_WAIT_SECS)
 }
+
+/// SQL over `books` joined to `book_removals br`: the book is due to go for good at `?now`.
+/// What [`RemovedBook::goes_after`] says, and what a removal acts on.
+const DUE_SQL: &str = "books.removed_at IS NOT NULL AND br.book_id IS NOT NULL \
+     AND (br.now_asked = 1 OR (br.since IS NOT NULL AND br.restart = 0 \
+          AND br.since + ?1 <= ?2))";
 
 fn row_to_removed(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<RemovedBook> {
     let removed_at: i64 = row.try_get("rm_removed_at")?;
     let since: Option<i64> = row.try_get("rm_since")?;
     let newer_work = row.try_get::<Option<i64>, _>("rm_newer_work")?.unwrap_or(0) != 0;
+    let now_asked = row.try_get::<Option<i64>, _>("rm_now_asked")?.unwrap_or(0) != 0;
     Ok(RemovedBook {
         book: row_to_book(row)?,
         removed_at,
-        goes_after: goes_after(removed_at, since, newer_work, now),
+        goes_after: if now_asked {
+            now
+        } else {
+            goes_after(since, now)
+        },
         newer_work,
     })
 }
 
 const REMOVED_SELECT: &str = "books.removed_at AS rm_removed_at, br.since AS rm_since, \
-     br.newer_work AS rm_newer_work";
+     br.newer_work AS rm_newer_work, br.now_asked AS rm_now_asked";
+
+/// A file of the content store whose book was removed for good. It stays on disk until the
+/// reader removes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftBookFile {
+    pub sha256: String,
+    pub format: String,
+    pub original_name: Option<String>,
+    pub size: i64,
+    /// The title of the book it belonged to.
+    pub title: String,
+    pub left_at: i64,
+}
+
+/// A book removed for good, as this device knew it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneBook {
+    pub title: String,
+    pub authors: Vec<String>,
+}
+
+/// What a removal for good did, besides deleting the book.
+#[derive(Debug, Clone)]
+pub(crate) struct RemovedForGood {
+    pub book: GoneBook,
+    /// The book's cover file, which no other book uses: the caller removes it from disk.
+    pub orphaned_cover: Option<String>,
+}
+
+/// A notice of what a removal for good did, kept until the reader dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalNotice {
+    pub id: i64,
+    pub kind: RemovalNoticeKind,
+    pub book: GoneBook,
+    /// The new book of a [`RemovalNoticeKind::Moved`] notice, while it exists.
+    pub book_id: Option<i64>,
+    /// This device's clock for removals when it happened.
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalNoticeKind {
+    /// This device removed the book for good.
+    Removed,
+    /// Another device removed for good a book this device showed in the library: a restore made
+    /// here reached the server after the removal, or the removal had not reached this device.
+    RemovedElsewhere,
+    /// Work written here that the device removing the book never saw was moved to a new book in
+    /// Recently deleted, marked as newer work.
+    Moved,
+}
+
+impl RemovalNoticeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            RemovalNoticeKind::Removed => "removed",
+            RemovalNoticeKind::RemovedElsewhere => "removed_elsewhere",
+            RemovalNoticeKind::Moved => "moved",
+        }
+    }
+
+    fn parse(s: &str) -> Option<RemovalNoticeKind> {
+        Some(match s {
+            "removed" => RemovalNoticeKind::Removed,
+            "removed_elsewhere" => RemovalNoticeKind::RemovedElsewhere,
+            "moved" => RemovalNoticeKind::Moved,
+            _ => return None,
+        })
+    }
+}
+
+pub(crate) async fn add_notice(
+    conn: &mut sqlx::SqliteConnection,
+    kind: RemovalNoticeKind,
+    book: &GoneBook,
+    book_id: Option<i64>,
+    at: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO removal_notices (kind, title, authors, book_id, at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(kind.as_str())
+    .bind(&book.title)
+    .bind(serde_json::to_string(&book.authors)?)
+    .bind(book_id)
+    .bind(at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The book's title and authors as stored, `None` for no such book.
+pub(crate) async fn gone_book(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+) -> Result<Option<GoneBook>> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT title, authors FROM books WHERE id = ?")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(row.map(|(title, authors)| GoneBook {
+        title,
+        authors: serde_json::from_str(&authors).unwrap_or_default(),
+    }))
+}
+
+/// Removes book `id` for good in the caller's transaction, after which no row of it is left but
+/// what the reader keeps: its notes, with no book; its stored files, as files of no book, named
+/// by no synced field, so that the server can let them go once every device has; the content
+/// store's files, listed in `book_files_left`. Nothing is deleted from disk.
+pub(crate) async fn remove_for_good_in(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+    now: i64,
+) -> Result<RemovedForGood> {
+    let book = gone_book(&mut *conn, id)
+        .await?
+        .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))?;
+    // First, so that another device has it no later than the book's deletion.
+    if let Some(gid) = crate::sync::book_gid(&mut *conn, id).await? {
+        sqlx::query("INSERT OR IGNORE INTO books_gone (book, at) VALUES (?, ?)")
+            .bind(gid)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let on_lists = super::lists::lists_of_book(&mut *conn, id).await?;
+    sqlx::query("UPDATE notes SET book_id = NULL WHERE book_id = ?")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE store_files
+            SET content = NULL, book_id = NULL,
+                unreferenced_since = coalesce(unreferenced_since, ?2)
+          WHERE book_id = ?1",
+    )
+    .bind(id)
+    .bind(super::now_unix())
+    .execute(&mut *conn)
+    .await?;
+    // Deleted before the book, so that another device reads each of these deletions no later
+    // than the book's, and can tell work the remover saw from work it never did.
+    for table in [
+        "flashcards",
+        "highlights",
+        "reading_events",
+        "readings",
+        "copies",
+        "book_list_entries",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE book_id = ?"))
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    let cover: Option<String> =
+        sqlx::query_scalar("DELETE FROM books WHERE id = ? RETURNING cover_path")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    super::lists::compact_lists(&mut *conn, &on_lists).await?;
+    let mut orphaned_cover = None;
+    if let Some(path) = cover {
+        let others: i64 = sqlx::query_scalar("SELECT count(*) FROM books WHERE cover_path = ?")
+            .bind(&path)
+            .fetch_one(&mut *conn)
+            .await?;
+        if others == 0 {
+            orphaned_cover = Some(path);
+        }
+    }
+    add_notice(&mut *conn, RemovalNoticeKind::Removed, &book, None, now).await?;
+    if crate::sync::installed(&mut *conn).await? {
+        sqlx::query("INSERT OR IGNORE INTO removal_purge (id) VALUES (1)")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(RemovedForGood {
+        book,
+        orphaned_cover,
+    })
+}
 
 impl Storage {
     /// This device's time for removals, in unix seconds: the one clock every part of the rule
@@ -207,6 +400,154 @@ impl Storage {
         Ok(())
     }
 
+    /// Books due to go for good at `now` by this device's count, after id `after`, at most
+    /// `limit`, by id.
+    pub(crate) async fn due_removals(&self, now: i64, after: i64, limit: i64) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT books.id FROM books JOIN book_removals br ON br.book_id = books.id
+              WHERE {DUE_SQL} AND books.id > ?4 ORDER BY books.id LIMIT ?3"
+        ))
+        .bind(REMOVAL_WAIT_SECS)
+        .bind(now)
+        .bind(limit)
+        .bind(after)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// Removes book `id` for good in a transaction of its own, if it is still due at `now`;
+    /// `None` when it is not (restored, given newer work, or already gone).
+    pub(crate) async fn remove_if_due(&self, id: i64, now: i64) -> Result<Option<RemovedForGood>> {
+        let mut tx = self.pool().begin().await?;
+        // A write first, so the transaction holds the write lock from its first read.
+        settle_in(&mut tx, now).await?;
+        let due: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM books JOIN book_removals br ON br.book_id = books.id
+                             WHERE books.id = ?3 AND {DUE_SQL})"
+        ))
+        .bind(REMOVAL_WAIT_SECS)
+        .bind(now)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !due {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let removed = remove_for_good_in(&mut tx, id, now).await?;
+        tx.commit().await?;
+        Ok(Some(removed))
+    }
+
+    /// Asks for book `id`, in Recently deleted, to go for good at the next removal. False when it
+    /// is not in Recently deleted.
+    pub(crate) async fn ask_removal_now(&self, id: i64, now: i64) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        settle_in(&mut tx, now).await?;
+        let done = sqlx::query(
+            "UPDATE book_removals SET now_asked = 1
+              WHERE book_id = ? AND book_id IN (SELECT id FROM books WHERE removed_at IS NOT NULL)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Notices of removals for good, oldest first.
+    pub async fn removal_notices(&self) -> Result<Vec<RemovalNotice>> {
+        self.removal_notices_after(0).await
+    }
+
+    pub(crate) async fn removal_notices_after(&self, after: i64) -> Result<Vec<RemovalNotice>> {
+        let rows: Vec<(i64, String, String, String, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT id, kind, title, authors, book_id, at FROM removal_notices
+              WHERE id > ? ORDER BY id",
+        )
+        .bind(after)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, kind, title, authors, book_id, at)| {
+                Some(RemovalNotice {
+                    id,
+                    kind: RemovalNoticeKind::parse(&kind)?,
+                    book: GoneBook {
+                        title,
+                        authors: serde_json::from_str(&authors).unwrap_or_default(),
+                    },
+                    book_id,
+                    at,
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) async fn last_removal_notice(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM removal_notices")
+                .fetch_one(self.pool())
+                .await?,
+        )
+    }
+
+    /// Forgets a notice. False when there was none of that id.
+    pub async fn dismiss_removal_notice(&self, id: i64) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM removal_notices WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Files of the content store whose book was removed for good, still on disk, oldest first.
+    pub async fn left_book_files(&self) -> Result<Vec<LeftBookFile>> {
+        let rows: Vec<(String, String, Option<String>, i64, String, i64)> = sqlx::query_as(
+            "SELECT sha256, format, original_name, size, title, left_at FROM book_files_left
+              ORDER BY left_at, sha256",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(sha256, format, original_name, size, title, left_at)| LeftBookFile {
+                    sha256,
+                    format,
+                    original_name,
+                    size,
+                    title,
+                    left_at,
+                },
+            )
+            .collect())
+    }
+
+    pub(crate) async fn forget_left_book_file(&self, sha256: &str) -> Result<()> {
+        sqlx::query("DELETE FROM book_files_left WHERE sha256 = ?")
+            .bind(sha256)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn purge_owed(&self) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM removal_purge)")
+                .fetch_one(self.pool())
+                .await?,
+        )
+    }
+
+    pub(crate) async fn purge_done(&self) -> Result<()> {
+        sqlx::query("DELETE FROM removal_purge")
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Work a reader's own device that had not heard of the removal brought to `book`, such as
     /// highlights pulled from an e-reader: it is newer work, and the 30 days start again now. A
     /// book in the library is left as it is.
@@ -293,6 +634,8 @@ const WORK: [(&str, &str); 6] = [
 #[derive(Debug, Default)]
 pub(crate) struct BeforeApply {
     removed: Vec<i64>,
+    /// The highest book id before the apply: a book above it is one the apply brought.
+    max_book: i64,
     existing: std::collections::HashSet<(&'static str, i64)>,
 }
 
@@ -321,7 +664,14 @@ pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<Be
             existing.extend(ids.into_iter().map(|id| (collection, id)));
         }
     }
-    Ok(BeforeApply { removed, existing })
+    let max_book: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM books")
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(BeforeApply {
+        removed,
+        max_book,
+        existing,
+    })
 }
 
 /// What another device sent: rows of work an apply wrote are newer work on their books if those
@@ -344,9 +694,12 @@ pub(crate) async fn arrived_in(
     let mut books = Vec::new();
     if !removed.is_empty() {
         // A book removed before this apply takes any new work; one removed by it, as the trigger
-        // that recorded the removal judges, only work recorded after its removal.
+        // that recorded the removal judges, only work recorded after its removal. A book that
+        // first arrives already removed, with work, is work a device moved out of a book removed
+        // for good that it had not seen go.
         let mut judge = |book: i64, at: Option<i64>| {
             let newer = before.removed.contains(&book)
+                || book > before.max_book
                 || matches!((removed.get(&book), at), (Some(r), Some(at)) if at > *r);
             if newer && !books.contains(&book) {
                 books.push(book);
@@ -449,23 +802,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_end_is_counted_from_the_earlier_of_the_removal_and_its_arrival() {
+    fn the_end_is_counted_from_when_this_device_learned_of_the_removal() {
         let day = 86_400;
-        assert_eq!(
-            goes_after(10 * day, Some(12 * day), false, 13 * day),
-            40 * day
-        );
-        // A removal dated ahead of this device's clock does not move the end later than the
-        // device's own count.
-        assert_eq!(
-            goes_after(400 * day, Some(12 * day), false, 13 * day),
-            42 * day
-        );
-        // Newer work restarts the count from its arrival.
-        assert_eq!(
-            goes_after(10 * day, Some(20 * day), true, 21 * day),
-            50 * day
-        );
-        assert_eq!(goes_after(10 * day, None, true, 21 * day), 51 * day);
+        assert_eq!(goes_after(Some(12 * day), 13 * day), 42 * day);
+        // Newer work restarts the count from its arrival, which `since` holds.
+        assert_eq!(goes_after(Some(20 * day), 21 * day), 50 * day);
+        assert_eq!(goes_after(None, 21 * day), 51 * day);
     }
 }

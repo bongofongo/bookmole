@@ -114,6 +114,7 @@ pub fn page(screen: Screen) -> Help {
                         "z",
                         "list Recently deleted, where a removed book waits 30 days",
                     ),
+                    ("X", "in Recently deleted, remove the book for good now"),
                 ],
             }],
         },

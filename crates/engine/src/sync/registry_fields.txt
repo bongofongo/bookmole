@@ -37,6 +37,8 @@ books.series_index
 books.subjects
 books.title
 books.translators
+books_gone.at
+books_gone.book
 citations.created_at
 citations.highlight_id
 citations.note_id

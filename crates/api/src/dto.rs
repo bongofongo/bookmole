@@ -8216,6 +8216,145 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub note_files: Option<NoteFilesOutcomeDto>,
+    /// Books this device removed for good once the sync had read the whole log (their 30 days
+    /// were over here, or the reader asked to remove them now); the sync sent it, and other
+    /// devices follow at their next sync. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub removed_for_good: Option<Vec<GoneBookDto>>,
+    /// Books another device removed for good while this device showed them in the library: a
+    /// restore made here reached the server after the removal, or the removal had not reached
+    /// this device. Their notes stay, with no book. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub removed_elsewhere: Option<Vec<GoneBookDto>>,
+    /// New books in Recently deleted holding work written here on a book another device removed
+    /// for good without having seen that work. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub late_work_moved: Option<Vec<i64>>,
+}
+
+/// A book removed for good, as this device knew it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoneBookDto {
+    pub title: String,
+    pub authors: Vec<String>,
+}
+
+impl From<bookmole::GoneBook> for GoneBookDto {
+    fn from(b: bookmole::GoneBook) -> Self {
+        let bookmole::GoneBook { title, authors } = b;
+        GoneBookDto { title, authors }
+    }
+}
+
+wire_enum! {
+    /// What a removal for good did: `removed`, this device removed the book; `removed_elsewhere`,
+    /// another device removed a book this device showed in the library (a restore made here
+    /// reached the server after the removal, or the removal had not reached this device);
+    /// `moved`, work written here that the device removing the book never saw was moved to a new
+    /// book in Recently deleted.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    RemovalNoticeKindDto <=> bookmole::RemovalNoticeKind { Removed, RemovedElsewhere, Moved }
+}
+
+/// A notice of what a removal for good did, kept until it is dismissed.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalNoticeDto {
+    pub id: i64,
+    pub kind: RemovalNoticeKindDto,
+    pub book: GoneBookDto,
+    /// `moved`: the new book, while it exists.
+    #[serde(default)]
+    pub book_id: Option<i64>,
+    /// Unix seconds, by this device's clock.
+    pub at: i64,
+}
+
+impl From<bookmole::RemovalNotice> for RemovalNoticeDto {
+    fn from(n: bookmole::RemovalNotice) -> Self {
+        let bookmole::RemovalNotice {
+            id,
+            kind,
+            book,
+            book_id,
+            at,
+        } = n;
+        RemovalNoticeDto {
+            id,
+            kind: kind.into(),
+            book: book.into(),
+            book_id,
+            at,
+        }
+    }
+}
+
+wire_enum! {
+    /// What `DeleteBook` did: `removed`, the book is gone for good here and other devices follow
+    /// at their next sync; `after_sync`, the library syncs and the sync that must come first
+    /// could not be had, so the book waits in Recently deleted, asked to go, until the next sync;
+    /// `restored_elsewhere`, that sync showed another device had brought the book back, and it
+    /// is in the library.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    RemovedNowDto <=> bookmole::RemovedNow { Removed, AfterSync, RestoredElsewhere }
+}
+
+/// A file of the content store whose book was removed for good. It stays on disk at `path`
+/// until the reader removes it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftBookFileDto {
+    pub sha256: String,
+    pub format: String,
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub size: i64,
+    /// The title of the book it belonged to.
+    pub title: String,
+    /// Unix seconds.
+    pub left_at: i64,
+    pub path: String,
+}
+
+/// What `RemoveFileOfNoBook` did.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedFileDto {
+    /// Where the file was.
+    pub path: String,
+    /// A synced field still names the file, so the server keeps its copy while one does;
+    /// otherwise the server's copy goes once every device has let go of it.
+    pub still_named: bool,
+}
+
+impl From<bookmole::RemovedFile> for RemovedFileDto {
+    fn from(r: bookmole::RemovedFile) -> Self {
+        let bookmole::RemovedFile { path, still_named } = r;
+        RemovedFileDto {
+            path: path.to_string_lossy().into_owned(),
+            still_named,
+        }
+    }
 }
 
 wire_enum! {
@@ -8361,6 +8500,9 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             too_large,
             covers,
             note_files,
+            removed_for_good,
+            removed_elsewhere,
+            late_work_moved,
         } = o;
         SyncOutcomeDto {
             received,
@@ -8378,6 +8520,9 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             too_large: Some(map_vec(too_large)),
             covers: covers.map(Into::into),
             note_files: note_files.map(Into::into),
+            removed_for_good: Some(map_vec(removed_for_good)),
+            removed_elsewhere: Some(map_vec(removed_elsewhere)),
+            late_work_moved: Some(late_work_moved),
         }
     }
 }
@@ -9087,9 +9232,10 @@ pub struct RemovedBookDto {
     pub book: BookDto,
     /// When it was removed, unix seconds, by the clock of the device that removed it.
     pub removed_at: i64,
-    /// The earliest this device expects it to go for good, unix seconds. Every device counts 30
-    /// days from when it learned of the removal (or of newer work), so it may go later, never
-    /// sooner.
+    /// When this device removes it for good, unix seconds by its own clock: 30 days after it
+    /// learned of the removal or of newer work, at the first sync after that which reads the
+    /// whole log (for a library that does not sync, at open or on the daemon's tick). Another
+    /// device counts by its own clock and may remove it sooner; that removal then arrives here.
     pub goes_after: i64,
     /// Work on the book (a highlight, a note, a reading, a day read, a card, a copy) was written
     /// or arrived after it was removed; its 30 days started again then.

@@ -299,7 +299,7 @@ async fn three_engines_share_what_each_writes_and_derive_the_same_from_it() {
         files
     };
     a.engine
-        .delete_book(book(&a, "Felix Holt").await)
+        .delete_book_via(book(&a, "Felix Holt").await, |_| Ok(server.clone()))
         .await
         .unwrap();
     converge(&all, &server).await;
@@ -457,7 +457,7 @@ async fn a_pull_that_fails_part_way_keeps_nothing_it_did_not_commit_and_the_next
 
     let lagging = server.log_len();
     a.engine
-        .delete_book(book(&a, "Romola").await)
+        .delete_book_via(book(&a, "Romola").await, |_| Ok(server.clone()))
         .await
         .unwrap();
     sync(&a, &server).await;
@@ -720,7 +720,10 @@ async fn what_a_failed_sync_left_to_do_is_done_after_a_restart() {
         cover_file(&b, book(&b, "Romola").await).await,
     ];
 
-    a.engine.delete_book(romola).await.unwrap();
+    a.engine
+        .delete_book_via(romola, |_| Ok(server.clone()))
+        .await
+        .unwrap();
     a.engine
         .storage()
         .enrich_book(

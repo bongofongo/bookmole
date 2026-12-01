@@ -356,6 +356,17 @@ pub struct SyncOutcome {
     /// What happened to notes' files once the rows were synced: written from what other devices
     /// sent, or kept and left for the reader. `None` when no file was written, kept or left.
     pub note_files: Option<crate::note_files::NoteFilesOutcome>,
+    /// Books this device removed for good once the sync had read the whole log: their 30 days in
+    /// Recently deleted were over here, or the reader asked to remove them now. The sync sent
+    /// their removal; other devices follow at their next sync.
+    pub removed_for_good: Vec<crate::GoneBook>,
+    /// Books another device removed for good while this device showed them in the library: a
+    /// restore made here reached the server after the removal, or the removal had not reached
+    /// this device. Their notes stay, with no book.
+    pub removed_elsewhere: Vec<crate::GoneBook>,
+    /// New books in Recently deleted, each holding work written here on a book another device
+    /// removed for good without having seen that work. Marked as newer work.
+    pub late_work_moved: Vec<i64>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -1179,9 +1190,19 @@ impl Engine {
         self.name_this_device(&identity).await;
         receiver.held = held.carried(&receiver.pace());
         held.last = None;
-        let result = self
+        let noticed = self.storage.last_removal_notice().await?;
+        let result = match self
             .sync_rounds(held, &identity, &transport, &mut receiver)
-            .await;
+            .await
+        {
+            Ok(outcome) => {
+                let outcome = self
+                    .remove_after_sync(held, &identity, &transport, &mut receiver, outcome)
+                    .await;
+                self.say_removals(outcome, noticed).await
+            }
+            Err(e) => Err(e),
+        };
         if result.is_ok() {
             held.last = Some((receiver.held, std::time::Instant::now()));
         }
@@ -1197,6 +1218,172 @@ impl Engine {
             Err(_) => {}
         }
         Ok((result, identity, transport))
+    }
+
+    /// The removal that follows a sync which read the whole log: the file fields of books
+    /// removed for good here before are cleared, every book due by this device's count is removed
+    /// for good, and the sync runs again at once to send that, which narrows the time in which a
+    /// restore made elsewhere can lose to it. A sync whose pull stopped short removes nothing. A
+    /// failure is logged and leaves the rest to the next sync: what was removed is kept, and its
+    /// removal goes with whatever sync comes next.
+    async fn remove_after_sync<T: Transport>(
+        &self,
+        held: &mut Held,
+        identity: &Identity,
+        transport: &T,
+        receiver: &mut Receiver,
+        mut outcome: SyncOutcome,
+    ) -> SyncOutcome {
+        if outcome.blocked || outcome.needs_update {
+            return outcome;
+        }
+        let mut again = self.purge_removed(identity).await;
+        let gone = match self.remove_due().await {
+            Ok(gone) => gone,
+            Err(error) => {
+                tracing::warn!(class = ?crate::ErrorClass::from(&error), "could not remove books for good");
+                Vec::new()
+            }
+        };
+        again |= !gone.is_empty();
+        for round in 0..2 {
+            if !again {
+                break;
+            }
+            match self.sync_rounds(held, identity, transport, receiver).await {
+                Ok(next) => fold_outcome(&mut outcome, next),
+                Err(error) => {
+                    tracing::warn!(class = ?crate::ErrorClass::from(&error), "could not send books removed for good; the next sync sends them");
+                    break;
+                }
+            }
+            again = round == 0 && !gone.is_empty() && self.purge_removed(identity).await;
+        }
+        outcome
+    }
+
+    /// Fills the outcome's removals from the notices written since `after`.
+    async fn say_removals(&self, mut outcome: SyncOutcome, after: i64) -> Result<SyncOutcome> {
+        for notice in self.storage.removal_notices_after(after).await? {
+            match notice.kind {
+                crate::RemovalNoticeKind::Removed => outcome.removed_for_good.push(notice.book),
+                crate::RemovalNoticeKind::RemovedElsewhere => {
+                    outcome.removed_elsewhere.push(notice.book);
+                }
+                crate::RemovalNoticeKind::Moved => {
+                    outcome.late_work_moved.extend(notice.book_id);
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Clears, through the kernel's purge, the file fields of books removed for good here once
+    /// their deletion is collected, so that no change names their covers and the server can let
+    /// them go once every device has. Whether anything was cleared, which a sync must send. A
+    /// failure is logged, and the purge stays owed.
+    async fn purge_removed(&self, identity: &Identity) -> bool {
+        match self.purge_removed_in(identity).await {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                tracing::warn!(class = ?crate::ErrorClass::from(&error), "could not clear the files of books removed for good");
+                false
+            }
+        }
+    }
+
+    async fn purge_removed_in(&self, identity: &Identity) -> Result<bool> {
+        if !self.storage.purge_owed().await? {
+            return Ok(false);
+        }
+        let replica = replica()?;
+        let mut from = None;
+        let mut cleared = false;
+        loop {
+            let mut conn = self.storage.pool().acquire().await?;
+            let purged = replica
+                .purge_step(&mut conn, u64::MAX, from.as_ref(), PURGE_ROWS)
+                .await
+                .map_err(kernel_error)?;
+            fongo_sync_client::note_files(
+                &mut conn,
+                identity.credentials.library_id(),
+                &purged.files,
+                now(),
+            )
+            .await
+            .map_err(engine_error)?;
+            cleared |= purged.cleared > 0;
+            match purged.next {
+                Some(next) => from = Some(next),
+                None => break,
+            }
+        }
+        self.storage.purge_done().await?;
+        Ok(cleared)
+    }
+
+    /// The removal for a library that does not sync, at open and from the daemon's tick: every
+    /// book due is removed for good. Nothing for a library that syncs, whose removals follow its
+    /// syncs, nor while another engine on the data directory holds the turn.
+    pub(crate) async fn remove_due_unsynced(&self) -> Result<Vec<crate::GoneBook>> {
+        if self.sync_installed().await? {
+            return Ok(Vec::new());
+        }
+        let Ok(_turn) = self.sync.held.try_lock() else {
+            return Ok(Vec::new());
+        };
+        let _lock = if self.in_memory() {
+            None
+        } else {
+            match self.sync_lock() {
+                Err(EngineError::Sync(SyncError::Busy)) => return Ok(Vec::new()),
+                lock => Some(lock?),
+            }
+        };
+        self.remove_due().await
+    }
+
+    /// Removes a book for good now, wherever it is: in the library, it is first put in Recently
+    /// deleted. It goes by the same removal as a book whose 30 days are over, and on the same
+    /// terms: where the library syncs, only right after a sync that read the whole log, so a sync
+    /// runs first, and runs again to send the removal. Its notes stay, with no book; no file is
+    /// deleted from disk.
+    pub async fn delete_book(&self, id: i64) -> Result<crate::RemovedNow> {
+        self.delete_book_via(id, HttpTransport::new).await
+    }
+
+    pub(crate) async fn delete_book_via<T: Transport>(
+        &self,
+        id: i64,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<crate::RemovedNow> {
+        let now = self.removal_now();
+        if self.storage.get_book(id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {id}")));
+        }
+        self.storage.remove_book(id, now).await?;
+        self.storage.ask_removal_now(id, now).await?;
+        if self.sync_installed().await? {
+            if let Err(error) = self.sync_now_with(transport, Receiver::default()).await {
+                tracing::warn!(class = ?crate::ErrorClass::from(&error), "the sync before removing a book for good failed; it goes after the next");
+            }
+        } else {
+            let _turn = self.sync.held.lock().await;
+            let _lock = if self.in_memory() {
+                None
+            } else {
+                Some(self.sync_lock_within(LEAVE_WAIT).await?)
+            };
+            self.remove_due().await?;
+        }
+        Ok(if self.storage.get_book(id).await?.is_none() {
+            crate::RemovedNow::Removed
+        } else if self.storage.is_removed(id).await? {
+            crate::RemovedNow::AfterSync
+        } else {
+            crate::RemovedNow::RestoredElsewhere
+        })
     }
 
     async fn sync_rounds<T: Transport>(
@@ -1527,6 +1714,48 @@ pub(super) async fn prepare(
     #[cfg(not(test))]
     let _ = timing;
     Ok(collected)
+}
+
+/// Deleted entities one step of the kernel's purge looks at.
+const PURGE_ROWS: usize = 200;
+
+/// Adds what a later sync of the same run did to `into`.
+fn fold_outcome(into: &mut SyncOutcome, later: SyncOutcome) {
+    into.received |= later.received;
+    into.sent |= later.sent;
+    into.held = later.held;
+    for c in later.conflicts {
+        if !into
+            .conflicts
+            .iter()
+            .any(|k| (&k.row, &k.field) == (&c.row, &c.field))
+        {
+            into.conflicts.push(c);
+        }
+    }
+    into.blocked |= later.blocked;
+    for n in later.refused_notes {
+        if !into.refused_notes.contains(&n) {
+            into.refused_notes.push(n);
+        }
+    }
+    for b in later.covers_to_fetch {
+        if !into.covers_to_fetch.contains(&b) {
+            into.covers_to_fetch.push(b);
+        }
+    }
+    into.duplicates_arrived = match (into.duplicates_arrived, later.duplicates_arrived) {
+        (Some(a), Some(b)) => Some(a || b),
+        (Some(true), None) | (None, Some(true)) => Some(true),
+        _ => None,
+    };
+    into.needs_update |= later.needs_update;
+    into.copied_here |= later.copied_here;
+    into.copied_elsewhere |= later.copied_elsewhere;
+    into.too_large = later.too_large;
+    if later.note_files.is_some() {
+        into.note_files = later.note_files;
+    }
 }
 
 /// One step of installing or collecting in a transaction of its own, which takes the write lock

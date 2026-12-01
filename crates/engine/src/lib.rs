@@ -144,6 +144,7 @@ pub use plugin::{
 pub use progress::{Fraction, FractionSource, Progress};
 pub use providers::googlebooks::verify_key as verify_google_key;
 pub use providers::{ProviderId, SearchRequest};
+pub use removal::{RemovedFile, RemovedNow};
 pub use search::held::Held;
 pub use search::session::{
     Correction, HeldList, HeldRow, ProviderState, ProviderStatus, QueryReading, SearchScope,
@@ -166,6 +167,7 @@ pub use storage::{
     parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
+pub use storage::{GoneBook, LeftBookFile, RemovalNotice, RemovalNoticeKind};
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_server;
@@ -621,6 +623,9 @@ impl Engine {
             covers: images::CoverClient::new()?,
         };
         engine.move_sync_secret_to_keychain().await;
+        if let Err(e) = engine.remove_due_unsynced().await {
+            tracing::warn!(class = ?ErrorClass::from(&e), "could not remove books for good");
+        }
         Ok(engine)
     }
 
@@ -1162,22 +1167,6 @@ impl Engine {
             }
         };
         Ok(inside.then_some(book))
-    }
-
-    /// Deletes a book, its cover and the ebook files it owned in the content store.
-    /// Files are listed before the delete; a cover is removed only when no other book references it.
-    /// A file in the book store stays on disk, recorded as unreferenced.
-    pub async fn delete_book(&self, id: i64) -> Result<()> {
-        let files = self.storage.book_files(id).await?;
-        if let Some(cover) = self.storage.delete_book(id).await? {
-            let cover = PathBuf::from(cover);
-            std::fs::remove_file(images::thumb_path_of(&cover)).ok();
-            std::fs::remove_file(cover).ok();
-        }
-        for file in &files {
-            std::fs::remove_file(self.file_path(file)).ok();
-        }
-        Ok(())
     }
 
     /// Downloads the cover at the book's URL and makes it the cover of the stored book, adding
@@ -4321,6 +4310,13 @@ mod finish_instant_tests {
             }
         }
     }
+}
+
+/// Removes a cover file and its thumbnail, once no book uses it.
+pub(crate) fn drop_cover_file(cover: &str) {
+    let cover = PathBuf::from(cover);
+    std::fs::remove_file(images::thumb_path_of(&cover)).ok();
+    std::fs::remove_file(cover).ok();
 }
 
 #[cfg(test)]

@@ -117,13 +117,13 @@ async fn transfer_of(d: &Device, file: i64) -> FileTransfer {
         .unwrap()
 }
 
+/// `None` too for a file sync does not list.
 async fn let_go_of(d: &Device, file: i64) -> Option<LetGo> {
     let sync = d.engine.stored_file_sync(None).await.unwrap();
     sync.files
         .iter()
         .find(|f| f.file.id == file)
-        .map(|f| f.let_go)
-        .unwrap()
+        .and_then(|f| f.let_go)
 }
 
 /// Every file under `root`, relative, but the store's own marker.
@@ -719,9 +719,16 @@ async fn a_copy_of_a_removed_books_file_is_never_let_go() {
     shared(&server, &a, &b, b"Casaubon").await;
     let book = book_on(&a).await;
     let file = only_file(&a, book).await;
-    a.engine.delete_book(book).await.unwrap();
+    a.engine
+        .delete_book_via(book, |_| Ok(server.clone()))
+        .await
+        .unwrap();
     sync(&a, &server).await;
-    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::NoBook));
+    assert_eq!(
+        let_go_of(&a, file.id).await,
+        None,
+        "sync no longer carries it"
+    );
     let refused = a
         .engine
         .drop_stored_file_copy_via(file.id, |_| Ok(server.clone()))
@@ -842,34 +849,35 @@ async fn an_ask_whose_book_goes(removed_on_a: bool) {
     let cut = fetch(&b, &server, file).await;
     assert!(matches!(cut, FetchOutcome::Waiting { .. }), "{cut:?}");
     if removed_on_a {
-        a.engine.delete_book(book_on(&a).await).await.unwrap();
+        a.engine
+            .delete_book_via(book_on(&a).await, |_| Ok(server.clone()))
+            .await
+            .unwrap();
         sync(&a, &server).await;
     } else {
-        b.engine.delete_book(book).await.unwrap();
+        b.engine
+            .delete_book_via(book, |_| Ok(server.clone()))
+            .await
+            .unwrap();
     }
+    // Removed for good, the book names its file no more: what was asked for is forgotten, and
+    // the partial download goes, since this device never held the file.
     settled_within_two_syncs(&b, &server).await;
     let unreferenced = b.engine.unreferenced_stored_files().await.unwrap();
-    let [kept] = unreferenced.as_slice() else {
+    let [record] = unreferenced.as_slice() else {
         panic!("{unreferenced:?}");
     };
-    assert_eq!(kept.id, file);
-    assert_eq!(kept.presence, Presence::Present);
-    assert!(
-        kept.rel_path
-            .as_deref()
-            .is_some_and(|p| p.starts_with(crate::book_store::BOOKLESS)),
-        "{kept:?}"
-    );
-    assert_eq!(std::fs::read(kept.path.as_ref().unwrap()).unwrap(), bytes);
+    assert_eq!(record.id, file);
+    assert_ne!(record.presence, Presence::Present);
 }
 
 #[tokio::test]
-async fn a_download_whose_book_was_removed_here_is_kept_and_ends() {
+async fn a_download_whose_book_was_removed_here_ends() {
     an_ask_whose_book_goes(false).await;
 }
 
 #[tokio::test]
-async fn a_download_whose_book_was_removed_elsewhere_is_kept_and_ends() {
+async fn a_download_whose_book_was_removed_elsewhere_ends() {
     an_ask_whose_book_goes(true).await;
 }
 
@@ -1257,7 +1265,10 @@ async fn letting_a_copy_go_does_what_its_hint_said() {
     shared(&server, &a, &b, b"Casaubon").await;
     let gone = book_on(&a).await;
     let file = only_file(&a, gone).await;
-    a.engine.delete_book(gone).await.unwrap();
+    a.engine
+        .delete_book_via(gone, |_| Ok(server.clone()))
+        .await
+        .unwrap();
     sync(&a, &server).await;
     seen.push(("no book", hint_then_drop(&a, &server, file.id).await));
 
@@ -1288,7 +1299,7 @@ async fn letting_a_copy_go_does_what_its_hint_said() {
             ("same size", Some(LetGo::Ask)),
             ("not here", None),
             ("on the server", Some(LetGo::Ask)),
-            ("no book", Some(LetGo::NoBook)),
+            ("no book", None),
             ("sync off", Some(LetGo::FilesDoNotMove)),
             ("not carried", Some(LetGo::NotCarried)),
         ]

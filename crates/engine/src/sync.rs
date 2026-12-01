@@ -52,7 +52,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .local_dependent("book_files", "book_id")
             .local_dependent("device_books", "book_id")
             .local_dependent("cover_backfill", "book_id")
-            .local_dependent("book_removals", "book_id"),
+            .local_dependent("book_removals", "book_id")
+            .local_dependent("removal_notices", "book_id"),
         Collection::minted("rating_scales", "rating_scales", "id")
             .field("name")
             .field("min")
@@ -233,6 +234,10 @@ pub(crate) fn registry() -> Result<Registry> {
         Collection::natural("device_names", "device_names", &["device_id"])
             .field("device_id")
             .field("name"),
+        // Says that a book's deletion is a removal for good, not a fold.
+        Collection::natural("books_gone", "books_gone", &["book"])
+            .field("book")
+            .field("at"),
     ])
     .map_err(kernel)
 }
@@ -272,6 +277,7 @@ pub(crate) async fn replica_of_columns(
             .fetch_all(&mut *conn)
             .await
             .unwrap();
+    collections.retain(|c| tables.contains(&c.table));
     for c in &mut collections {
         let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
             .bind(&c.table)
@@ -282,6 +288,18 @@ pub(crate) async fn replica_of_columns(
         c.local_dependents.retain(|(t, _)| tables.contains(t));
     }
     Replica::new(Registry::new(collections).unwrap())
+}
+
+/// The id in sync of book `id`, in hex, where the library syncs and the book has been collected.
+pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Option<String>> {
+    if !installed(&mut *conn).await? {
+        return Ok(None);
+    }
+    Ok(replica()?
+        .gid_of(conn, "books", id)
+        .await
+        .map_err(kernel)?
+        .map(|g| g.to_hex()))
 }
 
 /// Whether sync was ever installed on this database. Asked before anything writes to it.
@@ -570,6 +588,7 @@ async fn apply_and_repair(
     let before = crate::storage::removals_before_apply(conn)
         .await
         .map_err(application)?;
+    let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
     let mut touched = applied.touched.clone();
     for _ in 0..SETTLE_ROUNDS {
@@ -592,6 +611,7 @@ async fn apply_and_repair(
     crate::storage::removals_arrived(conn, &touched, &before, now)
         .await
         .map_err(application)?;
+    departures::after(conn, &departing, now).await?;
     let contested: Vec<i64> = applied
         .conflicts
         .iter()
@@ -846,6 +866,7 @@ pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
 
 mod auto;
 mod cover_store;
+mod departures;
 mod devices;
 mod file_store;
 mod files;
@@ -900,6 +921,8 @@ mod note_file_tests;
 mod notice_tests;
 #[cfg(test)]
 mod removal_tests;
+#[cfg(test)]
+mod removed_for_good_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
 #[cfg(any(test, feature = "internals"))]

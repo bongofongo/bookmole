@@ -81,6 +81,33 @@ impl Cli {
         }
     }
 
+    /// As `try_run`, with `input` on stdin.
+    fn try_run_with_input(&self, args: &[&str], input: &str) -> Out {
+        use std::io::Write as _;
+        let mut child = self
+            .command()
+            .args(["--data-dir", self.data_dir().to_str().unwrap()])
+            .args(args)
+            .current_dir(self.data_dir())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("the binary ends");
+        Out {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
     fn run(&self, args: &[&str]) -> Out {
         let out = self.try_run(args);
         assert!(
@@ -380,7 +407,7 @@ fn a_removed_book_waits_in_recently_deleted_until_restored() {
     shown.has("bookmole removed");
     cli.run(&["removed"])
         .has("A Rated Book")
-        .has("goes no sooner than");
+        .has("goes for good here after");
 
     cli.run(&["restore", "Rated"]).has("restored");
     cli.run(&["list"]).has("A Rated Book");
@@ -388,6 +415,37 @@ fn a_removed_book_waits_in_recently_deleted_until_restored() {
     let again = cli.try_run(&["restore", &id]);
     assert!(!again.ok);
     again.has("nothing in Recently deleted matches");
+}
+
+#[test]
+fn rm_now_removes_a_book_for_good_only_once_its_title_is_typed() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let id = cli.run(&["list"]).book_id();
+
+    let declined = cli.try_run_with_input(&["rm", &id, "--now"], "Middlemarch\n");
+    assert!(declined.ok);
+    declined
+        .has("removes")
+        .has("its notes stay, with no book")
+        .has("cannot be restored")
+        .has("kept.");
+    cli.run(&["list"]).has("A Rated Book");
+    let silent = cli.try_run(&["rm", &id, "--now"]);
+    silent.has("kept.");
+    cli.run(&["list"]).has("A Rated Book");
+
+    // From Recently deleted too.
+    cli.run(&["rm", &id, "--yes"]);
+    let done = cli.try_run_with_input(&["rm", &id, "--now"], "a rated book\n");
+    assert!(done.ok, "{}", done.stderr);
+    done.has("removed A Rated Book for good");
+    cli.run(&["list"]).has("library is empty");
+    cli.run(&["removed"]).has("Recently deleted is empty");
+    let gone = cli.try_run(&["rm", &id, "--now", "--yes"]);
+    assert!(!gone.ok);
 }
 
 #[test]

@@ -136,11 +136,49 @@ pub async fn remove(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
     }
     let removed = engine.remove_book(id).await?;
     println!(
-        "moved {} to Recently deleted; it goes for good no sooner than {}",
+        "moved {} to Recently deleted; this computer removes it for good after {}",
         book.display_title(),
         render::date(removed.goes_after)
     );
     println!("    bookmole restore {id}");
+    Ok(())
+}
+
+/// Removes a book for good now, from the library or Recently deleted, after showing what goes
+/// and asking for its title.
+pub async fn remove_now(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
+    let book = match resolve_one(engine, selector).await {
+        Ok(book) => book,
+        Err(_) => resolve_removed(engine, selector).await?.book,
+    };
+    let id = book.id.expect("stored book has id");
+    let title = book.display_title().to_string();
+    println!(
+        "removes {} for good, now, on every device:",
+        render::book_line(&book)
+    );
+    println!("  its highlights, readings, copies, cards and places on lists go;");
+    println!("  its notes stay, with no book; no file is deleted from disk.");
+    println!("  it cannot be restored.");
+    if !yes {
+        let typed = prompt::get_user_input(&format!("type the title ({title}) to remove it: "))?;
+        if typed.trim().to_lowercase() != title.trim().to_lowercase() {
+            println!("kept.");
+            return Ok(());
+        }
+    }
+    match engine.delete_book(id).await? {
+        bookmole::RemovedNow::Removed => {
+            println!("removed {title} for good; other devices follow at their next sync");
+        }
+        bookmole::RemovedNow::AfterSync => println!(
+            "{title} waits in Recently deleted and goes for good after the next sync \
+             (bookmole sync)"
+        ),
+        bookmole::RemovedNow::RestoredElsewhere => {
+            println!("another device brought {title} back before it could go; it is in the library")
+        }
+    }
     Ok(())
 }
 
@@ -191,7 +229,7 @@ pub async fn removed(engine: &Engine) -> Result<()> {
             ""
         };
         println!(
-            "{}  removed {}, goes no sooner than {}{newer}",
+            "{}  removed {}, goes for good here after {}{newer}",
             render::book_line(&r.book),
             render::date(r.removed_at),
             render::date(r.goes_after),
