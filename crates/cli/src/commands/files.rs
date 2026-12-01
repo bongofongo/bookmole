@@ -138,7 +138,20 @@ pub async fn add(engine: &Engine, book: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn list(engine: &Engine, book: &str) -> Result<()> {
+pub async fn list(engine: &Engine, book: Option<&str>) -> Result<()> {
+    let Some(book) = book else {
+        let files = engine.all_stored_files(-1, 0).await?;
+        if files.is_empty() {
+            println!("the book store records no file yet: bookmole files add BOOK PATH");
+            return Ok(());
+        }
+        for f in &files {
+            let title = f.book_title.as_deref().unwrap_or("");
+            println!("{}  {title}", file_line(f));
+        }
+        hint_beside(&files);
+        return Ok(());
+    };
     let book = resolve_one(engine, book).await?;
     let id = book.id.expect("a stored book has an id");
     let files = engine.stored_files(id).await?;

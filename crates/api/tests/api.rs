@@ -4476,6 +4476,18 @@ async fn the_book_store_crosses_the_seam() {
         panic!("StoredFiles answers StoredFiles");
     };
     assert_eq!(listed[0].presence, PresenceDto::Present);
+    assert_eq!(listed[0].book_title.as_deref(), Some("Station Eleven"));
+
+    let Response::StoredFiles(all) = ok(api
+        .dispatch(Request::AllStoredFiles {
+            limit: -1,
+            offset: 0,
+        })
+        .await)
+    else {
+        panic!("AllStoredFiles answers StoredFiles");
+    };
+    assert_eq!(all, listed);
 
     std::fs::rename(&chosen, elsewhere.path().join("unplugged")).unwrap();
     let err = api

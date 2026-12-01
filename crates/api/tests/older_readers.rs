@@ -33,3 +33,39 @@ fn the_calibre_copys_totals_are_ignored_by_an_older_reader_and_null_from_an_olde
     assert_eq!(from_older.total_files, None);
     assert_eq!(from_older.total_bytes, None);
 }
+
+#[test]
+fn a_stored_files_book_title_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{PresenceDto, StoredFileDto};
+    #[derive(Deserialize)]
+    struct Before {
+        id: i64,
+        book_id: Option<i64>,
+        presence: PresenceDto,
+    }
+    let newer = StoredFileDto {
+        id: 7,
+        book_id: Some(3),
+        book_title: Some("Middlemarch".into()),
+        format: "epub".into(),
+        sha256: "ab".into(),
+        size: 4,
+        original_name: None,
+        added_at: 1,
+        unreferenced_since: None,
+        rel_path: None,
+        path: None,
+        presence: PresenceDto::NotHere,
+        verified_at: None,
+        damaged_at: None,
+        planned_path: None,
+    };
+    let read: Before = older(&newer);
+    assert_eq!((read.id, read.book_id), (7, Some(3)));
+    assert_eq!(read.presence, PresenceDto::NotHere);
+
+    let mut wire = serde_json::to_value(&newer).unwrap();
+    wire.as_object_mut().unwrap().remove("book_title");
+    let from_older: StoredFileDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.book_title, None);
+}

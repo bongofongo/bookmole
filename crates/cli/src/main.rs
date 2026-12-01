@@ -351,8 +351,9 @@ enum FilesCmd {
     },
     /// Copy a file into the book store for a book
     Add { book: String, path: PathBuf },
-    /// A book's files in the book store, and whether this computer holds each
-    List { book: String },
+    /// A book's files in the book store, or every file it records, and whether this computer
+    /// holds each; sizes are compared, contents are not read
+    List { book: Option<String> },
     /// Hash the book store's files (one book's, or all) and say which changed
     Verify { book: Option<String> },
     /// Files whose book was removed; they stay on disk
@@ -710,7 +711,7 @@ async fn main() -> Result<()> {
                 adopt,
             } => commands::files::location(&engine, path.as_deref(), default, adopt).await?,
             FilesCmd::Add { book, path } => commands::files::add(&engine, &book, &path).await?,
-            FilesCmd::List { book } => commands::files::list(&engine, &book).await?,
+            FilesCmd::List { book } => commands::files::list(&engine, book.as_deref()).await?,
             FilesCmd::Verify { book } => commands::files::verify(&engine, book.as_deref()).await?,
             FilesCmd::Unreferenced => commands::files::unreferenced(&engine).await?,
             FilesCmd::CopyFromCalibre { yes } => commands::files::copy(&engine, yes).await?,
