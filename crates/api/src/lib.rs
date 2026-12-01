@@ -1584,17 +1584,31 @@ impl Api {
 
     /// Run one call and produce a reply that is always well-formed; never returns `Err`.
     pub async fn call(&self, call: Call) -> Reply {
-        // Boxed: `dispatch`'s future is as large as its largest arm, and a caller's own future,
-        // often on a thread's stack, would hold it whole.
-        match Box::pin(self.dispatch(call.request)).await {
+        match self.dispatch(call.request).await {
             Ok(response) => Reply::ok(call.id, response),
             Err(error) => Reply::err(call.id, error),
         }
     }
 
     /// One arm per request, and no arm decides anything: a rule here would skip in-process callers.
-    #[expect(clippy::too_many_lines)]
     pub async fn dispatch(&self, request: Request) -> ApiResult<Response> {
+        // The arms are split in parts, and only the part a request needs is polled, boxed: a
+        // debug build gives every arm's temporaries their own stack slots, so one match of
+        // every request made a poll frame larger than a test thread's stack could spare.
+        match dispatch_part(&request) {
+            0 => Box::pin(self.dispatch_part_1(request)).await,
+            1 => Box::pin(self.dispatch_part_2(request)).await,
+            2 => Box::pin(self.dispatch_part_3(request)).await,
+            3 => Box::pin(self.dispatch_part_4(request)).await,
+            4 => Box::pin(self.dispatch_part_5(request)).await,
+            5 => Box::pin(self.dispatch_part_6(request)).await,
+            6 => Box::pin(self.dispatch_part_7(request)).await,
+            _ => Box::pin(self.dispatch_part_8(request)).await,
+        }
+    }
+
+    /// Part 1 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_1(&self, request: Request) -> ApiResult<Response> {
         use Request as R;
         Ok(match request {
             R::ApiVersion => {
@@ -1685,6 +1699,14 @@ impl Api {
                 page,
                 finished,
             } => Response::Book(Some(self.update_progress(book_id, page, finished).await?)),
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 2 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_2(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::Reread { book_id } => Response::Id(self.reread(book_id).await?),
             R::PutDownReading { book_id } => {
                 Response::Reading(Some(self.put_down_reading(book_id).await?))
@@ -1791,6 +1813,14 @@ impl Api {
             R::InstallPlugin { mount } => {
                 Response::PluginInstalled(self.install_plugin(Path::new(&mount)).await?)
             }
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 3 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_3(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::UninstallPlugin { mount } => {
                 Response::PluginUninstalled(self.uninstall_plugin(Path::new(&mount)).await?)
             }
@@ -1876,6 +1906,15 @@ impl Api {
             }
             R::OutgoingLinks { note_id } => Response::Links(self.outgoing_links(note_id).await?),
             R::Backlinks { note_id } => Response::Notes(self.backlinks(note_id).await?),
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 4 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    #[expect(clippy::too_many_lines)]
+    async fn dispatch_part_4(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::LinkContexts { note_id } => {
                 Response::LinkContexts(self.link_contexts(note_id).await?)
             }
@@ -2008,6 +2047,15 @@ impl Api {
                 reading_id,
             } => Response::CreatedNote(self.open_review(book_id, reading_id).await?),
 
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 5 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    #[expect(clippy::too_many_lines)]
+    async fn dispatch_part_5(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::SetRating { note_id, value } => {
                 self.set_rating(note_id, value).await?;
                 Response::Unit
@@ -2152,6 +2200,15 @@ impl Api {
                 self.delete_list(id).await?;
                 Response::Unit
             }
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 6 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    #[expect(clippy::too_many_lines)]
+    async fn dispatch_part_6(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::ListEntries {
                 list_id,
                 show,
@@ -2330,6 +2387,14 @@ impl Api {
             ),
 
             R::CopyFiles { book_id } => Response::CopyFiles(self.copy_files(book_id).await?),
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 7 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_7(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::CopyHighlightSources { book_id } => {
                 Response::CopyHighlightSources(self.copy_highlight_sources(book_id).await?)
             }
@@ -2443,6 +2508,14 @@ impl Api {
                 self.rejoin_sync_library(&recovery_code).await?;
                 Response::Unit
             }
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+
+    /// Part 8 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_8(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
             R::DefaultSyncDeviceName => Response::Text(self.default_sync_device_name()),
             R::PossibleDuplicates => {
                 Response::PossibleDuplicates(self.possible_duplicates().await?)
@@ -2517,6 +2590,7 @@ impl Api {
             R::CheckStoreLocation { path } => {
                 Response::StoreLocationCheck(self.check_store_location(path.as_deref()).await?)
             }
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
 }
@@ -3017,5 +3091,277 @@ impl Api {
             .relocate_copy_file(copy_id, Path::new(path))
             .await?;
         self.copy_dto(copy).await
+    }
+}
+
+/// Which part of `Api::dispatch`'s arms answers `request`. Exhaustive, so a request with no arm
+/// does not compile.
+#[expect(clippy::too_many_lines)]
+fn dispatch_part(request: &Request) -> u8 {
+    use Request as R;
+    match request {
+        R::ApiVersion
+        | R::Paths
+        | R::LibraryLocation
+        | R::GoogleApiKey
+        | R::SetGoogleApiKey { .. }
+        | R::VerifyGoogleKey { .. }
+        | R::Search { .. }
+        | R::LookupIsbn { .. }
+        | R::LookupIsbnResult { .. }
+        | R::SaveBook { .. }
+        | R::SaveSearchResult { .. }
+        | R::ListBooks { .. }
+        | R::CountBooks { .. }
+        | R::BookSummaries { .. }
+        | R::GetBook { .. }
+        | R::ResolveBooks { .. }
+        | R::BookTags { .. }
+        | R::EnrichBook { .. }
+        | R::SetBookFields { .. }
+        | R::FieldProvenance { .. }
+        | R::CurrentlyReading { .. }
+        | R::DeleteBook { .. }
+        | R::FetchCover { .. }
+        | R::SetBookCover { .. }
+        | R::ClearBookCover { .. }
+        | R::MergeBooks { .. }
+        | R::ListReadings { .. }
+        | R::ListReadingRows { .. }
+        | R::CountReadings { .. }
+        | R::ReadingYears { .. }
+        | R::GetReading { .. }
+        | R::ActiveReading { .. }
+        | R::UpdateProgress { .. } => 0,
+        R::Reread { .. }
+        | R::PutDownReading { .. }
+        | R::PickUpReading { .. }
+        | R::FinishReading { .. }
+        | R::SetPageCount { .. }
+        | R::ListHighlights { .. }
+        | R::HighlightsForReading { .. }
+        | R::CardPassage { .. }
+        | R::SetCardPassage { .. }
+        | R::CardPassageCandidates { .. }
+        | R::SetAnnotation { .. }
+        | R::AnnotationAlternatives { .. }
+        | R::BookAnnotationAlternatives { .. }
+        | R::PromoteAnnotationAlternative { .. }
+        | R::RemoveAnnotationAlternative { .. }
+        | R::ImportEpub { .. }
+        | R::ImportFile { .. }
+        | R::AddFileToBook { .. }
+        | R::IdentifyFile { .. }
+        | R::ExpandBookPaths { .. }
+        | R::BookFiles { .. }
+        | R::TableOfContents { .. }
+        | R::FilePath { .. }
+        | R::RemoveFile { .. }
+        | R::ImportKoreader { .. }
+        | R::PullBookFromSidecar { .. }
+        | R::SidecarCandidates { .. }
+        | R::LinkSidecar { .. }
+        | R::CandidateMounts
+        | R::IsKoreaderMount { .. }
+        | R::ScanDevice { .. }
+        | R::PluginStatus { .. }
+        | R::InstallPlugin { .. } => 1,
+        R::UninstallPlugin { .. }
+        | R::PairedDevices
+        | R::ForgetDevice { .. }
+        | R::RenameDevice { .. }
+        | R::ListenerStatus
+        | R::StartListening { .. }
+        | R::StopListening
+        | R::PullFromReader { .. }
+        | R::PairWithReader { .. }
+        | R::SyncMount { .. }
+        | R::SyncDevice { .. }
+        | R::ImportDeviceStatistics { .. }
+        | R::RefillReadingEvents
+        | R::ReadingEvents { .. }
+        | R::PendingMoments { .. }
+        | R::AcknowledgeMoment { .. }
+        | R::ActivitySummary { .. }
+        | R::ActivityByDay { .. }
+        | R::ActivityByMonth { .. }
+        | R::CreateNote { .. }
+        | R::ListNotes { .. }
+        | R::SearchMarks { .. }
+        | R::GetNote { .. }
+        | R::ResurfaceNote { .. }
+        | R::ResurfacePassage { .. }
+        | R::NoteForReading { .. }
+        | R::NotePath { .. }
+        | R::NoteBody { .. }
+        | R::UpdateNoteBody { .. }
+        | R::DeleteNote { .. }
+        | R::RefreshNoteFromDisk { .. }
+        | R::OutgoingLinks { .. }
+        | R::Backlinks { .. } => 2,
+        R::LinkContexts { .. }
+        | R::ListNoteRows { .. }
+        | R::NotePeriods
+        | R::NotePeriodsIn { .. }
+        | R::MatchedParts { .. }
+        | R::HistoryReadingNow
+        | R::ListNoteRowsAfter { .. }
+        | R::GetHighlight { .. }
+        | R::BookFaces { .. }
+        | R::NoteBooks
+        | R::ReadMarks { .. }
+        | R::GetSetting { .. }
+        | R::SetSetting { .. }
+        | R::ListSettings { .. }
+        | R::HistoryTimeline { .. }
+        | R::HistoryFigures { .. }
+        | R::HistoryRecords { .. }
+        | R::HistorySeries { .. }
+        | R::HistoryKept { .. }
+        | R::ExportHistorySeries { .. }
+        | R::LibraryTable
+        | R::ThreadsFor { .. }
+        | R::LinksFromNotes { .. }
+        | R::NoteGraph { .. }
+        | R::NoteParts { .. }
+        | R::ContinueNote { .. }
+        | R::UpdateNotePart { .. }
+        | R::UnlinkedMentions { .. }
+        | R::LinkMention { .. }
+        | R::CreateHighlight { .. }
+        | R::PreviewLinks { .. }
+        | R::OpenReflection { .. }
+        | R::OpenReview { .. } => 3,
+        R::SetRating { .. }
+        | R::ReviewRating { .. }
+        | R::ClearReviewRating { .. }
+        | R::GoodreadsRating { .. }
+        | R::PutRatingScale { .. }
+        | R::RatingScales
+        | R::ActiveRatingScale
+        | R::RatingScaleByName { .. }
+        | R::RatingMap { .. }
+        | R::MapRating { .. }
+        | R::Cite { .. }
+        | R::Uncite { .. }
+        | R::CitationsFor { .. }
+        | R::CitationsForNotes { .. }
+        | R::ImportGoodreads { .. }
+        | R::ExportGoodreads
+        | R::LinkGoodreadsRow { .. }
+        | R::CalibreStatus
+        | R::ConvertEbook { .. }
+        | R::CalibreLibrary { .. }
+        | R::ImportCalibreLibrary { .. }
+        | R::LinkCalibreBook { .. }
+        | R::CreateFlashcard { .. }
+        | R::ListFlashcards { .. }
+        | R::ListFlashcardsForBook { .. }
+        | R::ExportFlashcards { .. }
+        | R::ExportAnki { .. }
+        | R::SaveAnkiExport { .. }
+        | R::ListLists { .. }
+        | R::GetList { .. }
+        | R::CreateList { .. }
+        | R::UpdateList { .. }
+        | R::DeleteList { .. } => 4,
+        R::ListEntries { .. }
+        | R::AddToList { .. }
+        | R::RemoveFromList { .. }
+        | R::MoveInList { .. }
+        | R::SetListNote { .. }
+        | R::AddCandidateToList { .. }
+        | R::AddSearchResultToList { .. }
+        | R::KeepCopyHere { .. }
+        | R::HighlightOrigins { .. }
+        | R::SamePassages { .. }
+        | R::ListsForBook { .. }
+        | R::ListTimeline { .. }
+        | R::ShelfSuggestions { .. }
+        | R::KeepShelf { .. }
+        | R::DismissShelf { .. }
+        | R::CopiesForBook { .. }
+        | R::AddCopy { .. }
+        | R::UpdateCopy { .. }
+        | R::EndCopy { .. }
+        | R::ResumeCopy { .. }
+        | R::DeleteCopy { .. }
+        | R::BookStanding { .. }
+        | R::LibraryCopies
+        | R::ImportPreviewAnnotations { .. }
+        | R::ImportPreviewFile { .. }
+        | R::ImportAppleBooks { .. }
+        | R::LinkAppleBooksAsset { .. }
+        | R::FindKindleClippings
+        | R::ImportKindleClippings { .. }
+        | R::ImportMountedKindleClippings { .. }
+        | R::AttachKindleTitle { .. }
+        | R::ImportKindleNotebook { .. }
+        | R::CopyFiles { .. } => 5,
+        R::CopyHighlightSources { .. }
+        | R::RelocateCopyFile { .. }
+        | R::ResolveLibraryBooks { .. }
+        | R::SyncStatus
+        | R::CreateSyncLibrary { .. }
+        | R::JoinSyncLibrary { .. }
+        | R::SyncNow
+        | R::SyncRecoveryCode
+        | R::LeaveSyncLibrary
+        | R::CreateSyncLibraryWithEntitlement { .. }
+        | R::SyncLibraryStatus
+        | R::PresentSyncEntitlement { .. }
+        | R::StartHostedLink { .. }
+        | R::PollHostedLink
+        | R::RenewHostedLibrary
+        | R::AbandonHostedLink
+        | R::SyncDevices
+        | R::SyncRowsTooLarge
+        | R::NoteFileNotices
+        | R::SyncNotices
+        | R::MarkSyncNoticesSeen { .. }
+        | R::MarkAllSyncNoticesSeen { .. }
+        | R::NoteBodyBased { .. }
+        | R::UpdateNoteBodyFrom { .. }
+        | R::UpdateNotePartFrom { .. }
+        | R::SetAnnotationFrom { .. }
+        | R::DismissNoteFileNotice { .. }
+        | R::SyncIfDue
+        | R::SyncSchedule
+        | R::SetAutomaticSync { .. }
+        | R::RenameSyncDevice { .. }
+        | R::RemoveSyncDevice { .. }
+        | R::RejoinSyncLibrary { .. } => 6,
+        R::DefaultSyncDeviceName
+        | R::PossibleDuplicates
+        | R::MergeCopies { .. }
+        | R::MergeReadings { .. }
+        | R::MarkNotDuplicates { .. }
+        | R::UnmarkNotDuplicates { .. }
+        | R::MarkedNotDuplicates
+        | R::FileHome
+        | R::SetFileHome { .. }
+        | R::StoreLocation
+        | R::SetStoreLocation { .. }
+        | R::AddStoredFile { .. }
+        | R::StoredFiles { .. }
+        | R::VerifyStoredFiles { .. }
+        | R::UnreferencedStoredFiles
+        | R::CopyFromCalibre { .. }
+        | R::RemoveBook { .. }
+        | R::RestoreBook { .. }
+        | R::RemovedBooks
+        | R::BookRemoval { .. }
+        | R::RemovalNotices
+        | R::DismissRemovalNotice { .. }
+        | R::LeftBookFiles
+        | R::RemoveFileOfNoBook { .. }
+        | R::RemoveLeftBookFile { .. }
+        | R::RemoveForGood { .. }
+        | R::StoredFileSync { .. }
+        | R::FetchStoredFile { .. }
+        | R::DropStoredFileCopy { .. }
+        | R::TidyStoredFiles { .. }
+        | R::AllStoredFiles { .. }
+        | R::CheckStoreLocation { .. } => 7,
     }
 }
