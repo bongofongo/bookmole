@@ -1222,7 +1222,9 @@ impl Api {
     pub async fn sync_status(&self) -> ApiResult<SyncStatusDto> {
         let mut status = SyncStatusDto::from(self.engine.sync_status().await?);
         if let SyncStatusDto::Off { hosted } | SyncStatusDto::On { hosted, .. } = &mut status {
-            *hosted = self.engine.hosted_link_status().await?.map(Into::into);
+            *hosted = Box::pin(self.engine.hosted_link_status())
+                .await?
+                .map(Into::into);
         }
         Ok(status)
     }
@@ -1313,7 +1315,7 @@ impl Api {
     }
 
     pub async fn abandon_hosted_link(&self) -> ApiResult<HostedLinkAbandonedDto> {
-        Ok(self.engine.abandon_hosted_link().await?.into())
+        Ok(Box::pin(self.engine.abandon_hosted_link()).await?.into())
     }
 
     pub async fn sync_devices(&self) -> ApiResult<SyncDevicesDto> {

@@ -770,8 +770,7 @@ impl Engine {
         entitlement: Option<&str>,
         transport: &T,
     ) -> Result<RecoveryCode> {
-        self.create_via(origin, device_label, entitlement, transport, false)
-            .await
+        Box::pin(self.create_via(origin, device_label, entitlement, transport, false)).await
     }
 
     /// A create; `finishing_link` when it finishes a hosted link with the grant stored for it,
