@@ -741,7 +741,8 @@ impl Engine {
             .await
     }
 
-    /// The files sync carries, one book's or every book's, with whether this device holds each
+    /// The files sync carries, one book's or every book's but those in Recently deleted (which
+    /// still move as any file does), with whether this device holds each
     /// and what waits to move, and what is known here about letting each copy go: problems first ([`book_store::problems_first`]), then by book and
     /// the order they were added. An unknown book is `NotFound`.
     pub async fn stored_file_sync(&self, book_id: Option<i64>) -> Result<FileSync> {
@@ -750,7 +751,11 @@ impl Engine {
         {
             return Err(EngineError::NotFound(format!("book id {id}")));
         }
-        let records = self.storage.synced_store_files(book_id).await?;
+        let mut records = self.storage.synced_store_files(book_id).await?;
+        if book_id.is_none() {
+            let removed = self.storage.removed_book_ids().await?;
+            records.retain(|r| r.book_id.is_none_or(|b| !removed.contains(&b)));
+        }
         let refs: Vec<Option<FileRef>> = records.iter().map(reference).collect();
         let files = self.describe_all(records).await?;
         let identity = match self.file_identity().await {

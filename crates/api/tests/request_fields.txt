@@ -244,3 +244,7 @@ CheckStoreLocation path
 SyncIfDue
 SyncSchedule
 SetAutomaticSync on
+RemoveBook id
+RestoreBook id
+RemovedBooks
+BookRemoval id

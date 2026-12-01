@@ -735,7 +735,8 @@ fn bind_merge_columns<'q>(
 }
 
 impl Storage {
-    /// Insert-or-merge keyed on isbn_10, else isbn_13, else plain insert; returns the row id.
+    /// Insert-or-merge keyed on isbn_10, else isbn_13, else plain insert; returns the row id. A
+    /// book merged into that is in Recently deleted is restored.
     /// Ignores `Book`'s progress fields: reading state is written only by `update_progress`.
     /// `source` stamps provenance on every field the record supplies; `None` stamps nothing.
     pub async fn upsert_book(&self, book: &Book, source: Option<Source>) -> Result<i64> {
@@ -794,8 +795,10 @@ async fn upsert_book_in(
     claims: &[(&'static str, Source)],
 ) -> Result<i64> {
     let guard_user = guards_all(claims);
+    // A book in Recently deleted that is added again comes back with all it had, rather than
+    // a second book being made beside it.
     let set_clause = format!(
-        "{},\n            last_modified = excluded.last_modified",
+        "{},\n            last_modified = excluded.last_modified,\n            removed_at = NULL",
         merge_set(Winner::Incoming, guard_user, |_, col| format!(
             "excluded.{col}"
         ))
@@ -1684,6 +1687,8 @@ async fn move_dependents(
     stays: i64,
     report: &mut MergeReport,
 ) -> Result<()> {
+    let shown = super::removals::either_shown(&mut *conn, goes, stays).await?;
+    super::removals::shown_if(&mut *conn, stays, shown).await?;
     // A highlight's hash does not name its book, so the same highlight on both books collides.
     let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
         .bind(goes)

@@ -373,8 +373,13 @@ const PUT_DOWN_SAME_START: &str = "
      WHERE n > 1 AND put_down > 0
      ORDER BY book_id, day, id";
 
+/// Rows of books in Recently deleted are never alike anything.
 fn among(sql: &str, books: Option<&str>) -> String {
-    sql.replace("{among}", if books.is_some() { AMONG } else { EVERY })
+    let which = if books.is_some() { AMONG } else { EVERY };
+    sql.replace(
+        "{among}",
+        &format!("{which} AND {}", super::present_sql("book_id")),
+    )
 }
 
 /// The whole library's books without an ISBN, as `(id, title key, author key, openlibrary,
@@ -383,7 +388,7 @@ const BARE_BOOKS: &str = "
     SELECT id, COALESCE(sort_title, title) AS title, sort_author AS author,
            NULLIF(openlibrary_key, '') AS openlibrary, NULLIF(googlebooks_id, '') AS googlebooks
       FROM books
-     WHERE isbn_10 IS NULL AND isbn_13 IS NULL";
+     WHERE isbn_10 IS NULL AND isbn_13 IS NULL AND removed_at IS NULL";
 
 /// Of the books without an ISBN, those alike in one way to any of the books `?1` names. Each arm
 /// is a lookup on an index.
@@ -404,7 +409,8 @@ const BARE_BOOKS_NEAR: &str = "
     SELECT id, COALESCE(sort_title, title) AS title, sort_author AS author,
            NULLIF(openlibrary_key, '') AS openlibrary, NULLIF(googlebooks_id, '') AS googlebooks
       FROM books
-     WHERE id IN (SELECT id FROM near) AND isbn_10 IS NULL AND isbn_13 IS NULL";
+     WHERE id IN (SELECT id FROM near) AND isbn_10 IS NULL AND isbn_13 IS NULL
+       AND removed_at IS NULL";
 
 /// Splits rows already ordered by key into runs of one key, keeping the runs of two or more.
 fn runs<K: PartialEq>(rows: Vec<(i64, K)>) -> Vec<(K, Vec<i64>)> {

@@ -44,6 +44,7 @@ pub mod plugin;
 pub mod preview;
 pub mod progress;
 pub mod providers;
+mod removal;
 pub mod search;
 pub mod sort;
 pub mod spreadsheet;
@@ -157,11 +158,12 @@ pub use storage::{
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
     DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, LibraryScope,
     MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
-    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, RESURFACE_REST_DAYS,
-    RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates,
-    ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort, ReadingYears,
-    ReadingsAlike, RefillReport, ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit,
-    SearchSource, Setting, Source, StatusFilter, Storage, parse_local_date,
+    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS,
+    RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
+    ReadingDuplicates, ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort,
+    ReadingYears, ReadingsAlike, RefillReport, RemovedBook, ResurfaceReason, Resurfaced,
+    ResurfacedPassage, SearchHit, SearchSource, Setting, Source, StatusFilter, Storage,
+    parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 #[cfg(feature = "internals")]
@@ -383,6 +385,10 @@ pub struct Engine {
     apple_books_root: Option<PathBuf>,
     sync: sync::Slot,
     covers: images::CoverClient,
+    /// Seconds this engine's removal clock runs ahead of the wall clock, for tests that let
+    /// days pass.
+    #[cfg(test)]
+    clock_ahead: std::sync::atomic::AtomicI64,
 }
 
 async fn reroot_covers(storage: &Storage, images_dir: &Path) {
@@ -616,6 +622,8 @@ impl Engine {
             apple_books_root: apple_books::default_root(),
             sync: sync::Slot::with_keychain(keychain),
             covers: images::CoverClient::new()?,
+            #[cfg(test)]
+            clock_ahead: std::sync::atomic::AtomicI64::new(0),
         };
         engine.move_sync_secret_to_keychain().await;
         Ok(engine)
@@ -988,13 +996,17 @@ impl Engine {
 
     /// The shelf's copy of a provider's book, matched on ISBN-13 then ISBN-10.
     /// A book without an ISBN is `None`: nothing else is stable enough to say it is the same one.
+    /// A book in Recently deleted is not on the shelf; saving it again restores it.
     pub async fn shelf_of(&self, book: &Book) -> Result<Option<i64>> {
         for isbn in [book.isbn_13.as_deref(), book.isbn_10.as_deref()]
             .into_iter()
             .flatten()
         {
-            if let Some(found) = self.storage.find_book_by_isbn(isbn).await? {
-                return Ok(found.id);
+            if let Some(found) = self.storage.find_book_by_isbn(isbn).await?
+                && let Some(id) = found.id
+                && !self.storage.is_removed(id).await?
+            {
+                return Ok(Some(id));
             }
         }
         Ok(None)
@@ -1147,10 +1159,12 @@ impl Engine {
     async fn in_scope(&self, book: Option<Book>, scope: LibraryScope) -> Result<Option<Book>> {
         let Some(book) = book else { return Ok(None) };
         let inside = match (scope, book.id) {
-            (LibraryScope::All, _) => true,
             (_, None) => false,
+            (LibraryScope::All, Some(id)) => !self.storage.is_removed(id).await?,
             (LibraryScope::InLibrary, Some(id)) => self.storage.in_library(id).await?,
-            (LibraryScope::NotInLibrary, Some(id)) => !self.storage.in_library(id).await?,
+            (LibraryScope::NotInLibrary, Some(id)) => {
+                !self.storage.is_removed(id).await? && !self.storage.in_library(id).await?
+            }
         };
         Ok(inside.then_some(book))
     }

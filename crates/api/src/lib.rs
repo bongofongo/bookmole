@@ -174,6 +174,22 @@ impl Api {
         Ok(self.engine.delete_book(id).await?)
     }
 
+    pub async fn remove_book(&self, id: i64) -> ApiResult<RemovedBookDto> {
+        Ok(self.engine.remove_book(id).await?.into())
+    }
+
+    pub async fn restore_book(&self, id: i64) -> ApiResult<bool> {
+        Ok(self.engine.restore_book(id).await?)
+    }
+
+    pub async fn removed_books(&self) -> ApiResult<Vec<RemovedBookDto>> {
+        Ok(map(self.engine.removed_books().await?))
+    }
+
+    pub async fn book_removal(&self, id: i64) -> ApiResult<Option<RemovedBookDto>> {
+        Ok(self.engine.book_removal(id).await?.map(Into::into))
+    }
+
     pub async fn set_book_cover(&self, book_id: i64, path: &str) -> ApiResult<BookDto> {
         Ok(self
             .engine
@@ -2268,6 +2284,10 @@ impl Api {
             R::CopyFromCalibre { dry_run } => {
                 Response::CalibreCopy(self.copy_from_calibre(dry_run).await?)
             }
+            R::RemoveBook { id } => Response::RemovedBook(self.remove_book(id).await?),
+            R::RestoreBook { id } => Response::Bool(self.restore_book(id).await?),
+            R::RemovedBooks => Response::RemovedBooks(self.removed_books().await?),
+            R::BookRemoval { id } => Response::BookRemoval(self.book_removal(id).await?),
             R::StoredFileSync { book_id } => {
                 Response::FileSync(self.stored_file_sync(book_id).await?)
             }

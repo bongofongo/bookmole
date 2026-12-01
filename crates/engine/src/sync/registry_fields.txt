@@ -155,3 +155,4 @@ device_names.device_id
 device_names.name
 books.file_cover
 books.reader_cover
+books.removed_at

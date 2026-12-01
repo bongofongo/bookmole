@@ -23,6 +23,7 @@ mod query;
 mod ratings;
 mod reading_events;
 mod readings;
+mod removals;
 mod search_cache;
 mod settings;
 mod sidecar_seen;
@@ -82,6 +83,7 @@ pub use readings::{
     ReadCount, ReadNumbering, Reading, ReadingRow, ReadingSort, ReadingYears, STATUS_ABANDONED,
     STATUS_FINISHED, STATUS_READING, ko_datetime_to_unix,
 };
+pub use removals::{REMOVAL_WAIT_SECS, RemovedBook, present_sql, removed_sql};
 pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};
 pub use settings::{SETTING_KEY_MAX, Setting, is_setting_key};
