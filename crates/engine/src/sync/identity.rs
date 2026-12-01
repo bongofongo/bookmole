@@ -8,8 +8,9 @@
 //! library, 2 to join one), one saying how the server registered them (0 not yet known to be
 //! registered, 1 registered with the device's wrap key and membership proof, 2 registered
 //! without them) and one saying where the secrets are (0 in this file, 1 in the keychain); then
-//! the server's origin, this device's label and the hosted site's origin (empty for none), each
-//! as a big-endian `u16` length and UTF-8 bytes; then the library's id and this device's id, 16
+//! the server's origin, this device's label, the hosted site's origin and the server that site
+//! linked the library for (both empty for none), each as a big-endian `u16` length and UTF-8
+//! bytes; then the library's id and this device's id, 16
 //! bytes each. Secrets in the file follow as the grant (a `u16` length and its bytes, empty for
 //! none) and [`Credentials::to_bytes`] to the end. Secrets in the keychain are one item, named
 //! by the two ids, holding `BMSK`, a format byte 1, the grant and the credentials as above.
@@ -93,6 +94,8 @@ pub(crate) enum Registration {
 #[derive(Debug, Clone)]
 pub(crate) struct Hosted {
     pub(crate) site: Origin,
+    /// The sync server the link was made for: the grant's tokens go to it and nowhere else.
+    pub(crate) server: Origin,
     /// What the site gave this device for this library once the reader confirmed the link: the
     /// credential it takes for entitlement tokens. `None` until then.
     pub(crate) grant: Option<Grant>,
@@ -139,7 +142,8 @@ pub(crate) struct Header {
     pub(crate) registration: Registration,
     pub(crate) library: LibraryId,
     pub(crate) device: DeviceId,
-    pub(crate) site: Option<Origin>,
+    /// The hosted site and the server it linked the library for.
+    pub(crate) hosted: Option<(Origin, Origin)>,
 }
 
 /// What the data directory holds.
@@ -242,7 +246,7 @@ impl Identities {
             origin,
             device_label,
             registration,
-            site,
+            hosted,
             ..
         } = header;
         Ok(Stored::Found(Box::new(Identity {
@@ -251,7 +255,11 @@ impl Identities {
             credentials,
             purpose,
             registration,
-            hosted: site.map(|site| Hosted { site, grant }),
+            hosted: hosted.map(|(site, server)| Hosted {
+                site,
+                server,
+                grant,
+            }),
             format,
         })))
     }
@@ -424,7 +432,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
                 registration,
                 library: credentials.library_id(),
                 device: credentials.device_id(),
-                site: None,
+                hosted: None,
             },
             purpose,
             format,
@@ -435,9 +443,13 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
         });
     }
     let (site, rest) = text(rest).ok_or(Unread::Unreadable)?;
-    let site = match site.as_str() {
-        "" => None,
-        site => Some(Origin::parse(site).map_err(|_| Unread::Unreadable)?),
+    let (server, rest) = text(rest).ok_or(Unread::Unreadable)?;
+    let hosted = match (site.as_str(), server.as_str()) {
+        ("", "") => None,
+        (site, server) => Some((
+            Origin::parse(site).map_err(|_| Unread::Unreadable)?,
+            Origin::parse(server).map_err(|_| Unread::Unreadable)?,
+        )),
     };
     let (library, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
     let (device, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
@@ -447,7 +459,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
         registration,
         library: LibraryId(*library),
         device: DeviceId(*device),
-        site,
+        hosted,
     };
     let secrets = if keychain {
         if !rest.is_empty() {
@@ -535,7 +547,8 @@ fn encode(identity: &Identity, place: Place) -> Option<Zeroizing<Vec<u8>>> {
         Place::Keychain => 1,
     });
     let site = identity.hosted.as_ref().map_or("", |h| h.site.as_str());
-    for text in [identity.origin.as_str(), &identity.device_label, site] {
+    let server = identity.hosted.as_ref().map_or("", |h| h.server.as_str());
+    for text in [identity.origin.as_str(), &identity.device_label, site, server] {
         push_text(&mut out, text)?;
     }
     out.extend_from_slice(&identity.credentials.library_id().0);
@@ -630,6 +643,7 @@ mod tests {
         Identity {
             hosted: Some(Hosted {
                 site: Origin::parse("https://site.example.test").unwrap(),
+                server: Origin::parse("https://sync.example.test").unwrap(),
                 grant: Some(Grant::new(GRANT.into())),
             }),
             purpose: Purpose::Create,
@@ -713,10 +727,9 @@ mod tests {
         };
         assert_eq!(header.library, LibraryId([1; 16]));
         assert_eq!(header.device, identity().credentials.device_id());
-        assert_eq!(
-            header.site.as_ref().unwrap().as_str(),
-            "https://site.example.test"
-        );
+        let (site, server) = header.hosted.as_ref().unwrap();
+        assert_eq!(site.as_str(), "https://site.example.test");
+        assert_eq!(server.as_str(), "https://sync.example.test");
         assert_eq!(names(&d), [FILE_NAME]);
         #[cfg(unix)]
         {
