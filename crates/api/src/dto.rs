@@ -33,8 +33,9 @@ use bookmole::{
 use bookmole::{
     BookDuplicates, BooksAlike, CopyDuplicates, DeviceProof, DuplicateKind, EngineError,
     GoodreadsMatch, PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode,
-    SyncConflict, SyncDevice, SyncDevices, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
-    SyncRowTooLarge, SyncStanding, SyncState, SyncStatus, SyncTitled,
+    SyncBackoff, SyncConflict, SyncDevice, SyncDevices, SyncDue, SyncIfDue, SyncLibraryStatus,
+    SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule, SyncStanding, SyncState,
+    SyncStatus, SyncTitled,
 };
 
 fn path_str(p: &Path) -> String {
@@ -8689,5 +8690,133 @@ mod tests {
         let json: serde_json::Value = serde_json::to_value(&quiet).unwrap();
         assert!(json.get("last_wireless_at").is_some_and(|v| v.is_null()));
         assert!(json.get("last_lan_addr").is_some_and(|v| v.is_null()));
+    }
+}
+
+/// Why the next automatic sync is when it is.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDueDto {
+    /// No sync has ended since the library opened, or since automatic syncs started again.
+    Open,
+    /// Something written here has not been sent.
+    LocalChanges,
+    /// Nothing waits to be sent; the sync brings in what other devices sent.
+    Idle,
+    /// The last sync failed, and its back-off ends then.
+    Retry,
+    /// The server refused this device's standing (`stopped_by` says how). Only a `SyncNow` that
+    /// succeeds, a renewal or a rejoin starts automatic syncs again.
+    Stopped,
+}
+
+impl From<SyncDue> for SyncDueDto {
+    fn from(d: SyncDue) -> Self {
+        match d {
+            SyncDue::Open => SyncDueDto::Open,
+            SyncDue::LocalChanges => SyncDueDto::LocalChanges,
+            SyncDue::Idle => SyncDueDto::Idle,
+            SyncDue::Retry => SyncDueDto::Retry,
+            SyncDue::Stopped => SyncDueDto::Stopped,
+        }
+    }
+}
+
+/// How long automatic syncs wait after failures in a row.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBackoffDto {
+    pub failures: u32,
+    pub delay_secs: u64,
+}
+
+impl From<SyncBackoff> for SyncBackoffDto {
+    fn from(b: SyncBackoff) -> Self {
+        SyncBackoffDto {
+            failures: b.failures,
+            delay_secs: b.delay.as_secs(),
+        }
+    }
+}
+
+/// When this device syncs next on its own, and why. Times are unix seconds.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncScheduleDto {
+    /// This device's setting: false means it syncs only when asked.
+    pub automatic: bool,
+    /// A sync is running in this engine.
+    pub running: bool,
+    /// At or before now when a sync is due; `null` when automatic sync is off or stopped.
+    pub next_at: Option<i64>,
+    /// `null` when automatic sync is off.
+    pub why: Option<SyncDueDto>,
+    pub backoff: Option<SyncBackoffDto>,
+    /// What stopped automatic syncs, as the error `SyncNow` answered.
+    pub stopped_by: Option<ApiError>,
+}
+
+impl From<SyncSchedule> for SyncScheduleDto {
+    fn from(s: SyncSchedule) -> Self {
+        SyncScheduleDto {
+            automatic: s.automatic,
+            running: s.running,
+            next_at: s.next_at,
+            why: s.why.map(Into::into),
+            backoff: s.backoff.map(Into::into),
+            stopped_by: s.stopped_by.map(|e| EngineError::Sync(e).into()),
+        }
+    }
+}
+
+/// What `SyncIfDue` did.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SyncIfDueDto {
+    Ran {
+        outcome: SyncOutcomeDto,
+    },
+    /// `next_at` is unix seconds, `null` when automatic syncs are stopped.
+    NotDue {
+        next_at: Option<i64>,
+        why: SyncDueDto,
+    },
+    /// A sync is running; nothing was started.
+    Running,
+    /// The library does not sync, or this device syncs only when asked.
+    Off,
+}
+
+impl From<SyncIfDue> for SyncIfDueDto {
+    fn from(d: SyncIfDue) -> Self {
+        match d {
+            SyncIfDue::Ran(outcome) => SyncIfDueDto::Ran {
+                outcome: outcome.into(),
+            },
+            SyncIfDue::NotDue { next_at, why } => SyncIfDueDto::NotDue {
+                next_at,
+                why: why.into(),
+            },
+            SyncIfDue::Running => SyncIfDueDto::Running,
+            SyncIfDue::Off => SyncIfDueDto::Off,
+        }
     }
 }

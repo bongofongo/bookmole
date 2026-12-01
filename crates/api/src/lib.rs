@@ -1265,6 +1265,18 @@ impl Api {
         Ok(self.engine.sync_devices().await?.into())
     }
 
+    pub async fn sync_if_due(&self) -> ApiResult<SyncIfDueDto> {
+        Ok(self.engine.sync_if_due().await?.into())
+    }
+
+    pub async fn sync_schedule(&self) -> ApiResult<SyncScheduleDto> {
+        Ok(self.engine.sync_schedule().await?.into())
+    }
+
+    pub async fn set_automatic_sync(&self, on: bool) -> ApiResult<()> {
+        Ok(self.engine.set_automatic_sync(on).await?)
+    }
+
     pub async fn sync_rows_too_large(&self) -> ApiResult<Vec<SyncRowTooLargeDto>> {
         Ok(self
             .engine
@@ -2158,6 +2170,12 @@ impl Api {
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
             R::DismissNoteFileNotice { id } => {
                 self.dismiss_note_file_notice(id).await?;
+                Response::Unit
+            }
+            R::SyncIfDue => Response::SyncIfDue(self.sync_if_due().await?),
+            R::SyncSchedule => Response::SyncSchedule(self.sync_schedule().await?),
+            R::SetAutomaticSync { on } => {
+                self.set_automatic_sync(on).await?;
                 Response::Unit
             }
             R::RenameSyncDevice { device, name } => {

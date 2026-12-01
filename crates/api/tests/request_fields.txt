@@ -238,3 +238,6 @@ NoteFileNotices
 DismissNoteFileNotice id
 AllStoredFiles limit offset
 CheckStoreLocation path
+SyncIfDue
+SyncSchedule
+SetAutomaticSync on

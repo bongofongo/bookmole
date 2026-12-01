@@ -311,6 +311,7 @@ pub(crate) struct Slot {
     problem: std::sync::Mutex<Option<SyncError>>,
     /// The turn of the one run of file transfers at a time; taken after `held` where both are.
     pub(crate) files: tokio::sync::Mutex<()>,
+    pub(crate) auto: super::auto::Memory,
 }
 
 /// The turn of the one sync, create or join running at a time. It holds no connection between
@@ -467,7 +468,7 @@ impl Engine {
         SyncLock::take(self.data_dir())
     }
 
-    fn data_dir(&self) -> &std::path::Path {
+    pub(super) fn data_dir(&self) -> &std::path::Path {
         self.config
             .sync_identity
             .parent()
@@ -805,6 +806,7 @@ impl Engine {
         }
         conn.close().await;
         held.last = Some((receiver.held, std::time::Instant::now()));
+        self.schedule_anew();
         Ok(())
     }
 
@@ -858,6 +860,7 @@ impl Engine {
         }
         self.uninstall().await?;
         report::remove(self.data_dir())?;
+        super::auto::remove(self.data_dir())?;
         sqlx::query("DELETE FROM device_names")
             .execute(self.storage.pool())
             .await?;
@@ -925,10 +928,32 @@ impl Engine {
     pub(crate) async fn sync_now_with<T: Transport>(
         &self,
         transport: impl FnOnce(Origin) -> Result<T>,
+        receiver: Receiver,
+    ) -> Result<SyncOutcome> {
+        let held = self.sync.held.lock().await;
+        let lock = self.sync_lock()?;
+        self.sync_now_holding(held, lock, transport, receiver).await
+    }
+
+    /// [`Engine::sync_now`] with the engine's turn and the data directory's sync lock taken.
+    pub(super) async fn sync_now_holding<T: Transport>(
+        &self,
+        held: tokio::sync::MutexGuard<'_, Held>,
+        lock: SyncLock,
+        transport: impl FnOnce(Origin) -> Result<T>,
         mut receiver: Receiver,
     ) -> Result<SyncOutcome> {
         receiver.vault = Some(self.config.vault_dir.clone());
-        let (rows, identity, transport) = self.sync_rows(transport, receiver).await?;
+        let attempt = self.sync_starting();
+        let rows = self.sync_rows(held, lock, transport, receiver).await;
+        self.sync_ended(
+            attempt,
+            match &rows {
+                Ok((rows, ..)) => rows.as_ref().err(),
+                Err(e) => Some(e),
+            },
+        );
+        let (rows, identity, transport) = rows?;
         let mut outcome = rows?;
         let moved = self.move_files(&transport, &identity).await;
         outcome.files = moved.books;
@@ -940,11 +965,11 @@ impl Engine {
     /// identity and transport, also when the rows failed.
     async fn sync_rows<T: Transport>(
         &self,
+        mut held: tokio::sync::MutexGuard<'_, Held>,
+        _lock: SyncLock,
         transport: impl FnOnce(Origin) -> Result<T>,
         mut receiver: Receiver,
     ) -> Result<(Result<SyncOutcome>, Box<Identity>, T)> {
-        let mut held = self.sync.held.lock().await;
-        let _lock = self.sync_lock()?;
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
