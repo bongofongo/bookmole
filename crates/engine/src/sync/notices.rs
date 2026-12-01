@@ -24,6 +24,9 @@ pub const KEPT_PER_KIND: i64 = 200;
 pub struct SyncNotice {
     /// Stable while the notice is kept; a sync telling the same thing again keeps it.
     pub id: i64,
+    /// Which telling this is: a sync telling the same thing again gives the notice a greater
+    /// one, so marking seen what was shown never marks what was told since.
+    pub rev: i64,
     /// Unix seconds of the sync that last told it.
     pub at: i64,
     pub told: SyncTold,
@@ -32,6 +35,13 @@ pub struct SyncNotice {
     pub place: SyncRowPlace,
     /// The book or note it belonged to when it was told is gone; `place` holds its title then.
     pub place_removed: bool,
+}
+
+/// A notice as it was shown, to mark it seen: one told again since stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncNoticeMark {
+    pub id: i64,
+    pub rev: i64,
 }
 
 /// What a notice tells; each says what the same-named part of a [`SyncOutcome`] says.
@@ -294,18 +304,28 @@ fn stops_of(outcome: &SyncOutcome, at: i64) -> SyncStops {
 type StopsRow = (i64, bool, bool, Option<String>, Option<String>);
 
 impl Storage {
-    /// Keeps what a sync that succeeded told, and what it found standing; answers the ids of
-    /// the notices it kept.
+    /// Keeps what a sync that succeeded told, and what it found standing; answers the notices
+    /// it kept that the bound left. With `only_while_syncing`, keeps nothing (`None`) once
+    /// the library no longer syncs, as after a leave that ran meanwhile.
     pub(crate) async fn keep_sync_notices(
         &self,
         outcome: &SyncOutcome,
         at: i64,
-    ) -> Result<Vec<i64>> {
+        only_while_syncing: bool,
+    ) -> Result<Option<Vec<SyncNoticeMark>>> {
         let mut conn = self.pool().acquire().await?;
         let tellings = tellings(&mut conn, outcome).await?;
         drop(conn);
-        let mut tx = self.pool().begin().await?;
-        let mut ids = Vec::with_capacity(tellings.len());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if only_while_syncing && !super::installed(&mut tx).await? {
+            return Ok(None);
+        }
+        let rev: i64 = sqlx::query_scalar(
+            "INSERT INTO sync_notice_rev (id, rev) VALUES (1, 1)
+             ON CONFLICT (id) DO UPDATE SET rev = rev + 1 RETURNING rev",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         let mut kinds: Vec<&str> = Vec::new();
         for t in tellings {
             let data = serde_json::to_string(&Stored {
@@ -313,18 +333,18 @@ impl Storage {
                 book: titled(t.place.book.as_ref()),
                 note: titled(t.place.note.as_ref()),
             })?;
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO sync_notices (kind, key, at, data) VALUES (?, ?, ?, ?)
-                 ON CONFLICT (kind, key) DO UPDATE SET at = excluded.at, data = excluded.data
-                 RETURNING id",
+            sqlx::query(
+                "INSERT INTO sync_notices (kind, key, rev, at, data) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (kind, key) DO UPDATE SET rev = excluded.rev, at = excluded.at,
+                   data = excluded.data",
             )
             .bind(t.kind)
             .bind(&t.key)
+            .bind(rev)
             .bind(at)
             .bind(data)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await?;
-            ids.push(id);
             if !kinds.contains(&t.kind) {
                 kinds.push(t.kind);
             }
@@ -332,7 +352,7 @@ impl Storage {
         for kind in kinds {
             sqlx::query(
                 "DELETE FROM sync_notices WHERE kind = ?1 AND id NOT IN
-                   (SELECT id FROM sync_notices WHERE kind = ?1 ORDER BY at DESC, id DESC LIMIT ?2)",
+                   (SELECT id FROM sync_notices WHERE kind = ?1 ORDER BY rev DESC, id DESC LIMIT ?2)",
             )
             .bind(kind)
             .bind(KEPT_PER_KIND)
@@ -354,10 +374,17 @@ impl Storage {
         .bind(stops.covers_stopped.map(refusal_name))
         .execute(&mut *tx)
         .await?;
+        let kept: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM sync_notices WHERE rev = ? ORDER BY id")
+                .bind(rev)
+                .fetch_all(&mut *tx)
+                .await?;
         tx.commit().await?;
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(ids)
+        Ok(Some(
+            kept.into_iter()
+                .map(|id| SyncNoticeMark { id, rev })
+                .collect(),
+        ))
     }
 
     pub(crate) async fn sync_stops(&self) -> Result<Option<SyncStops>> {
@@ -469,13 +496,13 @@ impl Engine {
     /// its newest [`KEPT_PER_KIND`]. Empty when sync is off. A conflict whose book or note was
     /// removed since is still told, with that book's or note's title as it was.
     pub async fn sync_notices(&self) -> Result<Vec<SyncNotice>> {
-        let rows: Vec<(i64, i64, String)> =
-            sqlx::query_as("SELECT id, at, data FROM sync_notices ORDER BY at DESC, id DESC")
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("SELECT id, rev, at, data FROM sync_notices ORDER BY rev DESC, id DESC")
                 .fetch_all(self.storage.pool())
                 .await?;
         let mut conn = self.storage.pool().acquire().await?;
         let mut out = Vec::with_capacity(rows.len());
-        for (id, at, data) in rows {
+        for (id, rev, at, data) in rows {
             let Ok(stored) = serde_json::from_str::<Stored>(&data) else {
                 continue;
             };
@@ -486,6 +513,7 @@ impl Engine {
                 place_now(&mut conn, &told, place_then(stored.book, stored.note)).await?;
             out.push(SyncNotice {
                 id,
+                rev,
                 at,
                 told,
                 place,
@@ -495,12 +523,14 @@ impl Engine {
         Ok(out)
     }
 
-    /// Stops telling these notices; an id kept no longer is not an error.
-    pub async fn mark_sync_notices_seen(&self, ids: &[i64]) -> Result<()> {
+    /// Stops telling these notices as they were shown. One told again since (a greater
+    /// `rev`) stays, as does one kept no longer, which is not an error.
+    pub async fn mark_sync_notices_seen(&self, shown: &[SyncNoticeMark]) -> Result<()> {
         let mut tx = self.storage.pool().begin().await?;
-        for id in ids {
-            sqlx::query("DELETE FROM sync_notices WHERE id = ?")
-                .bind(id)
+        for m in shown {
+            sqlx::query("DELETE FROM sync_notices WHERE id = ? AND rev = ?")
+                .bind(m.id)
+                .bind(m.rev)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -508,10 +538,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops telling every notice kept now. One a sync running meanwhile keeps may go unshown:
-    /// mark by id what was shown where that matters.
-    pub async fn mark_all_sync_notices_seen(&self) -> Result<()> {
-        sqlx::query("DELETE FROM sync_notices")
+    /// Stops telling every notice told at or before `up_to`, the greatest `rev` a listing
+    /// showed; what syncs told since stays.
+    pub async fn mark_all_sync_notices_seen(&self, up_to: i64) -> Result<()> {
+        sqlx::query("DELETE FROM sync_notices WHERE rev <= ?")
+            .bind(up_to)
             .execute(self.storage.pool())
             .await?;
         Ok(())
@@ -521,9 +552,12 @@ impl Engine {
     /// outcome stands.
     pub(super) async fn keep_told(&self, outcome: &mut SyncOutcome) {
         let at = i64::try_from(super::session::now()).unwrap_or(i64::MAX);
-        match self.storage.keep_sync_notices(outcome, at).await {
-            Ok(ids) => outcome.notices = ids,
-            Err(error) => tracing::warn!(%error, "could not keep what the sync told"),
+        match self.storage.keep_sync_notices(outcome, at, true).await {
+            Ok(kept) => outcome.notices = kept.unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(%error, "could not keep what the sync told");
+                super::session::carry_conflicts(self.data_dir(), &outcome.conflicts);
+            }
         }
     }
 }

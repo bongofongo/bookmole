@@ -748,12 +748,13 @@ impl Api {
             .collect())
     }
 
-    pub async fn mark_sync_notices_seen(&self, ids: &[i64]) -> ApiResult<()> {
-        Ok(self.engine.mark_sync_notices_seen(ids).await?)
+    pub async fn mark_sync_notices_seen(&self, shown: Vec<SyncNoticeMarkDto>) -> ApiResult<()> {
+        let shown: Vec<bookmole::SyncNoticeMark> = shown.into_iter().map(Into::into).collect();
+        Ok(self.engine.mark_sync_notices_seen(&shown).await?)
     }
 
-    pub async fn mark_all_sync_notices_seen(&self) -> ApiResult<()> {
-        Ok(self.engine.mark_all_sync_notices_seen().await?)
+    pub async fn mark_all_sync_notices_seen(&self, up_to: i64) -> ApiResult<()> {
+        Ok(self.engine.mark_all_sync_notices_seen(up_to).await?)
     }
 
     pub async fn update_note_body(&self, note_id: i64, body: &str) -> ApiResult<()> {
@@ -2322,12 +2323,12 @@ impl Api {
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
             R::SyncNotices => Response::SyncNotices(self.sync_notices().await?),
-            R::MarkSyncNoticesSeen { ids } => {
-                self.mark_sync_notices_seen(&ids).await?;
+            R::MarkSyncNoticesSeen { notices } => {
+                self.mark_sync_notices_seen(notices).await?;
                 Response::Unit
             }
-            R::MarkAllSyncNoticesSeen => {
-                self.mark_all_sync_notices_seen().await?;
+            R::MarkAllSyncNoticesSeen { up_to } => {
+                self.mark_all_sync_notices_seen(up_to).await?;
                 Response::Unit
             }
             R::NoteBodyBased { note_id } => {

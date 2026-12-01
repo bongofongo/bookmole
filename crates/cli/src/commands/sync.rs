@@ -11,7 +11,7 @@ use bookmole::{
     SecretsKept, SyncDevices, SyncDue, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome,
     SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
 };
-use bookmole::{SyncNotice, SyncStops, SyncTold};
+use bookmole::{SyncNotice, SyncNoticeMark, SyncStops, SyncTold};
 use clap::{Subcommand, ValueEnum};
 
 use crate::prompt;
@@ -1109,8 +1109,14 @@ async fn unseen(engine: &Engine, mark_seen: bool) -> Result<()> {
         println!("{}  {}", crate::render::date(n.at), told_line(n));
     }
     if mark_seen {
-        let ids: Vec<i64> = notices.iter().map(|n| n.id).collect();
-        engine.mark_sync_notices_seen(&ids).await?;
+        let shown: Vec<SyncNoticeMark> = notices
+            .iter()
+            .map(|n| SyncNoticeMark {
+                id: n.id,
+                rev: n.rev,
+            })
+            .collect();
+        engine.mark_sync_notices_seen(&shown).await?;
     } else {
         println!("`bookmole sync unseen --mark-seen` marks these seen.");
     }
@@ -1784,6 +1790,7 @@ mod tests {
     fn a_kept_conflict_names_its_note_and_says_when_the_note_is_gone() {
         let n = SyncNotice {
             id: 4,
+            rev: 1,
             at: 0,
             told: SyncTold::Conflict {
                 row: SyncRow {

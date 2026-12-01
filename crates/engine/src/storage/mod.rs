@@ -15,6 +15,8 @@ mod imported_highlights;
 mod lists;
 mod moments;
 mod note_files;
+pub(crate) use note_files::record_note_file_in;
+pub(crate) use notes::reindex_note_in;
 mod note_rows;
 mod notes;
 mod paired_devices;

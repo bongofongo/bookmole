@@ -242,6 +242,22 @@ async fn write_links(
     Ok(())
 }
 
+/// [`Storage::reindex_note`] inside a transaction the caller holds.
+pub(crate) async fn reindex_note_in(
+    tx: &mut sqlx::SqliteConnection,
+    note_id: i64,
+    title: &str,
+    body: &str,
+    links: &[String],
+) -> Result<()> {
+    reindex(tx, note_id, title, body).await?;
+    sqlx::query("DELETE FROM note_links WHERE from_note = ?")
+        .bind(note_id)
+        .execute(&mut *tx)
+        .await?;
+    write_links(tx, note_id, title, links, &mut Titles::Each).await
+}
+
 async fn reindex(
     tx: &mut sqlx::SqliteConnection,
     note_id: i64,
@@ -562,12 +578,7 @@ impl Storage {
         links: &[String],
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        reindex(&mut tx, note_id, title, body).await?;
-        sqlx::query("DELETE FROM note_links WHERE from_note = ?")
-            .bind(note_id)
-            .execute(&mut *tx)
-            .await?;
-        write_links(&mut tx, note_id, title, links, &mut Titles::Each).await?;
+        reindex_note_in(&mut tx, note_id, title, body, links).await?;
         tx.commit().await?;
         Ok(())
     }

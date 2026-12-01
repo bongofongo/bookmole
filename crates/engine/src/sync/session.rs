@@ -358,7 +358,7 @@ pub struct SyncOutcome {
     pub note_files: Option<crate::note_files::NoteFilesOutcome>,
     /// The ids of the notices this sync kept of what it told, as [`Engine::sync_notices`] lists
     /// them until marked seen: a caller that shows this outcome marks them seen.
-    pub notices: Vec<i64>,
+    pub notices: Vec<super::SyncNoticeMark>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -1849,5 +1849,28 @@ mod tests {
         conn.close().await;
         assert_eq!(waits, 1_000);
         assert!(Duration::from_millis(waits.unsigned_abs()) < crate::storage::BUSY_TIMEOUT);
+    }
+}
+
+/// Keeps `conflicts` for the next sync that succeeds to report, as those of a sync that failed
+/// are kept: what could not be kept as notices is not lost. A failure to keep is logged.
+pub(super) fn carry_conflicts(dir: &std::path::Path, conflicts: &[SyncConflict]) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let mut kept = report::read(dir);
+    for c in conflicts {
+        let k = KeptConflict {
+            collection: c.row.collection.clone(),
+            key: c.row.key.clone(),
+            field: c.field.clone(),
+            remote_won: c.remote_won,
+        };
+        kept.conflicts
+            .retain(|o| (&o.collection, &o.key, &o.field) != (&k.collection, &k.key, &k.field));
+        kept.conflicts.push(k);
+    }
+    if let Err(error) = report::write(dir, &kept) {
+        tracing::warn!(%error, "could not keep the conflicts a sync could not record");
     }
 }
