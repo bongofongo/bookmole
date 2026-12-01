@@ -146,13 +146,13 @@ pub async fn remove(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
 
 /// Removes a book for good now, from the library or Recently deleted, after showing what goes
 /// and asking for its title.
-pub async fn remove_now(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
+pub async fn remove_now(engine: &Engine, selector: &str, title: Option<&str>) -> Result<()> {
     let book = match resolve_one(engine, selector).await {
         Ok(book) => book,
         Err(_) => resolve_removed(engine, selector).await?.book,
     };
     let id = book.id.expect("stored book has id");
-    let title = book.display_title().to_string();
+    let name = book.display_title().to_string();
     println!(
         "removes {} for good, now, on every device:",
         render::book_line(&book)
@@ -160,13 +160,18 @@ pub async fn remove_now(engine: &Engine, selector: &str, yes: bool) -> Result<()
     println!("  its highlights, readings, copies, cards and places on lists go;");
     println!("  its notes stay, with no book; no file is deleted from disk.");
     println!("  it cannot be restored.");
-    if !yes {
-        let typed = prompt::get_user_input(&format!("type the title ({title}) to remove it: "))?;
-        if typed.trim().to_lowercase() != title.trim().to_lowercase() {
-            println!("kept.");
-            return Ok(());
+    match title {
+        Some(given) if given == name => {}
+        Some(given) => bail!("'{given}' is not the title '{name}'; nothing was removed"),
+        None => {
+            let typed = prompt::get_user_input(&format!("type the title ({name}) to remove it: "))?;
+            if typed != name {
+                println!("kept. (or pass it: bookmole rm {id} --now --title \"{name}\")");
+                return Ok(());
+            }
         }
     }
+    let title = name;
     match engine.delete_book(id).await? {
         bookmole::RemovedNow::Removed => {
             println!("removed {title} for good; other devices follow at their next sync");

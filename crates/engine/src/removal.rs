@@ -109,6 +109,12 @@ impl Engine {
                 "stored file id {file_id} belongs to a book; only a file of no book is removed"
             )));
         }
+        if self.storage.booked_file_shares(&file).await? {
+            return Err(EngineError::InvalidInput(format!(
+                "a book's record names the same file as stored file id {file_id}; it is left \
+                 as it is"
+            )));
+        }
         let location = self.store_location().await?;
         let path = file
             .place
@@ -138,6 +144,12 @@ impl Engine {
             .ok_or_else(|| {
                 EngineError::NotFound(format!("no file of a removed book has hash {sha256}"))
             })?;
+        if self.storage.book_file(sha256).await?.is_some() {
+            self.storage.forget_left_book_file(sha256).await?;
+            return Err(EngineError::InvalidInput(format!(
+                "a book records the file {sha256} again; it is left as it is"
+            )));
+        }
         let path = self.left_book_file_path(&file);
         let at = path.clone();
         let (sha, size) = (file.sha256.clone(), file.size);

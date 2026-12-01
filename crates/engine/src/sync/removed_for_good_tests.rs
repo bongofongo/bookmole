@@ -475,6 +475,16 @@ async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
         .await
         .unwrap();
     note_on(c, on_c, "Finale").await;
+    // Written a minute after the removal, as the clocks see it.
+    for table in ["highlights", "notes"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET created_at = created_at + 60 WHERE book_id = ?"
+        ))
+        .bind(on_c)
+        .execute(c.engine.storage().pool())
+        .await
+        .unwrap();
+    }
     pass(a, 30);
     pass(b, 30);
     assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
@@ -486,7 +496,8 @@ async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
     let removed = c.engine.book_removal(moved).await.unwrap().unwrap();
     assert!(removed.newer_work);
     assert_eq!(removed.book.title.as_deref(), Some("Middlemarch"));
-    assert_eq!(removed.book.isbn_13.as_deref(), Some("9780141439549"));
+    assert_eq!(removed.book.isbn_13, None);
+    assert_eq!(removed.held_isbn.as_deref(), Some("9780141439549"));
     let highlights = c.engine.list_highlights(moved).await.unwrap();
     assert_eq!(
         highlights.len(),
@@ -1052,4 +1063,338 @@ async fn a_sync_whose_pull_stops_short_removes_nothing() {
     assert!(outcome.needs_update);
     assert!(outcome.removed_for_good.is_empty());
     assert_eq!(book_on(a).await, Some(on_a));
+}
+
+/// "Middlemarch" on `a` with a passage, and "Middlemarch, a study" on `b` with three passages
+/// and a note, both synced to both. The two books on `b`, (X, Y).
+async fn two_middlemarches(server: &TestServer, a: &Device, b: &Device) -> (i64, i64) {
+    let x = a
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    a.engine
+        .storage()
+        .insert_highlight(
+            x,
+            &passage("Old provincial society had its share of this change."),
+        )
+        .await
+        .unwrap();
+    sync(a, server).await;
+    sync(b, server).await;
+    let y = b
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch, a study".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    for text in ["One", "Two", "Three"] {
+        b.engine
+            .storage()
+            .insert_highlight(y, &passage(&format!("{text}: a study of provincial life.")))
+            .await
+            .unwrap();
+    }
+    note_on(b, y, "On the study").await;
+    sync(b, server).await;
+    sync(a, server).await;
+    let x_b = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch'")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    (x_b, y)
+}
+
+/// What stays of "Middlemarch, a study" on `d`: in the library, with its three passages and its
+/// note, and nothing in Recently deleted.
+async fn the_study_stays(d: &Device) {
+    let shown: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NULL ORDER BY id")
+            .fetch_all(d.engine.storage().pool())
+            .await
+            .unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let study: Vec<String> = d
+        .engine
+        .list_highlights(shown[0])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.text)
+        .filter(|t| t.contains("a study"))
+        .collect();
+    assert_eq!(study.len(), 3, "{study:?}");
+    assert_eq!(
+        scalar(
+            d,
+            &format!("SELECT count(*) FROM notes WHERE book_id = {}", shown[0])
+        )
+        .await,
+        1
+    );
+    assert!(d.engine.removed_books().await.unwrap().is_empty());
+}
+
+async fn a_fold_while_the_removal_is_in_flight(x_into_y: bool) {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let (x, y) = two_middlemarches(&server, a, b).await;
+    let on_a = book_on(a).await.unwrap();
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    if x_into_y {
+        b.engine.merge_books(x, y).await.unwrap();
+    } else {
+        b.engine.merge_books(y, x).await.unwrap();
+    }
+    pass(a, 31);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    let outcome = sync(b, &server).await;
+    assert!(outcome.late_work_moved.is_empty(), "{outcome:?}");
+    the_study_stays(b).await;
+    sync(a, &server).await;
+    the_study_stays(a).await;
+}
+
+#[tokio::test]
+async fn a_fold_made_while_the_removal_is_in_flight_keeps_the_other_book_whole() {
+    a_fold_while_the_removal_is_in_flight(true).await;
+}
+
+#[tokio::test]
+async fn the_same_fold_the_other_way_round_keeps_the_other_book_whole() {
+    a_fold_while_the_removal_is_in_flight(false).await;
+}
+
+#[tokio::test]
+async fn a_fold_arriving_after_the_removal_keeps_the_other_book_whole() {
+    let (server, devices) = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let (x, y) = two_middlemarches(&server, a, b).await;
+    sync(c, &server).await;
+    let x_c = book_on(c).await.unwrap();
+    let y_c = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch, a study'")
+        .fetch_one(c.engine.storage().pool())
+        .await
+        .unwrap();
+    // C, offline from here, folds the two.
+    c.engine.merge_books(x_c, y_c).await.unwrap();
+    let _ = (x, y);
+    let on_a = book_on(a).await.unwrap();
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    pass(a, 31);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(b, &server).await;
+    the_study_stays(b).await;
+    let outcome = sync(c, &server).await;
+    assert!(outcome.late_work_moved.is_empty(), "{outcome:?}");
+    the_study_stays(c).await;
+    for d in [a, b] {
+        sync(d, &server).await;
+        the_study_stays(d).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reading_the_remover_saw_goes_with_the_book() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = furnished(&server, &devices).await;
+    // B reads the book and logs a day; A sees both before it removes the book.
+    let on_b = book_on(b).await.unwrap();
+    let read = b
+        .engine
+        .storage()
+        .record_reading(
+            on_b,
+            Some(1_700_000_000),
+            Some(1_700_900_000),
+            "finished",
+            "manual",
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO reading_events (book_id, reading_id, day, source, confidence, created_at)
+         VALUES (?, ?, '2026-11-20', 'koreader', 'measured', 2)",
+    )
+    .bind(on_b)
+    .bind(read)
+    .execute(b.engine.storage().pool())
+    .await
+    .unwrap();
+    sync(b, &server).await;
+    sync(a, &server).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    pass(a, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    let outcome = sync(b, &server).await;
+    assert!(outcome.late_work_moved.is_empty(), "{outcome:?}");
+    assert_eq!(work_left(b).await, Vec::new());
+    assert!(b.engine.removed_books().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rescued_work_is_never_joined_to_the_book_the_reader_added_again() {
+    let (server, devices) = library(3).await;
+    let (a, b, c) = (&devices[0], &devices[1], &devices[2]);
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let on_c = book_on(c).await.unwrap();
+    c.engine
+        .storage()
+        .insert_highlight(on_c, &passage("Her full nature spent itself in channels."))
+        .await
+        .unwrap();
+    pass(a, 30);
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let outcome = sync(c, &server).await;
+    assert_eq!(outcome.late_work_moved.len(), 1);
+    // The reader adds Middlemarch again on B, by its ISBN, and B receives the rescued work.
+    let again = b
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let rescued = c
+        .engine
+        .book_removal(outcome.late_work_moved[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rescued.book.isbn_13, None);
+    assert_eq!(rescued.held_isbn.as_deref(), Some("9780141439549"));
+    sync(b, &server).await;
+    assert!(
+        !b.engine.storage().is_removed(again).await.unwrap(),
+        "the book added again stays in the library"
+    );
+    let listed = b.engine.removed_books().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].book.id, Some(again));
+    assert_eq!(listed[0].held_isbn.as_deref(), Some("9780141439549"));
+    sync(c, &server).await;
+    assert_eq!(c.engine.removed_books().await.unwrap().len(), 1);
+    // Restored where the ISBN is taken, the rescued book keeps holding it.
+    b.engine
+        .restore_book(listed[0].book.id.unwrap())
+        .await
+        .unwrap();
+    let held: Option<String> = sqlx::query_scalar("SELECT held_isbn FROM books WHERE id = ?")
+        .bind(listed[0].book.id.unwrap())
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(held.as_deref(), Some("9780141439549"));
+}
+
+#[tokio::test]
+async fn a_device_joining_marks_no_newer_work_on_what_was_removed_before() {
+    let (server, devices) = library(1).await;
+    let a = &devices[0];
+    let on_a = furnished(&server, &devices).await;
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    let code = a.engine.sync_recovery_code().await.unwrap();
+    let c = device().await;
+    c.engine
+        .join_sync_library_via(origin(), code.as_str(), "Joined", &server)
+        .await
+        .unwrap();
+    sync(&c, &server).await;
+    let listed = c.engine.removed_books().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].newer_work, "{listed:?}");
+}
+
+#[tokio::test]
+async fn a_file_left_and_recorded_again_is_never_removed_as_left() {
+    let d = device().await;
+    let first = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let file = |book| crate::storage::BookFile {
+        sha256: "cd".repeat(32),
+        book_id: book,
+        format: "epub".into(),
+        original_name: None,
+        size: 8,
+        added_at: 1,
+    };
+    d.engine
+        .storage()
+        .add_book_file(&file(first))
+        .await
+        .unwrap();
+    let path = d.engine.file_path(&file(first));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"the book").unwrap();
+    d.engine.delete_book(first).await.unwrap();
+    assert_eq!(d.engine.left_book_files().await.unwrap().len(), 1);
+    let second = d
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.engine
+        .storage()
+        .add_book_file(&file(second))
+        .await
+        .unwrap();
+    assert!(d.engine.left_book_files().await.unwrap().is_empty());
+    assert!(
+        d.engine
+            .remove_left_book_file(&"cd".repeat(32))
+            .await
+            .is_err()
+    );
+    assert!(path.is_file());
+}
+
+#[tokio::test]
+async fn a_file_of_no_book_that_a_book_records_again_is_left() {
+    let (d, file, path) = a_file_of_no_book().await;
+    let book = d
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch, again".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let src = d.root.join("again.epub");
+    std::fs::write(&src, b"the whole of Middlemarch").unwrap();
+    d.engine.add_stored_file(book, &src).await.unwrap();
+    let refused = d.engine.remove_file_of_no_book(file).await;
+    assert!(
+        matches!(refused, Err(crate::EngineError::InvalidInput(_))),
+        "{refused:?}"
+    );
+    assert!(path.is_file());
 }

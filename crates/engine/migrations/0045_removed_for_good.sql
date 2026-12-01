@@ -19,6 +19,14 @@ CREATE TABLE books_gone (
     at   INTEGER NOT NULL
 );
 
+-- `books.held_isbn`: synced. An ISBN a book in Recently deleted keeps for the
+-- reader without claiming it: work rescued from a book removed for good goes to
+-- a new book that holds the old book's ISBN here, since as an ISBN it would
+-- join that new book to one the reader added again with it. Restoring the book
+-- makes it its ISBN again where no other book has it. NULL for every book
+-- before.
+ALTER TABLE books ADD COLUMN held_isbn TEXT;
+
 -- `book_removals.now_asked`: 1 when the reader asked on this device to remove
 -- the book for good now. It goes at the next removal, which follows a sync that
 -- read the whole log, whatever is left of its 30 days. 0 for every book before.
@@ -76,4 +84,10 @@ BEGIN
     INSERT OR IGNORE INTO book_files_left (sha256, format, original_name, size, title, left_at)
     SELECT sha256, format, original_name, size, OLD.title, unixepoch()
       FROM book_files WHERE book_id = OLD.id;
+END;
+
+-- A file a book records again is that book's, no longer left.
+CREATE TRIGGER book_files_left_taken AFTER INSERT ON book_files
+BEGIN
+    DELETE FROM book_files_left WHERE sha256 = NEW.sha256;
 END;

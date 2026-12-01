@@ -437,15 +437,36 @@ fn rm_now_removes_a_book_for_good_only_once_its_title_is_typed() {
     silent.has("kept.");
     cli.run(&["list"]).has("A Rated Book");
 
-    // From Recently deleted too.
+    // --yes does not skip the title, and a title given must be exact.
+    cli.run(&["rm", &id, "--now", "--yes"]).has("kept.");
+    let wrong = cli.try_run(&["rm", &id, "--now", "--title", "a rated book"]);
+    assert!(!wrong.ok);
+    wrong.has("nothing was removed");
+    let typed = cli.try_run_with_input(&["rm", &id, "--now"], "a rated book\n");
+    typed.has("kept.");
+    cli.run(&["list"]).has("A Rated Book");
+
+    // From Recently deleted too, typed.
     cli.run(&["rm", &id, "--yes"]);
-    let done = cli.try_run_with_input(&["rm", &id, "--now"], "a rated book\n");
+    let done = cli.try_run_with_input(&["rm", &id, "--now"], "A Rated Book\n");
     assert!(done.ok, "{}", done.stderr);
     done.has("removed A Rated Book for good");
     cli.run(&["list"]).has("library is empty");
     cli.run(&["removed"]).has("Recently deleted is empty");
-    let gone = cli.try_run(&["rm", &id, "--now", "--yes"]);
+    let gone = cli.try_run(&["rm", &id, "--now", "--title", "A Rated Book"]);
     assert!(!gone.ok);
+}
+
+#[test]
+fn rm_now_takes_the_exact_title_from_a_script() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let id = cli.run(&["list"]).book_id();
+    cli.run(&["rm", &id, "--now", "--title", "A Rated Book"])
+        .has("removed A Rated Book for good");
+    cli.run(&["list"]).has("library is empty");
 }
 
 #[test]

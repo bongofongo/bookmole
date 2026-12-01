@@ -109,9 +109,12 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
         /// Remove it for good now, from the library or Recently deleted, on every device. Shows
-        /// what goes and asks for the title, unless --yes
+        /// what goes and asks for the book's title; --yes does not skip that
         #[arg(long)]
         now: bool,
+        /// With --now: the book's title exactly, in place of typing it
+        #[arg(long, requires = "now")]
+        title: Option<String>,
     },
     /// Bring a book back from Recently deleted, with everything it had
     Restore { book: String },
@@ -630,8 +633,10 @@ async fn main() -> Result<()> {
         Cmd::SortKeys => commands::sort_keys::rebuild(&engine).await?,
         Cmd::Enrich { book } => commands::enrich::enrich(&engine, &book).await?,
         Cmd::Set(args) => commands::enrich::set(&engine, &args).await?,
-        Cmd::Rm { book, yes, now } if now => {
-            commands::book::remove_now(&engine, &book, yes).await?;
+        Cmd::Rm {
+            book, now, title, ..
+        } if now => {
+            commands::book::remove_now(&engine, &book, title.as_deref()).await?;
         }
         Cmd::Rm { book, yes, .. } => commands::book::remove(&engine, &book, yes).await?,
         Cmd::Restore { book } => commands::book::restore(&engine, &book).await?,
