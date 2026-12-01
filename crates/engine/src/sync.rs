@@ -828,7 +828,7 @@ mod session;
 
 pub use files::{
     DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
-    FilesPaused, SyncedFile,
+    FilesPaused, LetGo, SyncedFile,
 };
 
 pub use devices::{

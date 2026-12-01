@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::test_server::TestServer;
 use super::{
-    DropOutcome, FetchOutcome, FileRefusal, FileTransfer, FilesFailure, FilesPaused, Receiver,
+    DropOutcome, FetchOutcome, FileRefusal, FileTransfer, FilesFailure, FilesPaused, LetGo,
+    Receiver,
 };
 use crate::config::EngineConfig;
 use crate::storage::FileHome;
@@ -116,6 +117,15 @@ async fn transfer_of(d: &Device, file: i64) -> FileTransfer {
         .unwrap()
 }
 
+async fn let_go_of(d: &Device, file: i64) -> Option<LetGo> {
+    let sync = d.engine.stored_file_sync(None).await.unwrap();
+    sync.files
+        .iter()
+        .find(|f| f.file.id == file)
+        .map(|f| f.let_go)
+        .unwrap()
+}
+
 /// Every file under `root`, relative, but the store's own marker.
 fn files_under(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -173,6 +183,11 @@ async fn a_file_added_on_one_device_is_elsewhere_on_another_and_fetched_on_deman
         "the record came, the bytes did not"
     );
     assert_eq!(transfer_of(&b, record.id).await, FileTransfer::Idle);
+    assert_eq!(
+        let_go_of(&b, record.id).await,
+        None,
+        "no copy here to let go"
+    );
     assert_eq!(server.count("chunk down"), 0, "nothing is fetched unasked");
 
     let FetchOutcome::Here(here) = fetch(&b, &server, record.id).await else {
@@ -185,6 +200,7 @@ async fn a_file_added_on_one_device_is_elsewhere_on_another_and_fetched_on_deman
     );
     assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), bytes);
     assert_eq!(transfer_of(&b, record.id).await, FileTransfer::Idle);
+    assert_eq!(let_go_of(&b, record.id).await, Some(LetGo::Ask));
     assert_eq!(
         files_under(&b.root.join("books")),
         ["George Eliot/Middlemarch/Middlemarch.epub"],
@@ -431,6 +447,7 @@ async fn a_copy_is_let_go_only_when_sync_can_promise_it_back() {
     a.engine.add_stored_file(book, &src).await.unwrap();
     sync(&a, &server).await;
     let file = only_file(&a, book).await;
+    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::NotSent));
 
     let kept = a
         .engine
@@ -447,6 +464,7 @@ async fn a_copy_is_let_go_only_when_sync_can_promise_it_back() {
     sync(&a, &server).await;
     sync(&b, &server).await;
     sync(&a, &server).await;
+    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::Ask));
     let dropped = a
         .engine
         .drop_stored_file_copy_via(file.id, |_| Ok(server.clone()))
@@ -455,6 +473,7 @@ async fn a_copy_is_let_go_only_when_sync_can_promise_it_back() {
     assert_eq!(dropped, DropOutcome::Dropped);
     assert!(!file.path.as_ref().unwrap().exists());
     assert_eq!(only_file(&a, book).await.presence, Presence::NotHere);
+    assert_eq!(let_go_of(&a, file.id).await, None);
 
     let FetchOutcome::Here(back) = fetch(&a, &server, file.id).await else {
         panic!("a dropped copy is fetched back");
@@ -479,6 +498,8 @@ async fn a_library_whose_files_live_in_calibre_sends_no_file() {
         a.engine.stored_file_sync(None).await.unwrap().paused,
         Some(FilesPaused::CalibreHome)
     );
+    let file = only_file(&a, book).await;
+    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::FilesDoNotMove));
 
     sync(&b, &server).await;
     assert_eq!(
@@ -525,6 +546,11 @@ async fn a_copy_whose_bytes_are_not_the_records_is_never_let_go() {
     let file = only_file(&a, book).await;
     let path = file.path.clone().unwrap();
     std::fs::write(&path, b"someone else's!!!!").unwrap();
+    assert_eq!(
+        let_go_of(&a, file.id).await,
+        Some(LetGo::Ask),
+        "bytes of the record's size are not read until it is asked"
+    );
 
     let refused = a
         .engine
@@ -532,6 +558,8 @@ async fn a_copy_whose_bytes_are_not_the_records_is_never_let_go() {
         .await;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(std::fs::read(&path).unwrap(), b"someone else's!!!!");
+    std::fs::write(&path, b"someone else's, and longer").unwrap();
+    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::BytesDiffer));
 }
 
 async fn book_titled(d: &Device, title: &str) -> i64 {
@@ -693,6 +721,7 @@ async fn a_copy_of_a_removed_books_file_is_never_let_go() {
     let file = only_file(&a, book).await;
     a.engine.delete_book(book).await.unwrap();
     sync(&a, &server).await;
+    assert_eq!(let_go_of(&a, file.id).await, Some(LetGo::NoBook));
     let refused = a
         .engine
         .drop_stored_file_copy_via(file.id, |_| Ok(server.clone()))
@@ -1142,5 +1171,31 @@ async fn a_hold_takes_only_a_row_no_one_holds_and_lets_go_only_of_its_own() {
         row().await.0.as_deref(),
         Some(other.owner()),
         "another hold's row is left to it"
+    );
+}
+
+#[tokio::test]
+async fn a_copy_on_a_device_that_does_not_sync_is_known_not_to_be_let_go_without_asking() {
+    let d = device(FileHome::Bookmole).await;
+    let book = add_book(&d).await;
+    let src = d.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the only copy").unwrap();
+    d.engine.add_stored_file(book, &src).await.unwrap();
+    let file = only_file(&d, book).await;
+    assert_eq!(
+        d.engine.stored_file_sync(None).await.unwrap().paused,
+        Some(FilesPaused::SyncOff)
+    );
+    assert_eq!(let_go_of(&d, file.id).await, Some(LetGo::FilesDoNotMove));
+
+    sqlx::query("UPDATE store_files SET content = X'00' WHERE id = ?")
+        .bind(file.id)
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        let_go_of(&d, file.id).await,
+        Some(LetGo::NotCarried),
+        "a reference sync cannot read is a file it does not carry"
     );
 }

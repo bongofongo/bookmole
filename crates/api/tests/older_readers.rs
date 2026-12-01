@@ -69,3 +69,28 @@ fn a_stored_files_book_title_is_ignored_by_an_older_reader_and_null_from_an_olde
     let from_older: StoredFileDto = serde_json::from_value(wire).unwrap();
     assert_eq!(from_older.book_title, None);
 }
+
+#[test]
+fn a_synced_files_let_go_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{FileTransferDto, FileTransferKindDto, LetGoDto, SyncedFileDto};
+    #[derive(Deserialize)]
+    struct Before {
+        transfer: FileTransferDto,
+    }
+    let mut wire = serde_json::json!({
+        "file": {
+            "id": 7, "format": "epub", "sha256": "ab", "size": 4, "added_at": 1,
+            "presence": "present"
+        },
+        "transfer": { "kind": "idle" },
+        "let_go": "ask"
+    });
+    let newer: SyncedFileDto = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(newer.let_go, Some(LetGoDto::Ask));
+    let read: Before = older(&newer);
+    assert_eq!(read.transfer.kind, FileTransferKindDto::Idle);
+
+    wire.as_object_mut().unwrap().remove("let_go");
+    let from_older: SyncedFileDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.let_go, None);
+}
