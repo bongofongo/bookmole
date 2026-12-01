@@ -236,3 +236,4 @@ SetBookCover book_id path
 ClearBookCover book_id
 NoteFileNotices
 DismissNoteFileNotice id
+AllStoredFiles limit offset

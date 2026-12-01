@@ -6852,6 +6852,11 @@ pub struct StoredFileDto {
     /// Absent once the book was removed: the file stays until the reader removes it.
     #[serde(default)]
     pub book_id: Option<i64>,
+    /// The title of the book it belongs to; `null` for a book without one, a file of no book, or
+    /// from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub book_title: Option<String>,
     pub format: String,
     pub sha256: String,
     pub size: i64,
@@ -6882,6 +6887,7 @@ impl From<bookmole::StoredFile> for StoredFileDto {
         let bookmole::StoredFile {
             id,
             book_id,
+            book_title,
             format,
             sha256,
             size,
@@ -6898,6 +6904,7 @@ impl From<bookmole::StoredFile> for StoredFileDto {
         StoredFileDto {
             id,
             book_id,
+            book_title,
             format,
             sha256,
             size,

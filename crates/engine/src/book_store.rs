@@ -140,6 +140,8 @@ pub fn problems_first<T>(items: &mut [T], presence: impl Fn(&T) -> Presence) {
 pub struct StoredFile {
     pub id: i64,
     pub book_id: Option<i64>,
+    /// The title of the book it belongs to, when that book has one.
+    pub book_title: Option<String>,
     pub format: String,
     pub sha256: String,
     pub size: i64,
@@ -1518,35 +1520,45 @@ pub(crate) async fn describe(
     file: StoreFile,
 ) -> Result<StoredFile> {
     let presence = presence(root, state, &file);
+    describe_as(storage, root, file, presence).await
+}
+
+/// `file` as a listing shows it, with the presence already found for it.
+pub(crate) async fn describe_as(
+    storage: &Storage,
+    root: &Path,
+    file: StoreFile,
+    presence: Presence,
+) -> Result<StoredFile> {
+    let book = match file.book_id {
+        Some(id) => storage.get_book(id).await?,
+        None => None,
+    };
     let rel_path = file.place.as_ref().map(|p| p.rel_path.clone());
     let path = rel_path
         .as_deref()
         .and_then(|r| store_path::resolve(root, r).ok());
-    let planned_path = match (&rel_path, file.book_id, presence) {
-        (Some(rel), Some(book_id), Presence::Present | Presence::Damaged | Presence::Differs) => {
-            match storage.get_book(book_id).await? {
-                Some(book) => {
-                    let planned = planned_path(
-                        storage,
-                        root,
-                        &book,
-                        Some(file.id),
-                        Some(rel),
-                        &file.sha256,
-                        &file.format,
-                    )
-                    .await
-                    .ok();
-                    planned.filter(|p| p != rel)
-                }
-                None => None,
-            }
+    let planned_path = match (&rel_path, &book, presence) {
+        (Some(rel), Some(book), Presence::Present | Presence::Damaged | Presence::Differs) => {
+            let planned = planned_path(
+                storage,
+                root,
+                book,
+                Some(file.id),
+                Some(rel),
+                &file.sha256,
+                &file.format,
+            )
+            .await
+            .ok();
+            planned.filter(|p| p != rel)
         }
         _ => None,
     };
     Ok(StoredFile {
         id: file.id,
         book_id: file.book_id,
+        book_title: book.and_then(|b| b.title),
         format: file.format,
         sha256: file.sha256,
         size: file.size,

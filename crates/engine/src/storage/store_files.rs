@@ -421,6 +421,14 @@ impl Storage {
         rows.iter().map(row_to_file).collect()
     }
 
+    /// Every file recorded, held here or not, by id.
+    pub(crate) async fn all_store_files(&self) -> Result<Vec<StoreFile>> {
+        let rows = sqlx::query(&format!("{SELECT} ORDER BY f.id"))
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
     pub(crate) async fn moving_store_files(&self) -> Result<Vec<StoreFile>> {
         let rows = sqlx::query(&format!(
             "{SELECT} WHERE p.pending_path IS NOT NULL ORDER BY f.id"

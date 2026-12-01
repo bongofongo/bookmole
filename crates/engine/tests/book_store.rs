@@ -1609,3 +1609,69 @@ async fn every_listing_puts_missing_then_damaged_then_differing_files_first() {
         [b.id, c.id, d.id, a.id, e.id]
     );
 }
+
+#[tokio::test]
+async fn the_whole_store_is_listed_problems_first_by_sizes_alone_with_each_books_title() {
+    let (tmp, engine) = engine().await;
+    let mid = book(&engine, "Middlemarch", "George Eliot").await;
+    let rom = book(&engine, "Romola", "George Eliot").await;
+    let gone = book(&engine, "Adam Bede", "George Eliot").await;
+    let into = tmp.path().join("in");
+    let add = |book: i64, name: &'static str, bytes: &'static [u8]| {
+        let src = write(&into, name, bytes);
+        let engine = &engine;
+        async move { engine.add_stored_file(book, &src).await.unwrap().file }
+    };
+    let m = add(mid, "m.epub", b"mmmm").await;
+    let r = add(rom, "r.epub", b"rrrr").await;
+    let r2 = add(rom, "r.pdf", b"%PDF").await;
+    let a = add(gone, "a.epub", b"aaaa").await;
+    engine.delete_book(gone).await.unwrap();
+
+    std::fs::write(m.path.as_ref().unwrap(), b"MMMM").unwrap();
+    std::fs::remove_file(r.path.as_ref().unwrap()).unwrap();
+    std::fs::write(r2.path.as_ref().unwrap(), b"%PDF-1.7").unwrap();
+
+    let all = engine.all_stored_files(-1, 0).await.unwrap();
+    let rows: Vec<(i64, Option<i64>, Option<&str>, Presence)> = all
+        .iter()
+        .map(|f| (f.id, f.book_id, f.book_title.as_deref(), f.presence))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (r.id, Some(rom), Some("Romola"), Presence::Missing),
+            (r2.id, Some(rom), Some("Romola"), Presence::Differs),
+            (m.id, Some(mid), Some("Middlemarch"), Presence::Present,),
+            (a.id, None, None, Presence::Present),
+        ],
+        "bytes of the same size are not read, so not found changed"
+    );
+
+    engine.verify_stored_files(Some(mid)).await.unwrap();
+    let all = engine.all_stored_files(-1, 0).await.unwrap();
+    assert_eq!(
+        all.iter().map(|f| (f.id, f.presence)).collect::<Vec<_>>(),
+        [
+            (r.id, Presence::Missing),
+            (m.id, Presence::Damaged),
+            (r2.id, Presence::Differs),
+            (a.id, Presence::Present),
+        ],
+        "a file a verify found damaged is listed so"
+    );
+    let ids = |page: Vec<bookmole::StoredFile>| page.iter().map(|f| f.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(engine.all_stored_files(2, 1).await.unwrap()),
+        [m.id, r2.id]
+    );
+    assert_eq!(ids(engine.all_stored_files(2, 3).await.unwrap()), [a.id]);
+    assert!(engine.all_stored_files(2, 9).await.unwrap().is_empty());
+    assert_eq!(
+        engine.stored_files(mid).await.unwrap()[0]
+            .book_title
+            .as_deref(),
+        Some("Middlemarch"),
+        "every listing names the book"
+    );
+}

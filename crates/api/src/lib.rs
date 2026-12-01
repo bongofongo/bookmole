@@ -2221,6 +2221,9 @@ impl Api {
             R::TidyStoredFiles { dry_run } => {
                 Response::StoreMoves(self.tidy_stored_files(dry_run).await?)
             }
+            R::AllStoredFiles { limit, offset } => {
+                Response::StoredFiles(self.all_stored_files(limit, offset).await?)
+            }
         })
     }
 }
@@ -2675,6 +2678,10 @@ impl Api {
 
     pub async fn verify_stored_files(&self, book_id: Option<i64>) -> ApiResult<Vec<StoredFileDto>> {
         Ok(map(self.engine.verify_stored_files(book_id).await?))
+    }
+
+    pub async fn all_stored_files(&self, limit: i64, offset: i64) -> ApiResult<Vec<StoredFileDto>> {
+        Ok(map(self.engine.all_stored_files(limit, offset).await?))
     }
 
     pub async fn unreferenced_stored_files(&self) -> ApiResult<Vec<StoredFileDto>> {

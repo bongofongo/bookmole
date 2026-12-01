@@ -799,6 +799,7 @@ fn the_book_store_is_reachable_from_the_binary_and_previews_before_it_copies() {
         .has("added")
         .has("Middlemarch.epub");
     cli.run(&["files", "list", "Middlemarch"]).has("here");
+    cli.run(&["files", "list"]).has("here").has("Middlemarch");
 
     cli.run(&["files", "home", "bookmole"])
         .has("twice the disk")
