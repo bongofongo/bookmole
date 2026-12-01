@@ -6840,6 +6840,54 @@ impl From<bookmole::StoreLocation> for StoreLocationDto {
     }
 }
 
+wire_enum! {
+    /// Why a folder is not this library's book store as it is, so taking it needs the reader's
+    /// word. `marker_missing`: it is the store's folder as recorded, but its marker file is gone
+    /// (deleted, or renamed by a sync program). `other_files`: it holds other files and no marker.
+    /// `other_library`: its marker names another library, or this one from before its records
+    /// were restored. `records_restored`: its marker names a store these records have never had;
+    /// they may be restored from an older database. `marker_unreadable`: something is where the
+    /// marker goes that Bookmole did not write.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    AdoptRefusalDto <=> bookmole::AdoptRefusal {
+        MarkerMissing, OtherFiles, OtherLibrary, RecordsRestored, MarkerUnreadable
+    }
+}
+
+/// What `SetStoreLocation` would do with a folder, by the checks it makes, with nothing written.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreLocationCheckDto {
+    /// Why the folder needs the reader's word (`adopt`) to become the store; `null` when it is
+    /// taken as it is: this library's store already, or empty, when it gets the marker. For a
+    /// chosen folder, `SetStoreLocation` without `adopt` is refused with `store_needs_adopting`
+    /// for this reason. For the default folder it points there all the same, and the store stays
+    /// `not_this_store` until it is taken.
+    #[serde(default)]
+    pub needs_taking: Option<AdoptRefusalDto>,
+    /// What `SetStoreLocation` with `adopt` would answer as `adoption`; set exactly when
+    /// `needs_taking` is.
+    #[serde(default)]
+    pub adoption: Option<AdoptionDto>,
+}
+
+impl From<bookmole::StoreCheck> for StoreLocationCheckDto {
+    fn from(c: bookmole::StoreCheck) -> Self {
+        let bookmole::StoreCheck {
+            needs_taking,
+            adoption,
+        } = c;
+        StoreLocationCheckDto {
+            needs_taking: needs_taking.map(Into::into),
+            adoption: adoption.map(Into::into),
+        }
+    }
+}
+
 /// One file in the book store.
 #[cfg_attr(
     feature = "ts",

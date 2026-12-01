@@ -68,7 +68,8 @@ pub use apple_books::{
 pub use book::{Book, ReadingState, isbn10_to_13, normalize_isbn, series_index_text};
 pub use book_store::{
     AddOutcome, AddedFile, AdoptRefusal, Adoption, CalibreCopyEntry, CalibreCopyOutcome,
-    CalibreCopyReport, MoveOutcome, Presence, StoreLocation, StoreMove, StoreState, StoredFile,
+    CalibreCopyReport, MoveOutcome, Presence, StoreCheck, StoreLocation, StoreMove, StoreState,
+    StoredFile,
 };
 pub use calibre::{
     Calibre, CalibreBook, CalibreBookReport, CalibreMatch, CalibreReport, CalibreRowState,
@@ -1980,56 +1981,87 @@ impl Engine {
         root: Option<&Path>,
         adopt: bool,
     ) -> Result<StoreLocation> {
-        let before = self.store_location().await?;
-        let recorded = normalized(&before.root);
-        let mut adoption = None;
-        if let Some(root) = root {
-            if !root.is_absolute() {
-                return Err(EngineError::InvalidInput(format!(
-                    "{} is not an absolute path",
-                    root.display()
-                )));
+        let target = self.store_target(root).await?;
+        let adoption = match (root, target) {
+            (Some(_), Some((chosen, recorded))) => {
+                book_store::adopt(&self.storage, &chosen, adopt, recorded.as_deref()).await?
             }
-            let chosen = normalized(root);
-            let books = normalized(&self.config.books_dir);
-            let data = self
-                .config
-                .books_dir
-                .parent()
-                .map(normalized)
-                .unwrap_or_else(|| books.clone());
-            let vault = normalized(&self.config.vault_dir);
-            let overlaps = |dir: &Path| chosen.starts_with(dir) || dir.starts_with(&chosen);
-            if chosen != books && (overlaps(&data) || overlaps(&vault)) {
-                return Err(EngineError::InvalidInput(format!(
-                    "{} overlaps the notes vault or the library's data folder",
-                    root.display()
-                )));
+            (None, Some((default, recorded))) if adopt => {
+                book_store::adopt(&self.storage, &default, true, recorded.as_deref()).await?
             }
-            if !chosen.is_dir() {
-                return Err(EngineError::InvalidInput(format!(
-                    "{} is not a folder that exists; choose one that does",
-                    root.display()
-                )));
-            }
-            adoption = book_store::adopt(&self.storage, &chosen, adopt, Some(&recorded)).await?;
-            let text = lexical(root).display().to_string();
-            self.storage.set_store_root(Some(&text)).await?;
-        } else {
-            let books = &self.config.books_dir;
-            if adopt && books.is_dir() {
-                let default = normalized(books);
-                let recorded = before.is_default.then_some(default.as_path());
-                adoption = book_store::adopt(&self.storage, &default, true, recorded).await?;
-            }
-            self.storage.set_store_root(None).await?;
-        }
+            _ => None,
+        };
+        let text = root.map(|r| lexical(r).display().to_string());
+        self.storage.set_store_root(text.as_deref()).await?;
         let mut location = self.store_location().await?;
         location.adoption = adoption;
         if let Err(e) = book_store::reconcile(&self.storage, &location).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not finish the book store's moves");
         }
         Ok(location)
+    }
+
+    /// What [`Engine::set_store_location`] would do with `root` (`None`: the default folder),
+    /// found by the same checks and writing nothing: no marker, folder or record. A folder it
+    /// would refuse without `adopt` answers why, with what taking it would report; a path it
+    /// would refuse outright fails as it would. For the default folder, which is pointed at
+    /// without `adopt` whatever it holds, `needs_taking` says why the store stays
+    /// [`StoreState::NotThisStore`] until it is taken.
+    pub async fn check_store_location(&self, root: Option<&Path>) -> Result<StoreCheck> {
+        match self.store_target(root).await? {
+            Some((dir, recorded)) => {
+                book_store::check(&self.storage, &dir, recorded.as_deref(), root.is_some()).await
+            }
+            None => Ok(StoreCheck::default()),
+        }
+    }
+
+    /// The folder choosing `root` looks at, normalized, and the store's folder as the records
+    /// have it, to tell a lost marker from a stranger; `None` for the default folder while it does
+    /// not exist. A chosen path that may not be the store fails here.
+    async fn store_target(
+        &self,
+        root: Option<&Path>,
+    ) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
+        let before = self.store_location().await?;
+        let Some(root) = root else {
+            let books = &self.config.books_dir;
+            if !books.is_dir() {
+                return Ok(None);
+            }
+            let default = normalized(books);
+            let recorded = before.is_default.then(|| default.clone());
+            return Ok(Some((default, recorded)));
+        };
+        if !root.is_absolute() {
+            return Err(EngineError::InvalidInput(format!(
+                "{} is not an absolute path",
+                root.display()
+            )));
+        }
+        let chosen = normalized(root);
+        let books = normalized(&self.config.books_dir);
+        let data = self
+            .config
+            .books_dir
+            .parent()
+            .map(normalized)
+            .unwrap_or_else(|| books.clone());
+        let vault = normalized(&self.config.vault_dir);
+        let overlaps = |dir: &Path| chosen.starts_with(dir) || dir.starts_with(&chosen);
+        if chosen != books && (overlaps(&data) || overlaps(&vault)) {
+            return Err(EngineError::InvalidInput(format!(
+                "{} overlaps the notes vault or the library's data folder",
+                root.display()
+            )));
+        }
+        if !chosen.is_dir() {
+            return Err(EngineError::InvalidInput(format!(
+                "{} is not a folder that exists; choose one that does",
+                root.display()
+            )));
+        }
+        Ok(Some((chosen, Some(normalized(&before.root)))))
     }
 
     /// Copies a file into the book store for `book_id`, at `Author/Title/Title.ext`. The same bytes

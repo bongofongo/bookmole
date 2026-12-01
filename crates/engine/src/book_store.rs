@@ -782,6 +782,82 @@ pub(crate) async fn drop_copy(
     Ok(())
 }
 
+/// What a folder is to this library, by its marker and the names in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Marked with this library's id.
+    Ours,
+    /// Nothing in it but system files.
+    Empty,
+    /// Anything else: taking it needs the reader's word.
+    NeedsTaking(AdoptRefusal),
+}
+
+/// The folder `root`, held open, as [`adopt`] and [`check`] both find it, with the marker it
+/// holds ([`marker_of`]) and this library's store id. Nothing is written.
+async fn standing(
+    storage: &Storage,
+    dir: &Dir,
+    root: &Path,
+    recorded: Option<&Path>,
+) -> Result<(Standing, Option<Option<String>>, Option<String>)> {
+    let names = dir.names()?;
+    let ours = storage.file_home().await?.store_id;
+    let theirs = marker_of(dir);
+    let standing = match (&theirs, &ours) {
+        (Some(Some(t)), Some(o)) if t == o => Standing::Ours,
+        (Some(Some(_)), Some(_)) => Standing::NeedsTaking(AdoptRefusal::OtherLibrary),
+        (Some(Some(_)), None) => Standing::NeedsTaking(AdoptRefusal::RecordsRestored),
+        (Some(None), _) => Standing::NeedsTaking(AdoptRefusal::MarkerUnreadable),
+        (None, _) if is_empty_folder(&names) => Standing::Empty,
+        (None, _) if recorded.is_some_and(|r| r == root) => {
+            Standing::NeedsTaking(AdoptRefusal::MarkerMissing)
+        }
+        (None, _) => Standing::NeedsTaking(AdoptRefusal::OtherFiles),
+    };
+    Ok((standing, theirs, ours))
+}
+
+/// What taking `root` would report, for a folder that needs taking for `reason`.
+async fn taking(storage: &Storage, root: &Path, reason: AdoptRefusal) -> Result<Adoption> {
+    let mut found = survey(storage, root).await?;
+    found.other_library = reason == AdoptRefusal::OtherLibrary;
+    Ok(found)
+}
+
+/// What choosing a folder as the store would do, found without writing anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreCheck {
+    /// Why the folder needs the reader's word to become the store; `None` when it is taken as it
+    /// is (this library's store already, or empty, when it gets the marker).
+    pub needs_taking: Option<AdoptRefusal>,
+    /// What taking it would report; set exactly when `needs_taking` is.
+    pub adoption: Option<Adoption>,
+}
+
+/// What [`adopt`] would do with `root`, by the same checks, writing nothing. `marks_empty`: an
+/// empty folder would get the marker, so one the marker cannot be written into fails as that
+/// write would.
+pub(crate) async fn check(
+    storage: &Storage,
+    root: &Path,
+    recorded: Option<&Path>,
+    marks_empty: bool,
+) -> Result<StoreCheck> {
+    let dir = Dir::open_root(root)?;
+    match standing(storage, &dir, root, recorded).await?.0 {
+        Standing::Ours => Ok(StoreCheck::default()),
+        Standing::Empty if marks_empty && !store_fs::writable(root) => {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+        }
+        Standing::Empty => Ok(StoreCheck::default()),
+        Standing::NeedsTaking(reason) => Ok(StoreCheck {
+            needs_taking: Some(reason),
+            adoption: Some(taking(storage, root, reason).await?),
+        }),
+    }
+}
+
 /// Makes `root` this library's store. An empty folder (system files aside) gets the marker, and a
 /// folder already marked with this library's id is taken as it is. Anything else needs `take`, the
 /// reader's word: without it the call is refused and writes nothing, to the folder or the
@@ -794,17 +870,11 @@ pub(crate) async fn adopt(
     recorded: Option<&Path>,
 ) -> Result<Option<Adoption>> {
     let dir = Dir::open_root(root)?;
-    let names = dir.names()?;
-    let ours = storage.file_home().await?.store_id;
-    let theirs = marker_of(&dir);
-    let refusal = match (&theirs, &ours) {
-        (Some(Some(t)), Some(o)) if t == o => return Ok(None),
-        (Some(Some(_)), Some(_)) => Some(AdoptRefusal::OtherLibrary),
-        (Some(Some(_)), None) => Some(AdoptRefusal::RecordsRestored),
-        (Some(None), _) => Some(AdoptRefusal::MarkerUnreadable),
-        (None, _) if is_empty_folder(&names) => None,
-        (None, _) if recorded.is_some_and(|r| r == root) => Some(AdoptRefusal::MarkerMissing),
-        (None, _) => Some(AdoptRefusal::OtherFiles),
+    let (standing, theirs, ours) = standing(storage, &dir, root, recorded).await?;
+    let refusal = match standing {
+        Standing::Ours => return Ok(None),
+        Standing::Empty => None,
+        Standing::NeedsTaking(reason) => Some(reason),
     };
     if let Some(reason) = refusal
         && !take
@@ -814,12 +884,9 @@ pub(crate) async fn adopt(
             reason,
         });
     }
-    let found = if refusal.is_some() {
-        let mut found = survey(storage, root).await?;
-        found.other_library = refusal == Some(AdoptRefusal::OtherLibrary);
-        Some(found)
-    } else {
-        None
+    let found = match refusal {
+        Some(reason) => Some(taking(storage, root, reason).await?),
+        None => None,
     };
     let id = match (theirs.flatten(), ours) {
         (Some(t), None) => {

@@ -1265,6 +1265,15 @@ pub enum Request {
         #[serde(default)]
         offset: i64,
     },
+    /// What `SetStoreLocation` would do with `path` (`null`: the default folder), by the same
+    /// checks, writing nothing: no marker, no folder, no record. Ask it before asking the reader
+    /// to confirm taking a folder: `needs_taking` says why, and `adoption` what taking would
+    /// find. A path `SetStoreLocation` refuses outright (relative, inside the library's own
+    /// folders, not a folder) fails here with the same code. Answered with `StoreLocationCheck`.
+    CheckStoreLocation {
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1448,6 +1457,7 @@ pub enum Response {
     DroppedCopy(DropOutcomeDto),
     SyncRowsTooLarge(Vec<SyncRowTooLargeDto>),
     NoteFileNotices(Vec<NoteFileNoticeDto>),
+    StoreLocationCheck(StoreLocationCheckDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

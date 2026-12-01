@@ -2224,6 +2224,9 @@ impl Api {
             R::AllStoredFiles { limit, offset } => {
                 Response::StoredFiles(self.all_stored_files(limit, offset).await?)
             }
+            R::CheckStoreLocation { path } => {
+                Response::StoreLocationCheck(self.check_store_location(path.as_deref()).await?)
+            }
         })
     }
 }
@@ -2662,6 +2665,14 @@ impl Api {
     ) -> ApiResult<StoreLocationDto> {
         let path = path.filter(|p| !p.is_empty()).map(Path::new);
         Ok(self.engine.set_store_location(path, adopt).await?.into())
+    }
+
+    pub async fn check_store_location(
+        &self,
+        path: Option<&str>,
+    ) -> ApiResult<StoreLocationCheckDto> {
+        let path = path.filter(|p| !p.is_empty()).map(Path::new);
+        Ok(self.engine.check_store_location(path).await?.into())
     }
 
     pub async fn add_stored_file(&self, book_id: i64, path: &str) -> ApiResult<AddedStoredFileDto> {
