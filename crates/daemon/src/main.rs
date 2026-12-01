@@ -4,6 +4,7 @@
 #[cfg(not(unix))]
 compile_error!("bookmoled is a unix-socket daemon; there is no Windows transport yet");
 
+mod auto_sync;
 mod server;
 
 use std::path::PathBuf;
@@ -39,6 +40,10 @@ struct Cli {
     /// Also answer paired readers on the LAN, for this daemon's whole life.
     #[arg(long)]
     listen: bool,
+
+    /// Sync only when a client asks, never on the engine's schedule.
+    #[arg(long)]
+    no_auto_sync: bool,
 }
 
 #[tokio::main]
@@ -92,7 +97,13 @@ async fn main() -> anyhow::Result<()> {
     let _guard = server::SocketGuard(socket.clone());
     tracing::info!(socket = %socket.display(), api = bookmole_api::API_VERSION, "listening");
 
-    server::serve(api, listener, shutdown()).await
+    let auto_sync =
+        (!cli.no_auto_sync).then(|| auto_sync::AutoSync::start(api.clone(), auto_sync::TICK));
+    let served = server::serve(api, listener, shutdown()).await;
+    if let Some(auto_sync) = auto_sync {
+        auto_sync.stop(auto_sync::GRACE).await;
+    }
+    served
 }
 
 /// Resolves on Ctrl-C or SIGTERM; both are needed or the socket is left behind.

@@ -938,14 +938,14 @@ impl Engine {
     /// [`Engine::sync_now`] with the engine's turn and the data directory's sync lock taken.
     pub(super) async fn sync_now_holding<T: Transport>(
         &self,
-        held: tokio::sync::MutexGuard<'_, Held>,
+        mut held: tokio::sync::MutexGuard<'_, Held>,
         lock: SyncLock,
         transport: impl FnOnce(Origin) -> Result<T>,
         mut receiver: Receiver,
     ) -> Result<SyncOutcome> {
         receiver.vault = Some(self.config.vault_dir.clone());
         let attempt = self.sync_starting();
-        let rows = self.sync_rows(held, lock, transport, receiver).await;
+        let rows = self.sync_rows(&mut held, transport, receiver).await;
         self.sync_ended(
             attempt,
             match &rows {
@@ -953,6 +953,8 @@ impl Engine {
                 Err(e) => Some(e),
             },
         );
+        drop(lock);
+        drop(held);
         let (rows, identity, transport) = rows?;
         let mut outcome = rows?;
         let moved = self.move_files(&transport, &identity).await;
@@ -965,8 +967,7 @@ impl Engine {
     /// identity and transport, also when the rows failed.
     async fn sync_rows<T: Transport>(
         &self,
-        mut held: tokio::sync::MutexGuard<'_, Held>,
-        _lock: SyncLock,
+        held: &mut Held,
         transport: impl FnOnce(Origin) -> Result<T>,
         mut receiver: Receiver,
     ) -> Result<(Result<SyncOutcome>, Box<Identity>, T)> {
@@ -988,7 +989,7 @@ impl Engine {
         receiver.held = held.carried(&receiver.pace());
         held.last = None;
         let result = self
-            .sync_rounds(&mut held, &identity, &transport, &mut receiver)
+            .sync_rounds(held, &identity, &transport, &mut receiver)
             .await;
         if result.is_ok() {
             held.last = Some((receiver.held, std::time::Instant::now()));

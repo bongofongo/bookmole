@@ -30,9 +30,13 @@ tokio = { workspace = true, features = [
     "io-util",
     "signal",
     "sync",
+    "time",
 ] }
 
 [dev-dependencies]
+# `internals` brings the engine's in-memory sync server, served on loopback for the automatic
+# sync test.
+bookmole = { path = "../engine", features = ["internals"] }
 tempfile = "3"
 
 [lints]

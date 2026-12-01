@@ -7,9 +7,9 @@ use std::io::{BufRead, IsTerminal};
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
     BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, NoteFileNotice,
-    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SyncDevices, SyncError, SyncFeature,
-    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
-    SyncStatus, UnwrittenReason,
+    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SyncDevices, SyncDue, SyncError,
+    SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
+    SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
 };
 use clap::{Subcommand, ValueEnum};
 
@@ -84,6 +84,15 @@ pub enum SyncCmd {
         #[arg(long, value_name = "ID")]
         dismiss: Option<i64>,
     },
+    /// Whether this device syncs on its own, or turn that on or off
+    ///
+    /// On (the default), the app and `bookmoled` sync when the engine says one is due: soon after
+    /// changes here, every 15 minutes otherwise. Off, this device syncs only when asked. The
+    /// setting is this device's alone.
+    Auto {
+        /// on or off; without it, prints the setting
+        state: Option<OnOff>,
+    },
     /// Print the recovery code of the library this one syncs with
     RecoveryCode,
     /// Stop syncing on this device; every book, note and highlight here stays
@@ -141,6 +150,12 @@ pub enum SyncCmd {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 pub enum DevicesCmd {
     /// List the library's devices (the default)
@@ -183,6 +198,7 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         SyncCmd::Rejoin => rejoin(engine).await,
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
         SyncCmd::Notes { dismiss } => notes(engine, dismiss).await,
+        SyncCmd::Auto { state } => auto(engine, state).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
         SyncCmd::Duplicates { marked } => duplicates(engine, marked).await,
@@ -320,8 +336,77 @@ async fn status(engine: &Engine) -> Result<()> {
             for line in too_large_lines(&engine.sync_rows_too_large().await?) {
                 println!("{line}");
             }
+            println!(
+                "{}",
+                schedule_line(&engine.sync_schedule().await?, unix_now())
+            );
         }
     }
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// How long until `at`, from `now`, in the largest whole unit.
+fn wait_words(at: i64, now: i64) -> String {
+    let secs = at - now;
+    if secs <= 0 {
+        return "now".into();
+    }
+    let (n, unit) = match secs {
+        s if s < 60 => (s, "second"),
+        s if s < 3600 => ((s + 59) / 60, "minute"),
+        s => ((s + 3599) / 3600, "hour"),
+    };
+    format!("in {n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// When the app or `bookmoled` syncs next on its own, as one line.
+fn schedule_line(schedule: &SyncSchedule, now: i64) -> String {
+    if !schedule.automatic {
+        return "automatic sync is off on this device; it syncs only when asked \
+                (`bookmole sync auto on` turns it on)"
+            .into();
+    }
+    if let Some(stopped) = &schedule.stopped_by {
+        return format!(
+            "automatic sync stopped: {stopped}; a `bookmole sync now` that succeeds starts it again"
+        );
+    }
+    let Some(at) = schedule.next_at else {
+        return "automatic sync is on".into();
+    };
+    let when = wait_words(at, now);
+    match schedule.why {
+        Some(SyncDue::Retry) => format!("the last sync failed; the app tries again {when}"),
+        Some(SyncDue::LocalChanges) => {
+            format!("changes here wait to be sent; the app syncs them {when}")
+        }
+        Some(SyncDue::Open) => "the app syncs as soon as it opens this library".into(),
+        _ => format!("the app syncs on its own {when}"),
+    }
+}
+
+async fn auto(engine: &Engine, state: Option<OnOff>) -> Result<()> {
+    if let Some(state) = state {
+        engine
+            .set_automatic_sync(matches!(state, OnOff::On))
+            .await
+            .map_err(explain)?;
+    }
+    let schedule = engine.sync_schedule().await.map_err(explain)?;
+    println!(
+        "{}",
+        if schedule.automatic {
+            "automatic sync is on on this device"
+        } else {
+            "automatic sync is off on this device; it syncs only when asked"
+        }
+    );
     Ok(())
 }
 

@@ -742,3 +742,45 @@ fn a_join_answered_that_this_device_was_removed_says_to_join_again() {
     assert!(joined.ok, "{}", joined.text());
     assert_eq!(server.devices(), 2);
 }
+
+#[test]
+fn automatic_sync_is_this_devices_to_turn_off_and_status_says_when_it_runs() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let a = Device::new();
+    let off = a.try_run(&["sync", "auto"]);
+    assert!(
+        !off.ok && off.stderr.contains("sync create"),
+        "{}",
+        off.text()
+    );
+    a.add("Middlemarch", "9780141439549");
+    the_code(&a.run(&["sync", "create", &http.url(), "--label", "Study"]));
+    assert!(
+        a.run(&["sync", "auto"]).stdout.contains("is on"),
+        "on by default"
+    );
+    a.run(&["sync", "now"]);
+    let status = a.run(&["sync", "status"]);
+    assert!(
+        status.stdout.contains("the app syncs as soon as it opens"),
+        "{}",
+        status.text()
+    );
+
+    let turned = a.run(&["sync", "auto", "off"]);
+    assert!(
+        turned.stdout.contains("only when asked"),
+        "{}",
+        turned.text()
+    );
+    let status = a.run(&["sync", "status"]);
+    assert!(
+        status
+            .stdout
+            .contains("automatic sync is off on this device"),
+        "{}",
+        status.text()
+    );
+    assert!(a.run(&["sync", "auto", "on"]).stdout.contains("is on"));
+}
