@@ -944,7 +944,7 @@ impl Engine {
         mut receiver: Receiver,
     ) -> Result<SyncOutcome> {
         receiver.vault = Some(self.config.vault_dir.clone());
-        let attempt = self.sync_starting();
+        let attempt = self.sync_starting().await;
         let rows = self.sync_rows(&mut held, transport, receiver).await;
         self.sync_ended(
             attempt,

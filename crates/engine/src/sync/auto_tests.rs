@@ -8,7 +8,10 @@ use super::super::engine_tests::{
     Device, add_book, create, device, join, reopen, rows, sync_with, synced_pair,
 };
 use super::super::test_server::{RefusalCode, TestServer};
-use super::{FIRST_BACKOFF, INTERVAL, MAX_BACKOFF, MAX_WAIT, SETTLE, SyncDue, SyncIfDue};
+use super::{
+    FIRST_BACKOFF, INTERVAL, Kept, MAX_BACKOFF, MAX_WAIT, SETTLE, Stop, SyncDue, SyncIfDue,
+    VERSION, next,
+};
 use crate::SyncError;
 use crate::error::EngineError;
 
@@ -224,11 +227,11 @@ async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds
     let t = base();
     let d = opened_and_synced(&server, t).await;
     write_at(&d, "Romola", t + 1_000).await;
-    server.refuse_appends(Some(RefusalCode::NotEntitled));
+    server.refuse_appends(Some(RefusalCode::DeviceRemoved));
     set_clock(&d, t + 1_000 + ms(SETTLE));
     assert!(matches!(
         if_due(&d, &server).await,
-        Err(EngineError::Sync(SyncError::Lapsed))
+        Err(EngineError::Sync(SyncError::DeviceRemoved))
     ));
     set_clock(&d, t + 10 * ms(INTERVAL));
     assert_eq!(not_due(&d, &server).await, (None, SyncDue::Stopped));
@@ -236,7 +239,7 @@ async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds
     set_clock(&d, t + 10 * ms(INTERVAL));
     assert_eq!(not_due(&d, &server).await, (None, SyncDue::Stopped));
     let schedule = d.engine.sync_schedule().await.unwrap();
-    assert_eq!(schedule.stopped_by, Some(SyncError::Lapsed));
+    assert_eq!(schedule.stopped_by, Some(SyncError::DeviceRemoved));
     assert_eq!(schedule.next_at, None);
 
     server.refuse_appends(None);
@@ -377,4 +380,208 @@ async fn what_arrives_from_another_device_leaves_nothing_due() {
     };
     assert!(outcome.received);
     assert_eq!(not_due(&a, &server).await.1, SyncDue::Idle);
+}
+
+#[test]
+fn the_defaults_are_as_decided() {
+    assert_eq!(SETTLE, Duration::from_secs(30));
+    assert_eq!(MAX_WAIT, Duration::from_secs(300));
+    assert_eq!(INTERVAL, Duration::from_secs(900));
+    assert_eq!(FIRST_BACKOFF, Duration::from_secs(30));
+    assert_eq!(MAX_BACKOFF, Duration::from_secs(1800));
+}
+
+/// No clock is set: the write is a real one, timed by the kernel's capture.
+#[tokio::test]
+async fn a_real_write_is_due_once_it_settles() {
+    let server = TestServer::default();
+    let d = device().await;
+    create(&d, &server).await;
+    assert!(ran(&d, &server).await);
+    add_book(&d, "Romola").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let now = i64::try_from(now).unwrap();
+    let (next_at, why) = not_due(&d, &server).await;
+    assert_eq!(why, SyncDue::LocalChanges);
+    let next_at = next_at.unwrap();
+    assert!(
+        (now + 28..=now + 31).contains(&next_at),
+        "{next_at} vs {now}"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_in_another_process_answers_running() {
+    let server = TestServer::default();
+    let d = device().await;
+    create(&d, &server).await;
+    let other = super::super::session::SyncLock::take(d.engine.data_dir()).unwrap();
+    assert_eq!(if_due(&d, &server).await.unwrap(), SyncIfDue::Running);
+    drop(other);
+    assert!(ran(&d, &server).await);
+}
+
+#[tokio::test]
+async fn a_clock_set_back_neither_delays_the_next_sync_nor_hides_edits() {
+    let server = TestServer::default();
+    let t = base();
+    let d = opened_and_synced(&server, t).await;
+    let back = t - 2 * 3_600_000;
+    set_clock(&d, back);
+    let (next_at, why) = not_due(&d, &server).await;
+    assert_eq!(
+        (next_at, why),
+        (Some((back + ms(INTERVAL)) / 1000), SyncDue::Idle)
+    );
+    write_at(&d, "Romola", back + 1_000).await;
+    set_clock(&d, back + 1_000);
+    assert_eq!(
+        not_due(&d, &server).await,
+        (
+            Some((back + 1_000 + ms(SETTLE)) / 1000),
+            SyncDue::LocalChanges
+        )
+    );
+    set_clock(&d, back + 1_000 + ms(SETTLE));
+    assert!(ran(&d, &server).await);
+}
+
+/// A lapse, then a sync asked for that fails another way, then a renewal: automatic syncs start
+/// again at once and stay on schedule, also after a restart.
+#[tokio::test]
+async fn a_renewal_after_other_failures_leaves_no_back_off_behind() {
+    let server = TestServer::default();
+    server.offer_files(true);
+    server.require_entitlement("bme1.renewal");
+    let t = base();
+    let d = device().await;
+    d.engine
+        .create_entitled_via(
+            super::super::engine_tests::origin(),
+            "Study",
+            Some("bme1.renewal"),
+            &server,
+        )
+        .await
+        .unwrap();
+    set_clock(&d, t);
+    assert!(ran(&d, &server).await);
+    server.lapse();
+    write_at(&d, "Romola", t + 1_000).await;
+    set_clock(&d, t + 1_000 + ms(SETTLE));
+    assert!(if_due(&d, &server).await.is_err());
+    let failed = d
+        .engine
+        .sync_now_with(
+            |_| -> crate::Result<TestServer> { Err(SyncError::Unreachable.into()) },
+            Receiver::default(),
+        )
+        .await;
+    assert!(failed.is_err());
+    let identity = d.engine.syncing().await.unwrap();
+    d.engine
+        .present_sync_entitlement_via(&identity, "bme1.renewal", &server)
+        .await
+        .unwrap();
+    let schedule = d.engine.sync_schedule().await.unwrap();
+    assert_eq!((schedule.stopped_by, schedule.backoff), (None, None));
+    set_clock(&d, t + 3_600_000);
+    assert!(ran(&d, &server).await);
+    set_clock(&d, t + 5 * 3_600_000);
+    assert!(ran(&d, &server).await, "idle syncs follow");
+    let d = reopen(d).await;
+    set_clock(&d, t + 100 * 3_600_000);
+    assert!(ran(&d, &server).await);
+    set_clock(&d, t + 100 * 3_600_000 + ms(INTERVAL));
+    assert!(ran(&d, &server).await);
+}
+
+/// A failure counted with no time it ended, as a file written by hand might hold, is due now.
+#[test]
+fn a_back_off_with_no_end_is_due_now() {
+    let kept = Kept {
+        failures: 3,
+        ..Kept::default()
+    };
+    let n = next(&kept, true, None, 1_000);
+    assert_eq!((n.at, n.why), (Some(1_000), SyncDue::Retry));
+}
+
+/// A lapse stops every device, and any one may renew: the others check again on the interval,
+/// and the stop goes once a check succeeds.
+#[tokio::test]
+async fn a_lapse_renewed_on_another_device_ends_here_within_the_interval() {
+    let server = TestServer::default();
+    server.offer_files(true);
+    server.require_entitlement("bme1.renewal");
+    let t = base();
+    let (a, b) = (device().await, device().await);
+    let code = a
+        .engine
+        .create_entitled_via(
+            super::super::engine_tests::origin(),
+            "Study",
+            Some("bme1.renewal"),
+            &server,
+        )
+        .await
+        .unwrap();
+    join(&b, &server, &code).await;
+    for d in [&a, &b] {
+        set_clock(d, t);
+        assert!(ran(d, &server).await);
+    }
+    server.lapse();
+    write_at(&a, "Romola", t + 1_000).await;
+    write_at(&b, "Silas Marner", t + 1_000).await;
+    let refused = t + 1_000 + ms(SETTLE);
+    for d in [&a, &b] {
+        set_clock(d, refused);
+        assert!(matches!(
+            if_due(d, &server).await,
+            Err(EngineError::Sync(SyncError::Lapsed))
+        ));
+        assert_eq!(
+            d.engine.sync_schedule().await.unwrap().stopped_by,
+            Some(SyncError::Lapsed)
+        );
+    }
+    let identity = a.engine.syncing().await.unwrap();
+    a.engine
+        .present_sync_entitlement_via(&identity, "bme1.renewal", &server)
+        .await
+        .unwrap();
+
+    set_clock(&b, refused + ms(INTERVAL) - 1_000);
+    assert_eq!(
+        not_due(&b, &server).await,
+        (Some((refused + ms(INTERVAL)) / 1000), SyncDue::Stopped)
+    );
+    set_clock(&b, refused + ms(INTERVAL));
+    let SyncIfDue::Ran(outcome) = if_due(&b, &server).await.unwrap() else {
+        panic!("the check after the interval runs");
+    };
+    assert!(outcome.sent);
+    assert_eq!(b.engine.sync_schedule().await.unwrap().stopped_by, None);
+}
+
+/// A device that needed an update is stopped until it runs another version.
+#[test]
+fn a_stop_for_an_update_ends_with_the_update() {
+    let stopped = |version: &str| Kept {
+        ended_at: Some(0),
+        stopped: Some(Stop::NeedsUpdate {
+            version: version.into(),
+        }),
+        ..Kept::default()
+    };
+    let n = next(&stopped(VERSION), true, None, 1_000);
+    assert_eq!((n.at, n.why), (None, SyncDue::Stopped));
+    assert!(stopped(VERSION).stop().is_some());
+    let n = next(&stopped("0.0.0-earlier"), false, None, 1_000);
+    assert_eq!((n.at, n.why), (Some(1_000), SyncDue::Open));
+    assert!(stopped("0.0.0-earlier").stop().is_none());
 }

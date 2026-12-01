@@ -47,8 +47,10 @@ pub enum SyncDue {
     Idle,
     /// The last sync failed, and its back-off ends then.
     Retry,
-    /// The server refused this device's standing; only a sync the reader asks for, a renewal or a
-    /// rejoin starts automatic syncs again.
+    /// The server refused this device's standing; a sync the reader asks for, a renewal or a
+    /// rejoin that succeeds starts automatic syncs again. A lapse can be put right from another
+    /// device, so while one stops them a sync checks again every [`INTERVAL`]; any other stop
+    /// has no next time.
     Stopped,
 }
 
@@ -68,7 +70,7 @@ pub struct SyncSchedule {
     /// data directory is not looked for, since looking would refuse it its turn.
     pub running: bool,
     /// Unix seconds; at or before now when a sync is due. `None` when automatic sync is off or
-    /// stopped.
+    /// stopped by anything but a lapse, which a sync then checks again.
     pub next_at: Option<i64>,
     pub why: Option<SyncDue>,
     pub backoff: Option<SyncBackoff>,
@@ -80,7 +82,7 @@ pub struct SyncSchedule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncIfDue {
     Ran(SyncOutcome),
-    /// `next_at` is unix seconds; `None` when automatic syncs are stopped.
+    /// `next_at` is unix seconds; `None` when automatic syncs are stopped by anything but a lapse.
     NotDue {
         next_at: Option<i64>,
         why: SyncDue,
@@ -99,9 +101,16 @@ enum Stop {
     NotAMember,
     NoSuchLibrary,
     Lapsed,
-    NeedsUpdate,
-    ServerLogChanged { at: u64 },
+    /// `version` is the version that was refused; an update ends the stop.
+    NeedsUpdate {
+        version: String,
+    },
+    ServerLogChanged {
+        at: u64,
+    },
 }
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Stop {
     fn of(error: &SyncError) -> Option<Stop> {
@@ -110,7 +119,9 @@ impl Stop {
             SyncError::NotAMember => Stop::NotAMember,
             SyncError::NoSuchLibrary => Stop::NoSuchLibrary,
             SyncError::Lapsed => Stop::Lapsed,
-            SyncError::SchemaMismatch => Stop::NeedsUpdate,
+            SyncError::SchemaMismatch => Stop::NeedsUpdate {
+                version: VERSION.to_owned(),
+            },
             SyncError::ServerLogChanged { at } => Stop::ServerLogChanged { at: *at },
             _ => return None,
         })
@@ -122,9 +133,18 @@ impl Stop {
             Stop::NotAMember => SyncError::NotAMember,
             Stop::NoSuchLibrary => SyncError::NoSuchLibrary,
             Stop::Lapsed => SyncError::Lapsed,
-            Stop::NeedsUpdate => SyncError::SchemaMismatch,
+            Stop::NeedsUpdate { .. } => SyncError::SchemaMismatch,
             Stop::ServerLogChanged { at } => SyncError::ServerLogChanged { at: *at },
         }
+    }
+}
+
+impl Kept {
+    /// The stop that still holds: one for needing an update ends with the update.
+    fn stop(&self) -> Option<&Stop> {
+        self.stopped
+            .as_ref()
+            .filter(|s| !matches!(s, Stop::NeedsUpdate { version } if version != VERSION))
     }
 }
 
@@ -133,8 +153,11 @@ impl Stop {
 struct Kept {
     #[serde(default)]
     only_when_asked: bool,
+    /// The number the kernel's capture had given the last local write when the last sync began:
+    /// rows marked with a greater number were written since. A count, so a clock set back
+    /// cannot hide a write.
     #[serde(default)]
-    started_at: Option<i64>,
+    started_write: Option<i64>,
     #[serde(default)]
     ended_at: Option<i64>,
     #[serde(default)]
@@ -211,7 +234,7 @@ impl Memory {
 
 /// A sync about to run, as the schedule records it.
 pub(super) struct Attempt {
-    started_at: i64,
+    started_write: Option<i64>,
 }
 
 fn ms(d: Duration) -> i64 {
@@ -240,10 +263,15 @@ struct Next {
     backoff: Option<SyncBackoff>,
 }
 
+/// Times recorded after `now`, as when the clock was set back, count as `now`.
 fn next(kept: &Kept, attempted: bool, unsent: Option<Unsent>, now: i64) -> Next {
-    if kept.stopped.is_some() {
+    let ended_at = kept.ended_at.map(|t| t.min(now));
+    if let Some(stop) = kept.stop() {
         return Next {
-            at: None,
+            at: match stop {
+                Stop::Lapsed => Some(ended_at.unwrap_or(now).saturating_add(ms(INTERVAL))),
+                _ => None,
+            },
             why: SyncDue::Stopped,
             backoff: None,
         };
@@ -251,7 +279,7 @@ fn next(kept: &Kept, attempted: bool, unsent: Option<Unsent>, now: i64) -> Next 
     if kept.failures > 0 {
         let delay = backoff(kept.failures);
         return Next {
-            at: Some(kept.ended_at.unwrap_or(now).saturating_add(ms(delay))),
+            at: Some(ended_at.map_or(now, |t| t.saturating_add(ms(delay)))),
             why: SyncDue::Retry,
             backoff: Some(SyncBackoff {
                 failures: kept.failures,
@@ -259,7 +287,7 @@ fn next(kept: &Kept, attempted: bool, unsent: Option<Unsent>, now: i64) -> Next 
             }),
         };
     }
-    let Some(ended) = kept.ended_at.filter(|_| attempted) else {
+    let Some(ended) = ended_at.filter(|_| attempted) else {
         return Next {
             at: Some(now),
             why: SyncDue::Open,
@@ -349,7 +377,7 @@ impl Engine {
         }
         let kept = read(self.data_dir());
         let running = self.sync.held.try_lock().is_err();
-        let stopped_by = kept.stopped.as_ref().map(Stop::error);
+        let stopped_by = kept.stop().map(Stop::error);
         if kept.only_when_asked {
             return Ok(SyncSchedule {
                 automatic: false,
@@ -387,10 +415,9 @@ impl Engine {
     }
 
     async fn next_sync(&self, kept: &Kept, now: i64) -> Result<Next> {
-        let since = kept.started_at.unwrap_or(0);
         let (first, last): (Option<i64>, Option<i64>) =
-            sqlx::query_as("SELECT min(at), max(at) FROM fongo_dirty WHERE at > ?")
-                .bind(since)
+            sqlx::query_as("SELECT min(at), max(at) FROM fongo_dirty WHERE seq > ?")
+                .bind(kept.started_write.unwrap_or(0))
                 .fetch_one(self.storage.pool())
                 .await?;
         let mut seen = self.sync.auto.seen();
@@ -398,7 +425,10 @@ impl Engine {
             (Some(first), Some(last)) => {
                 let first = seen.first_unsent.map_or(first, |seen| seen.min(first));
                 seen.first_unsent = Some(first);
-                Some(Unsent { first, last })
+                Some(Unsent {
+                    first: first.min(now),
+                    last: last.min(now),
+                })
             }
             _ => {
                 seen.first_unsent = None;
@@ -409,10 +439,21 @@ impl Engine {
     }
 
     /// Records that a sync, asked for or automatic, is starting.
-    pub(super) fn sync_starting(&self) -> Attempt {
+    pub(super) async fn sync_starting(&self) -> Attempt {
         self.sync.auto.seen().first_unsent = None;
+        let written = sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(value AS INTEGER) FROM fongo_meta WHERE key = 'written'",
+        )
+        .fetch_optional(self.storage.pool())
+        .await;
         Attempt {
-            started_at: self.sync.auto.now(),
+            started_write: match written {
+                Ok(written) => written,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read how far local writes are counted");
+                    None
+                }
+            },
         }
     }
 
@@ -430,7 +471,9 @@ impl Engine {
         self.sync.auto.seen().attempted = true;
         let dir = self.data_dir();
         let mut kept = read(dir);
-        kept.started_at = Some(attempt.started_at);
+        if attempt.started_write.is_some() {
+            kept.started_write = attempt.started_write;
+        }
         kept.ended_at = Some(self.sync.auto.now());
         match error {
             None => {
@@ -467,6 +510,7 @@ impl Engine {
             return;
         }
         kept.stopped = None;
+        kept.failures = 0;
         kept.ended_at = None;
         if let Err(error) = write(dir, &kept) {
             tracing::warn!(%error, "could not record that automatic sync may start again");

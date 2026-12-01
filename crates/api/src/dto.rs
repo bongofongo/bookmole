@@ -8710,8 +8710,10 @@ pub enum SyncDueDto {
     Idle,
     /// The last sync failed, and its back-off ends then.
     Retry,
-    /// The server refused this device's standing (`stopped_by` says how). Only a `SyncNow` that
-    /// succeeds, a renewal or a rejoin starts automatic syncs again.
+    /// The server refused this device's standing (`stopped_by` says how). A `SyncNow` that
+    /// succeeds, a renewal or a rejoin starts automatic syncs again. A lapse can be renewed from
+    /// another device, so while one stops them a sync checks again every 15 minutes (`next_at`);
+    /// any other stop has no `next_at`.
     Stopped,
 }
 
@@ -8760,7 +8762,8 @@ pub struct SyncScheduleDto {
     pub automatic: bool,
     /// A sync is running in this engine.
     pub running: bool,
-    /// At or before now when a sync is due; `null` when automatic sync is off or stopped.
+    /// At or before now when a sync is due; `null` when automatic sync is off or stopped by
+    /// anything but a lapse.
     pub next_at: Option<i64>,
     /// `null` when automatic sync is off.
     pub why: Option<SyncDueDto>,
@@ -8794,7 +8797,7 @@ pub enum SyncIfDueDto {
     Ran {
         outcome: SyncOutcomeDto,
     },
-    /// `next_at` is unix seconds, `null` when automatic syncs are stopped.
+    /// `next_at` is unix seconds, `null` when automatic syncs are stopped by anything but a lapse.
     NotDue {
         next_at: Option<i64>,
         why: SyncDueDto,

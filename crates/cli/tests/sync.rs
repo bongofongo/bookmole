@@ -763,7 +763,9 @@ fn automatic_sync_is_this_devices_to_turn_off_and_status_says_when_it_runs() {
     a.run(&["sync", "now"]);
     let status = a.run(&["sync", "status"]);
     assert!(
-        status.stdout.contains("the app syncs as soon as it opens"),
+        status
+            .stdout
+            .contains("automatic sync is on: the app or bookmoled syncs"),
         "{}",
         status.text()
     );
@@ -783,4 +785,27 @@ fn automatic_sync_is_this_devices_to_turn_off_and_status_says_when_it_runs() {
         status.text()
     );
     assert!(a.run(&["sync", "auto", "on"]).stdout.contains("is on"));
+
+    use bookmole::test_server::RefusalCode;
+    a.add("Romola", "9780140434705");
+    server.refuse_appends(Some(RefusalCode::NotEntitled));
+    assert!(!a.try_run(&["sync", "now"]).ok);
+    let status = a.run(&["sync", "status"]);
+    assert!(
+        status.stdout.contains("automatic sync stopped")
+            && status.stdout.contains("`bookmole sync renew`")
+            && status.stdout.contains("checks again in 15 minutes"),
+        "{}",
+        status.text()
+    );
+    server.refuse_appends(Some(RefusalCode::DeviceRemoved));
+    assert!(!a.try_run(&["sync", "now"]).ok);
+    let status = a.run(&["sync", "status"]);
+    assert!(
+        status.stdout.contains("automatic sync stopped")
+            && status.stdout.contains("`bookmole sync rejoin`")
+            && !status.stdout.contains("checks again"),
+        "{}",
+        status.text()
+    );
 }
