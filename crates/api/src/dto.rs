@@ -8812,7 +8812,7 @@ impl From<SyncIfDue> for SyncIfDueDto {
     fn from(d: SyncIfDue) -> Self {
         match d {
             SyncIfDue::Ran(outcome) => SyncIfDueDto::Ran {
-                outcome: outcome.into(),
+                outcome: (*outcome).into(),
             },
             SyncIfDue::NotDue { next_at, why } => SyncIfDueDto::NotDue {
                 next_at,
