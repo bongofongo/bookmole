@@ -432,9 +432,8 @@ impl Engine {
     async fn write_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
-        let (header, _) = notes::frontmatter_and_body(&content);
         let body = body.trim_end();
-        std::fs::write(&file, format!("{header}{body}\n"))?;
+        std::fs::write(&file, notes::with_body(&content, body))?;
         let links = notes::extract_wikilinks(body);
         self.storage
             .reindex_note(note.id, &note.title, body, &links)

@@ -351,7 +351,7 @@ pub(crate) async fn take_stock(storage: &Storage, vault_dir: &Path) -> Result<()
             Err(_) => continue,
         };
         match text {
-            Some(text) if frontmatter_and_body(&text).1.trim_end() == body.trim_end() => {
+            Some(text) if notes::same_body(frontmatter_and_body(&text).1, &body) => {
                 storage
                     .record_note_file(
                         &path,
@@ -624,9 +624,9 @@ impl Writer<'_> {
             Err(e) => return Ok(self.refused(id, &e)),
         };
         if let Some(text) = &text {
-            let (header, on_disk) = frontmatter_and_body(text);
+            let (_, on_disk) = frontmatter_and_body(text);
             let sha = sha256_hex(text.as_bytes());
-            if on_disk.trim_end() == body.trim_end() {
+            if notes::same_body(on_disk, body) {
                 if rec.is_none_or(|r| {
                     r.file_sha256.as_deref() != Some(&sha) || r.body_sha256 != incoming
                 }) {
@@ -638,7 +638,7 @@ impl Writer<'_> {
             }
             if Self::own(rec, text) && !contested {
                 // The body is this device's; a header the reader edited is kept.
-                let updated = format!("{header}{}\n", body.trim_end());
+                let updated = notes::with_body(text, body);
                 return Ok(
                     match self
                         .vault
