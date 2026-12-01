@@ -1433,8 +1433,10 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
     // The pull never pauses unless a round is retried for a busy database, which is asserted
     // against below, and the next call always carries what the one before held, however slowly
     // the machine runs: the reader's write gets its turn only in the gap.
+    // Above the largest envelope here, so every apply is held to it.
+    let pace = 200;
     receiver.faults.pace = Some(fongo_sync_client::Pace {
-        apply: 100,
+        apply: pace,
         hold: Duration::MAX,
         pause: Duration::from_secs(20),
         ..Receiver::default().pace()
@@ -1480,7 +1482,7 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         .filter(|&n| n > 0)
         .collect();
     assert!(sizes.len() >= 3, "{sizes:?}");
-    assert!(sizes.iter().all(|&n| n <= limit), "{sizes:?}");
+    assert!(sizes.iter().all(|&n| n <= pace), "{sizes:?}");
     let waited = waited.lock().unwrap().take();
     assert!(
         waited.is_none_or(|(landed, _)| landed),
