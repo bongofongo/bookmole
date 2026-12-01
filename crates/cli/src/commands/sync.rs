@@ -6,9 +6,10 @@ use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
-    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, PossibleDuplicates, ReadingsAlike,
-    SyncDevices, SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow,
-    SyncRowPlace, SyncRowTooLarge, SyncStatus,
+    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, NoteFileNotice,
+    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SyncDevices, SyncError, SyncFeature,
+    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
+    SyncStatus, UnwrittenReason,
 };
 use clap::{Subcommand, ValueEnum};
 
@@ -71,6 +72,17 @@ pub enum SyncCmd {
         /// Leave covers that changed on other devices for a later sync to fetch
         #[arg(long)]
         no_cover: bool,
+    },
+    /// List the files in the vault that sync kept or left rather than write over or remove
+    ///
+    /// A note's file that held your edit when another device's text arrived (that text is
+    /// beside it as a `.conflict.md` copy), the old file of a note moved on another device, and
+    /// the file of a note deleted on another device. Each is listed until the file it names is
+    /// gone (for a conflict, the copy), or until dismissed. Nothing is changed.
+    Notes {
+        /// Stop listing this notice; its files stay as they are
+        #[arg(long, value_name = "ID")]
+        dismiss: Option<i64>,
     },
     /// Print the recovery code of the library this one syncs with
     RecoveryCode,
@@ -170,6 +182,7 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
         },
         SyncCmd::Rejoin => rejoin(engine).await,
         SyncCmd::Now { no_cover } => now(engine, no_cover, quiet).await,
+        SyncCmd::Notes { dismiss } => notes(engine, dismiss).await,
         SyncCmd::RecoveryCode => recovery_code(engine, quiet).await,
         SyncCmd::Leave { yes } => leave(engine, yes, quiet).await,
         SyncCmd::Duplicates { marked } => duplicates(engine, marked).await,
@@ -589,6 +602,9 @@ async fn now(engine: &Engine, no_cover: bool, quiet: bool) -> Result<()> {
     for line in summary(&outcome) {
         println!("{line}");
     }
+    for line in note_file_lines(&outcome, engine.vault_dir()) {
+        println!("{line}");
+    }
     if !outcome.covers_to_fetch.is_empty() {
         if no_cover {
             println!(
@@ -684,9 +700,88 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
     lines
 }
 
+/// A file in the vault, as the reader finds it.
+fn vault_file(vault: &std::path::Path, rel: &str) -> String {
+    vault.join(rel).display().to_string()
+}
+
+/// One notice, said to the reader.
+fn notice_line(n: &NoteFileNotice, vault: &std::path::Path) -> String {
+    let file = vault_file(vault, &n.file);
+    match n.kind {
+        NoteFileNoticeKind::Conflict => match &n.copy {
+            Some(copy) => format!(
+                "note \"{}\": {file} held an edit made here when another device's text \
+                 arrived; the file was kept, and that text is beside it in {}. remove the copy \
+                 once you have taken what you want from it.",
+                n.title,
+                vault_file(vault, copy)
+            ),
+            None => format!(
+                "note \"{}\": {file} held an edit made here when another device's text \
+                 arrived; the file was kept.",
+                n.title
+            ),
+        },
+        NoteFileNoticeKind::LeftAfterMove => format!(
+            "note \"{}\" moved to {} on another device; {file} held an edit made here and \
+             was left where it is.",
+            n.title,
+            n.moved_to
+                .as_deref()
+                .map_or_else(|| "a new file".to_string(), |to| vault_file(vault, to))
+        ),
+        NoteFileNoticeKind::LeftAfterDelete => format!(
+            "note \"{}\" was deleted on another device; its file {file} was left here.",
+            n.title
+        ),
+    }
+}
+
+/// What a sync did with notes' files, for stdout.
+fn note_file_lines(o: &SyncOutcome, vault: &std::path::Path) -> Vec<String> {
+    let Some(notes) = &o.note_files else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if !notes.written.is_empty() {
+        lines.push("wrote the files of notes that changed on other devices.".to_string());
+    }
+    for n in &notes.attention {
+        lines.push(notice_line(n, vault));
+    }
+    if !notes.attention.is_empty() {
+        lines.push(
+            "`bookmole sync notes` lists the files left for you until each is settled.".into(),
+        );
+    }
+    lines
+}
+
 /// What a sync left for later, for stderr.
 fn warnings(o: &SyncOutcome) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    if let Some(notes) = &o.note_files {
+        for u in &notes.unwritten {
+            let why = match u.reason {
+                UnwrittenReason::TooLarge => "its text is longer than a note may be",
+                UnwrittenReason::NotAFile => {
+                    "a folder or link is where the file or one of its folders would be"
+                }
+                UnwrittenReason::Refused => "the disk refused the write",
+            };
+            lines.push(format!(
+                "the file of note #{} was not written: {why}; the next sync tries again.",
+                u.note_id
+            ));
+        }
+        if let Some(failed) = &notes.failed {
+            lines.push(format!(
+                "work on notes' files stopped ({failed}); the notes synced all the same, and the \
+                 next sync carries on."
+            ));
+        }
+    }
     if let Some(files) = &o.files {
         if let Some(stopped) = files.stopped {
             lines.push(format!(
@@ -771,6 +866,30 @@ fn warnings(o: &SyncOutcome) -> Vec<String> {
         );
     }
     lines
+}
+
+async fn notes(engine: &Engine, dismiss: Option<i64>) -> Result<()> {
+    if let Some(id) = dismiss {
+        if engine.dismiss_note_file_notice(id).await? {
+            println!("no longer listed; its files are as they were.");
+        } else {
+            bail!("no notice {id} — `bookmole sync notes` lists them");
+        }
+        return Ok(());
+    }
+    let notices = engine.note_file_notices().await?;
+    if notices.is_empty() {
+        println!(
+            "no file in the vault waits for you; `bookmole sync now` says when it keeps or \
+             leaves one."
+        );
+        return Ok(());
+    }
+    for n in &notices {
+        println!("{}  {}", n.id, notice_line(n, engine.vault_dir()));
+    }
+    println!("`bookmole sync notes --dismiss <id>` stops listing one; its files stay.");
+    Ok(())
 }
 
 async fn recovery_code(engine: &Engine, quiet: bool) -> Result<()> {
@@ -1051,6 +1170,61 @@ mod tests {
         let lines = summary(&busy).join("\n") + &warnings(&busy).join("\n");
         assert!(!lines.chars().any(|c| c.is_ascii_digit()), "{lines}");
         assert!(lines.contains("`bookmole sync duplicates`"), "{lines}");
+    }
+
+    #[test]
+    fn a_file_left_for_the_reader_is_named_with_where_it_is_and_what_settles_it() {
+        let vault = std::path::Path::new("/library/vault");
+        let notice = |kind, copy: Option<&str>, moved_to: Option<&str>| NoteFileNotice {
+            id: 3,
+            kind,
+            note_id: Some(4),
+            title: "Prelude".into(),
+            file: "middlemarch/prelude.md".into(),
+            copy: copy.map(Into::into),
+            moved_to: moved_to.map(Into::into),
+            at: 0,
+        };
+        let o = SyncOutcome {
+            note_files: Some(bookmole::NoteFilesOutcome {
+                written: vec![4],
+                attention: vec![
+                    notice(
+                        NoteFileNoticeKind::Conflict,
+                        Some("middlemarch/prelude.conflict.md"),
+                        None,
+                    ),
+                    notice(
+                        NoteFileNoticeKind::LeftAfterMove,
+                        None,
+                        Some("eliot/prelude.md"),
+                    ),
+                    notice(NoteFileNoticeKind::LeftAfterDelete, None, None),
+                ],
+                unwritten: vec![bookmole::NoteFileUnwritten {
+                    note_id: 9,
+                    reason: UnwrittenReason::NotAFile,
+                }],
+                failed: None,
+            }),
+            ..SyncOutcome::default()
+        };
+        let lines = note_file_lines(&o, vault);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(lines[0].starts_with("wrote the files"), "{lines:?}");
+        assert!(
+            lines[1].contains("/library/vault/middlemarch/prelude.conflict.md"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("/library/vault/eliot/prelude.md"),
+            "{lines:?}"
+        );
+        assert!(lines[3].contains("deleted on another device"), "{lines:?}");
+        assert!(lines[4].contains("`bookmole sync notes`"), "{lines:?}");
+        let warned = warnings(&o);
+        assert!(warned[0].starts_with("the file of note #9"), "{warned:?}");
+        assert!(note_file_lines(&SyncOutcome::default(), vault).is_empty());
     }
 
     #[test]
