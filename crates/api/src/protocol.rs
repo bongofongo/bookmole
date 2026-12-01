@@ -1241,7 +1241,9 @@ pub enum Request {
     /// Asks the site once whether the reader confirmed the link, after waiting out the interval
     /// the site asked for (a few seconds), so call it in a loop. Confirmed, the library is
     /// created on the hosted server and its recovery code answered. After an error, call it
-    /// again: it carries on, also after a restart once the link was confirmed.
+    /// again: it carries on, also after a restart once the link was confirmed. Above all after an
+    /// error once the reader confirmed: the site gives its grant once, and one that could not be
+    /// stored yet (a locked keychain) is held in this process until a later call stores it.
     /// `hosted_not_linked` when no link was started. Answered with `HostedLink`.
     PollHostedLink,
     /// Renews the library through this device's link to the hosted site (no token passes

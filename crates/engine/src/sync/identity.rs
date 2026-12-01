@@ -24,6 +24,12 @@
 //! permissions. A keychain item is written, and read back, before the file that names it, so a
 //! stop between the two leaves the file as it was, which still reads.
 //!
+//! The item is named by the library and the device, so two copies of one data directory name
+//! one item: leaving the library in one copy removes it, and the other then needs credentials
+//! (leaving there, and joining again with the recovery code, puts it right). An item removed
+//! from the keychain behind the app's back is noticed only when the secret is next needed: the
+//! status still says the library syncs, and the next sync fails as needing credentials.
+//!
 //! The credentials are stored before the server is asked to register them, so a create or join
 //! whose answer was lost is repeated with the same credentials, which registers nothing twice.
 
@@ -144,6 +150,8 @@ pub(crate) struct Header {
     pub(crate) device: DeviceId,
     /// The hosted site and the server it linked the library for.
     pub(crate) hosted: Option<(Origin, Origin)>,
+    /// Whether the secrets are in the keychain rather than the file.
+    pub(crate) in_keychain: bool,
 }
 
 /// What the data directory holds.
@@ -193,6 +201,9 @@ struct Decoded {
 pub(crate) struct Identities {
     pub(crate) path: PathBuf,
     pub(crate) keychain: Option<Arc<dyn Keychain>>,
+    /// Set to what the keychain answered when it last did not take the secrets; cleared when it
+    /// does.
+    pub(crate) refusal: Arc<std::sync::Mutex<Option<KeychainError>>>,
 }
 
 impl Identities {
@@ -319,6 +330,10 @@ impl Identities {
             }
         })
         .await;
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stored.err();
         if let Err(e) = stored {
             match e {
                 KeychainError::Unavailable => {
@@ -360,10 +375,21 @@ impl Identities {
 async fn blocking<R: Send + 'static>(
     call: impl FnOnce() -> std::result::Result<R, KeychainError> + Send + 'static,
 ) -> std::result::Result<R, KeychainError> {
-    tokio::task::spawn_blocking(call)
-        .await
-        .unwrap_or(Err(KeychainError::Failed))
+    match tokio::time::timeout(KEYCHAIN_WAIT, tokio::task::spawn_blocking(call)).await {
+        Ok(answer) => answer.unwrap_or(Err(KeychainError::Failed)),
+        Err(_) => {
+            tracing::warn!("the system keychain did not answer in time");
+            Err(KeychainError::Unavailable)
+        }
+    }
 }
+
+/// How long a keychain call may take, an unlock prompt answered included, before the keychain
+/// counts as not there: a start never waits longer on one.
+#[cfg(not(test))]
+const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// The keychain item of one device in one library. Names nothing secret.
 fn item_name(library: LibraryId, device: DeviceId) -> String {
@@ -433,6 +459,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
                 library: credentials.library_id(),
                 device: credentials.device_id(),
                 hosted: None,
+                in_keychain: false,
             },
             purpose,
             format,
@@ -460,6 +487,7 @@ fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
         library: LibraryId(*library),
         device: DeviceId(*device),
         hosted,
+        in_keychain: keychain,
     };
     let secrets = if keychain {
         if !rest.is_empty() {
@@ -548,7 +576,12 @@ fn encode(identity: &Identity, place: Place) -> Option<Zeroizing<Vec<u8>>> {
     });
     let site = identity.hosted.as_ref().map_or("", |h| h.site.as_str());
     let server = identity.hosted.as_ref().map_or("", |h| h.server.as_str());
-    for text in [identity.origin.as_str(), &identity.device_label, site, server] {
+    for text in [
+        identity.origin.as_str(),
+        &identity.device_label,
+        site,
+        server,
+    ] {
         push_text(&mut out, text)?;
     }
     out.extend_from_slice(&identity.credentials.library_id().0);
@@ -684,6 +717,7 @@ mod tests {
         Identities {
             path: d.path.clone(),
             keychain: keychain.map(|k| k.clone() as Arc<dyn Keychain>),
+            refusal: Arc::default(),
         }
     }
 
@@ -769,6 +803,7 @@ mod tests {
         let without = Identities {
             path: d.path.clone(),
             keychain: None,
+            refusal: Arc::default(),
         };
         assert!(matches!(
             without.read().await,
@@ -804,6 +839,29 @@ mod tests {
         assert!(store.move_to_keychain().await.unwrap());
         assert!(!holds_a_secret(&std::fs::read(&d.path).unwrap()));
         assert!(!store.move_to_keychain().await.unwrap());
+    }
+
+    /// A keychain that does not answer (an unlock prompt nobody answers) counts as none after a
+    /// while: a write keeps the secrets in the file, and a read of secrets kept there refuses.
+    #[tokio::test]
+    async fn a_keychain_that_does_not_answer_counts_as_none() {
+        let d = dir();
+        let keychain = Arc::new(MemoryKeychain::default());
+        let store = store(&d, Some(&keychain));
+        store.write(&identity()).await.unwrap();
+        *keychain.stall.lock().unwrap() = Some(std::time::Duration::from_secs(2));
+        let began = std::time::Instant::now();
+        assert!(matches!(
+            store.read().await,
+            Err(crate::EngineError::Sync(SyncError::KeychainUnavailable))
+        ));
+        store.write(&identity()).await.unwrap();
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(
+            *store.refusal.lock().unwrap(),
+            Some(KeychainError::Unavailable)
+        );
+        assert!(holds_a_secret(&std::fs::read(&d.path).unwrap()));
     }
 
     /// An item gone from the keychain leaves an identity that cannot be read, never shown.

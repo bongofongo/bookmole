@@ -843,7 +843,8 @@ pub use hosted::{DEFAULT_SERVER, DEFAULT_SITE, HostedLink, HostedLinkStarted};
 pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{
-    RecoveryCode, SyncConflict, SyncError, SyncFeature, SyncOutcome, SyncRow, SyncState, SyncStatus,
+    RecoveryCode, SecretsKept, SyncConflict, SyncError, SyncFeature, SyncOutcome, SyncRow,
+    SyncState, SyncStatus,
 };
 
 #[cfg(test)]

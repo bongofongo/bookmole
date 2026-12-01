@@ -7,8 +7,8 @@ use std::io::{BufRead, IsTerminal};
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
     BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, HostedLink, NoteFileNotice,
-    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SyncDevices, SyncDue, SyncError,
-    SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
+    NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SecretsKept, SyncDevices, SyncDue,
+    SyncError, SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
     SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
 };
 use clap::{Subcommand, ValueEnum};
@@ -318,7 +318,7 @@ fn explain(e: EngineError) -> anyhow::Error {
             "unlock the system keychain, or allow bookmole to use it, then try again; nothing was \
              changed"
         }
-        SyncError::NeedsHttps => "give the server's https:// address",
+        SyncError::NeedsHttps => "give the https:// address of the server or site named",
         SyncError::NotLinked => {
             "`bookmole sync link` links this device to a subscription on the Bookmole site; \
              `bookmole sync renew --token` renews with a token instead"
@@ -381,6 +381,18 @@ async fn status(engine: &Engine) -> Result<()> {
                 if matches!(problem, SyncError::ServerLogChanged { .. }) {
                     println!("{LOG_CHANGED}.");
                 }
+            }
+            match state.secrets_kept {
+                SecretsKept::FileNoKeychain => println!(
+                    "this device's sync secret is kept in the data directory's identity file, \
+                     readable by this user only: no system keychain answered"
+                ),
+                SecretsKept::FileKeychainRefused => println!(
+                    "this device's sync secret is kept in the data directory's identity file, \
+                     readable by this user only: the system keychain refused it (locked, or \
+                     access denied); it moves there at a later start once the keychain takes it"
+                ),
+                _ => {}
             }
             for line in too_large_lines(&engine.sync_rows_too_large().await?) {
                 println!("{line}");
@@ -613,6 +625,8 @@ fn bytes(n: u64) -> String {
 
 /// Waits this long, at most, through a site that cannot be reached or is busy, before giving up.
 const SITE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Keeps trying this long to store a grant the site gave, which it never gives again.
+const GRANT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 async fn link(
     engine: &Engine,
@@ -638,9 +652,13 @@ async fn link(
         );
     }
     let mut troubled_since: Option<std::time::Instant> = None;
+    let mut troubles = 0u32;
     let code = loop {
         match engine.poll_hosted_link().await {
-            Ok(HostedLink::Pending) => troubled_since = None,
+            Ok(HostedLink::Pending) => {
+                troubled_since = None;
+                troubles = 0;
+            }
             Ok(HostedLink::Linked(code)) => break code,
             Ok(HostedLink::Expired) => bail!(
                 "the code expired before it was confirmed; nothing was created — run `bookmole \
@@ -651,27 +669,46 @@ async fn link(
                  nothing more is needed"
             ),
             Ok(_) => bail!("this version cannot read the site's answer — update bookmole"),
-            Err(EngineError::Sync(
-                e @ (SyncError::SiteUnavailable | SyncError::SiteBusy { .. }),
-            )) if troubled_since.is_none_or(|t| t.elapsed() < SITE_PATIENCE) => {
-                let first = troubled_since.is_none();
-                troubled_since.get_or_insert_with(std::time::Instant::now);
-                let wait = match e {
-                    SyncError::SiteBusy { retry_after } => retry_after,
-                    _ => 5,
-                };
-                if !quiet && first {
-                    eprintln!("{e}; trying again…");
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            }
             Err(e) => {
-                let linked = matches!(
+                // A grant the site gave and that could not be stored yet lives only in this
+                // process: it is never given again, so this keeps trying rather than exit.
+                let holding = engine.hosted_grant_waiting().await;
+                let patience = if holding {
+                    GRANT_PATIENCE
+                } else {
+                    SITE_PATIENCE
+                };
+                let wait = match &e {
+                    _ if holding => Some(5u64 << troubles.min(4)),
+                    EngineError::Sync(SyncError::SiteBusy { retry_after }) => Some(*retry_after),
+                    EngineError::Sync(SyncError::SiteUnavailable) => Some(5),
+                    _ => None,
+                };
+                if let Some(wait) = wait
+                    && troubled_since.is_none_or(|t| t.elapsed() < patience)
+                {
+                    troubled_since.get_or_insert_with(std::time::Instant::now);
+                    if !quiet && troubles == 0 {
+                        if holding {
+                            eprintln!(
+                                "{} — the site confirmed the link; its answer is kept here and \
+                                 stored as soon as it can be. trying again…",
+                                explain(e)
+                            );
+                        } else {
+                            eprintln!("{e}; trying again…");
+                        }
+                    }
+                    troubles += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    continue;
+                }
+                let site_trouble = matches!(
                     &e,
                     EngineError::Sync(SyncError::SiteUnavailable | SyncError::SiteBusy { .. })
                 );
                 let e = explain(e);
-                if linked {
+                if site_trouble {
                     bail!(
                         "{e}. if the code was already confirmed, `bookmole sync link --finish` \
                          creates the library without a new code"

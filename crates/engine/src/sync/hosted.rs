@@ -230,13 +230,10 @@ enum Polled {
 impl Site {
     pub(crate) fn new(origin: Origin) -> Result<Site> {
         origin.require_secure()?;
-        let client = builder(SITE_TIMEOUT, SITE_TIMEOUT, SITE_TIMEOUT);
-        #[cfg(test)]
-        let client = client.no_proxy();
-        Ok(Site {
-            client: client.build()?,
-            origin,
-        })
+        let client = origin
+            .client(builder(SITE_TIMEOUT, SITE_TIMEOUT, SITE_TIMEOUT))
+            .build()?;
+        Ok(Site { client, origin })
     }
 
     async fn post(
@@ -404,7 +401,7 @@ impl Engine {
         site: Option<&str>,
         server: Option<&str>,
     ) -> Result<HostedLinkStarted> {
-        let site = Site::new(Origin::parse(site.unwrap_or(DEFAULT_SITE))?)?;
+        let site = Site::new(Origin::parse_site(site.unwrap_or(DEFAULT_SITE))?)?;
         self.start_hosted_link_at(device_label, site, server).await
     }
 
@@ -551,6 +548,19 @@ impl Engine {
         *link = None;
         drop(link);
         self.finish_hosted_link(transport).await
+    }
+
+    /// Whether the site gave this engine a grant that could not be stored yet, as when the
+    /// keychain was locked or the data directory refused a write. It lives in memory only and the
+    /// site never gives it again, so a frontend keeps calling [`Engine::poll_hosted_link`],
+    /// which stores it, rather than give up or exit.
+    pub async fn hosted_grant_waiting(&self) -> bool {
+        self.sync
+            .link
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|l| l.granted.is_some())
     }
 
     /// Stores the grant with the identity it was given for, under the sync lock.

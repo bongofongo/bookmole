@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::http::{HttpTransport, Origin};
 use super::identity::{Hosted, Identities, Identity, Purpose, Registration, Stored};
-use super::keychain::Keychain;
+use super::keychain::{Keychain, KeychainError};
 use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
@@ -253,6 +253,25 @@ pub struct SyncState {
     pub last_sync: Option<SyncEnded>,
     /// When the last sync that succeeded ended, in unix seconds.
     pub last_succeeded_at: Option<i64>,
+    /// Where this device's sync secret is kept.
+    pub secrets_kept: SecretsKept,
+}
+
+/// Where this device's sync secret, and its link to a hosted site, are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecretsKept {
+    /// In the system keychain.
+    Keychain,
+    /// In the data directory's identity file, readable by this user only, as this app keeps
+    /// them (it was not asked to use the keychain).
+    File,
+    /// In the identity file, because this system has no keychain this app can use, or none
+    /// answered in time.
+    FileNoKeychain,
+    /// In the identity file, because the system keychain refused them (locked, or access
+    /// denied); they move there at a later start once it takes them.
+    FileKeychainRefused,
 }
 
 /// The code that joins another device to a library. Whoever holds it holds the library: show it
@@ -359,9 +378,19 @@ pub(crate) struct Slot {
     pub(crate) link: tokio::sync::Mutex<Option<super::hosted::PendingLink>>,
     /// The turn of the one finish of a hosted link at a time.
     pub(crate) finishing: tokio::sync::Mutex<()>,
+    /// What the keychain answered when it last did not take this device's secrets, in this
+    /// process; `None` once it took them.
+    pub(crate) keychain_refusal: Arc<std::sync::Mutex<Option<KeychainError>>>,
 }
 
 impl Slot {
+    pub(crate) fn refused_keychain(&self) -> Option<KeychainError> {
+        *self
+            .keychain_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn with_keychain(keychain: Option<Arc<dyn Keychain>>) -> Slot {
         Slot {
             keychain: std::sync::RwLock::new(keychain),
@@ -521,15 +550,21 @@ impl Engine {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            refusal: self.sync.keychain_refusal.clone(),
         }
     }
 
     /// Moves the secrets of an identity file that holds them, as an earlier version wrote, into
     /// the keychain. Best effort, and only when no other engine is syncing: the file still
-    /// works where they stay.
+    /// works where they stay. A keychain that refused once is not asked again by this process,
+    /// so a locked one that does not answer delays one start, not each.
     pub(crate) async fn move_sync_secret_to_keychain(&self) {
+        static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let identities = self.identities();
-        if identities.keychain.is_none() || !identities.path.exists() {
+        if identities.keychain.is_none()
+            || !identities.path.exists()
+            || REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         let Ok(_held) = self.sync.held.try_lock() else {
@@ -540,7 +575,11 @@ impl Engine {
         };
         match identities.move_to_keychain().await {
             Ok(true) => tracing::info!("moved this device's sync secret into the system keychain"),
-            Ok(false) => {}
+            Ok(false) => {
+                if self.sync.refused_keychain().is_some() {
+                    REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Err(error) => tracing::warn!(
                 error = %error,
                 "could not move this device's sync secret into the system keychain"
@@ -612,6 +651,17 @@ impl Engine {
                 .fetch_optional(&mut *conn)
                 .await?;
         let kept = report::read(self.data_dir());
+        let secrets_kept = if identity.in_keychain {
+            SecretsKept::Keychain
+        } else if self.identities().keychain.is_none() {
+            SecretsKept::File
+        } else {
+            match self.sync.refused_keychain() {
+                Some(KeychainError::Unavailable) => SecretsKept::FileNoKeychain,
+                Some(KeychainError::Failed) => SecretsKept::FileKeychainRefused,
+                None => SecretsKept::File,
+            }
+        };
         Ok(SyncStatus::On(SyncState {
             library_id: library.to_hex(),
             server: identity.origin.as_str().to_owned(),
@@ -621,6 +671,7 @@ impl Engine {
             rejoin_at_secret_change: identity.registration != Registration::Member,
             last_sync: kept.last_sync(),
             last_succeeded_at: kept.succeeded_at,
+            secrets_kept,
         }))
     }
 
