@@ -81,7 +81,7 @@ pub struct SyncSchedule {
 /// What [`Engine::sync_if_due`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncIfDue {
-    Ran(SyncOutcome),
+    Ran(Box<SyncOutcome>),
     /// `next_at` is unix seconds; `None` when automatic syncs are stopped by anything but a lapse.
     NotDue {
         next_at: Option<i64>,
@@ -366,7 +366,7 @@ impl Engine {
         let outcome = self
             .sync_now_holding(held, lock, transport, receiver)
             .await?;
-        Ok(SyncIfDue::Ran(outcome))
+        Ok(SyncIfDue::Ran(Box::new(outcome)))
     }
 
     /// When this device syncs next on its own, and why. Never waits for a sync in progress.
