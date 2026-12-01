@@ -360,7 +360,7 @@ impl Engine {
         Ok(NoteGraphView { nodes, edges })
     }
 
-    async fn note_or_not_found(&self, note_id: i64) -> Result<NoteRecord> {
+    pub(crate) async fn note_or_not_found(&self, note_id: i64) -> Result<NoteRecord> {
         self.storage
             .get_note(note_id)
             .await?
@@ -429,7 +429,7 @@ impl Engine {
         Ok(parts_of(&note, &next))
     }
 
-    async fn write_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
+    pub(crate) async fn write_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
         let body = body.trim_end();
@@ -715,12 +715,12 @@ impl ReadMark {
     }
 }
 
-fn parts_of(note: &NoteRecord, body: &str) -> Vec<NotePart> {
+pub(crate) fn parts_of(note: &NoteRecord, body: &str) -> Vec<NotePart> {
     let created = note.created_at.map_or(0, |t| t.unix_timestamp());
     notes::note_parts(body, created, note.page)
 }
 
-fn refuse_marker(body: &str) -> Result<()> {
+pub(crate) fn refuse_marker(body: &str) -> Result<()> {
     if notes::contains_marker(body) {
         return Err(EngineError::InvalidInput(
             "a part's text cannot hold a part marker line".into(),
