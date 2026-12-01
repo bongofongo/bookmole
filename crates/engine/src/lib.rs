@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod apple_books;
+mod based;
 pub mod book;
 pub mod book_store;
 pub mod calibre;
@@ -66,6 +67,7 @@ pub use apple_books::{
     AppleBooksBook, AppleBooksReport, AssetMatch, AssetOutcome, import_apple_books,
     link_apple_books_asset,
 };
+pub use based::{BasedBody, StoredNow, both_versions, holds_version_markers};
 pub use book::{Book, ReadingState, isbn10_to_13, normalize_isbn, series_index_text};
 pub use book_store::{
     AddOutcome, AddedFile, AdoptRefusal, Adoption, CalibreCopyEntry, CalibreCopyOutcome,
@@ -183,6 +185,7 @@ pub use sync::{
     SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
     SyncSchedule, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
 };
+pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
     VaultWatcher, watch_mounts,
