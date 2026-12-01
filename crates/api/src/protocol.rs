@@ -1277,6 +1277,21 @@ pub enum Request {
         #[serde(default)]
         path: Option<String>,
     },
+    /// Runs `SyncNow` if the engine's schedule says a sync is due, and answers what it did: ran,
+    /// with the outcome; not due, with when and why; running, when a sync is under way; or off.
+    /// A frontend asks this on a short tick and decides nothing itself. A sync that ran and
+    /// failed answers its error, as `SyncNow` does, and the schedule backs off. Answered with
+    /// `SyncIfDue`.
+    SyncIfDue,
+    /// When this device syncs next on its own, and why. Never waits for a sync in progress.
+    /// `sync_off` when the library does not sync. Answered with `SyncSchedule`.
+    SyncSchedule,
+    /// Turns automatic sync on or off for this device alone; off, it syncs only when asked. The
+    /// setting is not synced, and leaving the library forgets it. `sync_off` when the library
+    /// does not sync.
+    SetAutomaticSync {
+        on: bool,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1461,6 +1476,8 @@ pub enum Response {
     SyncRowsTooLarge(Vec<SyncRowTooLargeDto>),
     NoteFileNotices(Vec<NoteFileNoticeDto>),
     StoreLocationCheck(StoreLocationCheckDto),
+    SyncIfDue(SyncIfDueDto),
+    SyncSchedule(SyncScheduleDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

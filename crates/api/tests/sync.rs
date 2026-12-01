@@ -1401,3 +1401,59 @@ async fn a_note_s_file_kept_over_another_device_s_text_is_listed_until_dismissed
         ErrorCode::NotFound
     );
 }
+
+/// Automatic sync across the wire: due at open, then not due until the schedule says, and off
+/// for this device alone once turned off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_if_due_runs_once_and_then_says_when() {
+    use bookmole_api::{SyncDueDto, SyncIfDueDto, SyncScheduleDto};
+
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let a = device().await;
+    assert_eq!(
+        wire(&a, Request::SyncIfDue).await.unwrap(),
+        Response::SyncIfDue(SyncIfDueDto::Off)
+    );
+    assert_eq!(
+        wire(&a, Request::SyncSchedule).await.unwrap_err().code,
+        ErrorCode::SyncOff
+    );
+    save(&a, "Middlemarch", "9780141439549").await;
+    a.api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    let Response::SyncIfDue(SyncIfDueDto::Ran { outcome }) =
+        wire(&a, Request::SyncIfDue).await.unwrap()
+    else {
+        panic!("due at open");
+    };
+    assert!(outcome.sent);
+    let Response::SyncIfDue(SyncIfDueDto::NotDue { next_at, why }) =
+        wire(&a, Request::SyncIfDue).await.unwrap()
+    else {
+        panic!("not due again at once");
+    };
+    assert_eq!(why, SyncDueDto::Idle);
+    let Response::SyncSchedule(schedule) = wire(&a, Request::SyncSchedule).await.unwrap() else {
+        panic!("a schedule");
+    };
+    assert_eq!(schedule, a.api.sync_schedule().await.unwrap());
+    assert!(schedule.automatic && schedule.next_at == next_at && schedule.stopped_by.is_none());
+
+    assert_eq!(
+        wire(&a, Request::SetAutomaticSync { on: false })
+            .await
+            .unwrap(),
+        Response::Unit
+    );
+    assert_eq!(
+        wire(&a, Request::SyncIfDue).await.unwrap(),
+        Response::SyncIfDue(SyncIfDueDto::Off)
+    );
+    let SyncScheduleDto {
+        automatic, next_at, ..
+    } = a.api.sync_schedule().await.unwrap();
+    assert!(!automatic && next_at.is_none());
+}

@@ -680,7 +680,7 @@ async fn a_cover_from_a_file_here_outlasts_a_cover_url_from_elsewhere() {
     assert!(epub_cover.exists());
 }
 
-async fn reopen(d: Device) -> Device {
+pub(super) async fn reopen(d: Device) -> Device {
     let Device { _dir, root, engine } = d;
     drop(engine);
     let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();

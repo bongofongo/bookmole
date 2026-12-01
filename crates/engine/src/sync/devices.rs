@@ -192,6 +192,7 @@ impl Engine {
         .map_err(entitlement_error)?;
         if status.entitled {
             self.clear_problem(|e| matches!(e, SyncError::Lapsed));
+            self.resume_automatic_sync(|e| matches!(e, SyncError::Lapsed));
         }
         Ok(standing(status))
     }
@@ -313,6 +314,7 @@ impl Engine {
             Removal::Removed(list) => Ok(SyncRemoval::Removed(self.named(list).await?)),
             Removal::ThisDevice => {
                 self.set_problem(SyncError::DeviceRemoved);
+                self.stop_automatic_sync(&SyncError::DeviceRemoved);
                 Ok(SyncRemoval::ThisDevice)
             }
             Removal::NotListed(_) => Err(SyncError::ServerFault(
@@ -370,6 +372,9 @@ impl Engine {
             identity::write(&self.config.sync_identity, &identity)?;
         }
         self.clear_problem(|e| matches!(e, SyncError::DeviceRemoved | SyncError::NotAMember));
+        self.resume_automatic_sync(|e| {
+            matches!(e, SyncError::DeviceRemoved | SyncError::NotAMember)
+        });
         Ok(())
     }
 }

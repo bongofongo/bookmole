@@ -816,6 +816,7 @@ pub(crate) fn kernel(e: fongo_sync_sqlite::Error) -> EngineError {
     }
 }
 
+mod auto;
 mod cover_store;
 mod devices;
 mod file_store;
@@ -831,6 +832,7 @@ pub use files::{
     FilesPaused, LetGo, SyncedFile,
 };
 
+pub use auto::{SyncBackoff, SyncDue, SyncIfDue, SyncSchedule};
 pub use devices::{
     DeviceProof, SyncDevice, SyncDevices, SyncLibraryStatus, SyncRemoval, SyncStanding,
     default_device_name,
