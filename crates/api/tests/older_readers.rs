@@ -94,3 +94,77 @@ fn a_synced_files_let_go_is_ignored_by_an_older_reader_and_null_from_an_older_bu
     let from_older: SyncedFileDto = serde_json::from_value(wire).unwrap();
     assert_eq!(from_older.let_go, None);
 }
+
+#[test]
+fn a_removed_books_ask_and_rescue_are_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{BookDto, RemovedBookDto};
+    #[derive(Deserialize)]
+    struct Before {
+        removed_at: i64,
+        goes_after: i64,
+        newer_work: bool,
+        held_isbn: Option<String>,
+    }
+    let newer = RemovedBookDto {
+        book: BookDto {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        },
+        removed_at: 1,
+        goes_after: 2,
+        newer_work: true,
+        held_isbn: Some("9780141439549".into()),
+        now_asked: Some(true),
+        rescued_from: Some("Middlemarch".into()),
+    };
+    let read: Before = older(&newer);
+    assert_eq!((read.removed_at, read.goes_after), (1, 2));
+    assert!(read.newer_work);
+    assert_eq!(read.held_isbn.as_deref(), Some("9780141439549"));
+
+    let mut wire = serde_json::to_value(&newer).unwrap();
+    let fields = wire.as_object_mut().unwrap();
+    fields.remove("now_asked");
+    fields.remove("rescued_from");
+    let from_older: RemovedBookDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.now_asked, None);
+    assert_eq!(from_older.rescued_from, None);
+}
+
+#[test]
+fn the_books_late_work_moved_to_are_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{GoneBookDto, MovedWorkDto, SyncOutcomeDto};
+    #[derive(Deserialize)]
+    struct Before {
+        late_work_moved: Option<Vec<i64>>,
+    }
+    let mut wire = serde_json::json!({
+        "received": true, "sent": true, "held": [], "conflicts": [], "blocked": false,
+        "refused_notes": [], "covers_to_fetch": [],
+        "late_work_moved": [7],
+        "late_work_moved_books": [{
+            "book_id": 7, "title": "Middlemarch",
+            "original": { "title": "Middlemarch", "authors": ["George Eliot"] }
+        }]
+    });
+    let newer: SyncOutcomeDto = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        newer.late_work_moved_books,
+        Some(vec![MovedWorkDto {
+            book_id: 7,
+            title: "Middlemarch".into(),
+            original: GoneBookDto {
+                title: "Middlemarch".into(),
+                authors: vec!["George Eliot".into()],
+            },
+        }])
+    );
+    let read: Before = older(&newer);
+    assert_eq!(read.late_work_moved, Some(vec![7]));
+
+    wire.as_object_mut()
+        .unwrap()
+        .remove("late_work_moved_books");
+    let from_older: SyncOutcomeDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.late_work_moved_books, None);
+}

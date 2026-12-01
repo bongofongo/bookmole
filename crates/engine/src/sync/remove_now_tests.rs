@@ -47,6 +47,9 @@ async fn asked_without_a_sync(d: &Device) {
         .unwrap();
     assert_eq!(done, RemovedNow::AfterSync);
     assert_eq!(asks(d).await, 1);
+    let listed = d.engine.removed_books().await.unwrap();
+    assert!(listed[0].now_asked, "{listed:?}");
+    assert!(listed[0].goes_after <= d.engine.removal_now());
 }
 
 async fn asks(d: &Device) -> i64 {
@@ -64,6 +67,7 @@ async fn waits_thirty_days(d: &Device) {
         .unwrap()
         .expect("in Recently deleted");
     assert_eq!(asks(d).await, 0);
+    assert!(!removed.now_asked);
     assert!(
         removed.goes_after >= d.engine.removal_now() + 30 * DAY - 60,
         "{removed:?}"

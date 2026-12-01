@@ -40,6 +40,12 @@ pub enum EngineError {
     /// removed, or brought back before the removal. Nothing was changed.
     #[error("book id {book_id} is in the library, not in Recently deleted; nothing was removed")]
     InLibrary { book_id: i64 },
+    /// A file the reader asked to remove was left as it is, for `reason`.
+    #[error("{message}")]
+    FileKept {
+        reason: crate::removal::FileKept,
+        message: String,
+    },
     #[error("epub error: {0}")]
     Epub(String),
     /// The bytes are not a parseable PDF. A PDF that parses without a length is `PdfInfo { page_count:

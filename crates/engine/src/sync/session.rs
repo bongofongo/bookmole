@@ -366,7 +366,19 @@ pub struct SyncOutcome {
     pub removed_elsewhere: Vec<crate::GoneBook>,
     /// New books in Recently deleted, each holding work written here on a book another device
     /// removed for good without having seen that work. Marked as newer work.
-    pub late_work_moved: Vec<i64>,
+    pub late_work_moved: Vec<MovedWork>,
+}
+
+/// Work written here on a book another device removed for good without having seen it, moved to
+/// a new book in Recently deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedWork {
+    /// The new book.
+    pub book_id: i64,
+    /// The new book's title.
+    pub title: String,
+    /// The book removed for good, as this device knew it.
+    pub original: crate::GoneBook,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -1271,7 +1283,16 @@ impl Engine {
                     outcome.removed_elsewhere.push(notice.book);
                 }
                 crate::RemovalNoticeKind::Moved => {
-                    outcome.late_work_moved.extend(notice.book_id);
+                    let Some(book_id) = notice.book_id else {
+                        continue;
+                    };
+                    if let Some(book) = self.storage.get_book(book_id).await? {
+                        outcome.late_work_moved.push(MovedWork {
+                            book_id,
+                            title: book.title.unwrap_or_default(),
+                            original: notice.book,
+                        });
+                    }
                 }
             }
         }

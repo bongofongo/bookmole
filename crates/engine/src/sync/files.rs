@@ -943,7 +943,12 @@ impl Engine {
         if may.map_err(engine_error)?.first() != Some(&true) {
             return Ok(DropOutcome::Kept);
         }
-        book_store::drop_copy(&self.storage, &location, &file).await?;
+        book_store::drop_copy(&self.storage, &location, &file)
+            .await
+            .map_err(|e| match e {
+                EngineError::FileKept { message, .. } => EngineError::InvalidInput(message),
+                e => e,
+            })?;
         Ok(DropOutcome::Dropped)
     }
 

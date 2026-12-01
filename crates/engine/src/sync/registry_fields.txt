@@ -33,6 +33,7 @@ books.openlibrary_key
 books.page_count
 books.publish_year
 books.publisher
+books.rescued_from
 books.series
 books.series_index
 books.subjects

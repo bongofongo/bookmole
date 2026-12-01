@@ -47,6 +47,7 @@ pub(crate) fn registry() -> Result<Registry> {
             .file_fetched("file_cover", Fetch::Automatic)
             .field("removed_at")
             .field("held_isbn")
+            .field("rescued_from")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
@@ -896,8 +897,8 @@ pub use hosted::{
 pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{
-    RecoveryCode, SecretsKept, SyncConflict, SyncError, SyncFeature, SyncOutcome, SyncRow,
-    SyncState, SyncStatus,
+    MovedWork, RecoveryCode, SecretsKept, SyncConflict, SyncError, SyncFeature, SyncOutcome,
+    SyncRow, SyncState, SyncStatus,
 };
 
 #[cfg(test)]

@@ -8275,6 +8275,43 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub late_work_moved: Option<Vec<i64>>,
+    /// The books of `late_work_moved`, each with its title and the book removed for good that
+    /// its work was written on. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub late_work_moved_books: Option<Vec<MovedWorkDto>>,
+}
+
+/// A new book in Recently deleted holding work written here on a book another device removed for
+/// good without having seen that work.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovedWorkDto {
+    /// The new book.
+    pub book_id: i64,
+    /// The new book's title.
+    pub title: String,
+    /// The book removed for good, as this device knew it.
+    pub original: GoneBookDto,
+}
+
+impl From<bookmole::MovedWork> for MovedWorkDto {
+    fn from(m: bookmole::MovedWork) -> Self {
+        let bookmole::MovedWork {
+            book_id,
+            title,
+            original,
+        } = m;
+        MovedWorkDto {
+            book_id,
+            title,
+            original: original.into(),
+        }
+    }
 }
 
 /// A book removed for good, as this device knew it.
@@ -8564,7 +8601,8 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             note_files: note_files.map(Into::into),
             removed_for_good: Some(map_vec(removed_for_good)),
             removed_elsewhere: Some(map_vec(removed_elsewhere)),
-            late_work_moved: Some(late_work_moved),
+            late_work_moved: Some(late_work_moved.iter().map(|m| m.book_id).collect()),
+            late_work_moved_books: Some(map_vec(late_work_moved)),
         }
     }
 }
@@ -9288,6 +9326,20 @@ pub struct RemovedBookDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub held_isbn: Option<String>,
+    /// The reader asked on this device for the book to go for good now, and it waits for the
+    /// next sync that reads the whole log (`goes_after` is then now); false otherwise. Whether
+    /// the library syncs at all is `SyncStatus`, which is `off` when it does not; there such an
+    /// ask is answered at once and never waits. `null` from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub now_asked: Option<bool>,
+    /// For a book holding work rescued from a book removed for good, that book's title: the work
+    /// was written on a device that the device removing the book had not heard from. It is the
+    /// same on every device, and kept if the book is restored. `null` for any other book, for one
+    /// rescued by a build before this field, and from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub rescued_from: Option<String>,
 }
 
 impl From<bookmole::RemovedBook> for RemovedBookDto {
@@ -9298,6 +9350,8 @@ impl From<bookmole::RemovedBook> for RemovedBookDto {
             goes_after,
             newer_work,
             held_isbn,
+            now_asked,
+            rescued_from,
         } = r;
         RemovedBookDto {
             book: book.into(),
@@ -9305,6 +9359,8 @@ impl From<bookmole::RemovedBook> for RemovedBookDto {
             goes_after,
             newer_work,
             held_isbn,
+            now_asked: Some(now_asked),
+            rescued_from,
         }
     }
 }

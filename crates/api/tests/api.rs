@@ -4553,6 +4553,23 @@ async fn the_book_store_crosses_the_seam() {
     );
 }
 
+/// A book in Recently deleted says whether it was asked to go now and whether it holds rescued
+/// work; a book the reader removed did neither.
+#[tokio::test]
+async fn a_removed_book_says_it_was_not_asked_to_go_now_nor_rescued() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    ok(api.dispatch(Request::RemoveBook { id }).await);
+    match ok(api.dispatch(Request::RemovedBooks).await) {
+        Response::RemovedBooks(listed) => {
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].now_asked, Some(false));
+            assert_eq!(listed[0].rescued_from, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// `RemoveForGood` removes only a book in Recently deleted: one in the library is refused with a
 /// code of its own and left as it is.
 #[tokio::test]
