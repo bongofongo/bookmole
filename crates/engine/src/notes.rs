@@ -243,6 +243,47 @@ fn floor_char(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// `value` made safe for one line of frontmatter: a control character (a line break among them)
+/// becomes a space and `"` becomes `'`, so a value from another device can neither end the
+/// header nor add a line to it.
+fn fm_clean(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '"' => '\'',
+            c => c,
+        })
+        .collect()
+}
+
+fn fm_quoted(value: &str) -> String {
+    format!("\"{}\"", fm_clean(value))
+}
+
+/// A value written bare when it is one plain word, as kinds and ids are, else quoted.
+fn fm_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if plain {
+        value.to_string()
+    } else {
+        fm_quoted(value)
+    }
+}
+
+/// A timestamp as `frontmatter` is given one, written bare when it holds no character that
+/// could end the line, else quoted like any value.
+fn fm_stamp(value: &str) -> String {
+    if value.chars().any(|c| c.is_control() || c == '"') {
+        fm_quoted(value)
+    } else {
+        value.to_string()
+    }
+}
+
 pub(crate) fn frontmatter(
     book: Option<&Book>,
     reading_id: Option<i64>,
@@ -259,11 +300,8 @@ pub(crate) fn frontmatter(
             .map(str::to_string)
             .or(b.id.map(|i| i.to_string()))
             .unwrap_or_default();
-        fm.push_str(&format!("book: {id}\n"));
-        fm.push_str(&format!(
-            "book-title: \"{}\"\n",
-            b.display_title().replace('"', "'")
-        ));
+        fm.push_str(&format!("book: {}\n", fm_word(&id)));
+        fm.push_str(&format!("book-title: {}\n", fm_quoted(b.display_title())));
     }
     if let Some(r) = reading_id {
         fm.push_str(&format!("reading: {r}\n"));
@@ -275,10 +313,10 @@ pub(crate) fn frontmatter(
         fm.push_str(&format!("page: {p}\n"));
     }
     if let Some(l) = location {
-        fm.push_str(&format!("location: \"{}\"\n", l.replace('"', "'")));
+        fm.push_str(&format!("location: {}\n", fm_quoted(l)));
     }
-    fm.push_str(&format!("kind: {kind}\n"));
-    fm.push_str(&format!("created: {created}\n"));
+    fm.push_str(&format!("kind: {}\n", fm_word(kind)));
+    fm.push_str(&format!("created: {}\n", fm_stamp(created)));
     fm.push_str("---\n\n");
     fm
 }
@@ -825,9 +863,19 @@ pub(crate) fn content_on_disk(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The longest note body the engine takes, in bytes, trailing whitespace trimmed: from the
-/// reader, from a file in the vault, or from another device.
+/// The longest note body, in bytes, trailing whitespace trimmed, that the engine writes into a
+/// new note or into a file from another device, or lets an edit grow to. A note already longer
+/// keeps working here: it is read in from its file, and may be edited if it grows no longer.
 pub const NOTE_BODY_MAX: usize = 8 << 20;
+
+/// Refuses an edit that makes a body longer than [`NOTE_BODY_MAX`] and longer than it was.
+pub(crate) fn check_body_growth(body: &str, was: Option<&str>) -> Result<()> {
+    let len = body.trim_end().len();
+    if len > NOTE_BODY_MAX && was.is_none_or(|w| len > w.trim_end().len()) {
+        return check_body_size(body);
+    }
+    Ok(())
+}
 
 pub(crate) fn check_body_size(body: &str) -> Result<()> {
     if body.trim_end().len() > NOTE_BODY_MAX {
@@ -879,7 +927,6 @@ pub(crate) async fn record_written(
 
 /// Reads a note's file into the index, as [`reindex_from_body`], and records the file as read
 /// in: its text is now what syncs, so a later change from another device may replace it.
-/// A body longer than [`NOTE_BODY_MAX`] is not read in.
 pub(crate) async fn take_in(
     storage: &Storage,
     note_id: i64,
@@ -888,10 +935,6 @@ pub(crate) async fn take_in(
     content: &str,
 ) -> Result<bool> {
     let (_, body) = frontmatter_and_body(content);
-    if check_body_size(body).is_err() {
-        tracing::debug!(note_id, "a note's file is too long to read in");
-        return Ok(false);
-    }
     let changed = reindex_from_body(storage, note_id, title, body).await?;
     storage
         .record_note_file(
@@ -1333,6 +1376,39 @@ mod tests {
         assert_eq!(get("kind"), Some("session"));
         assert_eq!(get("created"), Some("2026-07-23T10:00:00Z"));
         assert_eq!(body, "The body text with [[Link]].\n");
+    }
+
+    #[test]
+    fn a_hostile_value_stays_one_value_of_the_header() {
+        let book = Book {
+            id: Some(7),
+            title: Some("Middle\n---\nmarch \"quoted\"".into()),
+            isbn_13: Some("97819\n---\n00000178".into()),
+            ..Default::default()
+        };
+        let fm = frontmatter(
+            Some(&book),
+            None,
+            None,
+            None,
+            Some("Prelude\"\r\n---\nInjected: 1"),
+            "note\n---\n\nInjected line.",
+            "2026-07-23T10:00:00Z\n---",
+        );
+        let content = format!("{fm}The body.\n");
+        let (pairs, body) = parse_frontmatter(&content);
+        assert_eq!(body, "The body.\n");
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["book", "book-title", "location", "kind", "created"],
+            "{content}"
+        );
+        assert_eq!(fm.lines().filter(|l| !l.is_empty()).count(), 7, "{fm}");
+        let get = |k: &str| &pairs.iter().find(|(key, _)| key == k).unwrap().1;
+        assert_eq!(get("kind"), "note ---  Injected line.");
+        assert_eq!(get("book-title"), "Middle --- march 'quoted'");
+        assert_eq!(get("location"), "Prelude'  --- Injected: 1");
     }
 
     #[test]

@@ -640,6 +640,7 @@ impl Storage {
         for sql in [
             "DELETE FROM note_files WHERE note_id = ?",
             "DELETE FROM note_files_due WHERE note_id = ?",
+            "DELETE FROM note_files_looked WHERE note_id = ?",
         ] {
             sqlx::query(sql).bind(note_id).execute(&mut *tx).await?;
         }

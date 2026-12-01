@@ -677,13 +677,9 @@ async fn a_body_longer_than_a_note_may_be_is_neither_taken_nor_written() {
         .execute(a_pool(&d))
         .await
         .unwrap();
-    let got = crate::note_files::bring_in(
-        d.engine.storage(),
-        d.engine.vault_dir(),
-        &Default::default(),
-    )
-    .await
-    .unwrap();
+    let got = crate::note_files::bring_in(d.engine.storage(), d.engine.vault_dir())
+        .await
+        .unwrap();
     assert_eq!(
         got.unwritten,
         [crate::NoteFileUnwritten {
@@ -695,6 +691,421 @@ async fn a_body_longer_than_a_note_may_be_is_neither_taken_nor_written() {
     let note = d.engine.get_note(id).await.unwrap().unwrap();
     std::fs::create_dir_all(file(&d, "eliot")).unwrap();
     std::fs::write(file(&d, "eliot/long.md"), "short\n").unwrap();
-    assert!(d.engine.update_note_body(&note, &long).await.is_err());
+    assert!(
+        d.engine
+            .update_note_body(&note, &format!("{long} more"))
+            .await
+            .is_err()
+    );
     assert_eq!(read(&file(&d, "eliot/long.md")), "short\n");
+}
+
+async fn reopen(d: &Device) -> Engine {
+    Engine::open(EngineConfig::rooted_at(&d.root))
+        .await
+        .unwrap()
+}
+
+/// B reads in an edit of its own; A then edits the same note, so A's edit wins the conflict.
+async fn contested_setup(
+    a: &Device,
+    b: &Device,
+    server: &TestServer,
+) -> (NoteRecord, NoteRecord, PathBuf, String) {
+    let (on_a, on_b) = shared_note(a, b, server).await;
+    let path = file(b, &on_b.file_path);
+    let edited = read(&path).replace(PRELUDE, EDITED_HERE);
+    std::fs::write(&path, &edited).unwrap();
+    b.engine.refresh_note_from_disk(&on_b).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(a, server).await;
+    (on_a, on_b, path, edited)
+}
+
+#[tokio::test]
+async fn a_lost_conflict_keeps_its_file_across_a_sync_that_stops_before_its_files_and_a_restart() {
+    let server = TestServer::default();
+    let (a, mut b) = pair(&server).await;
+    let (on_a, on_b, path, edited) = contested_setup(&a, &b, &server).await;
+    let mut failing = super::Receiver::default();
+    failing.faults.fail_after_rounds = true;
+    assert!(
+        super::engine_tests::sync_with(&b, &server, failing)
+            .await
+            .is_err()
+    );
+    b.engine = reopen(&b).await;
+    sync(&b, &server).await;
+    assert_eq!(read(&path), edited, "the edit made here was written over");
+    assert_eq!(
+        body_of(&file(&b, &copy_beside(&on_b.file_path))),
+        EDITED_THERE
+    );
+    sync(&a, &server).await;
+    assert_eq!(indexed_body(&a, on_a.id).await, EDITED_HERE);
+}
+
+#[tokio::test]
+async fn a_lost_conflict_keeps_its_file_when_another_engine_opens_before_the_sync_finishes() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (_, on_b, path, edited) = contested_setup(&a, &b, &server).await;
+    let mut failing = super::Receiver::default();
+    failing.faults.fail_after_rounds = true;
+    assert!(
+        super::engine_tests::sync_with(&b, &server, failing)
+            .await
+            .is_err()
+    );
+    let other = reopen(&b).await;
+    assert_eq!(read(&path), edited, "an open wrote over the edit made here");
+    assert_eq!(
+        body_of(&file(&b, &copy_beside(&on_b.file_path))),
+        EDITED_THERE
+    );
+    drop(other);
+    let got = sync(&b, &server).await;
+    assert_eq!(read(&path), edited);
+    assert!(
+        b.engine
+            .note_file_notices()
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.kind == NoteFileNoticeKind::Conflict),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_of_the_header_alone_takes_the_arriving_body_and_sends_nothing_back() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let path = file(&b, &on_b.file_path);
+    let tagged = read(&path).replace("page: 3\n", "page: 3\ntags: eliot\n");
+    std::fs::write(&path, &tagged).unwrap();
+
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert!(attention(&got).is_empty(), "{got:?}");
+    assert_eq!(read(&path), tagged.replace(PRELUDE, EDITED_THERE));
+    assert!(!file(&b, &copy_beside(&on_b.file_path)).exists());
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    assert_eq!(indexed_body(&a, on_a.id).await, EDITED_THERE);
+    assert_eq!(body_of(&file(&a, &on_a.file_path)), EDITED_THERE);
+}
+
+const HOSTILE_KIND: &str = "note\n---\n\nInjected line.";
+
+#[tokio::test]
+async fn a_hostile_value_in_a_row_stays_a_value_in_the_file_and_its_copy() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let book = d_book(&a, "Middlemarch\n---\nInjected \"title\"").await;
+    for path in ["eliot/prelude.md", "eliot/finale.md"] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO notes (book_id, file_path, title, kind, location, created_at,
+                                last_modified)
+             VALUES (?, ?, 'Prelude', ?, ?, 1, 1) RETURNING id",
+        )
+        .bind(book)
+        .bind(path)
+        .bind(HOSTILE_KIND)
+        .bind("Prelude\"\n---\nInjected location")
+        .fetch_one(a_pool(&a))
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO note_bodies (note_id, body) VALUES (?, ?)")
+            .bind(id)
+            .bind(PRELUDE)
+            .execute(a_pool(&a))
+            .await
+            .unwrap();
+    }
+    let kept = file(&b, "eliot/finale.md");
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, "the reader's own file\n").unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+
+    for written in [
+        file(&b, "eliot/prelude.md"),
+        file(&b, "eliot/finale.conflict.md"),
+    ] {
+        let text = read(&written);
+        let (fm, body) = parse_frontmatter(&text);
+        assert_eq!(body.trim_end(), PRELUDE, "{text}");
+        let keys: Vec<&str> = fm.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["book", "book-title", "location", "kind", "created"],
+            "{text}"
+        );
+        for (_, v) in &fm {
+            assert!(!v.contains('\n'), "{text}");
+        }
+        let kind = &fm.iter().find(|(k, _)| k == "kind").unwrap().1;
+        assert!(kind.starts_with("note") && kind.contains("Injected line."));
+        assert!(!body.contains("Injected"), "{text}");
+    }
+}
+
+async fn d_book(d: &Device, title: &str) -> i64 {
+    let book = Book {
+        title: Some(title.into()),
+        isbn_13: Some("9780141439549".into()),
+        ..Default::default()
+    };
+    d.engine.storage().upsert_book(&book, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn another_note_arriving_where_a_deleted_one_was_never_takes_its_file() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let old = file(&b, &on_b.file_path);
+    let content = read(&old);
+
+    a.engine.delete_note(&on_a).await.unwrap();
+    let same_path = raw_note(&a, &on_a.file_path, EDITED_THERE).await;
+    let elsewhere = raw_note(&a, "eliot/elsewhere.md", EDITED_HERE).await;
+    let _ = (same_path, elsewhere);
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+
+    assert_eq!(
+        read(&old),
+        content,
+        "the deleted note's file was written over"
+    );
+    assert!(
+        attention(&got).contains(&(NoteFileNoticeKind::LeftAfterDelete, on_b.file_path.clone())),
+        "{got:?}"
+    );
+    assert_eq!(body_of(&file(&b, "eliot/elsewhere.md")), EDITED_HERE);
+    let arrived = note_at(&b, &on_b.file_path).await.unwrap();
+    assert_ne!(arrived.id, on_b.id);
+    assert_eq!(
+        body_of(&file(&b, &copy_beside(&on_b.file_path))),
+        EDITED_THERE
+    );
+}
+
+#[tokio::test]
+async fn a_reused_id_never_moves_a_deleted_note_s_file() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let old = file(&b, &on_b.file_path);
+    let content = read(&old);
+    a.engine.delete_note(&on_a).await.unwrap();
+    raw_note(&a, "eliot/after.md", EDITED_HERE).await;
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert_eq!(read(&old), content);
+    assert_eq!(
+        attention(&got),
+        [(NoteFileNoticeKind::LeftAfterDelete, on_b.file_path.clone())]
+    );
+    assert_eq!(body_of(&file(&b, "eliot/after.md")), EDITED_HERE);
+}
+
+#[tokio::test]
+async fn a_moved_note_whose_file_the_reader_removed_is_not_made_again() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    std::fs::remove_file(file(&b, &on_b.file_path)).unwrap();
+    rename_on(&a, &on_a, "eliot/prelude.md").await;
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert!(!file(&b, "eliot/prelude.md").exists(), "{got:?}");
+    assert!(!file(&b, &on_b.file_path).exists());
+    assert!(attention(&got).is_empty());
+}
+
+#[tokio::test]
+async fn a_note_deleted_elsewhere_whose_file_has_no_record_here_is_reported() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    sqlx::query("DELETE FROM note_files")
+        .execute(a_pool(&b))
+        .await
+        .unwrap();
+    // Edited before this version: nothing marks it as this device's own.
+    let path = file(&b, &on_b.file_path);
+    let edited = read(&path).replace(PRELUDE, EDITED_HERE);
+    std::fs::write(&path, &edited).unwrap();
+    a.engine.delete_note(&on_a).await.unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert_eq!(read(&path), edited);
+    let recorded = super::engine_tests::rows(&b, "SELECT path FROM note_files").await;
+    assert!(recorded.is_empty(), "{recorded:?}");
+    assert_eq!(
+        attention(&got),
+        [(NoteFileNoticeKind::LeftAfterDelete, on_b.file_path.clone())]
+    );
+}
+
+async fn looked(d: &Device, id: i64) -> Option<(String, Option<i64>)> {
+    sqlx::query_as("SELECT path, size FROM note_files_looked WHERE note_id = ?")
+        .bind(id)
+        .fetch_optional(a_pool(d))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_note_already_too_long_keeps_working_and_is_reported_once() {
+    let server = TestServer::default();
+    let (a, mut b) = pair(&server).await;
+    let long = format!("{PRELUDE} {}", "x".repeat(crate::notes::NOTE_BODY_MAX));
+    let id = raw_note(&b, "eliot/long.md", &long).await;
+    let path = file(&b, "eliot/long.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("---\nkind: note\n---\n\n{long}\n")).unwrap();
+    let _ = &a;
+
+    let first = sync(&b, &server).await;
+    let unwritten: Vec<_> = first
+        .note_files
+        .iter()
+        .flat_map(|n| &n.unwritten)
+        .map(|u| (u.note_id, u.reason))
+        .collect();
+    assert_eq!(unwritten, [(id, UnwrittenReason::TooLarge)]);
+    let again = sync(&b, &server).await;
+    assert_eq!(again.note_files, None, "reported twice: {again:?}");
+    b.engine = reopen(&b).await;
+    assert_eq!(sync(&b, &server).await.note_files, None);
+
+    let note = b.engine.get_note(id).await.unwrap().unwrap();
+    assert_eq!(b.engine.note_body(&note).unwrap(), long);
+    let edited = long.replacen(PRELUDE, EDITED_HERE, 1);
+    b.engine.update_note_body(&note, &edited).await.unwrap();
+    assert_eq!(body_of(&path), edited);
+    assert!(
+        b.engine
+            .update_note_body(&note, &format!("{edited} more"))
+            .await
+            .is_err()
+    );
+    std::fs::write(&path, format!("---\nkind: note\n---\n\n{long}\n")).unwrap();
+    b.engine.refresh_note_from_disk(&note).await.unwrap();
+    assert_eq!(indexed_body(&b, id).await, long);
+}
+
+#[tokio::test]
+async fn a_file_that_holds_other_text_is_looked_at_again_only_when_it_changes() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (_, on_b) = shared_note(&a, &b, &server).await;
+    let path = file(&b, &on_b.file_path);
+    sqlx::query("DELETE FROM note_files")
+        .execute(a_pool(&b))
+        .await
+        .unwrap();
+    std::fs::write(&path, "an edit made before this version\n").unwrap();
+    sync(&b, &server).await;
+    let first = looked(&b, on_b.id).await.unwrap();
+    assert_eq!(first.0, on_b.file_path);
+    assert_eq!(first.1, Some(33));
+    std::fs::write(&path, "a longer edit made before this version\n").unwrap();
+    sync(&b, &server).await;
+    assert_eq!(looked(&b, on_b.id).await.unwrap().1, Some(39));
+}
+
+#[tokio::test]
+async fn a_file_from_before_whose_body_was_edited_is_not_taken_as_this_device_s_own() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let path = file(&b, &on_b.file_path);
+    sqlx::query("DELETE FROM note_files")
+        .execute(a_pool(&b))
+        .await
+        .unwrap();
+    let edited = read(&path).replace(PRELUDE, EDITED_HERE);
+    std::fs::write(&path, &edited).unwrap();
+    sync(&b, &server).await;
+    let recorded: Vec<String> = super::engine_tests::rows(&b, "SELECT path FROM note_files").await;
+    assert!(recorded.is_empty(), "{recorded:?}");
+
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert_eq!(read(&path), edited);
+    assert_eq!(
+        body_of(&file(&b, &copy_beside(&on_b.file_path))),
+        EDITED_THERE
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_vault_that_cannot_be_written_or_is_gone_fails_nothing_and_is_said_at_the_next_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::default();
+    let (a, mut b) = pair(&server).await;
+    let vault = b.engine.vault_dir().to_path_buf();
+    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o555)).unwrap();
+    a.engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    let unwritten: Vec<UnwrittenReason> = got
+        .note_files
+        .iter()
+        .flat_map(|n| &n.unwritten)
+        .map(|u| u.reason)
+        .collect();
+    assert_eq!(unwritten, [UnwrittenReason::Refused], "{got:?}");
+    b.engine = reopen(&b).await;
+    std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let got = sync(&b, &server).await;
+    assert_eq!(got.note_files.map(|n| n.written.len()), Some(1));
+
+    std::fs::remove_dir_all(&vault).unwrap();
+    let a_note = a
+        .engine
+        .list_notes(crate::NoteScope::All, None)
+        .await
+        .unwrap();
+    a.engine
+        .update_note_body(&a_note[0], EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert!(
+        got.note_files.as_ref().is_some_and(|n| n.failed.is_some()),
+        "{got:?}"
+    );
+    // Opening makes the vault again; a file this device wrote and that is gone stays gone.
+    b.engine = reopen(&b).await;
+    assert!(vault.is_dir());
+    assert!(files_under(&vault).is_empty(), "{:?}", files_under(&vault));
 }

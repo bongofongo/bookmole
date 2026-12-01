@@ -568,6 +568,16 @@ async fn apply_and_repair(
     let repaired = synced::repair(conn, &touched, vault)
         .await
         .map_err(application)?;
+    let contested: Vec<i64> = applied
+        .conflicts
+        .iter()
+        .filter(|c| c.remote_won && c.collection == "note_bodies")
+        .filter_map(|c| c.key.as_deref())
+        .filter_map(|k| serde_json::from_str::<Vec<i64>>(k).ok()?.first().copied())
+        .collect();
+    crate::storage::note_bodies_contested(conn, &contested)
+        .await
+        .map_err(application)?;
     let ended = std::time::Instant::now();
     let timing = Timing {
         #[cfg(test)]
@@ -676,21 +686,12 @@ pub(crate) async fn after_sync(
 }
 
 /// Writes notes' files once a sync's rows are in, as [`crate::note_files::bring_in`] does.
-/// `conflicts` are the sync's; a note whose body another device's edit won over one made here
-/// keeps its file. Never fails: a failure is said in the outcome. `None` when nothing happened.
+/// Never fails: a failure is said in the outcome. `None` when nothing happened.
 pub(crate) async fn bring_in_note_files(
     storage: &Storage,
     vault: &Path,
-    conflicts: &[SyncConflict],
 ) -> Option<crate::note_files::NoteFilesOutcome> {
-    let contested: std::collections::HashSet<i64> = conflicts
-        .iter()
-        .filter(|c| c.remote_won && c.row.collection == "note_bodies")
-        .filter_map(|c| c.row.key.as_deref())
-        .filter_map(|k| serde_json::from_str::<Vec<i64>>(k).ok())
-        .filter_map(|k| k.first().copied())
-        .collect();
-    let outcome = match crate::note_files::bring_in(storage, vault, &contested).await {
+    let outcome = match crate::note_files::bring_in(storage, vault).await {
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::warn!(class = ?crate::ErrorClass::from(&e), "work on notes' files stopped");

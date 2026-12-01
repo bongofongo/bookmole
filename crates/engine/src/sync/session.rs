@@ -1154,8 +1154,7 @@ impl Engine {
             &self.config.vault_dir,
         )
         .await?;
-        after.note_files =
-            super::bring_in_note_files(&self.storage, &self.config.vault_dir, &reported).await;
+        after.note_files = super::bring_in_note_files(&self.storage, &self.config.vault_dir).await;
         let mut conn = self.storage.pool().acquire().await?;
         let mut held = Vec::with_capacity(too_large.len());
         for t in too_large {

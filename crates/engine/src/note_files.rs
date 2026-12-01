@@ -13,7 +13,9 @@ use std::path::Path;
 
 use crate::error::{EngineError, Result};
 use crate::notes::{self, NOTE_BODY_MAX, body_sha256, frontmatter_and_body, sha256_hex};
-use crate::storage::{NoteFileNotice, NoteFileNoticeKind, NoteFileRecord, NoteToWrite, Storage};
+use crate::storage::{
+    Looked, NoteFileNotice, NoteFileNoticeKind, NoteFileRecord, NoteToWrite, Storage,
+};
 use crate::store_fs::{Dir, Kind, Stat};
 use crate::sync::FilesFailure;
 
@@ -25,7 +27,8 @@ pub struct NoteFilesOutcome {
     /// Files this sync kept or left for the reader, as [`crate::Engine::note_file_notices`]
     /// lists them until they are settled.
     pub attention: Vec<NoteFileNotice>,
-    /// Notes whose file could not be written; later syncs try again.
+    /// Notes whose file could not be written; later syncs try again. One too long is said once,
+    /// and looked at again when the note changes.
     pub unwritten: Vec<NoteFileUnwritten>,
     /// Work on notes' files stopped; the rows synced all the same, and the next sync carries on.
     pub failed: Option<FilesFailure>,
@@ -255,24 +258,40 @@ struct Writer<'a> {
     storage: &'a Storage,
     vault_dir: &'a Path,
     vault: Vault,
-    contested: &'a HashSet<i64>,
     out: NoteFilesOutcome,
+}
+
+/// What became of one note's file.
+enum Done {
+    /// Dealt with: written, recorded, kept or reported.
+    Settled,
+    /// Not dealt with; the next sync or open tries again.
+    Retry,
+    /// Left as it was, with no record of it: looked at again only once the note or the file
+    /// (as seen here) changes.
+    Left(Looked),
+}
+
+fn nanos(t: std::time::SystemTime) -> Option<i64> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+}
+
+/// Whether `rel` may be looked up in the vault at all: a plain path that stays inside it.
+fn resolvable(vault: &Path, rel: &str) -> bool {
+    notes::note_path_is_plain(rel) && notes::note_file(vault, rel).is_ok()
 }
 
 /// Brings notes' files in line with their synced rows: those another device changed, those with
 /// no record at their path (arrived before this version, or interrupted), and those that moved;
-/// and reports the files of notes deleted elsewhere. `contested` are notes whose body this sync
-/// took from another device over an edit made here: their files are never written over.
-pub(crate) async fn bring_in(
-    storage: &Storage,
-    vault: &Path,
-    contested: &HashSet<i64>,
-) -> Result<NoteFilesOutcome> {
+/// and reports the files of notes deleted elsewhere. Whether a note's body won a conflict over
+/// an edit made here is read from the database, where the apply recorded it.
+pub(crate) async fn bring_in(storage: &Storage, vault: &Path) -> Result<NoteFilesOutcome> {
     let mut w = Writer {
         storage,
         vault_dir: vault,
         vault: Vault::open(vault).map_err(io_err)?,
-        contested,
         out: NoteFilesOutcome::default(),
     };
     for rec in storage.orphaned_note_files().await? {
@@ -280,11 +299,23 @@ pub(crate) async fn bring_in(
     }
     let all = storage.note_files().await?;
     let owners = crate::storage::file_owners(all.iter().map(|n| (n.id, n.file_path.as_str())));
-    for id in storage.notes_to_write().await? {
-        if owners.contains(&id) {
-            w.note(id).await?;
+    let mut work = storage.notes_to_write().await?;
+    for (id, path, looked) in storage.looked_notes().await? {
+        if resolvable(vault, &path) && w.seen(&path) != looked {
+            work.push(id);
         }
-        storage.note_file_done(id).await?;
+    }
+    for id in work {
+        match w.note(id, &owners).await? {
+            Done::Settled => storage.note_file_done(id).await?,
+            Done::Retry => {}
+            Done::Left(seen) => {
+                if let Some(note) = storage.note_to_write(id).await? {
+                    storage.note_file_looked(id, &note.file_path, seen).await?;
+                }
+                storage.note_file_done(id).await?;
+            }
+        }
     }
     storage.forget_gone_due().await?;
     settle_notices(storage, vault).await?;
@@ -292,32 +323,46 @@ pub(crate) async fn bring_in(
 }
 
 /// Records, for every note with no record at its path whose file holds the body the index
-/// holds, that the file is this device's own. Run before a sync applies anything, so a note
-/// whose file predates these records is known as this device's own when its text next arrives.
+/// holds, that the file is this device's own; one that holds other text is recorded as looked
+/// at. Run before a sync applies anything, so a note whose file predates these records is known
+/// as this device's own when its text next arrives.
 pub(crate) async fn take_stock(storage: &Storage, vault_dir: &Path) -> Result<()> {
-    let vault = Vault::open(vault_dir).map_err(io_err)?;
+    let w = Writer {
+        storage,
+        vault_dir,
+        vault: Vault::open(vault_dir).map_err(io_err)?,
+        out: NoteFilesOutcome::default(),
+    };
     let all = storage.note_files().await?;
     let owners = crate::storage::file_owners(all.iter().map(|n| (n.id, n.file_path.as_str())));
     for (id, path, title, body) in storage.unrecorded_note_files().await? {
-        if !owners.contains(&id) || notes::note_file(vault_dir, &path).is_err() {
+        if !owners.contains(&id)
+            || !resolvable(vault_dir, &path)
+            || notes::check_body_size(&body).is_err()
+        {
             continue;
         }
-        let Ok(Some(bytes)) = vault.read(&path, NOTE_BODY_MAX + HEADER_SLACK) else {
+        let seen = w.seen(&path);
+        if seen.is_none() {
             continue;
+        }
+        let text = match w.vault.read(&path, NOTE_BODY_MAX + HEADER_SLACK) {
+            Ok(bytes) => bytes.and_then(|b| String::from_utf8(b).ok()),
+            Err(_) => continue,
         };
-        let Ok(text) = String::from_utf8(bytes) else {
-            continue;
-        };
-        if frontmatter_and_body(&text).1.trim_end() == body.trim_end() {
-            storage
-                .record_note_file(
-                    &path,
-                    id,
-                    &title,
-                    Some(&sha256_hex(text.as_bytes())),
-                    &body_sha256(&body),
-                )
-                .await?;
+        match text {
+            Some(text) if frontmatter_and_body(&text).1.trim_end() == body.trim_end() => {
+                storage
+                    .record_note_file(
+                        &path,
+                        id,
+                        &title,
+                        Some(&sha256_hex(text.as_bytes())),
+                        &body_sha256(&body),
+                    )
+                    .await?;
+            }
+            _ => storage.note_file_looked(id, &path, seen).await?,
         }
     }
     Ok(())
@@ -335,13 +380,24 @@ pub(crate) async fn settle_notices(storage: &Storage, vault_dir: &Path) -> Resul
 }
 
 impl Writer<'_> {
+    /// What is at `rel` as [`Looked`] records it.
+    fn seen(&self, rel: &str) -> Looked {
+        match self.vault.stat(rel) {
+            Ok(Some(st)) => Some((
+                i64::try_from(st.len).unwrap_or(i64::MAX),
+                st.modified.and_then(nanos),
+            )),
+            _ => None,
+        }
+    }
+
     fn unwritten(&mut self, note_id: i64, reason: UnwrittenReason) {
         self.out
             .unwritten
             .push(NoteFileUnwritten { note_id, reason });
     }
 
-    fn refused(&mut self, note_id: i64, e: &io::Error) {
+    fn refused(&mut self, note_id: i64, e: &io::Error) -> Done {
         tracing::debug!(note_id, error = %e, "a note's file was not written");
         let reason = match e.raw_os_error() {
             #[cfg(unix)]
@@ -355,10 +411,14 @@ impl Writer<'_> {
             _ => UnwrittenReason::Refused,
         };
         self.unwritten(note_id, reason);
+        Done::Retry
     }
 
+    /// Reports the file of a note deleted elsewhere as left, whoever's it was.
     async fn left_after_delete(&mut self, rec: &NoteFileRecord) -> Result<()> {
-        if matches!(self.vault.stat(&rec.path), Ok(Some(st)) if st.kind == Kind::File) {
+        let there = resolvable(self.vault_dir, &rec.path)
+            && matches!(self.vault.stat(&rec.path), Ok(Some(st)) if st.kind == Kind::File);
+        if there {
             let notice = self
                 .storage
                 .put_note_file_notice(
@@ -375,30 +435,57 @@ impl Writer<'_> {
         self.storage.forget_note_file(&rec.path).await
     }
 
+    /// Whether the file at `rel`, holding `text`, is this device's own as `rec` records it:
+    /// its bytes, or its body under a header the reader edited.
+    fn own(rec: Option<&NoteFileRecord>, text: &str) -> bool {
+        let Some(rec) = rec.filter(|r| r.file_sha256.is_some()) else {
+            return false;
+        };
+        rec.file_sha256.as_deref() == Some(&sha256_hex(text.as_bytes()))
+            || body_sha256(frontmatter_and_body(text).1) == rec.body_sha256
+    }
+
     /// The file a note leaves behind when it moves: moved along when it is this device's own,
-    /// else left and reported.
+    /// else left and reported. One the reader removed stays removed at the new path too.
     async fn left_after_move(&mut self, note: &NoteToWrite, rec: &NoteFileRecord) -> Result<()> {
         let st = match self.vault.stat(&rec.path) {
             Ok(Some(st)) => st,
-            Ok(None) => return self.storage.forget_note_file(&rec.path).await,
+            Ok(None) => {
+                if rec.file_sha256.is_some()
+                    && self
+                        .storage
+                        .note_file_record(&note.file_path, note.id)
+                        .await?
+                        .is_none()
+                {
+                    self.storage
+                        .record_note_file(
+                            &note.file_path,
+                            note.id,
+                            &note.title,
+                            rec.file_sha256.as_deref(),
+                            &rec.body_sha256,
+                        )
+                        .await?;
+                }
+                return self.storage.forget_note_file(&rec.path).await;
+            }
             Err(e) => {
                 self.refused(note.id, &e);
                 return Ok(());
             }
         };
-        let bytes = self
+        let text = self
             .vault
             .read(&rec.path, NOTE_BODY_MAX + HEADER_SLACK)
-            .map_err(io_err)?;
-        let own = st.kind == Kind::File
-            && rec
-                .file_sha256
-                .as_deref()
-                .is_some_and(|h| bytes.as_deref().is_some_and(|b| sha256_hex(b) == h));
-        if let (true, Some(own_sha)) = (own, rec.file_sha256.as_deref()) {
+            .map_err(io_err)?
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|_| st.kind == Kind::File);
+        if let Some(text) = text.filter(|t| Self::own(Some(rec), t)) {
+            let sha = sha256_hex(text.as_bytes());
             let moved = match self.vault.stat(&note.file_path) {
-                Ok(None) => self.vault.move_own(&rec.path, own_sha, &note.file_path),
-                Ok(Some(_)) => self.vault.remove_own(&rec.path, own_sha).map(|_| false),
+                Ok(None) => self.vault.move_own(&rec.path, &sha, &note.file_path),
+                Ok(Some(_)) => self.vault.remove_own(&rec.path, &sha).map(|_| false),
                 Err(e) => Err(e),
             };
             match moved {
@@ -408,7 +495,7 @@ impl Writer<'_> {
                             &note.file_path,
                             note.id,
                             &note.title,
-                            Some(own_sha),
+                            Some(&sha),
                             &rec.body_sha256,
                         )
                         .await?;
@@ -457,21 +544,21 @@ impl Writer<'_> {
         Ok(format!("{header}{}\n", body.trim_end()))
     }
 
-    async fn note(&mut self, id: i64) -> Result<()> {
+    async fn note(&mut self, id: i64, owners: &HashSet<i64>) -> Result<Done> {
         let Some(note) = self.storage.note_to_write(id).await? else {
-            return Ok(());
+            return Ok(Done::Settled);
         };
-        if notes::note_file(self.vault_dir, &note.file_path).is_err() {
-            return Ok(());
+        let due = self.storage.note_file_due(id).await?;
+        if !owners.contains(&id) || !resolvable(self.vault_dir, &note.file_path) {
+            return Ok(Done::Left(None));
         }
         let Some(body) = note.body.clone() else {
-            return Ok(());
+            return Ok(Done::Left(None));
         };
         if notes::check_body_size(&body).is_err() {
             self.unwritten(id, UnwrittenReason::TooLarge);
-            return Ok(());
+            return Ok(Done::Left(self.seen(&note.file_path)));
         }
-        let due = self.storage.is_note_file_due(id).await?;
         for rec in self
             .storage
             .note_files_elsewhere(id, &note.file_path)
@@ -481,11 +568,11 @@ impl Writer<'_> {
         }
         let rec = self.storage.note_file_record(&note.file_path, id).await?;
         match self.vault.stat(&note.file_path) {
-            Err(e) => self.refused(id, &e),
+            Err(e) => Ok(self.refused(id, &e)),
             Ok(None) => {
                 // A file this device wrote or read in and that is gone was removed by the reader.
                 if rec.as_ref().is_some_and(|r| r.file_sha256.is_some()) {
-                    return Ok(());
+                    return Ok(Done::Settled);
                 }
                 let content = self.generated(&note, &body).await?;
                 match self.vault.place_new(&note.file_path, content.as_bytes()) {
@@ -500,38 +587,42 @@ impl Writer<'_> {
                             )
                             .await?;
                         self.out.written.push(id);
+                        Ok(Done::Settled)
                     }
-                    Ok(false) => self.present(&note, &body, rec.as_ref(), due).await?,
-                    Err(e) => self.refused(id, &e),
+                    Ok(false) => self.present(&note, &body, rec.as_ref(), due).await,
+                    Err(e) => Ok(self.refused(id, &e)),
                 }
             }
-            Ok(Some(st)) if st.kind != Kind::File => self.unwritten(id, UnwrittenReason::NotAFile),
-            Ok(Some(_)) => self.present(&note, &body, rec.as_ref(), due).await?,
+            Ok(Some(st)) if st.kind != Kind::File => {
+                self.unwritten(id, UnwrittenReason::NotAFile);
+                Ok(match due {
+                    Some(_) => Done::Retry,
+                    None => Done::Left(self.seen(&note.file_path)),
+                })
+            }
+            Ok(Some(_)) => self.present(&note, &body, rec.as_ref(), due).await,
         }
-        Ok(())
     }
 
-    /// A note whose path holds a file already.
+    /// A note whose path holds a file already. `due` is `Some(contested)` for a note another
+    /// device changed.
     async fn present(
         &mut self,
         note: &NoteToWrite,
         body: &str,
         rec: Option<&NoteFileRecord>,
-        due: bool,
-    ) -> Result<()> {
+        due: Option<bool>,
+    ) -> Result<Done> {
         let id = note.id;
         let incoming = body_sha256(body);
+        let contested = due == Some(true);
         let text = match self
             .vault
             .read(&note.file_path, NOTE_BODY_MAX + HEADER_SLACK)
         {
             Ok(bytes) => bytes.and_then(|b| String::from_utf8(b).ok()),
-            Err(e) => {
-                self.refused(id, &e);
-                return Ok(());
-            }
+            Err(e) => return Ok(self.refused(id, &e)),
         };
-        let contested = self.contested.contains(&id);
         if let Some(text) = &text {
             let (header, on_disk) = frontmatter_and_body(text);
             let sha = sha256_hex(text.as_bytes());
@@ -543,48 +634,47 @@ impl Writer<'_> {
                         .record_note_file(&note.file_path, id, &note.title, Some(&sha), &incoming)
                         .await?;
                 }
-                return Ok(());
+                return Ok(Done::Settled);
             }
-            let own = rec.is_some_and(|r| r.file_sha256.as_deref() == Some(&sha));
-            if own && !contested {
+            if Self::own(rec, text) && !contested {
+                // The body is this device's; a header the reader edited is kept.
                 let updated = format!("{header}{}\n", body.trim_end());
-                match self
-                    .vault
-                    .replace_own(&note.file_path, &sha, updated.as_bytes())
-                {
-                    Ok(true) => {
-                        self.storage
-                            .record_note_file(
-                                &note.file_path,
-                                id,
-                                &note.title,
-                                Some(&sha256_hex(updated.as_bytes())),
-                                &incoming,
-                            )
-                            .await?;
-                        self.out.written.push(id);
-                    }
-                    // The reader saved meanwhile; the next sync looks again.
-                    Ok(false) => {}
-                    Err(e) => self.refused(id, &e),
-                }
-                return Ok(());
+                return Ok(
+                    match self
+                        .vault
+                        .replace_own(&note.file_path, &sha, updated.as_bytes())
+                    {
+                        Ok(true) => {
+                            self.storage
+                                .record_note_file(
+                                    &note.file_path,
+                                    id,
+                                    &note.title,
+                                    Some(&sha256_hex(updated.as_bytes())),
+                                    &incoming,
+                                )
+                                .await?;
+                            self.out.written.push(id);
+                            Done::Settled
+                        }
+                        // The reader saved meanwhile; the next sync looks again.
+                        Ok(false) => Done::Retry,
+                        Err(e) => self.refused(id, &e),
+                    },
+                );
             }
         }
         if !contested && rec.is_some_and(|r| r.body_sha256 == incoming) {
             // Nothing arrived since: the reader's edit is read in as any edit is.
-            return Ok(());
+            return Ok(Done::Settled);
         }
-        if rec.is_none() && !due {
-            return Ok(());
+        if rec.is_none() && due.is_none() {
+            return Ok(Done::Left(self.seen(&note.file_path)));
         }
         let copy_content = self.generated(note, body).await?;
         let copy = match self.write_copy(&note.file_path, &copy_content).await {
             Ok(copy) => copy,
-            Err(e) => {
-                self.refused(id, &e);
-                return Ok(());
-            }
+            Err(e) => return Ok(self.refused(id, &e)),
         };
         let notice = self
             .storage
@@ -610,7 +700,7 @@ impl Writer<'_> {
                     .await?;
             }
         }
-        Ok(())
+        Ok(Done::Settled)
     }
 
     /// Writes `content` beside the file at `rel` as its conflict copy, over an earlier copy only
@@ -692,6 +782,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "arrived\n");
         assert!(!vault.place_new(rel, b"again\n").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "arrived\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placing_by_rename_on_a_disk_without_links_never_replaces_a_name() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("taken.md"), "the reader's").unwrap();
+        std::os::unix::fs::symlink(root.path().join("nowhere"), root.path().join("link.md"))
+            .unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        for (temp, to) in [("a.tmp", "taken.md"), ("b.tmp", "link.md")] {
+            std::fs::write(root.path().join(temp), "arrived").unwrap();
+            assert!(!dir.rename_new(temp, &dir, to).unwrap(), "{to}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("taken.md")).unwrap(),
+            "the reader's"
+        );
+        assert!(std::fs::symlink_metadata(root.path().join("link.md")).is_ok());
+        assert!(dir.rename_new("a.tmp", &dir, "free.md").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("free.md")).unwrap(),
+            "arrived"
+        );
+        assert!(!root.path().join("a.tmp").exists());
     }
 
     #[test]

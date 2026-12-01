@@ -478,7 +478,7 @@ async fn bring_in_note_files(storage: &Storage, vault: &Path) {
     }
     let done = async {
         note_files::take_stock(storage, vault).await?;
-        note_files::bring_in(storage, vault, &std::collections::HashSet::new()).await
+        note_files::bring_in(storage, vault).await
     }
     .await;
     if let Err(e) = done {
@@ -2646,7 +2646,8 @@ impl Engine {
 
     /// Replaces a note's body, keeping its frontmatter, and reindexes FTS and wikilink edges.
     pub async fn update_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
-        notes::check_body_size(body)?;
+        let was = self.storage.indexed_body(note.id).await?;
+        notes::check_body_growth(body, was.as_deref())?;
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
         let (header, _) = notes::frontmatter_and_body(&content);

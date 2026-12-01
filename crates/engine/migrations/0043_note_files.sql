@@ -39,11 +39,31 @@ CREATE INDEX idx_note_files_note ON note_files(note_id);
 -- `note_files_due`: notes whose row or body another device changed and whose
 -- file this device has not yet brought in line. Written in the transaction
 -- that applies the change, so a sync interrupted before the files are written
--- leaves them to the next sync or open. No foreign key, for the same reason
--- as above.
+-- leaves them to the next sync or open. A row goes once the file is dealt
+-- with. No foreign key, for the same reason as above.
+--
+-- * `contested`: 1 when another device's body won a conflict over an edit
+--   made here, in the transaction that applied it. Such a note's file is
+--   kept whatever its hash, and the arrival is written beside it.
 -- ---------------------------------------------------------------------------
 CREATE TABLE note_files_due (
-    note_id INTEGER PRIMARY KEY
+    note_id   INTEGER PRIMARY KEY,
+    contested INTEGER NOT NULL DEFAULT 0
+);
+
+-- ---------------------------------------------------------------------------
+-- `note_files_looked`: notes with no record in `note_files` whose file this
+-- device looked at and left as it was: a path it may not resolve, a file that
+-- holds other text, a body too long to write. Looked at again only when the
+-- note's path changes, another device changes the note, or the file's size or
+-- modification time (`modified`, nanoseconds since the epoch) changes. NULL
+-- size and time: nothing was there, or the path was not looked up at all.
+-- ---------------------------------------------------------------------------
+CREATE TABLE note_files_looked (
+    note_id  INTEGER PRIMARY KEY,
+    path     TEXT NOT NULL,
+    size     INTEGER,
+    modified INTEGER
 );
 
 -- ---------------------------------------------------------------------------
