@@ -1409,7 +1409,7 @@ pub enum Request {
     /// What syncs on this device told and the reader has not yet been shown, newest first: each
     /// with a stable id, what it tells, when, and the book or note it belongs to. A sync that
     /// runs unasked keeps what it tells here, as `SyncNow` and `SyncIfDue` do. Kept across
-    /// restarts until marked seen, at most `SYNC_NOTICES_PER_KIND` of each kind, newest kept;
+    /// restarts until marked seen, at most 200 of each kind, the newest kept;
     /// leaving the library forgets them. What stands rather than happened (an update needed, a
     /// device not listed yet, files stopped) is `stops` in `SyncStatus` instead. Answered with
     /// `SyncNotices`.

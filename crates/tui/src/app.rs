@@ -474,6 +474,9 @@ pub enum NoteTarget {
 pub struct NoteDraft {
     pub target: NoteTarget,
     pub editor: TextEditor,
+    /// For an edit, the base of the body the editor was given: the save is refused, writing
+    /// nothing, when a sync changed the note meanwhile.
+    pub base: Option<String>,
 }
 
 impl NoteDraft {
@@ -1171,10 +1174,17 @@ impl App {
                 return Ok(());
             }
         };
-        let body = self.engine.note_body(&record).unwrap_or_default();
+        let given = match self.engine.note_body_based(&record).await {
+            Ok(given) => given,
+            Err(e) => {
+                self.status = Some(format!("could not open it: {e}"));
+                return Ok(());
+            }
+        };
         self.note_editor = Some(NoteDraft {
             target: NoteTarget::Edit(record),
-            editor: TextEditor::new(&body),
+            editor: TextEditor::new(&given.body),
+            base: Some(given.base),
         });
         self.reload_view().await?;
         self.dirty = true;
@@ -2351,6 +2361,7 @@ impl App {
         self.note_editor = Some(NoteDraft {
             target,
             editor: TextEditor::new(""),
+            base: None,
         });
         self.dirty = true;
     }
@@ -2501,10 +2512,17 @@ impl App {
         let Some(note) = note else {
             return Ok(());
         };
-        let body = self.engine.note_body(&note).unwrap_or_default();
+        let given = match self.engine.note_body_based(&note).await {
+            Ok(given) => given,
+            Err(e) => {
+                self.status = Some(format!("could not open it: {e}"));
+                return Ok(());
+            }
+        };
         self.note_editor = Some(NoteDraft {
             target: NoteTarget::Edit(note),
-            editor: TextEditor::new(&body),
+            editor: TextEditor::new(&given.body),
+            base: Some(given.base),
         });
         self.dirty = true;
         Ok(())
@@ -2587,7 +2605,34 @@ impl App {
             }
             NoteTarget::Edit(note) => {
                 let note = note.clone();
-                self.engine.update_note_body(&note, &body).await?;
+                if bookmole::holds_version_markers(&body) {
+                    self.status = Some(
+                        "both versions are still marked: keep what you want, remove the marker \
+                         lines, then save"
+                            .into(),
+                    );
+                    return Ok(());
+                }
+                let base = draft.base.clone().unwrap_or_default();
+                match self.engine.update_note_body_from(&note, &base, &body).await {
+                    Ok(_) => {}
+                    Err(bookmole::EngineError::ChangedSinceRead { now, .. }) => {
+                        if let bookmole::StoredNow::NoteBody(now) = *now
+                            && let Some(draft) = self.note_editor.as_mut()
+                        {
+                            draft.editor =
+                                TextEditor::new(&bookmole::both_versions(&body, &now.body));
+                            draft.base = Some(now.base);
+                        }
+                        self.status = Some(
+                            "changed on another device while open; nothing saved. both versions \
+                             are shown: keep what you want, remove the marker lines, save again"
+                                .into(),
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 self.note_editor = None;
                 self.status = Some(format!("updated “{}”", note.title));
                 self.reload_view().await?;
@@ -2634,6 +2679,7 @@ impl App {
                         highlight_id: None,
                     },
                     editor: TextEditor::new(&pending.body),
+                    base: None,
                 });
                 return Err(e.into());
             }
@@ -4056,6 +4102,7 @@ mod tests {
                     highlight_id: None,
                 },
                 editor: TextEditor::new("a line\nanother line"),
+                base: None,
             });
             terminal.draw(|f| ui::draw(f, app)).expect("draw editor");
             app.note_editor = None;
@@ -7082,6 +7129,42 @@ mod tests {
                 .unwrap()
                 .contains(" and more")
         );
+    }
+
+    #[tokio::test]
+    async fn a_note_changed_while_its_editor_was_open_is_not_written_over() {
+        let (mut app, file, _) = on_seeded_note().await;
+        let note = app.view.as_ref().unwrap().notes[0].clone();
+        app.handle(Action::Select).await.expect("open editor");
+        type_keys(&mut app, " and more").await;
+        let typed = draft_text(&app).expect("editor open");
+
+        app.engine
+            .update_note_body(&note, "Changed on another device.")
+            .await
+            .unwrap();
+        press(&mut app, KeyCode::Enter).await;
+        let both = draft_text(&app).expect("the editor stays open");
+        assert!(both.contains(typed.trim_end()), "{both}");
+        assert!(both.contains("Changed on another device."), "{both}");
+        assert!(bookmole::holds_version_markers(&both), "{both}");
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.contains("changed on another device"), "{status}");
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains(" and more")
+        );
+
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.note_editor.is_some(), "saved with the markers in");
+
+        app.note_editor.as_mut().unwrap().editor = TextEditor::new("Settled, both read.");
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.note_editor.is_none(), "the settled text was not saved");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("Settled, both read."), "{written}");
+        assert!(!written.contains("Changed on another device."), "{written}");
     }
 
     #[tokio::test]
