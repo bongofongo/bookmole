@@ -923,6 +923,8 @@ mod notice_tests;
 #[cfg(test)]
 mod removal_tests;
 #[cfg(test)]
+mod remove_now_tests;
+#[cfg(test)]
 mod removed_for_good_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;

@@ -615,9 +615,12 @@ pub(crate) async fn settle_in(conn: &mut sqlx::SqliteConnection, now: i64) -> Re
     )
     .execute(&mut *conn)
     .await?;
-    // A clock set back never moves a start, so an end, earlier.
+    // A clock set back never moves a start, so an end, earlier. A later removal ends an ask to
+    // remove the book now: a sync shows only the latest removal, so a restore made elsewhere
+    // between the two arrives as nothing more than this.
     sqlx::query(
-        "UPDATE book_removals SET since = max(coalesce(since, ?1), ?1), restart = 0
+        "UPDATE book_removals SET since = max(coalesce(since, ?1), ?1),
+                now_asked = CASE restart WHEN 1 THEN 0 ELSE now_asked END, restart = 0
           WHERE since IS NULL OR restart = 1",
     )
     .bind(now)
