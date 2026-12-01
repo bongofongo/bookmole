@@ -2847,9 +2847,9 @@ impl App {
         self.dirty = true;
         match confirm {
             Some(Confirm::RemoveBook { id, title }) if yes => {
-                self.engine.delete_book(id).await?;
+                self.engine.remove_book(id).await?;
                 self.refresh_library().await?;
-                self.status = Some(format!("removed {title}"));
+                self.status = Some(format!("moved {title} to Recently deleted"));
             }
             Some(Confirm::DeleteNote(note)) if yes => {
                 self.engine.delete_note(&note).await?;

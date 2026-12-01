@@ -122,12 +122,79 @@ fn short_sha(sha256: &str) -> String {
 pub async fn remove(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
     let book = resolve_one(engine, selector).await?;
     let id = book.id.expect("stored book has id");
-    if !yes && !prompt::confirm(&format!("remove {}?", render::book_line(&book)))? {
+    if !yes
+        && !prompt::confirm(&format!(
+            "move {} to Recently deleted on every device? it can be restored for 30 days",
+            render::book_line(&book)
+        ))?
+    {
         println!("kept.");
         return Ok(());
     }
-    engine.delete_book(id).await?;
-    println!("removed {}", book.display_title());
+    let removed = engine.remove_book(id).await?;
+    println!(
+        "moved {} to Recently deleted; it goes for good no sooner than {}",
+        book.display_title(),
+        render::date(removed.goes_after)
+    );
+    println!("    bookmole restore {id}");
+    Ok(())
+}
+
+/// A book in Recently deleted named by `selector`: its id, or part of its title.
+async fn resolve_removed(engine: &Engine, selector: &str) -> Result<bookmole::RemovedBook> {
+    let removed = engine.removed_books().await?;
+    let id = selector.trim_start_matches('#').parse::<i64>().ok();
+    let needle = selector.to_lowercase();
+    let mut found: Vec<_> = removed
+        .into_iter()
+        .filter(|r| match id {
+            Some(id) => r.book.id == Some(id),
+            None => r.book.display_title().to_lowercase().contains(&needle),
+        })
+        .collect();
+    match found.len() {
+        0 => bail!("nothing in Recently deleted matches '{selector}' — try `bookmole removed`"),
+        1 => Ok(found.remove(0)),
+        _ => {
+            let mut msg = format!("'{selector}' is ambiguous:\n");
+            for r in &found {
+                msg.push_str(&format!("  {}\n", render::book_line(&r.book)));
+            }
+            msg.push_str("use the #id instead");
+            bail!(msg)
+        }
+    }
+}
+
+pub async fn restore(engine: &Engine, selector: &str) -> Result<()> {
+    let removed = resolve_removed(engine, selector).await?;
+    let id = removed.book.id.expect("stored book has id");
+    engine.restore_book(id).await?;
+    println!("restored {}", render::book_line(&removed.book));
+    Ok(())
+}
+
+pub async fn removed(engine: &Engine) -> Result<()> {
+    let removed = engine.removed_books().await?;
+    if removed.is_empty() {
+        println!("Recently deleted is empty — `bookmole rm <book>` moves a book there");
+        return Ok(());
+    }
+    for r in &removed {
+        let newer = if r.newer_work {
+            "; newer work arrived since"
+        } else {
+            ""
+        };
+        println!(
+            "{}  removed {}, goes no sooner than {}{newer}",
+            render::book_line(&r.book),
+            render::date(r.removed_at),
+            render::date(r.goes_after),
+        );
+    }
+    println!("    bookmole restore <book>");
     Ok(())
 }
 

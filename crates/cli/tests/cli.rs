@@ -187,7 +187,9 @@ fn the_subcommand_set_is_what_we_decided() {
         "progress",
         "rating",
         "reflect",
+        "removed",
         "repl",
+        "restore",
         "review",
         "rm",
         "search",
@@ -358,6 +360,34 @@ fn a_destructive_command_declines_when_it_cannot_ask() {
 
     cli.run(&["rm", &id, "--yes"]);
     cli.run(&["list"]).has("library is empty");
+}
+
+#[test]
+fn a_removed_book_waits_in_recently_deleted_until_restored() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let id = cli.run(&["list"]).book_id();
+    cli.run(&["removed"]).has("Recently deleted is empty");
+
+    cli.run(&["rm", &id, "--yes"])
+        .has("moved A Rated Book to Recently deleted")
+        .has("bookmole restore");
+    cli.run(&["list"]).has("library is empty");
+    let shown = cli.try_run(&["show", &id]);
+    assert!(!shown.ok);
+    shown.has("bookmole removed");
+    cli.run(&["removed"])
+        .has("A Rated Book")
+        .has("goes no sooner than");
+
+    cli.run(&["restore", "Rated"]).has("restored");
+    cli.run(&["list"]).has("A Rated Book");
+    cli.run(&["removed"]).has("Recently deleted is empty");
+    let again = cli.try_run(&["restore", &id]);
+    assert!(!again.ok);
+    again.has("nothing in Recently deleted matches");
 }
 
 #[test]

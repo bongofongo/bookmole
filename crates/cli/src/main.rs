@@ -101,13 +101,17 @@ enum Cmd {
     Enrich { book: String },
     /// Correct a book's metadata, and record that you are the one who said so
     Set(commands::enrich::SetArgs),
-    /// Remove a book and its cover image
+    /// Move a book to Recently deleted, on every device, for 30 days
     Rm {
         book: String,
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
     },
+    /// Bring a book back from Recently deleted, with everything it had
+    Restore { book: String },
+    /// The books in Recently deleted, and the earliest each goes for good
+    Removed,
     /// Update reading progress
     Progress {
         book: String,
@@ -615,6 +619,8 @@ async fn main() -> Result<()> {
         Cmd::Enrich { book } => commands::enrich::enrich(&engine, &book).await?,
         Cmd::Set(args) => commands::enrich::set(&engine, &args).await?,
         Cmd::Rm { book, yes } => commands::book::remove(&engine, &book, yes).await?,
+        Cmd::Restore { book } => commands::book::restore(&engine, &book).await?,
+        Cmd::Removed => commands::book::removed(&engine).await?,
         Cmd::Progress {
             book,
             page,
