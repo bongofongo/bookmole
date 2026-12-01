@@ -205,6 +205,10 @@ pub struct CalibreCopyReport {
     /// any reason keeps the copy owed, and running it again carries on.
     pub done_at: Option<i64>,
     pub entries: Vec<CalibreCopyEntry>,
+    /// The files this run copied, or in a dry run would copy, and their bytes as they are on disk
+    /// now. Zero once the copy is done.
+    pub total_files: usize,
+    pub total_bytes: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1626,11 +1630,22 @@ pub(crate) async fn copy_from_calibre(
         owed_since: home.calibre_copy_owed_since.filter(|_| is_home),
         done_at: home.calibre_copy_done_at.filter(|_| is_home),
         entries: Vec::new(),
+        total_files: 0,
+        total_bytes: 0,
     };
     if report.done_at.is_some() {
         return Ok(report);
     }
     report.entries = copy_calibre_files(storage, location, dry_run, None).await?;
+    for e in &report.entries {
+        if matches!(
+            e.outcome,
+            CalibreCopyOutcome::WouldCopy | CalibreCopyOutcome::Copied
+        ) {
+            report.total_files += 1;
+            report.total_bytes += e.size.unwrap_or(0);
+        }
+    }
     let complete = report.entries.iter().all(|e| {
         matches!(
             e.outcome,

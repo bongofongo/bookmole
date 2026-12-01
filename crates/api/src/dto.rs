@@ -7242,7 +7242,8 @@ impl From<bookmole::CalibreCopyEntry> for CalibreCopyEntryDto {
     }
 }
 
-/// The one copy of calibre's files into the book store. Entries, never a count of what is left.
+/// The one copy of calibre's files into the book store: entries, and the total this run copies,
+/// never a count of what is left after it.
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -7257,6 +7258,15 @@ pub struct CalibreCopyReportDto {
     #[serde(default)]
     pub done_at: Option<i64>,
     pub entries: Vec<CalibreCopyEntryDto>,
+    /// How many files this run copied, or a `dry_run` would copy: the `copied` or `would_copy`
+    /// entries. `0` once the copy is done. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub total_files: Option<usize>,
+    /// Their bytes, as the files are on disk now. `null` from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub total_bytes: Option<i64>,
 }
 
 impl From<bookmole::CalibreCopyReport> for CalibreCopyReportDto {
@@ -7266,12 +7276,16 @@ impl From<bookmole::CalibreCopyReport> for CalibreCopyReportDto {
             owed_since,
             done_at,
             entries,
+            total_files,
+            total_bytes,
         } = r;
         CalibreCopyReportDto {
             dry_run,
             owed_since,
             done_at,
             entries: entries.into_iter().map(Into::into).collect(),
+            total_files: Some(total_files),
+            total_bytes: Some(total_bytes),
         }
     }
 }
