@@ -861,6 +861,19 @@ fn sync_link_creates_a_hosted_library_and_renew_uses_the_link() {
     assert_eq!(server.devices(), 1);
     let status = a.run(&["sync", "status"]);
     assert!(status.stdout.contains(&http.url()), "{}", status.text());
+    assert!(
+        status
+            .stdout
+            .contains(&format!("account page: {}/account", site_served.url())),
+        "{}",
+        status.text()
+    );
+    let nothing = a.run(&["sync", "link", "--abandon"]);
+    assert!(
+        nothing.stdout.contains("nothing was changed"),
+        "{}",
+        nothing.text()
+    );
     a.run(&["sync", "now"]);
 
     server.lapse();

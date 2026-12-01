@@ -11,7 +11,7 @@ use super::keychain::MemoryKeychain;
 use super::test_server::{HttpServer, TestServer};
 use super::test_site::{SiteEndpoint, TestSite};
 use crate::error::EngineError;
-use crate::{HostedLink, SyncError, SyncStatus};
+use crate::{HostedLink, HostedLinkStage, SyncError, SyncStatus};
 
 const SERVER: &str = "https://sync.example.test";
 
@@ -639,4 +639,211 @@ async fn the_status_says_where_the_secret_is_kept() {
     super::engine_tests::create(&d, &server).await;
     assert_eq!(kept(&d).await, crate::SecretsKept::FileNoKeychain);
     drop(keychain);
+}
+
+fn hosted_stage(status: Option<crate::HostedLinkStatus>) -> Option<HostedLinkStage> {
+    status.and_then(|s| s.stage)
+}
+
+async fn stage(d: &Device) -> Option<HostedLinkStage> {
+    hosted_stage(d.engine.hosted_link_status().await.unwrap())
+}
+
+/// The reader confirms on the site and the app stops before its next poll. The polling secret
+/// was in memory only, so after a restart the grant cannot be collected: the status says the
+/// link is unfinished, at which site, and polling says there is nothing to carry on. Starting
+/// again, with no site named, goes to the same site for the same library id, and a second
+/// confirmation links it.
+#[tokio::test]
+async fn a_link_confirmed_then_restarted_before_the_poll_is_started_again() {
+    let h = Hosting::new();
+    h.site.pace(1, 3600);
+    let d = device().await;
+    assert_eq!(d.engine.hosted_link_status().await.unwrap(), None);
+
+    let started = start(&d, &h).await.unwrap();
+    let status = d.engine.hosted_link_status().await.unwrap().unwrap();
+    assert_eq!(status.site, h.url());
+    assert_eq!(status.server, SERVER);
+    assert_eq!(status.account_page, format!("{}/account", h.url()));
+    let Some(HostedLinkStage::Waiting {
+        user_code,
+        verification_uri,
+        expires_at,
+    }) = status.stage
+    else {
+        panic!("not waiting: {status:?}");
+    };
+    assert_eq!(user_code, started.user_code);
+    assert_eq!(verification_uri, started.verification_uri);
+    assert!(expires_at > 0);
+    assert_eq!(d.engine.sync_status().await.unwrap(), SyncStatus::Off);
+
+    h.site.approve();
+    let d = super::engine_tests::reopen(d).await;
+    let status = d.engine.hosted_link_status().await.unwrap().unwrap();
+    assert_eq!(status.stage, Some(HostedLinkStage::Unfinished));
+    assert_eq!(status.site, h.url());
+    assert_eq!(sync_error(poll(&d, &h).await), SyncError::NotLinked);
+    assert_eq!(h.site.count(SiteEndpoint::Poll), 0);
+
+    d.engine
+        .start_hosted_link("Study", None, Some(SERVER))
+        .await
+        .unwrap();
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    let started = h.site.started();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].0, started[1].0, "one library id");
+    let status = d.engine.hosted_link_status().await.unwrap().unwrap();
+    assert_eq!(status.stage, Some(HostedLinkStage::Linked));
+    assert_eq!(status.account_page, format!("{}/account", h.url()));
+
+    d.engine.leave_sync_library().await.unwrap();
+    assert_eq!(d.engine.hosted_link_status().await.unwrap(), None);
+}
+
+/// Abandoning a code waiting for the reader forgets it and the credentials it stored, says
+/// nothing was confirmed, and names the account page; the next link is for a new library.
+/// Abandoning one confirmed whose library could not be created yet says it was confirmed.
+#[tokio::test]
+async fn abandoning_a_link_forgets_it_and_says_whether_it_was_confirmed() {
+    let h = Hosting::new();
+    let d = device().await;
+    let nothing = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!nothing.was_confirmed);
+    assert_eq!(nothing.account_page, None);
+
+    start(&d, &h).await.unwrap();
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!abandoned.was_confirmed);
+    assert_eq!(abandoned.account_page, Some(format!("{}/account", h.url())));
+    assert!(!d.engine.config.sync_identity.exists());
+    assert_eq!(d.engine.hosted_link_status().await.unwrap(), None);
+    assert_eq!(sync_error(poll(&d, &h).await), SyncError::NotLinked);
+
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    h.site
+        .refuse(SiteEndpoint::Entitlement, 503, "unavailable", Some(300));
+    assert_eq!(sync_error(poll(&d, &h).await), SyncError::SiteUnavailable);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    let d = super::engine_tests::reopen(d).await;
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    assert_eq!(sync_error(start(&d, &h).await), SyncError::LinkUnderWay);
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(abandoned.was_confirmed);
+    assert!(!d.engine.config.sync_identity.exists());
+
+    start(&d, &h).await.unwrap();
+    let started = h.site.started();
+    assert_eq!(started.len(), 3);
+    assert_ne!(started[0].0, started[1].0);
+    assert_ne!(started[1].0, started[2].0);
+}
+
+/// A grant held in memory because the keychain refused it cannot be thrown away by starting
+/// again, nor can a code still waiting: both are refused until carried on or abandoned.
+#[tokio::test]
+async fn a_held_grant_refuses_a_new_start_until_abandoned() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    start(&d, &h).await.unwrap();
+    assert_eq!(sync_error(start(&d, &h).await), SyncError::LinkUnderWay);
+    h.site.approve();
+    keychain.fail(Some(super::keychain::KeychainError::Failed));
+    assert_eq!(
+        sync_error(poll(&d, &h).await),
+        SyncError::KeychainUnavailable
+    );
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed));
+    assert_eq!(sync_error(start(&d, &h).await), SyncError::LinkUnderWay);
+    assert_eq!(h.site.started().len(), 1);
+
+    keychain.fail(None);
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(abandoned.was_confirmed);
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+}
+
+/// A grant the site revoked before the library was created is forgotten, so the reader links
+/// the same library again rather than being told a link is under way.
+#[tokio::test]
+async fn a_grant_revoked_before_the_library_is_created_is_linked_again() {
+    let h = Hosting::new();
+    let d = device().await;
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    h.site
+        .refuse(SiteEndpoint::Entitlement, 401, "invalid_grant", None);
+    assert_eq!(sync_error(poll(&d, &h).await), SyncError::LinkRevoked);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Unfinished));
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    let started = h.site.started();
+    assert_eq!(started[0].0, started[1].0);
+}
+
+/// A relink with no site named goes to the site the library was linked at; a library with no
+/// stored site is linked at no site but one named, unless its server is the default site's;
+/// and the default site is never taken for another server.
+#[tokio::test]
+async fn a_relink_goes_to_the_stored_site_and_no_site_is_guessed() {
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    linked(&d, &h).await;
+    h.site.revoke();
+    d.engine
+        .start_hosted_link("Study", None, Some(SERVER))
+        .await
+        .unwrap();
+    assert_eq!(h.site.started().len(), 2);
+    assert!(matches!(
+        stage(&d).await,
+        Some(HostedLinkStage::Waiting { .. })
+    ));
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    assert!(renew(&d, &h).await.unwrap().entitled);
+
+    let plain = device().await;
+    let free = TestServer::default();
+    plain
+        .engine
+        .create_sync_library_via(super::http::Origin::parse(SERVER).unwrap(), "Study", &free)
+        .await
+        .unwrap();
+    assert_eq!(plain.engine.hosted_link_status().await.unwrap(), None);
+    for site in [None, Some(crate::DEFAULT_HOSTED_SITE)] {
+        let refused = plain
+            .engine
+            .start_hosted_link("Study", site, Some(SERVER))
+            .await;
+        assert_eq!(sync_error(refused), SyncError::SiteNeeded, "{site:?}");
+    }
+
+    let off = device().await;
+    let refused = off
+        .engine
+        .start_hosted_link("Study", None, Some(SERVER))
+        .await;
+    assert_eq!(sync_error(refused), SyncError::SiteNeeded);
+    assert!(!off.engine.config.sync_identity.exists());
+    assert_eq!(h.site.started().len(), 2);
 }

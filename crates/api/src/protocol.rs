@@ -1234,10 +1234,14 @@ pub enum Request {
     },
     /// Starts linking this library to a subscription on the hosted site: answers the code to show
     /// and the page to open. `site` defaults to `https://bookmole.app` and `server`, the hosted
-    /// sync server, to `https://sync.bookmole.app`; give them to use another. A library that
-    /// already syncs with `server` is linked as it is (after `hosted_link_revoked`), one syncing
-    /// elsewhere is `sync_already_on`. Safe to repeat: the library id stays. Then
-    /// `PollHostedLink` until it answers other than `pending`. Answered with `HostedLinkStarted`.
+    /// sync server, to `https://sync.bookmole.app`; give them to use another. With no `site`,
+    /// the link goes to the site the library was linked at before (the sync status's
+    /// `hosted.site`), else to the default site when `server` is its server; for another server
+    /// it is `hosted_site_needed`. A library that already syncs with `server` is linked as it is
+    /// (after `hosted_link_revoked`), one syncing elsewhere is `sync_already_on`. Safe to repeat
+    /// after an error: the library id stays. `hosted_link_under_way` while a code is waiting or a
+    /// confirmed link is to be finished. Then `PollHostedLink` until it answers other than
+    /// `pending`. Answered with `HostedLinkStarted`.
     StartHostedLink {
         device_label: String,
         site: Option<String>,
@@ -1256,6 +1260,12 @@ pub enum Request {
     /// no link, `hosted_link_revoked` when the site no longer accepts it. Answered with
     /// `SyncStanding`.
     RenewHostedLibrary,
+    /// Drops a hosted link under way: the code waiting, a grant held, and, while sync is off,
+    /// the credentials the link stored (the next link is for a new library id). Tells the site
+    /// nothing: a link the reader confirmed is undone on the account page the answer names.
+    /// While sync is on, the library and its earlier link are kept. Answered with
+    /// `HostedLinkAbandoned`.
+    AbandonHostedLink,
     /// The rows written here that the last sync held back because a change to them is larger
     /// than the sync server accepts, each with the book and note it belongs to: tell the reader
     /// "this note is too long to sync; shorten it". Everything else syncs, and the next sync
@@ -1513,6 +1523,7 @@ pub enum Response {
     SyncStanding(SyncStandingDto),
     HostedLinkStarted(HostedLinkStartedDto),
     HostedLink(HostedLinkDto),
+    HostedLinkAbandoned(HostedLinkAbandonedDto),
     SyncDevices(SyncDevicesDto),
     SyncRemoval(SyncRemovalDto),
 

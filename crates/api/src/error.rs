@@ -142,6 +142,11 @@ pub enum ErrorCode {
     HostedSiteUnavailable,
     /// The site refused a request this version made: the app may need an update.
     HostedSiteRefused,
+    /// A link is under way on this device (a code waiting, or a confirmed link to finish):
+    /// `PollHostedLink` carries it on, or `AbandonHostedLink` drops it before a new start.
+    HostedLinkUnderWay,
+    /// Which site hosts that sync server is not known: name `site` in `StartHostedLink`.
+    HostedSiteNeeded,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -270,6 +275,8 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::SiteBusy { .. } => ErrorCode::HostedSiteBusy,
         SyncError::SiteUnavailable => ErrorCode::HostedSiteUnavailable,
         SyncError::SiteRefused { .. } => ErrorCode::HostedSiteRefused,
+        SyncError::LinkUnderWay => ErrorCode::HostedLinkUnderWay,
+        SyncError::SiteNeeded => ErrorCode::HostedSiteNeeded,
         _ => ErrorCode::Internal,
     }
 }
