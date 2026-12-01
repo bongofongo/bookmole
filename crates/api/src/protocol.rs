@@ -1375,14 +1375,17 @@ pub enum Request {
     /// Removes this device's copy of a file of no book in the book store
     /// (`UnreferencedStoredFiles` lists them, which is the preview): only a file the store
     /// records, belonging to no book, held here, whose bytes are the recorded ones; anything else
-    /// is refused (`invalid_input`) and left as it is. Its record stays. The server's copy goes
+    /// is refused and left as it is, with a code that says why: `file_of_a_book`,
+    /// `file_not_here`, `file_gone` or `file_not_the_recorded_bytes`. Its record stays. The server's copy goes
     /// once every device has let go of the file, unless `still_named`. Answered with
     /// `RemovedFile`, or `not_found`.
     RemoveFileOfNoBook {
         file_id: i64,
     },
     /// Removes a file of `LeftBookFiles` from disk when its bytes are the recorded ones, and its
-    /// record with it; otherwise it is refused (`invalid_input`) and left as it is. Answered with
+    /// record with it; otherwise it is refused and left as it is, with a code that says why:
+    /// `file_not_the_recorded_bytes`, `file_of_a_book` or `file_gone` (the last two also forget
+    /// the record). Answered with
     /// `MaybePath`, the path it was at, or `not_found`.
     RemoveLeftBookFile {
         sha256: String,

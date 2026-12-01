@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use bookmole::{EngineError, ErrorClass, SyncError};
+use bookmole::{EngineError, ErrorClass, FileKept, SyncError};
 
 /// What went wrong, coarsely. Codes are appended, never renamed; an unknown code reads as
 /// `Internal`.
@@ -160,6 +160,18 @@ pub enum ErrorCode {
     /// book there: it was never removed, or it was brought back, here or on another device,
     /// before the removal. Nothing was changed.
     InLibrary,
+    /// `RemoveFileOfNoBook` or `RemoveLeftBookFile`: the bytes at the file's place are not the
+    /// recorded ones, so it is left as it is. Older builds answered `invalid_input`.
+    FileNotTheRecordedBytes,
+    /// `RemoveFileOfNoBook` or `RemoveLeftBookFile`: a book records the file, or one with the
+    /// same bytes or place, again, so it is left as it is. Older builds answered `invalid_input`.
+    FileOfABook,
+    /// `RemoveFileOfNoBook`: this device does not hold the file. Older builds answered
+    /// `invalid_input`.
+    FileNotHere,
+    /// `RemoveFileOfNoBook` or `RemoveLeftBookFile`: nothing is at the file's place any more.
+    /// Older builds answered `invalid_input`.
+    FileGone,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -213,6 +225,12 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::InvalidInput(_) => ErrorCode::InvalidInput,
         EngineError::InRecentlyDeleted { .. } => ErrorCode::InRecentlyDeleted,
         EngineError::InLibrary { .. } => ErrorCode::InLibrary,
+        EngineError::FileKept { reason, .. } => match reason {
+            FileKept::NotTheRecordedBytes => ErrorCode::FileNotTheRecordedBytes,
+            FileKept::OfABook => ErrorCode::FileOfABook,
+            FileKept::NotHere => ErrorCode::FileNotHere,
+            FileKept::Gone => ErrorCode::FileGone,
+        },
         EngineError::InvalidIsbn(_) => ErrorCode::InvalidIsbn,
         EngineError::UnmappedRating { .. } => ErrorCode::UnmappedRating,
         EngineError::CalibreMissing { .. } => ErrorCode::CalibreMissing,
@@ -323,6 +341,27 @@ mod tests {
             .code,
             ErrorCode::UnmappedRating
         );
+    }
+
+    /// A refusal to remove a file says why in its code, and in the engine's own words.
+    #[test]
+    fn each_reason_a_file_is_kept_has_its_own_code() {
+        let cases = [
+            (FileKept::NotTheRecordedBytes, "file_not_the_recorded_bytes"),
+            (FileKept::OfABook, "file_of_a_book"),
+            (FileKept::NotHere, "file_not_here"),
+            (FileKept::Gone, "file_gone"),
+        ];
+        for (reason, wire) in cases {
+            let api = ApiError::from(EngineError::FileKept {
+                reason,
+                message: "Middlemarch.epub is left as it is".into(),
+            });
+            assert_eq!(serde_json::to_value(api.code).unwrap(), wire, "{reason:?}");
+            assert_eq!(api.message, "Middlemarch.epub is left as it is");
+        }
+        let api = ApiError::from(EngineError::InLibrary { book_id: 3 });
+        assert_eq!(serde_json::to_value(api.code).unwrap(), "in_library");
     }
 
     #[test]

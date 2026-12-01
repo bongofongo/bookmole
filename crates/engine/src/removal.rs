@@ -17,6 +17,23 @@ pub struct RemovedFile {
     pub still_named: bool,
 }
 
+/// Why a file the reader asked to remove was left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKept {
+    /// The bytes at its place are not the recorded ones.
+    NotTheRecordedBytes,
+    /// A book records the file, or the same bytes or place, again.
+    OfABook,
+    /// This device does not hold the file.
+    NotHere,
+    /// Nothing is at its place any more.
+    Gone,
+}
+
+fn kept(reason: FileKept, message: String) -> EngineError {
+    EngineError::FileKept { reason, message }
+}
+
 /// Books one step of a removal looks at, each removed in a transaction of its own.
 const REMOVAL_STEP: i64 = 50;
 
@@ -96,8 +113,8 @@ impl Engine {
 
     /// Removes this device's copy of a file of no book in the book store, as the reader asks: only
     /// a file the store records, belonging to no book, held here, whose bytes are the recorded
-    /// ones; anything else is refused and left as it is. Its record stays, so another device's
-    /// copy stays listed there.
+    /// ones; anything else is refused ([`EngineError::FileKept`]) and left as it is. Its record
+    /// stays, so another device's copy stays listed there.
     pub async fn remove_file_of_no_book(&self, file_id: i64) -> Result<RemovedFile> {
         let file = self
             .storage
@@ -105,15 +122,21 @@ impl Engine {
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("stored file id {file_id}")))?;
         if file.book_id.is_some() {
-            return Err(EngineError::InvalidInput(format!(
-                "stored file id {file_id} belongs to a book; only a file of no book is removed"
-            )));
+            return Err(kept(
+                FileKept::OfABook,
+                format!(
+                    "stored file id {file_id} belongs to a book; only a file of no book is removed"
+                ),
+            ));
         }
         if self.storage.booked_file_shares(&file).await? {
-            return Err(EngineError::InvalidInput(format!(
-                "a book's record names the same file as stored file id {file_id}; it is left \
-                 as it is"
-            )));
+            return Err(kept(
+                FileKept::OfABook,
+                format!(
+                    "a book's record names the same file as stored file id {file_id}; it is \
+                     left as it is"
+                ),
+            ));
         }
         let location = self.store_location().await?;
         let path = file
@@ -121,9 +144,10 @@ impl Engine {
             .as_ref()
             .map(|p| location.root.join(&p.rel_path))
             .ok_or_else(|| {
-                EngineError::InvalidInput(format!(
-                    "this device does not hold stored file id {file_id}"
-                ))
+                kept(
+                    FileKept::NotHere,
+                    format!("this device does not hold stored file id {file_id}"),
+                )
             })?;
         crate::book_store::drop_copy(&self.storage, &location, &file).await?;
         Ok(RemovedFile {
@@ -133,7 +157,8 @@ impl Engine {
     }
 
     /// Removes a file of [`Engine::left_book_files`] from disk, as the reader asks, when its bytes
-    /// are the recorded ones; otherwise it is refused and left as it is. Its record goes with it.
+    /// are the recorded ones; otherwise it is refused ([`EngineError::FileKept`]) and left as it
+    /// is. Its record goes with it.
     pub async fn remove_left_book_file(&self, sha256: &str) -> Result<std::path::PathBuf> {
         let file = self
             .storage
@@ -146,9 +171,10 @@ impl Engine {
             })?;
         if self.storage.book_file(sha256).await?.is_some() {
             self.storage.forget_left_book_file(sha256).await?;
-            return Err(EngineError::InvalidInput(format!(
-                "a book records the file {sha256} again; it is left as it is"
-            )));
+            return Err(kept(
+                FileKept::OfABook,
+                format!("a book records the file {sha256} again; it is left as it is"),
+            ));
         }
         let path = self.left_book_file_path(&file);
         let at = path.clone();
@@ -168,16 +194,19 @@ impl Engine {
                 self.storage.forget_left_book_file(sha256).await?;
                 Ok(path)
             }
-            Some(false) => Err(EngineError::InvalidInput(format!(
-                "{} is not the recorded file; it is left as it is",
-                path.display()
-            ))),
+            Some(false) => Err(kept(
+                FileKept::NotTheRecordedBytes,
+                format!(
+                    "{} is not the recorded file; it is left as it is",
+                    path.display()
+                ),
+            )),
             None => {
                 self.storage.forget_left_book_file(sha256).await?;
-                Err(EngineError::InvalidInput(format!(
-                    "{} is no longer there",
-                    path.display()
-                )))
+                Err(kept(
+                    FileKept::Gone,
+                    format!("{} is no longer there", path.display()),
+                ))
             }
         }
     }

@@ -10,7 +10,19 @@ use super::test_server::TestServer;
 use crate::config::EngineConfig;
 use crate::notes::{NewNoteInput, NoteKind};
 use crate::storage::{FileHome, NewHighlight};
-use crate::{Book, Engine, Presence, RecoveryCode, RemovalNoticeKind, RemovedNow, SyncOutcome};
+use crate::{
+    Book, Engine, FileKept, Presence, RecoveryCode, RemovalNoticeKind, RemovedNow, SyncOutcome,
+};
+
+/// A refusal of a file the reader asked to remove, for `reason`, as a pattern.
+macro_rules! kept {
+    ($reason:pat) => {
+        crate::EngineError::FileKept {
+            reason: $reason,
+            ..
+        }
+    };
+}
 
 pub(super) const DAY: i64 = 86_400;
 
@@ -431,6 +443,21 @@ async fn a_restore_that_reaches_the_server_after_the_removal_loses_and_says_whic
     assert!(book_on(a).await.is_none());
 }
 
+/// The one book a sync says it moved work to from Middlemarch, removed for good elsewhere.
+fn moved_from_middlemarch(outcome: &SyncOutcome) -> i64 {
+    assert_eq!(outcome.late_work_moved.len(), 1, "{outcome:?}");
+    let moved = &outcome.late_work_moved[0];
+    assert_eq!(moved.title, "Middlemarch");
+    assert_eq!(
+        moved.original,
+        crate::GoneBook {
+            title: "Middlemarch".into(),
+            authors: vec!["George Eliot".into()],
+        }
+    );
+    moved.book_id
+}
+
 #[tokio::test]
 async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
     let (server, devices) = library(3).await;
@@ -490,11 +517,10 @@ async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
     assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
     sync(b, &server).await;
 
-    let outcome = sync(c, &server).await;
-    assert_eq!(outcome.late_work_moved.len(), 1);
-    let moved = outcome.late_work_moved[0];
+    let moved = moved_from_middlemarch(&sync(c, &server).await);
     let removed = c.engine.book_removal(moved).await.unwrap().unwrap();
     assert!(removed.newer_work);
+    assert_eq!(removed.rescued_from.as_deref(), Some("Middlemarch"));
     assert_eq!(removed.book.title.as_deref(), Some("Middlemarch"));
     assert_eq!(removed.book.isbn_13, None);
     assert_eq!(removed.held_isbn.as_deref(), Some("9780141439549"));
@@ -558,6 +584,7 @@ async fn work_a_device_wrote_unseen_moves_to_a_new_book_and_only_that_work() {
         let listed = d.engine.removed_books().await.unwrap();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert!(listed[0].newer_work);
+        assert_eq!(listed[0].rescued_from.as_deref(), Some("Middlemarch"));
         let id = listed[0].book.id.unwrap();
         assert_eq!(d.engine.list_highlights(id).await.unwrap().len(), 1);
         assert!(sync(d, &server).await.removed_for_good.is_empty());
@@ -847,6 +874,8 @@ async fn each_device_counts_from_when_it_learned_of_the_removal() {
     assert!(book_on(b).await.is_some());
     let listed = b.engine.removed_books().await.unwrap();
     assert!(listed[0].goes_after > b.engine.removal_now());
+    assert_eq!(listed[0].rescued_from, None);
+    assert!(!listed[0].now_asked);
     pass(b, 20);
     assert_eq!(sync(b, &server).await.removed_for_good.len(), 1);
 }
@@ -901,7 +930,7 @@ async fn work_another_device_wrote_is_left_to_that_device() {
     assert!(book_on(c).await.is_none());
     let outcome = sync(b, &server).await;
     assert_eq!(outcome.late_work_moved.len(), 1, "B wrote it");
-    let moved = outcome.late_work_moved[0];
+    let moved = outcome.late_work_moved[0].book_id;
     assert_eq!(b.engine.list_highlights(moved).await.unwrap().len(), 1);
     for d in [a, c] {
         sync(d, &server).await;
@@ -954,7 +983,7 @@ async fn the_reader_removes_a_file_of_no_book_only_when_its_bytes_are_the_record
     std::fs::write(&path, b"another book altogether!").unwrap();
     let refused = d.engine.remove_file_of_no_book(file).await;
     assert!(
-        matches!(refused, Err(crate::EngineError::InvalidInput(_))),
+        matches!(refused, Err(kept!(FileKept::NotTheRecordedBytes))),
         "{refused:?}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"another book altogether!");
@@ -968,7 +997,16 @@ async fn the_reader_removes_a_file_of_no_book_only_when_its_bytes_are_the_record
     let listed = d.engine.unreferenced_stored_files().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_ne!(listed[0].presence, Presence::Present);
-    assert!(d.engine.remove_file_of_no_book(file).await.is_err());
+    let again = d.engine.remove_file_of_no_book(file).await;
+    assert!(matches!(again, Err(kept!(FileKept::NotHere))), "{again:?}");
+}
+
+#[tokio::test]
+async fn a_file_of_no_book_no_longer_at_its_place_is_said_to_be_gone() {
+    let (d, file, path) = a_file_of_no_book().await;
+    std::fs::remove_file(&path).unwrap();
+    let refused = d.engine.remove_file_of_no_book(file).await;
+    assert!(matches!(refused, Err(kept!(FileKept::Gone))), "{refused:?}");
 }
 
 #[tokio::test]
@@ -1000,7 +1038,7 @@ async fn the_reader_never_removes_a_file_the_store_did_not_record_or_one_of_a_bo
     let of_book = d.engine.add_stored_file(book, &src).await.unwrap().file;
     assert!(matches!(
         d.engine.remove_file_of_no_book(of_book.id).await,
-        Err(crate::EngineError::InvalidInput(_))
+        Err(kept!(FileKept::OfABook))
     ));
     assert!(of_book.path.unwrap().is_file());
 }
@@ -1031,7 +1069,10 @@ async fn a_content_store_file_left_by_a_removed_book_goes_only_with_its_recorded
     std::fs::write(&path, b"the bool").unwrap();
     d.engine.delete_book(book).await.unwrap();
     assert!(path.is_file(), "left on disk");
-    assert!(d.engine.remove_left_book_file(&kept.sha256).await.is_err());
+    assert!(matches!(
+        d.engine.remove_left_book_file(&kept.sha256).await,
+        Err(kept!(FileKept::NotTheRecordedBytes))
+    ));
     assert_eq!(std::fs::read(&path).unwrap(), b"the bool");
     std::fs::write(&path, b"the book").unwrap();
     assert_eq!(
@@ -1273,7 +1314,7 @@ async fn rescued_work_is_never_joined_to_the_book_the_reader_added_again() {
         .unwrap();
     let rescued = c
         .engine
-        .book_removal(outcome.late_work_moved[0])
+        .book_removal(outcome.late_work_moved[0].book_id)
         .await
         .unwrap()
         .unwrap();
@@ -1366,12 +1407,10 @@ async fn a_file_left_and_recorded_again_is_never_removed_as_left() {
         .await
         .unwrap();
     assert!(d.engine.left_book_files().await.unwrap().is_empty());
-    assert!(
-        d.engine
-            .remove_left_book_file(&"cd".repeat(32))
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        d.engine.remove_left_book_file(&"cd".repeat(32)).await,
+        Err(crate::EngineError::NotFound(_))
+    ));
     assert!(path.is_file());
 }
 
@@ -1393,7 +1432,7 @@ async fn a_file_of_no_book_that_a_book_records_again_is_left() {
     d.engine.add_stored_file(book, &src).await.unwrap();
     let refused = d.engine.remove_file_of_no_book(file).await;
     assert!(
-        matches!(refused, Err(crate::EngineError::InvalidInput(_))),
+        matches!(refused, Err(kept!(FileKept::OfABook))),
         "{refused:?}"
     );
     assert!(path.is_file());

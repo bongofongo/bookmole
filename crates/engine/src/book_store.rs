@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::book::Book;
 use crate::error::{EngineError, Result};
 use crate::files;
+use crate::removal::FileKept;
 use crate::storage::{Arrival, FileHome, NewStoreFile, Storage, StoreFile, now_unix};
 use crate::store_fs::{self, Dir, Kind};
 use crate::store_path::{self, INCOMING, Refusal};
@@ -754,18 +755,17 @@ pub(crate) async fn drop_copy(
         .as_ref()
         .filter(|p| p.pending_path.is_none())
         .map(|p| p.rel_path.clone())
-        .ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "this device does not hold stored file id {}",
-                file.id
-            ))
+        .ok_or_else(|| EngineError::FileKept {
+            reason: FileKept::NotHere,
+            message: format!("this device does not hold stored file id {}", file.id),
         })?;
     let store = open_for_write(storage, location).await?;
-    let (dir, name, stat) = store.file_at(&rel).ok_or_else(|| {
-        EngineError::InvalidInput(format!(
+    let (dir, name, stat) = store.file_at(&rel).ok_or_else(|| EngineError::FileKept {
+        reason: FileKept::Gone,
+        message: format!(
             "{} is not in the book store",
             store.root.join(&rel).display()
-        ))
+        ),
     })?;
     let (sha256, size) = (file.sha256.clone(), file.size);
     let (dir, name, ours) = tokio::task::spawn_blocking(move || {
@@ -776,11 +776,12 @@ pub(crate) async fn drop_copy(
     })
     .await
     .map_err(|e| EngineError::Other(format!("hash task: {e}")))?;
-    let refuse = || {
-        EngineError::InvalidInput(format!(
+    let refuse = || EngineError::FileKept {
+        reason: FileKept::NotTheRecordedBytes,
+        message: format!(
             "{} is not the recorded file; it is left as it is",
             store.root.join(&rel).display()
-        ))
+        ),
     };
     if !ours {
         return Err(refuse());

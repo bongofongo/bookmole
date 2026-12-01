@@ -1022,10 +1022,12 @@ fn summary(o: &SyncOutcome) -> Vec<String> {
             b.title
         ));
     }
-    for id in &o.late_work_moved {
+    for moved in &o.late_work_moved {
+        let id = moved.book_id;
         lines.push(format!(
-            "work written here on a book another device removed for good is in Recently \
-             deleted as book #{id}: bookmole restore {id}"
+            "work written here on {}, which another device removed for good, is in Recently \
+             deleted as {} (#{id}): bookmole restore {id}",
+            moved.original.title, moved.title
         ));
     }
     if !o.refused_notes.is_empty() {

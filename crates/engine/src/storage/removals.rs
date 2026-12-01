@@ -46,6 +46,11 @@ pub struct RemovedBook {
     /// The ISBN a book of rescued work keeps without claiming it; restoring the book makes it
     /// its ISBN again.
     pub held_isbn: Option<String>,
+    /// The reader asked on this device for the book to go for good now, and it waits for the
+    /// next removal, which follows a sync that read the whole log; `goes_after` is then now.
+    pub now_asked: bool,
+    /// For a book holding work rescued from a book removed for good, that book's title.
+    pub rescued_from: Option<String>,
 }
 
 /// This device's end of a book's 30 days: `since` (its start here, `None` meaning not yet
@@ -76,12 +81,14 @@ fn row_to_removed(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<RemovedBook
         },
         newer_work,
         held_isbn: row.try_get("rm_held_isbn")?,
+        now_asked,
+        rescued_from: row.try_get("rm_rescued_from")?,
     })
 }
 
 const REMOVED_SELECT: &str = "books.removed_at AS rm_removed_at, br.since AS rm_since, \
      br.newer_work AS rm_newer_work, br.now_asked AS rm_now_asked, \
-     books.held_isbn AS rm_held_isbn";
+     books.held_isbn AS rm_held_isbn, books.rescued_from AS rm_rescued_from";
 
 /// A file of the content store whose book was removed for good. It stays on disk until the
 /// reader removes it.

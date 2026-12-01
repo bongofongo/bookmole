@@ -422,9 +422,10 @@ async fn other_columns(
         .join(", "))
 }
 
-/// A new book in Recently deleted with `from`'s title and details, removed at `removed_at`. Its
-/// ISBNs are kept in `held_isbn`, not as ISBNs: on another device a book the reader added again
-/// with that ISBN would be joined to it, and hidden with it in Recently deleted.
+/// A new book in Recently deleted with `from`'s title and details, removed at `removed_at`, that
+/// records `from`'s title as where its work was rescued from. Its ISBNs are kept in `held_isbn`,
+/// not as ISBNs: on another device a book the reader added again with that ISBN would be joined
+/// to it, and hidden with it in Recently deleted.
 async fn new_book_from(
     conn: &mut SqliteConnection,
     from: i64,
@@ -441,12 +442,14 @@ async fn new_book_from(
             "held_isbn",
             "removed_at",
             "last_modified",
+            "rescued_from",
         ],
     )
     .await?;
     Ok(sqlx::query_scalar(&format!(
-        "INSERT INTO books ({columns}, held_isbn, removed_at, last_modified)
-         SELECT {columns}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2 FROM books WHERE id = ?3
+        "INSERT INTO books ({columns}, held_isbn, removed_at, last_modified, rescued_from)
+         SELECT {columns}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2, title
+           FROM books WHERE id = ?3
          RETURNING id"
     ))
     .bind(removed_at)

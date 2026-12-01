@@ -144,7 +144,7 @@ pub use plugin::{
 pub use progress::{Fraction, FractionSource, Progress};
 pub use providers::googlebooks::verify_key as verify_google_key;
 pub use providers::{ProviderId, SearchRequest};
-pub use removal::{RemovedFile, RemovedNow};
+pub use removal::{FileKept, RemovedFile, RemovedNow};
 pub use search::held::Held;
 pub use search::session::{
     Correction, HeldList, HeldRow, ProviderState, ProviderStatus, QueryReading, SearchScope,
@@ -178,10 +178,10 @@ pub use sync::{
     DEFAULT_SERVER as DEFAULT_HOSTED_SERVER, DEFAULT_SITE as DEFAULT_HOSTED_SITE, DeviceProof,
     DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
     FilesPaused, HostedLink, HostedLinkAbandoned, HostedLinkStage, HostedLinkStarted,
-    HostedLinkStatus, LetGo, RecoveryCode, SecretsKept, SyncBackoff, SyncConflict, SyncDevice,
-    SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue, SyncLibraryStatus,
-    SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStanding,
-    SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
+    HostedLinkStatus, LetGo, MovedWork, RecoveryCode, SecretsKept, SyncBackoff, SyncConflict,
+    SyncDevice, SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue,
+    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
+    SyncSchedule, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
 };
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
