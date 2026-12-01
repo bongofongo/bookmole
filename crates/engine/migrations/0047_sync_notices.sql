@@ -2,7 +2,7 @@
 -- since a sync that runs unasked has no one reading its outcome.
 --
 -- Nothing here is synced: each device keeps what its own syncs found. Leaving
--- a library clears both tables.
+-- a library clears `sync_notices` and `sync_standing`.
 
 -- ---------------------------------------------------------------------------
 -- `sync_notices`: one thing a sync told, not yet marked seen. A notice marked
@@ -14,6 +14,9 @@
 --   (the same field in conflict, the same note refused) refreshes the notice
 --   unseen, keeping its id, instead of adding another. Empty for a kind that
 --   has only one.
+-- * `rev`: the telling that last told it, from `sync_notice_rev`. Marking a
+--   notice seen names the `rev` that was shown, so a notice told again since
+--   is not marked with it.
 -- * `at`: unix seconds of the sync that last told it.
 -- * `data`: what the notice carries, as JSON the engine writes, including the
 --   titles of the book and note it belonged to when it was told.
@@ -25,11 +28,22 @@ CREATE TABLE sync_notices (
     id   INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
     key  TEXT NOT NULL,
+    rev  INTEGER NOT NULL,
     at   INTEGER NOT NULL,
     data TEXT NOT NULL,
     UNIQUE (kind, key)
 );
-CREATE INDEX idx_sync_notices_at ON sync_notices(at, id);
+CREATE INDEX idx_sync_notices_rev ON sync_notices(rev, id);
+
+-- ---------------------------------------------------------------------------
+-- `sync_notice_rev`: one row counting the syncs that kept notices, so each
+-- telling has a greater `rev` than every one before it. Never cleared, so a
+-- listing shown before a leave can mark nothing told after it.
+-- ---------------------------------------------------------------------------
+CREATE TABLE sync_notice_rev (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    rev INTEGER NOT NULL
+);
 
 -- ---------------------------------------------------------------------------
 -- `sync_standing`: what the last sync that succeeded found standing, which

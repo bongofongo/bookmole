@@ -256,8 +256,8 @@ RemoveFileOfNoBook file_id
 RemoveLeftBookFile sha256
 RemoveForGood book_id
 SyncNotices
-MarkSyncNoticesSeen ids
-MarkAllSyncNoticesSeen
+MarkSyncNoticesSeen notices
+MarkAllSyncNoticesSeen up_to
 NoteBodyBased note_id
 UpdateNoteBodyFrom note_id base body
 UpdateNotePartFrom note_id n base body

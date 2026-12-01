@@ -369,7 +369,7 @@ pub struct SyncOutcome {
     pub late_work_moved: Vec<MovedWork>,
     /// The ids of the notices this sync kept of what it told, as [`Engine::sync_notices`] lists
     /// them until marked seen: a caller that shows this outcome marks them seen.
-    pub notices: Vec<i64>,
+    pub notices: Vec<super::SyncNoticeMark>,
 }
 
 /// Work written here on a book another device removed for good without having seen it, moved to

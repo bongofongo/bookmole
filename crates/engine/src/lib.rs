@@ -185,7 +185,7 @@ pub use sync::{
     SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
     SyncSchedule, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
 };
-pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
+pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncNoticeMark, SyncStops, SyncTold};
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
     VaultWatcher, watch_mounts,
