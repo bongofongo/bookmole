@@ -784,6 +784,13 @@ async fn import_into(
         dry_run,
         "imported sidecar"
     );
+    let added = stats.inserted + stats.updated + stats.flashcards > 0;
+    if let Some(said) = storage
+        .pulled_into(book_id, added, dry_run, crate::storage::now_unix())
+        .await?
+    {
+        warnings.push(said);
+    }
     Ok(stats)
 }
 

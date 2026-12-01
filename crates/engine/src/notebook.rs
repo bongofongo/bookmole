@@ -517,6 +517,7 @@ impl Engine {
                 "a passage needs its words".into(),
             ));
         }
+        self.refuse_removed(book_id).await?;
         self.storage
             .get_book(book_id)
             .await?

@@ -1649,6 +1649,7 @@ impl Engine {
     /// Chooses the card passage, or clears it with `None`. Must be a candidate for the reading
     /// (`InvalidInput` otherwise); a missing reading or highlight is `NotFound`.
     pub async fn set_card_passage(&self, reading_id: i64, highlight_id: Option<i64>) -> Result<()> {
+        self.refuse_removed_reading(reading_id).await?;
         self.storage
             .set_card_passage(reading_id, highlight_id)
             .await
@@ -2305,30 +2306,12 @@ impl Engine {
 
     #[tracing::instrument(skip(self), fields(path = %path.display()))]
     pub async fn import_koreader(&self, path: &Path, dry_run: bool) -> Result<ImportReport> {
-        let mut report = koreader::import(&self.storage, path, dry_run).await?;
-        let mut said = Vec::new();
-        for stats in &report.imported {
-            self.koreader_pulled(stats, dry_run, &mut said).await?;
-        }
-        report.warnings.extend(said);
-        Ok(report)
-    }
-
-    /// Says, in each report, which books pulled into are in Recently deleted.
-    async fn pulled_reports(&self, reports: &mut [PullReport]) -> Result<()> {
-        for r in reports {
-            self.koreader_pulled(&r.stats, false, &mut r.warnings)
-                .await?;
-        }
-        Ok(())
+        koreader::import(&self.storage, path, dry_run).await
     }
 
     #[tracing::instrument(skip(self), fields(path = %sidecar.display()))]
     pub async fn pull_book_from_sidecar(&self, sidecar: &Path) -> Result<PullReport> {
-        let mut report = koreader::import_book_from_sidecar(&self.storage, sidecar).await?;
-        self.pulled_reports(std::slice::from_mut(&mut report))
-            .await?;
-        Ok(report)
+        koreader::import_book_from_sidecar(&self.storage, sidecar).await
     }
 
     #[tracing::instrument(skip(self), fields(root = %root.display()))]
@@ -2339,9 +2322,7 @@ impl Engine {
     /// Pulls a selection of the device in, one report per book.
     /// Deliberately does not import statistics; see [`Engine::import_device_statistics`].
     pub async fn sync_device(&self, paths: &[PathBuf]) -> Result<Vec<PullReport>> {
-        let mut reports = device::sync_device(&self.storage, paths).await?;
-        self.pulled_reports(&mut reports).await?;
-        Ok(reports)
+        device::sync_device(&self.storage, paths).await
     }
 
     /// The plugin's state on this reader, and whether the reader it says it is paired with is known
@@ -2485,9 +2466,7 @@ impl Engine {
             &plugin::mint_id(16)?,
         )
         .await?;
-        let mut pulled = report.pulled;
-        self.pulled_reports(&mut pulled).await?;
-        Ok(pulled)
+        Ok(report.pulled)
     }
 
     fn rendezvous_targets() -> Vec<std::net::SocketAddr> {
@@ -2578,8 +2557,7 @@ impl Engine {
             Some(id) => self.storage.paired_device(id).await?.map(|d| d.device_id),
             None => None,
         };
-        let mut reports = device::sync_device_for(&self.storage, &paths, known.as_deref()).await?;
-        self.pulled_reports(&mut reports).await?;
+        let reports = device::sync_device_for(&self.storage, &paths, known.as_deref()).await?;
         let device_id = match device_id {
             Some(id) if self.storage.stamp_device_sync(&id).await? => Some(id),
             // A `pairing.lua` with no row of ours belongs to another install; record nothing about it.
@@ -2950,6 +2928,7 @@ impl Engine {
         reading_id: Option<i64>,
         kind: NoteKind,
     ) -> Result<CreatedNote> {
+        self.refuse_removed(book_id).await?;
         let book = self
             .storage
             .get_book(book_id)
@@ -3577,10 +3556,12 @@ impl Engine {
 
     /// Writes a copy's user-editable fields; the only way `have_now` changes.
     pub async fn update_copy(&self, copy: &Copy) -> Result<bool> {
+        self.refuse_removed_copy(copy.id).await?;
         self.storage.update_copy(copy).await
     }
 
     pub async fn delete_copy(&self, id: i64) -> Result<bool> {
+        self.refuse_removed_copy(id).await?;
         self.storage.delete_copy(id).await
     }
 
@@ -3589,6 +3570,7 @@ impl Engine {
     }
 
     pub async fn attach_place(&self, copy_id: i64, place: &NewPlace) -> Result<PlaceAttach> {
+        self.refuse_removed_copy(copy_id).await?;
         self.storage.attach_place(copy_id, place).await
     }
 
@@ -3641,6 +3623,7 @@ impl Engine {
     /// home of files the file goes into the book store under its book's folder; otherwise into
     /// `database/files/` with a `store` place attached.
     pub async fn keep_copy_here(&self, copy_id: i64) -> Result<KeptCopy> {
+        self.refuse_removed_copy(copy_id).await?;
         if self.storage.file_home().await?.home != FileHome::Bookmole {
             return files::keep_copy_here(&self.storage, &self.config.files_dir, copy_id).await;
         }
@@ -3878,6 +3861,7 @@ impl Engine {
     /// removes this copy's missing `path` places; a same-book copy holding it is merged. PDF annotation
     /// read failures are only logged. `have_now` is never touched.
     pub async fn relocate_copy_file(&self, copy_id: i64, path: &Path) -> Result<Copy> {
+        self.refuse_removed_copy(copy_id).await?;
         let copy = self
             .storage
             .get_copy(copy_id)
@@ -3956,11 +3940,13 @@ impl Engine {
 
     /// See [`Storage::merge_copies`]; returns the copy that remains.
     pub async fn merge_copies(&self, keep: i64, other: i64) -> Result<i64> {
+        self.refuse_removed_copy(keep).await?;
         self.storage.merge_copies(keep, other).await
     }
 
     /// See [`Storage::merge_readings`]; returns the reading that remains.
     pub async fn merge_readings(&self, keep: i64, other: i64) -> Result<i64> {
+        self.refuse_removed_reading(keep).await?;
         self.storage.merge_readings(keep, other).await
     }
 
@@ -4083,6 +4069,10 @@ impl Engine {
                 });
             }
         }
+        let added = out.totals.inserted + out.totals.updated > 0;
+        if let Some(said) = self.pulled_into(book_id, added, false).await? {
+            out.totals.diagnostics.push(said);
+        }
         Ok(out)
     }
 
@@ -4117,7 +4107,13 @@ impl Engine {
             .ok_or_else(|| {
                 EngineError::Other(format!("{} was added but holds no copy", at.display()))
             })?;
-        preview::import_pdf_annotations(&self.storage, book_id, Some(copy.id), &at).await
+        let mut summary =
+            preview::import_pdf_annotations(&self.storage, book_id, Some(copy.id), &at).await?;
+        let added = summary.inserted + summary.updated > 0;
+        if let Some(said) = self.pulled_into(book_id, added, false).await? {
+            summary.diagnostics.push(said);
+        }
+        Ok(summary)
     }
 
     /// Imports Apple Books from the configured root. No such place gives a report with an

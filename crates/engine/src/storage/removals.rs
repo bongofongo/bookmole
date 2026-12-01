@@ -142,6 +142,34 @@ impl Storage {
         rows.iter().map(row_to_book).collect()
     }
 
+    /// The rule for every pull from a reader's device (KOReader over USB, a sidecar, a wireless
+    /// push, its statistics; a Kindle; Apple Books; Preview) that matched `book_id`: a book in
+    /// Recently deleted stays there, what was new is kept under it, and when anything was
+    /// (`added`) that is newer work and its 30 days start again at `now`. What to say of it is
+    /// returned.
+    pub(crate) async fn pulled_into(
+        &self,
+        book_id: i64,
+        added: bool,
+        dry_run: bool,
+        now: i64,
+    ) -> Result<Option<crate::diagnostic::Diagnostic>> {
+        if !self.is_removed(book_id).await? {
+            return Ok(None);
+        }
+        if added && !dry_run {
+            self.newer_work_on(book_id, now).await?;
+        }
+        let title = self
+            .get_book(book_id)
+            .await?
+            .map(|b| b.display_title().to_string())
+            .unwrap_or_default();
+        Ok(Some(
+            crate::diagnostic::Diagnostic::book_in_recently_deleted(book_id, &title, added),
+        ))
+    }
+
     pub(crate) async fn removed_book_ids(&self) -> Result<std::collections::HashSet<i64>> {
         Ok(
             sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
@@ -192,14 +220,20 @@ pub(crate) async fn settle_in(conn: &mut sqlx::SqliteConnection, now: i64) -> Re
     .await?;
     sqlx::query(
         "DELETE FROM book_removals
-          WHERE book_id IN (SELECT id FROM books WHERE removed_at IS NULL)",
+          WHERE NOT EXISTS (SELECT 1 FROM books
+                             WHERE books.id = book_removals.book_id
+                               AND books.removed_at IS NOT NULL)",
     )
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE book_removals SET since = ? WHERE since IS NULL")
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
+    // A clock set back never moves a start, so an end, earlier.
+    sqlx::query(
+        "UPDATE book_removals SET since = max(coalesce(since, ?1), ?1), restart = 0
+          WHERE since IS NULL OR restart = 1",
+    )
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -213,7 +247,7 @@ pub(crate) async fn newer_work_in(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE book_removals SET since = ?1, newer_work = 1
+        "UPDATE book_removals SET since = max(coalesce(since, ?1), ?1), newer_work = 1
           WHERE book_id IN (SELECT value FROM json_each(?2))
             AND book_id IN (SELECT id FROM books WHERE removed_at IS NOT NULL)",
     )
@@ -235,25 +269,53 @@ const WORK: [(&str, &str); 7] = [
     ("note_bodies", "SELECT book_id FROM notes WHERE id = ?"),
 ];
 
-/// The books in Recently deleted, read in the caller's transaction.
-pub(crate) async fn removed_in(conn: &mut sqlx::SqliteConnection) -> Result<Vec<i64>> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
-            .fetch_all(conn)
-            .await?,
-    )
+/// What an apply is judged against, read in its transaction before it: the books in Recently
+/// deleted, and the passages and notes they already had, whose edits are not newer work.
+#[derive(Debug, Default)]
+pub(crate) struct BeforeApply {
+    removed: Vec<i64>,
+    existing: std::collections::HashSet<(&'static str, i64)>,
+}
+
+/// Rows of these collections are newer work only when new: an edit to a passage or a note
+/// already there may come from a device that knew of the removal, which this one cannot tell.
+const NEW_ONLY: [(&str, &str); 3] = [
+    ("highlights", "SELECT id FROM highlights WHERE book_id = ?"),
+    ("notes", "SELECT id FROM notes WHERE book_id = ?"),
+    (
+        "note_bodies",
+        "SELECT note_id FROM note_bodies WHERE note_id IN (SELECT id FROM notes WHERE book_id = ?)",
+    ),
+];
+
+pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<BeforeApply> {
+    let removed: Vec<i64> = sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut existing = std::collections::HashSet::new();
+    for &book in &removed {
+        for (collection, sql) in NEW_ONLY {
+            let ids: Vec<i64> = sqlx::query_scalar(sql)
+                .bind(book)
+                .fetch_all(&mut *conn)
+                .await?;
+            existing.extend(ids.into_iter().map(|id| (collection, id)));
+        }
+    }
+    Ok(BeforeApply { removed, existing })
 }
 
 /// What another device sent: rows of work an apply wrote are newer work on their books if those
-/// were in Recently deleted before it (`removed_before`); work arriving with the removal itself
-/// is judged by its own time, by the trigger that records the removal. Then [`settle_in`]. In
-/// the apply's transaction.
+/// were in Recently deleted before it ([`before_apply`]), passages and notes only when new; work
+/// arriving with the removal itself is judged by its own time, by the trigger that records the
+/// removal. Then [`settle_in`]. In the apply's transaction.
 pub(crate) async fn arrived_in(
     conn: &mut sqlx::SqliteConnection,
     touched: &[fongo_sync_sqlite::Touched],
-    removed_before: &[i64],
+    before: &BeforeApply,
     now: i64,
 ) -> Result<()> {
+    let removed_before = &before.removed;
     let mut books = Vec::new();
     for t in touched
         .iter()
@@ -268,6 +330,11 @@ pub(crate) async fn arrived_in(
         else {
             continue;
         };
+        if let Some((collection, _)) = NEW_ONLY.iter().find(|(c, _)| *c == t.collection)
+            && before.existing.contains(&(*collection, first))
+        {
+            continue;
+        }
         let book: Option<Option<i64>> = sqlx::query_scalar(find)
             .bind(first)
             .fetch_optional(&mut *conn)

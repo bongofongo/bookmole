@@ -247,7 +247,29 @@ async fn write_events(
     }
     report.books_matched = matched.len();
     report.days = events.len();
-    report.events = storage.record_reading_events(&events).await?;
+    // Days read of a book in Recently deleted are recorded apart, to know whether any was new.
+    let removed = storage.removed_book_ids().await?;
+    let (pulled, rest): (Vec<NewReadingEvent>, Vec<NewReadingEvent>) = events
+        .into_iter()
+        .partition(|e| removed.contains(&e.book_id));
+    report.events = storage.record_reading_events(&rest).await?;
+    for book in matched.iter().filter(|b| removed.contains(b)) {
+        let days: Vec<NewReadingEvent> = pulled
+            .iter()
+            .filter(|e| e.book_id == *book)
+            .cloned()
+            .collect();
+        let stats = storage.record_reading_events(&days).await?;
+        report.events.inserted += stats.inserted;
+        report.events.updated += stats.updated;
+        let added = stats.inserted + stats.updated > 0;
+        if let Some(said) = storage
+            .pulled_into(*book, added, false, crate::storage::now_unix())
+            .await?
+        {
+            report.warnings.push(said);
+        }
+    }
     Ok(())
 }
 

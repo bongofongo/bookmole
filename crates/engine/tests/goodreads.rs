@@ -912,6 +912,24 @@ async fn a_row_for_a_book_in_recently_deleted_restores_it() {
         let path = tmp_csv(tmp.path(), "export.csv", &csv);
         engine.remove_book(id).await.unwrap();
 
+        let dry = engine
+            .import_goodreads(
+                &path,
+                ImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let would = dry
+            .warnings
+            .iter()
+            .find(|d| matches!(d.kind, DiagnosticKind::BookRestored { .. }))
+            .expect("a dry run says what it would do");
+        assert!(would.detail.contains("would bring it back"), "{would:?}");
+        assert!(engine.book_removal(id).await.unwrap().is_some());
+
         let report = engine.import_goodreads(&path, plain()).await.unwrap();
         assert_eq!(report.books.len(), 1, "{isbn:?}");
         assert_eq!(report.books[0].book_id, Some(id), "{isbn:?}");

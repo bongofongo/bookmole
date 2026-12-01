@@ -597,14 +597,19 @@ impl Diagnostic {
         }
     }
 
-    pub fn book_restored(book_id: i64, title: &str) -> Self {
+    /// `done`: the import brought it back; otherwise (a dry run) it would.
+    pub fn book_restored(book_id: i64, title: &str, done: bool) -> Self {
         Diagnostic {
             kind: DiagnosticKind::BookRestored {
                 book_id,
                 title: title.to_string(),
             },
             severity: Severity::Warning,
-            detail: "was in Recently deleted; this import brought it back".into(),
+            detail: if done {
+                "was in Recently deleted; this import brought it back".into()
+            } else {
+                "is in Recently deleted; importing would bring it back".into()
+            },
         }
     }
 
