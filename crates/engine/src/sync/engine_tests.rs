@@ -1395,12 +1395,13 @@ async fn a_note_whose_path_leaves_the_vault_is_kept_but_never_touches_a_file() {
 }
 
 /// A pull larger than one apply is committed in several transactions, each of whole envelopes
-/// and no more changes than the pace allows; a write the reader makes while one is open goes
-/// through; and when the log holds more than one call reads, the next call starts from how long
-/// the one before held the write lock.
+/// and no more changes than the pace allows; a write the reader makes while the first is open
+/// lands in the gap before the second; and when the log holds more than one call reads, the next
+/// call starts from how long the one before held the write lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_pull_takes_turns_with_the_readers_writes() {
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use fongo_sync_client::Apply;
 
@@ -1416,19 +1417,43 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
     // One call reads at most 1,000 pages of the test server's two envelopes.
     server.repeat_last(2_100);
     join(&b, &server, &code).await;
+    let joined = b.engine.sync.held.lock().await.last.unwrap().0;
 
+    let limit = super::PACE_APPLY;
+    assert_eq!(Receiver::default().pace().apply, limit);
     let timings = Arc::new(Mutex::new(Vec::new()));
     let paces = Arc::new(Mutex::new(Vec::new()));
     let (opened, wait) = tokio::sync::oneshot::channel();
+    let (landed, gap) = tokio::sync::oneshot::channel::<()>();
     let mut receiver = Receiver::default();
+    // The pull never pauses, and the next call always carries what the one before held, however
+    // slowly the machine runs: the reader's write gets its turn only in the gap.
+    receiver.faults.pace = Some(fongo_sync_client::Pace {
+        hold: Duration::MAX,
+        pause: Duration::MAX,
+        ..Receiver::default().pace()
+    });
     receiver.faults.timings = Some(timings.clone());
     receiver.faults.paces = Some(paces.clone());
     receiver.faults.in_first_apply = Some(Box::new(move || opened.send(()).unwrap()));
+    // The limit only lets a write that cannot land in the gap fail the asserts below, not hang.
+    receiver.faults.after_first_apply = Some(Box::pin(async {
+        let _ = tokio::time::timeout(Duration::from_secs(60), gap).await;
+    }));
+    let applies = timings.clone();
     let write = async {
         wait.await.unwrap();
-        b.engine.create_list("Written while syncing", None).await
+        let written = b.engine.create_list("Written while syncing", None).await;
+        let before = applies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.changes > 0)
+            .count();
+        let _ = landed.send(());
+        (written, before)
     };
-    let (synced, written) = tokio::join!(sync_with(&b, &server, receiver), write);
+    let (synced, (written, before)) = tokio::join!(sync_with(&b, &server, receiver), write);
     synced.unwrap();
     written.unwrap();
     assert_eq!(
@@ -1436,8 +1461,6 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         ["Written while syncing"]
     );
 
-    let limit = super::PACE_APPLY;
-    assert_eq!(Receiver::default().pace().apply, limit);
     let sizes: Vec<usize> = timings
         .lock()
         .unwrap()
@@ -1447,11 +1470,14 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         .collect();
     assert!(sizes.len() >= 3, "{sizes:?}");
     assert!(sizes.iter().all(|&n| n <= limit), "{sizes:?}");
+    assert_eq!(before, 1, "the write landed after {before} of {sizes:?}");
     let paces = paces.lock().unwrap().clone();
     assert_eq!(paces.len(), 2, "{paces:?}");
-    // The first call starts from what joining just held, a single short step.
-    assert!(paces[0] < Receiver::default().pace().hold, "{paces:?}");
-    assert!(paces[1] > std::time::Duration::ZERO, "{paces:?}");
+    assert_eq!(
+        paces[0], joined,
+        "the first call starts from what joining held"
+    );
+    assert!(paces[1] > paces[0], "{paces:?}");
 }
 
 /// Calls `op` every 20 ms until `stop`; the longest call, the failures and the calls made.

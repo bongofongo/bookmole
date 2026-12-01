@@ -1,5 +1,6 @@
 //! The one test that opens the real embedded index of well-known works: checks its bytes
-//! against `wellknown.json` and measures the build, lookup and disk budgets.
+//! against `wellknown.json`, the disk budget, and how much building, reopening and each lookup
+//! read and write.
 
 #![cfg(feature = "wellknown")]
 
@@ -10,15 +11,44 @@ use bookmole::search::wellknown::{
 };
 use sha2::{Digest, Sha256};
 
-const BUILD: Duration = Duration::from_secs(5);
-const LOOKUP: Duration = Duration::from_millis(15);
 const DISK: u64 = 100 * 1024 * 1024;
 const EMBEDDED: usize = 12 * 1024 * 1024;
+/// Most bytes one lookup reads. The largest reads up to about 1.6 MB, with a cold cache; a scan of
+/// any table or index but `ol` reads more than this.
+const LOOKUP_READ: u64 = 3 * 1024 * 1024;
+/// Building writes the file about four times over.
+const BUILD_WRITES: u64 = 8;
 
-/// Time budgets are the shipped build's; this slack makes the assertion a tripwire for gross
-/// regressions in a slow unoptimised or loaded test run.
-fn slack() -> u32 {
-    if cfg!(debug_assertions) { 20 } else { 2 }
+/// Bytes this process has read and written through system calls, page-cache hits included
+/// (`/proc/self/io`), or `None` where the system does not say.
+fn io() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/self/io").ok()?;
+    let field = |key: &str| -> Option<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))?
+            .trim()
+            .parse()
+            .ok()
+    };
+    Some((field("rchar:")?, field("wchar:")?))
+}
+
+/// Each file in `dir`, with its length and when it was last written.
+fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            let meta = e.metadata().unwrap();
+            (e.path(), meta.len(), meta.modified().unwrap())
+        })
+        .collect()
+}
+
+/// What was read and written since `before`.
+fn since(before: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let ((r0, w0), (r1, w1)) = (before?, io()?);
+    Some((r1 - r0, w1 - w0))
 }
 
 #[tokio::test]
@@ -44,31 +74,49 @@ async fn the_embedded_index_is_the_recorded_file_and_opens_within_budget() {
     assert!(works.windows(2).all(|w| w[0].wikidata < w[1].wikidata));
 
     let dir = tempfile::tempdir().unwrap();
-    let started = Instant::now();
+    let (before, started) = (io(), Instant::now());
     let wk = WellKnown::on_disk(dir.path(), &record, bytes)
         .await
         .unwrap();
     let build = started.elapsed();
+    let built = since(before);
     assert_eq!(wk.count().await.unwrap() as usize, record.works);
-    let disk: u64 = std::fs::read_dir(dir.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum();
+    let index = files(dir.path());
+    let disk: u64 = index.iter().map(|(_, len, _)| len).sum();
+    if let Some((_, written)) = built {
+        assert!(
+            written <= BUILD_WRITES * disk,
+            "building wrote {written} bytes for a {disk}-byte index"
+        );
+    }
 
-    let started = Instant::now();
+    let (before, started) = (io(), Instant::now());
     let wk = WellKnown::on_disk(dir.path(), &record, bytes)
         .await
         .unwrap();
     let reopen = started.elapsed();
+    let reopened = since(before);
+    assert_eq!(index, files(dir.path()), "reopening built the index again");
+    if let Some((read, written)) = reopened {
+        assert!(
+            read <= LOOKUP_READ && written <= 64 * 1024,
+            "reopening read {read} and wrote {written} bytes"
+        );
+    }
 
     let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
     let mut slowest: Vec<(&str, Duration)> = Vec::new();
-    let mut time =
-        |kind: &'static str, d: Duration| match slowest.iter_mut().find(|(k, _)| *k == kind) {
+    let mut reads: Vec<(String, u64)> = Vec::new();
+    let mut time = |kind: &'static str, t: Instant, before: Option<(u64, u64)>, what: &str| {
+        let d = t.elapsed();
+        if let Some((read, _)) = since(before) {
+            reads.push((format!("{kind} {what}"), read));
+        }
+        match slowest.iter_mut().find(|(k, _)| *k == kind) {
             Some(e) => e.1 = e.1.max(d),
             None => slowest.push((kind, d)),
-        };
+        }
+    };
     for q in [
         "dnue herbrt",
         "the brothrs karamazov",
@@ -76,17 +124,17 @@ async fn the_embedded_index_is_the_recorded_file_and_opens_within_budget() {
         "jane eyer",
         "the",
     ] {
-        let t = Instant::now();
+        let (before, t) = (io(), Instant::now());
         wk.candidates(&words(q), 40).await.unwrap();
-        time("candidates", t.elapsed());
+        time("candidates", t, before, q);
     }
     for p in ["d", "the", "harry pot", "tolkien", "der wüsten"] {
-        let t = Instant::now();
+        let (before, t) = (io(), Instant::now());
         wk.suggest(p, 8).await.unwrap();
-        time("suggest", t.elapsed());
+        time("suggest", t, before, p);
     }
     for _ in 0..3 {
-        let t = Instant::now();
+        let (before, t) = (io(), Instant::now());
         wk.notability(&[
             ("/works/OL893415W".into(), "Dune".into(), None),
             (
@@ -97,20 +145,22 @@ async fn the_embedded_index_is_the_recorded_file_and_opens_within_budget() {
         ])
         .await
         .unwrap();
-        time("notability", t.elapsed());
-        let t = Instant::now();
+        time("notability", t, before, "dune, the hobbit");
+        let (before, t) = (io(), Instant::now());
         wk.authors_named(&words("frank herbert")).await.unwrap();
-        time("names", t.elapsed());
+        time("names", t, before, "frank herbert");
     }
-    let worst = slowest.iter().map(|(_, d)| *d).max().unwrap_or_default();
+    let most = reads.iter().max_by_key(|(_, n)| *n);
     println!(
-        "offline index: {} works, {} bytes embedded, {} bytes on disk, built in {:.2?}, reopened in {:.2?}, slowest lookups {:?} ({} build)",
+        "offline index: {} works, {} bytes embedded, {} bytes on disk, built in {:.2?} ({:?} bytes read and written), reopened in {:.2?}, slowest lookups {:?}, most read {:?} ({} build)",
         record.works,
         bytes.len(),
         disk,
         build,
+        built,
         reopen,
         slowest,
+        most,
         if cfg!(debug_assertions) {
             "debug"
         } else {
@@ -118,8 +168,9 @@ async fn the_embedded_index_is_the_recorded_file_and_opens_within_budget() {
         }
     );
     assert!(disk <= DISK, "{disk} bytes on disk, over the 100 MB budget");
-    assert!(build <= BUILD * slack(), "built in {build:?}");
-    assert!(worst <= LOOKUP * slack(), "a lookup took {worst:?}");
+    if let Some((what, read)) = most {
+        assert!(*read <= LOOKUP_READ, "{what} read {read} bytes: {reads:?}");
+    }
 
     let dune = wk.suggest("dune", 3).await.unwrap();
     assert!(

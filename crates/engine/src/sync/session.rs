@@ -443,7 +443,7 @@ impl Slot {
 pub(crate) struct Held {
     /// How long the last create, join or sync held the write lock since it last paused, and
     /// when it ended: a sync that follows within the pace's pause starts from it.
-    last: Option<(Duration, std::time::Instant)>,
+    pub(crate) last: Option<(Duration, std::time::Instant)>,
     #[cfg(test)]
     pub(crate) opened: usize,
     #[cfg(test)]
