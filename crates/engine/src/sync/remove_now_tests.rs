@@ -212,3 +212,144 @@ async fn a_book_restored_elsewhere_after_an_ask_is_simply_in_the_library() {
     assert!(sync(a, &server).await.removed_for_good.is_empty());
     simply_in_the_library(a).await;
 }
+
+/// What `d`'s confirm of "remove now" on its Middlemarch in Recently deleted did.
+async fn confirmed(d: &Device, server: &TestServer) -> crate::Result<RemovedNow> {
+    d.engine
+        .remove_for_good_via(book_on(d).await.unwrap(), |_| Ok(server.clone()))
+        .await
+}
+
+#[tokio::test]
+async fn remove_for_good_refuses_a_book_never_removed_and_changes_nothing() {
+    let (server, devices) = library(2).await;
+    let a = &devices[0];
+    let id = shared(&server, &devices).await;
+    let log = server.log_len();
+    let requests = server.requests();
+    let refused = confirmed(a, &server).await;
+    assert!(
+        matches!(refused, Err(EngineError::InLibrary { book_id }) if book_id == id),
+        "{refused:?}"
+    );
+    assert_eq!(server.requests(), requests, "no sync was run");
+    assert_eq!(server.log_len(), log);
+    simply_in_the_library(a).await;
+    assert!(a.engine.removal_notices().await.unwrap().is_empty());
+    assert!(matches!(
+        a.engine
+            .remove_for_good_via(id + 100, |_| Ok(server.clone()))
+            .await,
+        Err(EngineError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_restore_that_arrived_before_the_confirm_is_refused_and_kept() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    shared(&server, &devices).await;
+    removed_everywhere(&server, &devices).await;
+    // A shows Middlemarch in Recently deleted; B restores it, and a sync in the background
+    // brings the restore to A before the reader there confirms.
+    assert!(
+        b.engine
+            .restore_book(book_on(b).await.unwrap())
+            .await
+            .unwrap()
+    );
+    sync(b, &server).await;
+    sync(a, &server).await;
+    let refused = confirmed(a, &server).await;
+    assert!(
+        matches!(refused, Err(EngineError::InLibrary { .. })),
+        "{refused:?}"
+    );
+    simply_in_the_library(a).await;
+    for d in [a, b] {
+        sync(d, &server).await;
+        simply_in_the_library(d).await;
+    }
+}
+
+#[tokio::test]
+async fn a_restore_made_after_the_confirm_loses_to_the_removal() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    shared(&server, &devices).await;
+    removed_everywhere(&server, &devices).await;
+    assert_eq!(confirmed(a, &server).await.unwrap(), RemovedNow::Removed);
+    assert!(book_on(a).await.is_none());
+    // B restores the book before it hears of the removal; the removal reached the server first.
+    assert!(
+        b.engine
+            .restore_book(book_on(b).await.unwrap())
+            .await
+            .unwrap()
+    );
+    let outcome = sync(b, &server).await;
+    assert_eq!(outcome.removed_elsewhere.len(), 1, "{outcome:?}");
+    assert!(book_on(b).await.is_none());
+}
+
+#[tokio::test]
+async fn a_restore_arriving_in_the_sync_before_the_removal_keeps_the_book() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    shared(&server, &devices).await;
+    removed_everywhere(&server, &devices).await;
+    // B's restore is on the server, but A has not synced since.
+    assert!(
+        b.engine
+            .restore_book(book_on(b).await.unwrap())
+            .await
+            .unwrap()
+    );
+    sync(b, &server).await;
+    assert_eq!(
+        confirmed(a, &server).await.unwrap(),
+        RemovedNow::RestoredElsewhere
+    );
+    simply_in_the_library(a).await;
+    pass(a, 31);
+    for d in [a, b] {
+        assert!(sync(d, &server).await.removed_for_good.is_empty());
+        simply_in_the_library(d).await;
+    }
+}
+
+#[tokio::test]
+async fn remove_for_good_removes_a_book_in_recently_deleted_on_every_device() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    shared(&server, &devices).await;
+    removed_everywhere(&server, &devices).await;
+    assert_eq!(confirmed(a, &server).await.unwrap(), RemovedNow::Removed);
+    sync(b, &server).await;
+    for d in [a, b] {
+        assert!(book_on(d).await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn in_a_library_that_does_not_sync_only_a_book_in_recently_deleted_goes() {
+    let d = super::removed_for_good_tests::device().await;
+    let id = d
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    assert!(matches!(
+        d.engine.remove_for_good(id).await,
+        Err(EngineError::InLibrary { .. })
+    ));
+    simply_in_the_library(&d).await;
+    d.engine.remove_book(id).await.unwrap();
+    assert_eq!(
+        d.engine.remove_for_good(id).await.unwrap(),
+        RemovedNow::Removed
+    );
+    assert!(book_on(&d).await.is_none());
+}

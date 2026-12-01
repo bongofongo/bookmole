@@ -186,6 +186,10 @@ impl Api {
         Ok(self.engine.delete_book(id).await?.into())
     }
 
+    pub async fn remove_for_good(&self, book_id: i64) -> ApiResult<RemovedNowDto> {
+        Ok(self.engine.remove_for_good(book_id).await?.into())
+    }
+
     pub async fn remove_file_of_no_book(&self, file_id: i64) -> ApiResult<RemovedFileDto> {
         Ok(self.engine.remove_file_of_no_book(file_id).await?.into())
     }
@@ -2375,6 +2379,9 @@ impl Api {
             }
             R::RemoveLeftBookFile { sha256 } => {
                 Response::MaybePath(self.remove_left_book_file(&sha256).await?)
+            }
+            R::RemoveForGood { book_id } => {
+                Response::RemovedNow(self.remove_for_good(book_id).await?)
             }
             R::StoredFileSync { book_id } => {
                 Response::FileSync(self.stored_file_sync(book_id).await?)

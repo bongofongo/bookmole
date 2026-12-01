@@ -147,9 +147,9 @@ pub async fn remove(engine: &Engine, selector: &str, yes: bool) -> Result<()> {
 /// Removes a book for good now, from the library or Recently deleted, after showing what goes
 /// and asking for its title.
 pub async fn remove_now(engine: &Engine, selector: &str, title: Option<&str>) -> Result<()> {
-    let book = match resolve_one(engine, selector).await {
-        Ok(book) => book,
-        Err(_) => resolve_removed(engine, selector).await?.book,
+    let (book, in_library) = match resolve_one(engine, selector).await {
+        Ok(book) => (book, true),
+        Err(_) => (resolve_removed(engine, selector).await?.book, false),
     };
     let id = book.id.expect("stored book has id");
     let name = book.display_title().to_string();
@@ -172,7 +172,21 @@ pub async fn remove_now(engine: &Engine, selector: &str, title: Option<&str>) ->
         }
     }
     let title = name;
-    match engine.delete_book(id).await? {
+    let done = if in_library {
+        engine.delete_book(id).await?
+    } else {
+        match engine.remove_for_good(id).await {
+            Err(bookmole::EngineError::InLibrary { .. }) => {
+                println!(
+                    "{title} was brought back to the library before it could go; nothing was removed"
+                );
+                println!("    bookmole rm {id} --now");
+                return Ok(());
+            }
+            done => done?,
+        }
+    };
+    match done {
         bookmole::RemovedNow::Removed => {
             println!("removed {title} for good; other devices follow at their next sync");
         }
