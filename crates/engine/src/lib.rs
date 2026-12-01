@@ -2706,8 +2706,7 @@ impl Engine {
     pub fn note_body(&self, note: &NoteRecord) -> Result<String> {
         let file = self.note_path(note)?;
         let content = std::fs::read_to_string(&file)?;
-        let (_, body) = notes::frontmatter_and_body(&content);
-        Ok(body.trim_end().to_string())
+        Ok(notes::note_body(&content).trim_end().to_string())
     }
 
     /// Replaces a note's body, keeping its frontmatter, and reindexes FTS and wikilink edges.
@@ -2716,9 +2715,8 @@ impl Engine {
         notes::check_body_growth(body, was.as_deref())?;
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
-        let (header, _) = notes::frontmatter_and_body(&content);
         let body = body.trim_end();
-        let written = format!("{header}{body}\n");
+        let written = notes::with_body(&content, body);
         std::fs::write(&file, &written)?;
         let links = notes::extract_wikilinks(body);
         self.storage

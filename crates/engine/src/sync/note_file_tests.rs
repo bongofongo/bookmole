@@ -805,6 +805,43 @@ async fn an_edit_of_the_header_alone_takes_the_arriving_body_and_sends_nothing_b
     assert_eq!(body_of(&file(&a, &on_a.file_path)), EDITED_THERE);
 }
 
+#[tokio::test]
+async fn a_file_saved_with_crlf_and_a_byte_order_mark_takes_the_arriving_body_in_its_own_endings() {
+    for mark in ["", "\u{feff}"] {
+        let server = TestServer::default();
+        let (a, b) = pair(&server).await;
+        let (on_a, on_b) = shared_note(&a, &b, &server).await;
+        let path = file(&b, &on_b.file_path);
+        let saved = format!(
+            "{mark}{}",
+            read(&path)
+                .replace("page: 3\n", "page: 3\ntags: eliot\n")
+                .replace('\n', "\r\n")
+        );
+        std::fs::write(&path, &saved).unwrap();
+
+        let arriving = format!("{EDITED_THERE}\n\n{EDITED_HERE}");
+        a.engine.update_note_body(&on_a, &arriving).await.unwrap();
+        sync(&a, &server).await;
+        let got = sync(&b, &server).await;
+        assert!(attention(&got).is_empty(), "{mark:?}: {got:?}");
+        sync(&b, &server).await;
+        sync(&a, &server).await;
+
+        assert_eq!(
+            read(&path),
+            saved.replace(PRELUDE, &arriving.replace('\n', "\r\n")),
+            "{mark:?}: the reader's header, mark and line endings are kept"
+        );
+        assert!(!file(&b, &copy_beside(&on_b.file_path)).exists());
+        for (d, id) in [(&a, on_a.id), (&b, on_b.id)] {
+            assert_eq!(indexed_body(d, id).await, arriving, "{mark:?}");
+        }
+        assert_eq!(body_of(&file(&a, &on_a.file_path)), arriving);
+        assert!(!read(&file(&a, &on_a.file_path)).contains('\r'));
+    }
+}
+
 const HOSTILE_KIND: &str = "note\n---\n\nInjected line.";
 
 #[tokio::test]

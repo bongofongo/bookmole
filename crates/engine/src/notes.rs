@@ -343,19 +343,69 @@ fn find_closing_fence(rest: &str) -> Option<usize> {
     None
 }
 
+const BOM: char = '\u{feff}';
+
 /// Splits a note file into its raw frontmatter header (through the closing `---` and any blank
-/// line) and body; with no frontmatter the header is empty.
+/// lines) and body. A leading byte-order mark belongs to the header, and lines may end in CRLF, as
+/// some editors save them; with no frontmatter the header is empty, or the byte-order mark alone.
+/// The body keeps its line endings; [`note_body`] gives it as the index holds it.
 pub fn frontmatter_and_body(content: &str) -> (&str, &str) {
-    let Some(rest) = content.strip_prefix("---\n") else {
-        return ("", content);
+    let bom = if content.starts_with(BOM) {
+        BOM.len_utf8()
+    } else {
+        0
+    };
+    let text = &content[bom..];
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return content.split_at(bom);
     };
     let Some(past_fence) = find_closing_fence(rest) else {
-        return ("", content);
+        return content.split_at(bom);
     };
-    let after_close = "---\n".len() + past_fence;
-    let body_start = after_close + content[after_close..].len()
-        - content[after_close..].trim_start_matches('\n').len();
-    (&content[..body_start], &content[body_start..])
+    let mut body = &rest[past_fence..];
+    while let Some(after) = body
+        .strip_prefix('\n')
+        .or_else(|| body.strip_prefix("\r\n"))
+    {
+        body = after;
+    }
+    content.split_at(content.len() - body.len())
+}
+
+/// A note file's body as the index holds it and sync carries it: line endings as `\n`.
+pub fn note_body(content: &str) -> std::borrow::Cow<'_, str> {
+    lf(frontmatter_and_body(content).1)
+}
+
+fn lf(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Whether two bodies are the same text, whatever their line endings and trailing whitespace.
+pub(crate) fn same_body(a: &str, b: &str) -> bool {
+    lf(a).trim_end() == lf(b).trim_end()
+}
+
+/// The note file `content` with `body` in place of its own: the reader's header and byte-order
+/// mark kept as they are, and the body written in the file's own line endings.
+pub(crate) fn with_body(content: &str, body: &str) -> String {
+    let (header, _) = frontmatter_and_body(content);
+    let body = format!("{}\n", lf(body).trim_end());
+    let crlf = content
+        .find('\n')
+        .is_some_and(|i| content[..i].ends_with('\r'));
+    if crlf {
+        format!("{header}{}", body.replace('\n', "\r\n"))
+    } else {
+        format!("{header}{body}")
+    }
 }
 
 pub fn parse_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
@@ -898,7 +948,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// The hash a body is recorded by: trailing whitespace is no change, as in the index.
 pub(crate) fn body_sha256(body: &str) -> String {
-    sha256_hex(body.trim_end().as_bytes())
+    sha256_hex(lf(body).trim_end().as_bytes())
 }
 
 /// Records that this device wrote `content`, holding `body`, to note `note_id`'s file. A
@@ -934,15 +984,15 @@ pub(crate) async fn take_in(
     title: &str,
     content: &str,
 ) -> Result<bool> {
-    let (_, body) = frontmatter_and_body(content);
-    let changed = reindex_from_body(storage, note_id, title, body).await?;
+    let body = note_body(content);
+    let changed = reindex_from_body(storage, note_id, title, &body).await?;
     storage
         .record_note_file(
             file_path,
             note_id,
             title,
             Some(&sha256_hex(content.as_bytes())),
-            &body_sha256(body),
+            &body_sha256(&body),
         )
         .await?;
     Ok(changed)
@@ -1464,6 +1514,10 @@ mod tests {
             "---\nkind: note\n\nunterminated frontmatter\n",
             "---\na: b\n---\n\n----\n\nrule\n",
             "---\r\na: b\r\n---\r\n\r\nCRLF body\r\n",
+            "\u{feff}---\r\na: b\r\n---\r\n\r\nCRLF body\r\n",
+            "\u{feff}just text\n",
+            "\u{feff}",
+            "\u{feff}---\r\nunterminated\r\n",
             "text\n---\nnot frontmatter, wrong position\n",
         ] {
             let (h, b) = frontmatter_and_body(content);
@@ -1473,6 +1527,89 @@ mod tests {
                 "split lost or duplicated bytes for {content:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_saved_with_crlf_or_a_byte_order_mark_reads_as_header_and_body() {
+        let lf = "---\npage: 5\nkind: note\n---\n\nThe body\nspans lines.\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for (content, header) in [
+            (crlf.clone(), crlf[..crlf.find("The").unwrap()].to_string()),
+            (
+                format!("\u{feff}{lf}"),
+                format!("\u{feff}{}", &lf[..lf.find("The").unwrap()]),
+            ),
+            (
+                format!("\u{feff}{crlf}"),
+                format!("\u{feff}{}", &crlf[..crlf.find("The").unwrap()]),
+            ),
+        ] {
+            let (h, _) = frontmatter_and_body(&content);
+            assert_eq!(h, header, "{content:?}");
+            assert_eq!(
+                note_body(&content),
+                "The body\nspans lines.\n",
+                "{content:?}"
+            );
+            let (pairs, _) = parse_frontmatter(&content);
+            assert_eq!(
+                pairs,
+                [("page".into(), "5".into()), ("kind".into(), "note".into())],
+                "{content:?}"
+            );
+        }
+        let (h, b) = frontmatter_and_body("\u{feff}just text\r\n");
+        assert_eq!((h, b), ("\u{feff}", "just text\r\n"));
+    }
+
+    #[test]
+    fn a_body_written_under_the_readers_header_keeps_the_files_line_endings_and_mark() {
+        let lf = "---\nkind: note\ntags: eliot\n---\n\nOld text.\n";
+        let crlf = format!("\u{feff}{}", lf.replace('\n', "\r\n"));
+        assert_eq!(
+            with_body(&crlf, "New text,\nover two lines.\n\n"),
+            "\u{feff}---\r\nkind: note\r\ntags: eliot\r\n---\r\n\r\nNew text,\r\nover two lines.\r\n"
+        );
+        assert_eq!(
+            with_body(lf, "New text,\r\nover two lines."),
+            "---\nkind: note\ntags: eliot\n---\n\nNew text,\nover two lines.\n"
+        );
+        assert!(same_body("a\r\nb\r\n", "a\nb"));
+        assert_eq!(body_sha256("a\r\nb\r\n"), body_sha256("a\nb"));
+    }
+
+    #[test]
+    fn a_hostile_value_stays_one_value_of_the_header_under_crlf() {
+        let book = Book {
+            id: Some(7),
+            title: Some("Middle\r\n---\r\nmarch\r---\r".into()),
+            ..Default::default()
+        };
+        let fm = frontmatter(
+            Some(&book),
+            None,
+            None,
+            None,
+            Some("Prelude\"\r\n---\r\n\r\nInjected: 1"),
+            "note\r\n---\r\n\r\nInjected line.",
+            "2026-07-23T10:00:00Z",
+        );
+        let content = format!(
+            "\u{feff}{}",
+            format!("{fm}The body.\n").replace('\n', "\r\n")
+        );
+        let (pairs, _) = parse_frontmatter(&content);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["book", "book-title", "location", "kind", "created"],
+            "{content:?}"
+        );
+        for (k, v) in &pairs {
+            assert!(!v.contains(['\r', '\n']), "{k}: {v:?}");
+        }
+        assert_eq!(note_body(&content), "The body.\n");
+        assert!(!note_body(&content).contains("Injected"));
     }
 
     #[test]
