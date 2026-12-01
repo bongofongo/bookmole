@@ -825,13 +825,8 @@ impl Engine {
                 "stored file id {file_id} belongs to no book, so no device fetches it"
             )));
         };
-        if self.storage.file_home().await?.home != FileHome::Bookmole {
-            return Err(EngineError::InvalidInput(
-                "this library's files live in calibre on this device; make Bookmole their home \
-                 to fetch them from other devices"
-                    .into(),
-            ));
-        }
+        self.files_move_here("to fetch them from other devices")
+            .await?;
         if !writable(&location) {
             return Err(EngineError::StoreUnavailable {
                 root: location.root,
@@ -894,7 +889,8 @@ impl Engine {
     /// Lets go of this device's copy of a book's file, to make room, only where sync can promise
     /// the file can be had again: the server holds it whole and nothing written here that names
     /// it is unsent. Otherwise the copy is kept. The record stays, and fetching brings it back;
-    /// a file whose book was removed is refused, since nothing could fetch it back.
+    /// a file whose book was removed is refused, since nothing could fetch it back, and so is
+    /// every file while the library's files live in calibre here, since nothing is fetched then.
     pub async fn drop_stored_file_copy(&self, file_id: i64) -> Result<DropOutcome> {
         self.drop_stored_file_copy_via(file_id, HttpTransport::new)
             .await
@@ -922,6 +918,8 @@ impl Engine {
                 "stored file id {file_id} belongs to no book, so nothing could fetch it back"
             )));
         }
+        self.files_move_here("before letting a copy go, so that it can be fetched back")
+            .await?;
         let identity = self.file_identity().await?;
         let transport = transport(identity.origin.clone())?;
         let replica = replica()?;
@@ -985,6 +983,18 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Refuses, saying what the reader should do `for_what`, while this library's files live in
+    /// calibre on this device: no book file moves between it and the others then.
+    async fn files_move_here(&self, for_what: &str) -> Result<()> {
+        if self.storage.file_home().await?.home == FileHome::Bookmole {
+            return Ok(());
+        }
+        Err(EngineError::InvalidInput(format!(
+            "this library's files live in calibre on this device; make Bookmole their home \
+             {for_what}"
+        )))
     }
 
     async fn carried_file(&self, file_id: i64) -> Result<StoreFile> {
