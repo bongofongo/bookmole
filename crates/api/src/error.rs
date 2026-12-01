@@ -156,6 +156,10 @@ pub enum ErrorCode {
     /// `CreateNote` for a new note about the book. Older builds answered these with
     /// `invalid_input`.
     InRecentlyDeleted,
+    /// The book is in the library, not in Recently deleted, and `RemoveForGood` removes only a
+    /// book there: it was never removed, or it was brought back, here or on another device,
+    /// before the removal. Nothing was changed.
+    InLibrary,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -208,6 +212,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::NotFound(_) => ErrorCode::NotFound,
         EngineError::InvalidInput(_) => ErrorCode::InvalidInput,
         EngineError::InRecentlyDeleted { .. } => ErrorCode::InRecentlyDeleted,
+        EngineError::InLibrary { .. } => ErrorCode::InLibrary,
         EngineError::InvalidIsbn(_) => ErrorCode::InvalidIsbn,
         EngineError::UnmappedRating { .. } => ErrorCode::UnmappedRating,
         EngineError::CalibreMissing { .. } => ErrorCode::CalibreMissing,

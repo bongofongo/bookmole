@@ -112,8 +112,10 @@ pub enum Request {
     /// places go on every device; its notes stay, with no book, their files untouched; no file is
     /// deleted from disk (stored files stay as files of no book, `UnreferencedStoredFiles`; the
     /// content store's, `LeftBookFiles`). Answered with `RemovedNow`, or `not_found`. A reader
-    /// removing a book asks `RemoveBook`, which keeps it in Recently deleted. (Before API version
-    /// 3 this deleted at once, removing the content store's files, and answered `Unit`.)
+    /// removing a book asks `RemoveBook`, which keeps it in Recently deleted. A frontend offering
+    /// "remove now" on a book in Recently deleted asks `RemoveForGood`, which never removes a
+    /// book that is back in the library. (Before API version 3 this deleted at once, removing the
+    /// content store's files, and answered `Unit`.)
     DeleteBook {
         id: i64,
     },
@@ -1384,6 +1386,15 @@ pub enum Request {
     /// `MaybePath`, the path it was at, or `not_found`.
     RemoveLeftBookFile {
         sha256: String,
+    },
+    /// Removes for good now a book in Recently deleted, and only such a book: the engine checks
+    /// it in the transaction that records the ask and again in the one that removes it, after the
+    /// sync that has to come first, which may bring a restore. A book in the library, never
+    /// removed or brought back here or on another device, is refused with `in_library` and
+    /// nothing is changed. Otherwise as `DeleteBook`: answered with `RemovedNow`
+    /// (`restored_elsewhere` when that sync brought a restore), or `not_found`.
+    RemoveForGood {
+        book_id: i64,
     },
 }
 

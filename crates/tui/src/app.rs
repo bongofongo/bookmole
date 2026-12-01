@@ -2906,14 +2906,18 @@ impl App {
                 self.status = Some(format!("restored {title}"));
             }
             Some(Confirm::RemoveNow { id, title }) if yes => {
-                let done = self.engine.delete_book(id).await?;
+                let done = self.engine.remove_for_good(id).await;
                 self.refresh_library().await?;
                 self.status = Some(match done {
-                    bookmole::RemovedNow::Removed => format!("removed {title} for good"),
-                    bookmole::RemovedNow::AfterSync => {
+                    Err(EngineError::InLibrary { .. }) => {
+                        format!("{title} is back in the library; nothing was removed")
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(bookmole::RemovedNow::Removed) => format!("removed {title} for good"),
+                    Ok(bookmole::RemovedNow::AfterSync) => {
                         format!("{title} goes for good after the next sync")
                     }
-                    bookmole::RemovedNow::RestoredElsewhere => {
+                    Ok(bookmole::RemovedNow::RestoredElsewhere) => {
                         format!("another device brought {title} back")
                     }
                 });

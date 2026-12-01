@@ -254,3 +254,4 @@ DismissRemovalNotice id
 LeftBookFiles
 RemoveFileOfNoBook file_id
 RemoveLeftBookFile sha256
+RemoveForGood book_id

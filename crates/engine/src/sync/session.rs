@@ -1348,7 +1348,8 @@ impl Engine {
     /// deleted. It goes by the same removal as a book whose 30 days are over, and on the same
     /// terms: where the library syncs, only right after a sync that read the whole log, so a sync
     /// runs first, and runs again to send the removal. Its notes stay, with no book; no file is
-    /// deleted from disk.
+    /// deleted from disk. A confirm of "remove now" on a book in Recently deleted calls
+    /// [`Engine::remove_for_good`], which never removes a book that is back in the library.
     pub async fn delete_book(&self, id: i64) -> Result<crate::RemovedNow> {
         self.delete_book_via(id, HttpTransport::new).await
     }
@@ -1364,6 +1365,40 @@ impl Engine {
         }
         self.storage.remove_book(id, now).await?;
         self.storage.ask_removal_now(id, now).await?;
+        self.remove_asked(id, transport).await
+    }
+
+    /// Removes for good now a book in Recently deleted, and only such a book: one in the library,
+    /// never removed or brought back by a restore made here or arriving, is refused
+    /// ([`EngineError::InLibrary`]) with nothing changed. The book is checked in the transaction
+    /// that records the ask, and again in the one that removes it, after the sync that has to
+    /// come first, which may bring a restore. Otherwise as [`Engine::delete_book`].
+    pub async fn remove_for_good(&self, id: i64) -> Result<crate::RemovedNow> {
+        self.remove_for_good_via(id, HttpTransport::new).await
+    }
+
+    pub(crate) async fn remove_for_good_via<T: Transport>(
+        &self,
+        id: i64,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<crate::RemovedNow> {
+        if !self.storage.ask_removal_now(id, self.removal_now()).await? {
+            return Err(if self.storage.get_book(id).await?.is_none() {
+                EngineError::NotFound(format!("book id {id}"))
+            } else {
+                EngineError::InLibrary { book_id: id }
+            });
+        }
+        self.remove_asked(id, transport).await
+    }
+
+    /// The removal for good of a book asked to go now, after the sync that has to come first
+    /// where the library syncs, and what became of the book.
+    async fn remove_asked<T: Transport>(
+        &self,
+        id: i64,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<crate::RemovedNow> {
         if self.sync_installed().await? {
             if let Err(error) = self.sync_now_with(transport, Receiver::default()).await {
                 tracing::warn!(class = ?crate::ErrorClass::from(&error), "the sync before removing a book for good failed; it goes after the next");

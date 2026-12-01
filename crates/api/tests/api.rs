@@ -4553,6 +4553,44 @@ async fn the_book_store_crosses_the_seam() {
     );
 }
 
+/// `RemoveForGood` removes only a book in Recently deleted: one in the library is refused with a
+/// code of its own and left as it is.
+#[tokio::test]
+async fn remove_for_good_refuses_a_book_in_the_library() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    let refused = api
+        .dispatch(Request::RemoveForGood { book_id: id })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InLibrary);
+    assert_eq!(
+        serde_json::to_value(&refused).unwrap()["code"],
+        "in_library"
+    );
+    match ok(api.dispatch(Request::GetBook { id }).await) {
+        Response::Book(Some(book)) => assert_eq!(book.recently_deleted, None),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        api.dispatch(Request::RemoveForGood { book_id: id + 100 })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+
+    ok(api.dispatch(Request::RemoveBook { id }).await);
+    match ok(api.dispatch(Request::RemoveForGood { book_id: id }).await) {
+        Response::RemovedNow(done) => assert_eq!(done, bookmole_api::RemovedNowDto::Removed),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        ok(api.dispatch(Request::GetBook { id }).await),
+        Response::Book(None)
+    ));
+}
+
 /// A book in Recently deleted: writes to it are refused with a code of their own, `GetBook`
 /// says where it stands, and saving it again from a search brings it back and says so.
 #[tokio::test]

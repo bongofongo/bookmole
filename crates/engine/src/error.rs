@@ -36,6 +36,10 @@ pub enum EngineError {
     /// Restoring the book allows it.
     #[error("book id {book_id} is in Recently deleted; restore it to change it")]
     InRecentlyDeleted { book_id: i64 },
+    /// A removal for good of a book in Recently deleted, for a book in the library: never
+    /// removed, or brought back before the removal. Nothing was changed.
+    #[error("book id {book_id} is in the library, not in Recently deleted; nothing was removed")]
+    InLibrary { book_id: i64 },
     #[error("epub error: {0}")]
     Epub(String),
     /// The bytes are not a parseable PDF. A PDF that parses without a length is `PdfInfo { page_count:
