@@ -1543,3 +1543,58 @@ async fn a_folder_in_the_data_folder_is_refused_unless_the_disk_makes_it_the_def
         );
     }
 }
+
+#[tokio::test]
+async fn every_listing_puts_missing_then_damaged_then_differing_files_first() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    let mut added = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        let src = write(
+            &tmp.path().join("in"),
+            &format!("{name}.epub"),
+            name.repeat(4).as_bytes(),
+        );
+        added.push(engine.add_stored_file(id, &src).await.unwrap().file);
+    }
+    let [a, b, c, d, e] = &added[..] else {
+        unreachable!()
+    };
+    std::fs::write(d.path.as_ref().unwrap(), b"DDDD").unwrap();
+    engine.verify_stored_files(Some(id)).await.unwrap();
+    std::fs::remove_file(b.path.as_ref().unwrap()).unwrap();
+    std::fs::write(c.path.as_ref().unwrap(), b"longer than it was").unwrap();
+
+    let ids = |files: &[bookmole::StoredFile]| files.iter().map(|f| f.id).collect::<Vec<_>>();
+    let expected = vec![b.id, d.id, c.id, a.id, e.id];
+    let listed = engine.stored_files(id).await.unwrap();
+    assert_eq!(ids(&listed), expected);
+    assert_eq!(
+        listed.iter().map(|f| f.presence).collect::<Vec<_>>(),
+        [
+            Presence::Missing,
+            Presence::Damaged,
+            Presence::Differs,
+            Presence::Present,
+            Presence::Present
+        ]
+    );
+    let synced = engine.stored_file_sync(None).await.unwrap().files;
+    assert_eq!(
+        synced.iter().map(|f| f.file.id).collect::<Vec<_>>(),
+        expected
+    );
+
+    let verified = engine.verify_stored_files(None).await.unwrap();
+    assert_eq!(
+        ids(&verified),
+        [b.id, c.id, d.id, a.id, e.id],
+        "a verify finds the differing file damaged, and damaged files keep their order"
+    );
+
+    engine.delete_book(id).await.unwrap();
+    assert_eq!(
+        ids(&engine.unreferenced_stored_files().await.unwrap()),
+        [b.id, c.id, d.id, a.id, e.id]
+    );
+}

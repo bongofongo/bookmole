@@ -1174,18 +1174,21 @@ pub enum Request {
         book_id: i64,
         path: String,
     },
-    /// A book's files in the book store with whether this device holds each; `not_found` for an
-    /// unknown book. Answered with `StoredFiles`.
+    /// A book's files in the book store with whether this device holds each, problems first:
+    /// `missing`, then `damaged`, then `differs`, then the rest, each group in the order the files
+    /// were added. `not_found` for an unknown book. Answered with `StoredFiles`.
     StoredFiles {
         book_id: i64,
     },
     /// Hashes the store's files (one book's, or all with `null`), records any that changed, and
-    /// lists them. Reads every byte. Answered with `StoredFiles`.
+    /// lists them, problems first as `StoredFiles` orders them (all: each group by record). Reads
+    /// every byte. Answered with `StoredFiles`.
     VerifyStoredFiles {
         #[serde(default)]
         book_id: Option<i64>,
     },
-    /// Files whose book was removed; they stay on disk. Answered with `StoredFiles`.
+    /// Files whose book was removed; they stay on disk. Problems first as `StoredFiles` orders
+    /// them, each group oldest first. Answered with `StoredFiles`.
     UnreferencedStoredFiles,
     /// The one copy of calibre's files into the book store, once Bookmole is the home; resumes
     /// after an interruption and copies nothing once done. `dry_run` lists what it would copy,
@@ -1200,8 +1203,9 @@ pub enum Request {
         dry_run: bool,
     },
     /// The book files sync carries (one book's, or all with `null`): whether this device holds
-    /// each, and what waits to be sent or fetched and why. `not_found` for an unknown book.
-    /// Answered with `FileSync`.
+    /// each, and what waits to be sent or fetched and why. Problems first as `StoredFiles` orders
+    /// them, each group by book, then in the order the files were added. `not_found` for an
+    /// unknown book. Answered with `FileSync`.
     StoredFileSync {
         #[serde(default)]
         book_id: Option<i64>,

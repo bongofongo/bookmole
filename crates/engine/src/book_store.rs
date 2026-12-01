@@ -125,6 +125,17 @@ pub enum Presence {
     Refused,
 }
 
+/// The order every listing of stored files keeps: files with problems first (missing, then
+/// damaged, then differs), then the rest, each group in the order it was given.
+pub fn problems_first<T>(items: &mut [T], presence: impl Fn(&T) -> Presence) {
+    items.sort_by_key(|item| match presence(item) {
+        Presence::Missing => 0,
+        Presence::Damaged => 1,
+        Presence::Differs => 2,
+        _ => 3,
+    });
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub id: i64,
