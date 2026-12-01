@@ -1414,17 +1414,21 @@ pub enum Request {
     /// device not listed yet, files stopped) is `stops` in `SyncStatus` instead. Answered with
     /// `SyncNotices`.
     SyncNotices,
-    /// Stops telling these notices, once shown; an id no longer kept is not an error. Answered
-    /// with `Unit`.
+    /// Stops telling these notices as they were shown: each by `id` and `rev` from
+    /// `SyncNotices` or a sync's outcome. One told again since (a greater `rev`) stays, and one
+    /// no longer kept is not an error. Answered with `Unit`.
     MarkSyncNoticesSeen {
-        ids: Vec<i64>,
+        notices: Vec<SyncNoticeMarkDto>,
     },
-    /// Stops telling every notice kept now. A sync running meanwhile may keep one that goes
-    /// unshown: mark by id where that matters. Answered with `Unit`.
-    MarkAllSyncNoticesSeen,
-    /// A note's body as `NoteBody` answers it, with its base for `UpdateNoteBodyFrom` and
-    /// `UpdateNotePartFrom`. While another device's text has arrived and is not yet written to
-    /// the note's file, the body is that text. Answered with `BasedBody`.
+    /// Stops telling every notice whose `rev` is at most `up_to`: the greatest `rev` a listing
+    /// showed. What syncs told since stays. Answered with `Unit`.
+    MarkAllSyncNoticesSeen {
+        up_to: i64,
+    },
+    /// A note's body as `NoteBody` answers it (its file), with the base for `UpdateNoteBodyFrom`
+    /// and `UpdateNotePartFrom`. While another device's text has arrived and is not yet in the
+    /// file, a save from this base is refused with that text, so the reader sees both before
+    /// anything is written. Answered with `BasedBody`.
     NoteBodyBased {
         note_id: i64,
     },

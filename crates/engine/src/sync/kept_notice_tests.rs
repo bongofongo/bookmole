@@ -6,7 +6,7 @@ use super::engine_tests::{Device, add_book, create, device, join, reopen, sync, 
 use super::test_server::TestServer;
 use super::{
     FileRefusal, FilesOutcome, SYNC_NOTICES_PER_KIND as KEPT_PER_KIND, SyncConflict, SyncIfDue,
-    SyncOutcome, SyncRow, SyncRowPlace, SyncTitled, SyncTold,
+    SyncNoticeMark, SyncOutcome, SyncRow, SyncRowPlace, SyncTitled, SyncTold,
 };
 use crate::error::EngineError;
 use crate::storage::NoteRecord;
@@ -81,11 +81,17 @@ async fn a_conflict_an_automatic_sync_found_is_listed_after_a_restart_until_mark
 
     let b = reopen(b).await;
     let listed = b.engine.sync_notices().await.unwrap();
-    let ids: Vec<i64> = listed.iter().map(|n| n.id).collect();
+    let shown: Vec<SyncNoticeMark> = listed
+        .iter()
+        .map(|n| SyncNoticeMark {
+            id: n.id,
+            rev: n.rev,
+        })
+        .collect();
     let mut told = outcome.notices.clone();
-    told.sort_unstable();
-    let mut sorted = ids.clone();
-    sorted.sort_unstable();
+    told.sort_by_key(|m| m.id);
+    let mut sorted = shown.clone();
+    sorted.sort_by_key(|m| m.id);
     assert_eq!(sorted, told);
     let told = listed
         .iter()
@@ -98,15 +104,26 @@ async fn a_conflict_an_automatic_sync_found_is_listed_after_a_restart_until_mark
     );
     assert!(listed.iter().all(|n| !n.place_removed));
 
-    // Told again by a later sync, the same conflict keeps its id.
+    // Told again by a later sync, the same conflict keeps its id with a greater rev, so marking
+    // the earlier listing seen leaves it.
     rewrite(&b, "Again, here.").await;
     rewrite(&a, "Again, there.").await;
     assert!(sync(&a, &server).await.sent);
     let again = sync(&b, &server).await;
     assert!(!again.conflicts.is_empty());
-    assert!(again.notices.iter().all(|id| ids.contains(id)), "{again:?}");
+    assert!(!again.notices.is_empty(), "{again:?}");
+    for m in &again.notices {
+        let before = shown.iter().find(|s| s.id == m.id).expect("the same id");
+        assert!(m.rev > before.rev, "{m:?} {before:?}");
+    }
+    b.engine.mark_sync_notices_seen(&shown).await.unwrap();
+    let left = b.engine.sync_notices().await.unwrap();
+    assert_eq!(left.len(), again.notices.len(), "{left:?}");
 
-    b.engine.mark_sync_notices_seen(&ids).await.unwrap();
+    b.engine
+        .mark_sync_notices_seen(&again.notices)
+        .await
+        .unwrap();
     let b = reopen(b).await;
     assert!(b.engine.sync_notices().await.unwrap().is_empty());
 }
@@ -161,18 +178,35 @@ async fn each_kind_keeps_its_newest_notices_and_a_flood_of_one_never_pushes_out_
         copied_here: true,
         ..Default::default()
     };
-    storage.keep_sync_notices(&copied, 100).await.unwrap();
+    storage
+        .keep_sync_notices(&copied, 100, false)
+        .await
+        .unwrap();
     let many = usize::try_from(KEPT_PER_KIND).unwrap() + 30;
     let flood = SyncOutcome {
         conflicts: (0..many).map(conflict).collect(),
         ..Default::default()
     };
-    storage.keep_sync_notices(&flood, 200).await.unwrap();
+    let kept = storage
+        .keep_sync_notices(&flood, 200, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.len(), usize::try_from(KEPT_PER_KIND).unwrap());
+    let listed_ids: Vec<i64> = d
+        .engine
+        .sync_notices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(kept.iter().all(|m| listed_ids.contains(&m.id)));
     let newer = SyncOutcome {
         conflicts: (many..many + 5).map(conflict).collect(),
         ..Default::default()
     };
-    storage.keep_sync_notices(&newer, 300).await.unwrap();
+    storage.keep_sync_notices(&newer, 300, false).await.unwrap();
 
     let listed = d.engine.sync_notices().await.unwrap();
     let conflicts: Vec<&SyncRow> = listed
@@ -191,8 +225,17 @@ async fn each_kind_keeps_its_newest_notices_and_a_flood_of_one_never_pushes_out_
     );
     assert!(listed.iter().any(|n| n.told == SyncTold::CopiedHere));
 
-    d.engine.mark_all_sync_notices_seen().await.unwrap();
-    assert!(d.engine.sync_notices().await.unwrap().is_empty());
+    // Marking all seen up to what was listed leaves what a later sync told.
+    let up_to = listed.iter().map(|n| n.rev).max().unwrap();
+    let later = SyncOutcome {
+        copied_elsewhere: true,
+        ..Default::default()
+    };
+    storage.keep_sync_notices(&later, 400, false).await.unwrap();
+    d.engine.mark_all_sync_notices_seen(up_to).await.unwrap();
+    let left = d.engine.sync_notices().await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].told, SyncTold::CopiedElsewhere);
 }
 
 #[tokio::test]
@@ -210,7 +253,7 @@ async fn what_a_sync_found_standing_is_read_after_a_restart_and_forgotten_on_lea
     };
     a.engine
         .storage()
-        .keep_sync_notices(&outcome, 500)
+        .keep_sync_notices(&outcome, 500, true)
         .await
         .unwrap();
 
@@ -291,11 +334,17 @@ async fn a_save_from_a_base_a_sync_changed_is_refused_writes_nothing_and_succeed
     sync(&b, &server).await;
 
     let typed = format!("{PRELUDE}\n\n{TYPED_HERE}");
+    let outbox = dirty(&b).await;
     let refused = b
         .engine
         .update_note_body_from(&on_b, &given.base, &typed)
         .await
         .unwrap_err();
+    assert_eq!(
+        dirty(&b).await,
+        outbox,
+        "a refused save left a change to send"
+    );
     let now = stored_body(refused);
     assert_eq!(now.body, THERE);
     assert_eq!(b.engine.note_body(&on_b).unwrap(), THERE);
@@ -387,4 +436,179 @@ async fn an_annotation_is_saved_only_over_the_one_the_editor_was_given() {
             .await
             .unwrap();
     assert_eq!(stored.as_deref(), Some("typed here"));
+}
+
+async fn dirty(d: &Device) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM fongo_dirty")
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// A note whose file holds PRELUDE while another device's THERE has been applied and is not yet
+/// written to the file, as between a sync's apply and its file pass.
+async fn arrived_not_written(d: &Device) -> NoteRecord {
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let pool = d.engine.storage().pool();
+    sqlx::query("UPDATE note_bodies SET body = ? WHERE note_id = ?")
+        .bind(THERE)
+        .bind(note.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO note_files_due (note_id, contested) VALUES (?, 0)")
+        .bind(note.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    note
+}
+
+#[tokio::test]
+async fn text_arrived_and_not_yet_in_the_file_is_shown_before_a_save_can_replace_it() {
+    let d = device().await;
+    let note = arrived_not_written(&d).await;
+
+    let given = d.engine.note_body_based(&note).await.unwrap();
+    assert_eq!(given.body, d.engine.note_body(&note).unwrap());
+    let typed = format!("{}\n\n{TYPED_HERE}", given.body);
+    let now = stored_body(
+        d.engine
+            .update_note_body_from(&note, &given.base, &typed)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(now.body, THERE);
+    assert_eq!(d.engine.note_body(&note).unwrap(), PRELUDE);
+
+    let merged = format!("{THERE}\n\n{TYPED_HERE}");
+    d.engine
+        .update_note_body_from(&note, &now.base, &merged)
+        .await
+        .unwrap();
+    assert_eq!(d.engine.note_body(&note).unwrap(), merged);
+    assert_eq!(d.engine.note_body_based(&note).await.unwrap().body, merged);
+    assert_eq!(
+        d.engine.storage().note_file_due(note.id).await.unwrap(),
+        None,
+        "the reader settled it"
+    );
+}
+
+#[tokio::test]
+async fn an_outside_edit_while_text_arrived_is_shown_before_anything_replaces_it() {
+    let d = device().await;
+    let note = arrived_not_written(&d).await;
+    let given = d.engine.note_body_based(&note).await.unwrap();
+    let path = d.engine.note_path(&note).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, content.replace(PRELUDE, "Edited outside the app.")).unwrap();
+
+    let typed = format!("{}\n\n{TYPED_HERE}", given.body);
+    let first = stored_body(
+        d.engine
+            .update_note_body_from(&note, &given.base, &typed)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(first.body, "Edited outside the app.");
+    let second = stored_body(
+        d.engine
+            .update_note_body_from(&note, &first.base, &typed)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(second.body, THERE);
+    let file = d.engine.note_body(&note).unwrap();
+    assert!(file.contains("Edited outside the app."), "{file}");
+
+    let merged = format!("Edited outside the app.\n\n{THERE}");
+    d.engine
+        .update_note_body_from(&note, &second.base, &merged)
+        .await
+        .unwrap();
+    assert_eq!(d.engine.note_body(&note).unwrap(), merged);
+}
+
+#[tokio::test]
+async fn a_write_of_the_index_waits_while_a_based_save_holds_its_check() {
+    let d = device().await;
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let given = d.engine.note_body_based(&note).await.unwrap();
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::based::SAVE_PAUSE.lock().unwrap() =
+        Some((note.file_path.clone(), reached_tx, release_rx));
+
+    let typed = format!("{PRELUDE}\n\n{TYPED_HERE}");
+    let save = d.engine.update_note_body_from(&note, &given.base, &typed);
+    let meanwhile = async {
+        reached.await.unwrap();
+        // What a sync's apply would write: it cannot land inside the save.
+        let pool = d.engine.storage().pool().clone();
+        let apply = tokio::spawn(async move {
+            sqlx::query("UPDATE note_bodies SET body = ? WHERE note_id = ?")
+                .bind(THERE)
+                .bind(created.id)
+                .execute(&pool)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!apply.is_finished(), "a write landed inside the save");
+        release.send(()).unwrap();
+        apply.await
+    };
+    let (saved, applied) = tokio::join!(save, meanwhile);
+    saved.unwrap();
+    applied.unwrap().unwrap();
+    let indexed = d.engine.storage().indexed_body(note.id).await.unwrap();
+    assert_eq!(
+        indexed.as_deref(),
+        Some(THERE),
+        "the later write landed after"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_that_fails_keeps_no_notice_and_its_conflict_is_kept_by_the_next() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b, _) = noted_pair(&server).await;
+    clash(&a, &b, &server).await;
+
+    server.refuse_appends(Some(RefusalCode::NotEntitled));
+    assert!(
+        super::engine_tests::sync_with(&b, &server, Receiver::default())
+            .await
+            .is_err()
+    );
+    assert!(b.engine.sync_notices().await.unwrap().is_empty());
+    server.refuse_appends(None);
+
+    let got = sync(&b, &server).await;
+    assert!(!got.conflicts.is_empty(), "{got:?}");
+    let listed = b.engine.sync_notices().await.unwrap();
+    assert!(
+        listed.iter().any(|n| is_body_conflict(&n.told)),
+        "{listed:?}"
+    );
 }

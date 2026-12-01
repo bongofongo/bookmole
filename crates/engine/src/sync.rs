@@ -903,7 +903,9 @@ pub use hosted::{
     DEFAULT_SERVER, DEFAULT_SITE, HostedLink, HostedLinkAbandoned, HostedLinkStage,
     HostedLinkStarted, HostedLinkStatus,
 };
-pub use notices::{KEPT_PER_KIND as SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
+pub use notices::{
+    KEPT_PER_KIND as SYNC_NOTICES_PER_KIND, SyncNotice, SyncNoticeMark, SyncStops, SyncTold,
+};
 pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{

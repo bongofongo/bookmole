@@ -201,26 +201,8 @@ impl Storage {
         file_sha256: Option<&str>,
         body_sha256: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO note_files (path, note_id, title, file_sha256, body_sha256, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(path) DO UPDATE SET note_id = excluded.note_id,
-                 title = excluded.title, file_sha256 = excluded.file_sha256,
-                 body_sha256 = excluded.body_sha256, at = excluded.at",
-        )
-        .bind(path)
-        .bind(note_id)
-        .bind(title)
-        .bind(file_sha256)
-        .bind(body_sha256)
-        .bind(now_unix())
-        .execute(self.pool())
-        .await?;
-        sqlx::query("DELETE FROM note_files_looked WHERE note_id = ?")
-            .bind(note_id)
-            .execute(self.pool())
-            .await?;
-        Ok(())
+        let mut conn = self.pool().acquire().await?;
+        record_note_file_in(&mut conn, path, note_id, title, file_sha256, body_sha256).await
     }
 
     /// Records that note `note_id`'s file at `path` was looked at and left as it was.
@@ -468,4 +450,35 @@ impl Storage {
         .fetch_all(self.pool())
         .await?)
     }
+}
+
+/// [`Storage::record_note_file`] on a connection the caller holds, as inside its transaction.
+pub(crate) async fn record_note_file_in(
+    conn: &mut SqliteConnection,
+    path: &str,
+    note_id: i64,
+    title: &str,
+    file_sha256: Option<&str>,
+    body_sha256: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO note_files (path, note_id, title, file_sha256, body_sha256, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(path) DO UPDATE SET note_id = excluded.note_id,
+             title = excluded.title, file_sha256 = excluded.file_sha256,
+             body_sha256 = excluded.body_sha256, at = excluded.at",
+    )
+    .bind(path)
+    .bind(note_id)
+    .bind(title)
+    .bind(file_sha256)
+    .bind(body_sha256)
+    .bind(now_unix())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM note_files_looked WHERE note_id = ?")
+        .bind(note_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }

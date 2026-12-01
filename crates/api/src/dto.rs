@@ -8293,11 +8293,12 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub late_work_moved_books: Option<Vec<MovedWorkDto>>,
-    /// The ids of the notices this sync kept of what it told, as `SyncNotices` lists them until
-    /// marked seen: a frontend that shows this outcome marks them seen with
-    /// `MarkSyncNoticesSeen`. Empty from a build that does not say.
+    /// The notices this sync kept of what it told, as `SyncNotices` lists them until marked
+    /// seen: a frontend that shows this outcome passes them to `MarkSyncNoticesSeen`. `null`
+    /// from a build that does not say.
     #[serde(default)]
-    pub notices: Vec<i64>,
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub notices: Option<Vec<SyncNoticeMarkDto>>,
 }
 
 /// A new book in Recently deleted holding work written here on a book another device removed for
@@ -8622,7 +8623,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             removed_elsewhere: Some(map_vec(removed_elsewhere)),
             late_work_moved: Some(late_work_moved.iter().map(|m| m.book_id).collect()),
             late_work_moved_books: Some(map_vec(late_work_moved)),
-            notices,
+            notices: Some(map_vec(notices)),
         }
     }
 }
@@ -9479,8 +9480,11 @@ pub enum SyncToldDto {
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncNoticeDto {
-    /// Stable while kept: a sync telling the same thing again keeps the id and refreshes `at`.
+    /// Stable while kept: a sync telling the same thing again keeps the id, and gives it a
+    /// greater `rev` and a new `at`.
     pub id: i64,
+    /// Which telling this is; give it back with the id to mark the notice seen.
+    pub rev: i64,
     /// Unix seconds of the sync that last told it.
     pub at: i64,
     pub told: SyncToldDto,
@@ -9499,6 +9503,7 @@ impl From<bookmole::SyncNotice> for SyncNoticeDto {
     fn from(n: bookmole::SyncNotice) -> Self {
         let bookmole::SyncNotice {
             id,
+            rev,
             at,
             told,
             place,
@@ -9529,12 +9534,40 @@ impl From<bookmole::SyncNotice> for SyncNoticeDto {
         };
         SyncNoticeDto {
             id,
+            rev,
             at,
             told,
             book: place.book.map(Into::into),
             note: place.note.map(Into::into),
             place_removed,
         }
+    }
+}
+
+/// A notice as it was shown, to mark it seen: `id` and `rev` as `SyncNotices` or a sync's
+/// outcome gave them. One told again since has a greater `rev` and stays.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNoticeMarkDto {
+    pub id: i64,
+    pub rev: i64,
+}
+
+impl From<bookmole::SyncNoticeMark> for SyncNoticeMarkDto {
+    fn from(m: bookmole::SyncNoticeMark) -> Self {
+        let bookmole::SyncNoticeMark { id, rev } = m;
+        SyncNoticeMarkDto { id, rev }
+    }
+}
+
+impl From<SyncNoticeMarkDto> for bookmole::SyncNoticeMark {
+    fn from(m: SyncNoticeMarkDto) -> Self {
+        let SyncNoticeMarkDto { id, rev } = m;
+        bookmole::SyncNoticeMark { id, rev }
     }
 }
 

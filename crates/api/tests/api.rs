@@ -4770,12 +4770,65 @@ async fn sync_notices_are_empty_and_marking_none_seen_is_fine_where_nothing_sync
     }
     assert!(matches!(
         ok(api
-            .dispatch(Request::MarkSyncNoticesSeen { ids: vec![7] })
+            .dispatch(Request::MarkSyncNoticesSeen {
+                notices: vec![bookmole_api::SyncNoticeMarkDto { id: 7, rev: 1 }]
+            })
             .await),
         Response::Unit
     ));
     assert!(matches!(
-        ok(api.dispatch(Request::MarkAllSyncNoticesSeen).await),
+        ok(api
+            .dispatch(Request::MarkAllSyncNoticesSeen { up_to: 1 })
+            .await),
+        Response::Unit
+    ));
+}
+
+#[tokio::test]
+async fn an_annotation_saved_over_one_it_was_not_given_is_refused_with_the_one_stored() {
+    let (api, _tmp) = api().await;
+    let book_id = seed(&api).await;
+    let Response::Highlight(Some(h)) = ok(api
+        .dispatch(Request::CreateHighlight {
+            book_id,
+            text: "a Saint Theresa, foundress of nothing".into(),
+            page: None,
+            chapter: None,
+        })
+        .await)
+    else {
+        panic!("a highlight");
+    };
+    api.set_annotation(h.id, Some("Written elsewhere."))
+        .await
+        .unwrap();
+
+    let refused = api
+        .dispatch(Request::SetAnnotationFrom {
+            highlight_id: h.id,
+            was: None,
+            annotation: Some("Typed here.".into()),
+        })
+        .await;
+    let Err(e) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.code, ErrorCode::ChangedSinceRead);
+    assert_eq!(
+        e.detail,
+        Some(bookmole_api::ApiErrorDetail::Annotation {
+            annotation: Some("Written elsewhere.".into())
+        })
+    );
+
+    assert!(matches!(
+        ok(api
+            .dispatch(Request::SetAnnotationFrom {
+                highlight_id: h.id,
+                was: Some("Written elsewhere.".into()),
+                annotation: Some("Typed here, after both.".into()),
+            })
+            .await),
         Response::Unit
     ));
 }

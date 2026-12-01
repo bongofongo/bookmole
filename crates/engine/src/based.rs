@@ -4,9 +4,11 @@
 
 use crate::Engine;
 use crate::error::{EngineError, Result};
+use sqlx::SqliteConnection;
+
 use crate::notebook::{parts_of, refuse_marker};
-use crate::notes::{self, NotePart};
-use crate::storage::NoteRecord;
+use crate::notes::{self, NotePart, sha256_hex};
+use crate::storage::{NoteRecord, record_note_file_in, reindex_note_in};
 
 /// A note's body with its base: what a save from this body names to say what it was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,54 +56,171 @@ pub fn holds_version_markers(text: &str) -> bool {
         .any(|l| matches!(l.trim_end(), MINE | THEIRS | END))
 }
 
+/// Where a note's text stands for a save from a base: its file, and the text another device
+/// sent that is not yet written to the file, where that differs.
+struct Standing {
+    file: String,
+    arrived: Option<String>,
+}
+
+impl Standing {
+    async fn read(conn: &mut SqliteConnection, note_id: i64, content: &str) -> Result<Self> {
+        let file = notes::note_body(content).trim_end().to_owned();
+        let due: Option<i64> = sqlx::query_scalar("SELECT 1 FROM note_files_due WHERE note_id = ?")
+            .bind(note_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let arrived = match due {
+            Some(_) => {
+                sqlx::query_scalar::<_, String>("SELECT body FROM note_bodies WHERE note_id = ?")
+                    .bind(note_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .map(|b| b.trim_end().to_owned())
+                    .filter(|b| *b != file)
+            }
+            None => None,
+        };
+        Ok(Standing { file, arrived })
+    }
+
+    /// The base of what the reader is shown: the file.
+    fn file_base(&self) -> String {
+        notes::body_sha256(&self.file)
+    }
+
+    /// The base of the file and the arrived text together, given only with the refusal that
+    /// shows the arrived text: a save from it is a reader's answer to both.
+    fn both_base(&self, arrived: &str) -> String {
+        sha256_hex(
+            format!(
+                "{}\n{}",
+                notes::body_sha256(&self.file),
+                notes::body_sha256(arrived)
+            )
+            .as_bytes(),
+        )
+    }
+
+    /// The text a save from `base` builds on, or the refusal that shows what it did not see.
+    fn check(self, note_id: i64, base: &str) -> Result<String> {
+        let refuse = |body: String, base: String| EngineError::ChangedSinceRead {
+            what: format!("note {note_id}"),
+            now: Box::new(StoredNow::NoteBody(BasedBody { body, base })),
+        };
+        let file_base = self.file_base();
+        match self.arrived {
+            None if base == file_base => Ok(self.file),
+            None => Err(refuse(self.file, file_base)),
+            Some(ref arrived) => {
+                let both = self.both_base(arrived);
+                if base == both {
+                    Ok(self.arrived.unwrap_or_default())
+                } else if base == file_base {
+                    Err(refuse(self.arrived.unwrap_or_default(), both))
+                } else {
+                    Err(refuse(self.file, file_base))
+                }
+            }
+        }
+    }
+}
+
+/// Holds a based save after its check, until the test answers.
+#[cfg(test)]
+pub(crate) static SAVE_PAUSE: std::sync::Mutex<Option<SavePause>> = std::sync::Mutex::new(None);
+
+/// The note's path, told when the save reaches its pause, and the answer that ends it.
+#[cfg(test)]
+pub(crate) type SavePause = (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 impl Engine {
-    /// A note's body as a save from a base compares it: the file's (the origin), except while
-    /// another device's text has arrived and is not yet written to the file, when it is that
-    /// text.
-    async fn stored_body(&self, note: &NoteRecord) -> Result<String> {
-        if self.storage.note_file_due(note.id).await?.is_some()
-            && let Some(arrived) = self.storage.indexed_body(note.id).await?
-        {
-            return Ok(arrived.trim_end().to_owned());
-        }
-        self.note_body(note)
-    }
-
-    /// A note's body and its base, for an editor that saves with
-    /// [`Engine::update_note_body_from`].
+    /// A note's body as its file holds it, and the base a save from it names. While another
+    /// device's text has arrived and is not yet in the file, a save from this base is refused
+    /// with that text, so the reader sees both before anything is written.
     pub async fn note_body_based(&self, note: &NoteRecord) -> Result<BasedBody> {
-        Ok(BasedBody::of(&self.stored_body(note).await?))
+        Ok(BasedBody::of(&self.note_body(note)?))
     }
 
-    async fn check_base(&self, note: &NoteRecord, base: &str) -> Result<String> {
-        let now = self.stored_body(note).await?;
-        if notes::body_sha256(&now) == base {
-            return Ok(now);
+    /// Checks `base` and writes what `make` builds on the text it names, in one write
+    /// transaction: a sync cannot apply between the check and the write.
+    async fn save_from(
+        &self,
+        note: &NoteRecord,
+        base: &str,
+        make: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<String> {
+        let file = self.owned_note_file(note).await?;
+        let mut tx = self.storage.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let content = std::fs::read_to_string(&file)?;
+        let standing = Standing::read(&mut tx, note.id, &content).await?;
+        let was = standing
+            .arrived
+            .clone()
+            .unwrap_or_else(|| standing.file.clone());
+        let on = standing.check(note.id, base)?;
+        #[cfg(test)]
+        {
+            let pause = SAVE_PAUSE
+                .lock()
+                .unwrap()
+                .take_if(|(path, ..)| *path == note.file_path);
+            if let Some((_, reached, release)) = pause {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
         }
-        Err(EngineError::ChangedSinceRead {
-            what: format!("note {}", note.id),
-            now: Box::new(StoredNow::NoteBody(BasedBody::of(&now))),
-        })
+        let next = make(&on)?;
+        let body = next.trim_end();
+        notes::check_body_growth(body, Some(&was))?;
+        let written = notes::with_body(&content, body);
+        std::fs::write(&file, &written)?;
+        reindex_note_in(
+            &mut tx,
+            note.id,
+            &note.title,
+            body,
+            &notes::extract_wikilinks(body),
+        )
+        .await?;
+        record_note_file_in(
+            &mut tx,
+            &note.file_path,
+            note.id,
+            &note.title,
+            Some(&sha256_hex(written.as_bytes())),
+            &notes::body_sha256(body),
+        )
+        .await?;
+        sqlx::query("DELETE FROM note_files_due WHERE note_id = ?")
+            .bind(note.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(body.to_owned())
     }
 
-    /// [`Engine::update_note_body`], only while the note's body is still the one `base` names.
-    /// Otherwise nothing is written and the error is [`EngineError::ChangedSinceRead`] with the
-    /// body stored now and its base, from which a save succeeds. Answers the body saved and its
-    /// base.
+    /// [`Engine::update_note_body`], only while the note's text is still what `base` names.
+    /// Otherwise nothing is written and the error is [`EngineError::ChangedSinceRead`] with
+    /// the text the reader has not seen and its base, from which a save succeeds. Answers the
+    /// body saved and its base.
     pub async fn update_note_body_from(
         &self,
         note: &NoteRecord,
         base: &str,
         body: &str,
     ) -> Result<BasedBody> {
-        self.check_base(note, base).await?;
-        self.update_note_body(note, body).await?;
-        Ok(BasedBody::of(body))
+        let saved = self.save_from(note, base, |_| Ok(body.to_owned())).await?;
+        Ok(BasedBody::of(&saved))
     }
 
-    /// [`Engine::update_note_part`], only while the note's whole body is still the one `base`
-    /// names; refused as [`Engine::update_note_body_from`] is. Answers every part and the new
-    /// base.
+    /// [`Engine::update_note_part`], only while the note's text is still what `base` names;
+    /// refused as [`Engine::update_note_body_from`] is. The part is replaced in the text the
+    /// base names. Answers every part and the new base.
     pub async fn update_note_part_from(
         &self,
         note_id: i64,
@@ -111,14 +230,16 @@ impl Engine {
     ) -> Result<(Vec<NotePart>, String)> {
         refuse_marker(body)?;
         let note = self.note_or_not_found(note_id).await?;
-        let now = self.check_base(&note, base).await?;
-        let next = usize::try_from(n - 1)
-            .ok()
-            .and_then(|i| notes::replace_part(&now, i, body))
-            .ok_or_else(|| EngineError::NotFound(format!("part {n} of note {note_id}")))?;
-        self.write_note_body(&note, &next).await?;
-        let next = BasedBody::of(&next);
-        Ok((parts_of(&note, &next.body), next.base))
+        let saved = self
+            .save_from(&note, base, |on| {
+                usize::try_from(n - 1)
+                    .ok()
+                    .and_then(|i| notes::replace_part(on, i, body))
+                    .ok_or_else(|| EngineError::NotFound(format!("part {n} of note {note_id}")))
+            })
+            .await?;
+        let saved = BasedBody::of(&saved);
+        Ok((parts_of(&note, &saved.body), saved.base))
     }
 
     /// [`Engine::set_annotation`], only while the annotation is still `was` (blank counting as
