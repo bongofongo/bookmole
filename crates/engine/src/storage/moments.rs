@@ -262,6 +262,7 @@ impl Storage {
                FROM readings r
                JOIN books b ON b.id = r.book_id
               WHERE r.finished_at IS NOT NULL
+                AND b.removed_at IS NULL
                 AND r.finished_at >= b.created_at
                 AND r.finished_at >= ?",
         )
@@ -305,6 +306,7 @@ impl Storage {
                FROM earliest f
                JOIN books b ON b.id = f.book_id
               WHERE f.at IS NOT NULL
+                AND b.removed_at IS NULL
                 AND f.at >= b.created_at
                 AND f.at >= ?",
         )
@@ -337,6 +339,7 @@ impl Storage {
                    JOIN notes t ON t.id = l.to_note
                    JOIN books rb ON rb.id = t.book_id
                   WHERE r.kind = 'reflection'
+                    AND rb.removed_at IS NULL
                     AND (r.book_id IS NULL OR t.book_id <> r.book_id)
                   GROUP BY r.id, t.book_id
              )
@@ -368,6 +371,7 @@ impl Storage {
                FROM reading_events e
                JOIN books b ON b.id = e.book_id
               WHERE e.day >= date(b.created_at, 'unixepoch')
+                AND b.removed_at IS NULL
                 AND e.day >= date(?, 'unixepoch')
               ORDER BY e.day ASC",
         )

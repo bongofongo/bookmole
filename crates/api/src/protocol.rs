@@ -105,6 +105,8 @@ pub enum Request {
     CurrentlyReading {
         limit: i64,
     },
+    /// Deletes a book at once, with its cover and the ebook files it owned in the content store.
+    /// A reader removing a book asks `RemoveBook`, which keeps it in Recently deleted.
     DeleteBook {
         id: i64,
     },
@@ -1316,6 +1318,27 @@ pub enum Request {
     SetAutomaticSync {
         on: bool,
     },
+    /// Puts a book in Recently deleted, on every device: it leaves every listing, search, count
+    /// and export, and everything of it is kept (readings, highlights, copies, files on every
+    /// device that holds them and on the server, covers, list places; its notes stay notes) until
+    /// it is restored or its 30 days are over. Removing it again changes nothing. Answered with
+    /// `RemovedBook`, or `not_found`.
+    RemoveBook {
+        id: i64,
+    },
+    /// Brings a book back from Recently deleted with everything it had, from any device. Answered
+    /// with `Bool`: false when it was not there; `not_found` for no such book.
+    RestoreBook {
+        id: i64,
+    },
+    /// Every book in Recently deleted, latest removal first, each with the earliest it may go
+    /// for good. Answered with `RemovedBooks`.
+    RemovedBooks,
+    /// One book as it stands in Recently deleted, `null` when it is in the library. Answered with
+    /// `BookRemoval`, or `not_found`.
+    BookRemoval {
+        id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1504,6 +1527,9 @@ pub enum Response {
     StoreLocationCheck(StoreLocationCheckDto),
     SyncIfDue(SyncIfDueDto),
     SyncSchedule(SyncScheduleDto),
+    RemovedBook(RemovedBookDto),
+    RemovedBooks(Vec<RemovedBookDto>),
+    BookRemoval(Option<RemovedBookDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

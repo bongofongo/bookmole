@@ -35,13 +35,15 @@ macro_rules! entry_order {
 }
 const ENTRY_ORDER: &str = entry_order!();
 
-/// Each entry's place in `ENTRY_ORDER`, 0-based: what `position` holds once the list is compact.
+/// Each entry's place in `ENTRY_ORDER`, 0-based, among the entries whose books are not in
+/// Recently deleted: what `position` holds once the list is compact and nothing on it is removed.
 /// Callers narrow it to the lists they read and join it, so the rank always counts a whole list
 /// whatever filter the outer query applies.
 const RANKED: &str = concat!(
     "SELECT e.list_id, e.book_id, row_number() OVER (PARTITION BY e.list_id ORDER BY ",
     entry_order!(),
-    ") - 1 AS rank FROM book_list_entries e JOIN books ON books.id = e.book_id"
+    ") - 1 AS rank FROM book_list_entries e \
+     JOIN books ON books.id = e.book_id AND books.removed_at IS NULL"
 );
 
 const LIST_COLUMNS: &str = "id, name, description, source, source_ref, created_at, updated_at";
@@ -333,9 +335,11 @@ impl Storage {
         let in_lib = in_library_sql(IN_LIBRARY_BOOK);
         let sql = format!(
             "SELECT {LIST_COLUMNS}, \
-               (SELECT count(*) FROM book_list_entries e WHERE e.list_id = book_lists.id) AS n, \
                (SELECT count(*) FROM book_list_entries e JOIN books ON books.id = e.book_id \
-                 WHERE e.list_id = book_lists.id AND NOT ({in_lib})) AS n_out, \
+                 WHERE e.list_id = book_lists.id AND books.removed_at IS NULL) AS n, \
+               (SELECT count(*) FROM book_list_entries e JOIN books ON books.id = e.book_id \
+                 WHERE e.list_id = book_lists.id AND books.removed_at IS NULL \
+                   AND NOT ({in_lib})) AS n_out, \
                (SELECT count(*) FROM book_list_entries e JOIN books ON books.id = e.book_id \
                  WHERE e.list_id = book_lists.id AND ({in_lib})) AS n_in \
              FROM book_lists ORDER BY {order}"
@@ -360,7 +364,7 @@ impl Storage {
         let sql = format!(
             "SELECT {BOOK_COLUMNS} {BOOK_FROM} \
              JOIN book_list_entries e ON e.book_id = books.id \
-             WHERE e.list_id = ? ORDER BY {ENTRY_ORDER} LIMIT ?"
+             WHERE e.list_id = ? AND books.removed_at IS NULL ORDER BY {ENTRY_ORDER} LIMIT ?"
         );
         let rows = sqlx::query(&sql)
             .bind(list_id)
@@ -478,7 +482,21 @@ impl Storage {
             )));
         };
         ids.remove(from);
-        ids.insert(to.min(ids.len()), book_id);
+        // `to` counts the entries shown; those of books in Recently deleted keep their places.
+        let hidden: Vec<i64> = sqlx::query_scalar(
+            "SELECT e.book_id FROM book_list_entries e JOIN books ON books.id = e.book_id
+              WHERE e.list_id = ? AND books.removed_at IS NOT NULL",
+        )
+        .bind(list_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let at = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !hidden.contains(b))
+            .nth(to)
+            .map_or(ids.len(), |(i, _)| i);
+        ids.insert(at, book_id);
         renumber(&mut tx, list_id, &ids).await?;
         touch(&mut tx, list_id).await?;
         tx.commit().await?;
@@ -517,7 +535,8 @@ impl Storage {
             "WITH r AS ({RANKED} WHERE list_id IN \
                  (SELECT list_id FROM book_list_entries WHERE book_id = ?1)) \
              SELECT l.id, l.name, r.rank AS position, e.note, \
-               (SELECT count(*) FROM book_list_entries x WHERE x.list_id = l.id) AS size \
+               (SELECT count(*) FROM book_list_entries x JOIN books xb ON xb.id = x.book_id \
+                 WHERE x.list_id = l.id AND xb.removed_at IS NULL) AS size \
              FROM book_list_entries e JOIN book_lists l ON l.id = e.list_id \
              JOIN r ON r.list_id = e.list_id AND r.book_id = e.book_id \
              WHERE e.book_id = ?1 ORDER BY l.name COLLATE NOCASE ASC, l.id ASC"
@@ -556,6 +575,7 @@ impl Storage {
     pub(crate) async fn shelf_suggestions(&self, preview: usize) -> Result<Vec<ShelfSuggestion>> {
         let rows = sqlx::query(
             "SELECT bt.tag AS tag, count(*) AS n FROM book_tags bt \
+             JOIN books ON books.id = bt.book_id AND books.removed_at IS NULL \
              WHERE bt.source = ? \
                AND NOT EXISTS (SELECT 1 FROM book_lists l \
                                 WHERE l.source = bt.source AND l.source_ref = bt.tag) \
@@ -598,7 +618,7 @@ impl Storage {
         let sql = format!(
             "SELECT {BOOK_COLUMNS} {BOOK_FROM} \
              JOIN book_tags bt ON bt.book_id = books.id \
-             WHERE bt.source = ? AND bt.tag = ? \
+             WHERE bt.source = ? AND bt.tag = ? AND books.removed_at IS NULL \
              ORDER BY bt.rowid ASC, COALESCE(books.sort_title, books.title) COLLATE NOCASE, \
                       books.id LIMIT ?"
         );

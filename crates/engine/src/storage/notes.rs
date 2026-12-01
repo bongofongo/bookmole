@@ -954,8 +954,9 @@ impl Storage {
                                   WHERE finished_at IS NULL AND status = 'reading'))
                         AS connected
              FROM highlights h
-             WHERE h.created_at < ? AND trim(h.text) <> ''
-             ORDER BY h.id"
+             WHERE h.created_at < ? AND trim(h.text) <> '' AND {shown}
+             ORDER BY h.id",
+            shown = super::present_sql("h.book_id")
         );
         let rows = sqlx::query(&sql)
             .bind(rest_start)

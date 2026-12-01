@@ -255,7 +255,7 @@ impl Storage {
                           WHERE e.book_id = j.value
                           ORDER BY bl.name COLLATE NOCASE, bl.id) l) AS lists
                FROM json_each(?) j
-              WHERE EXISTS (SELECT 1 FROM books b WHERE b.id = j.value)
+              WHERE EXISTS (SELECT 1 FROM books b WHERE b.id = j.value AND b.removed_at IS NULL)
               ORDER BY j.key",
             in_library_sql("j.value")
         );
@@ -283,7 +283,7 @@ impl Storage {
         let sql = format!(
             "SELECT books.id, books.title, books.authors, books.isbn_13, books.isbn_10,
                     books.openlibrary_key, books.googlebooks_id, {} AS in_library
-               FROM books ORDER BY books.id",
+               FROM books WHERE books.removed_at IS NULL ORDER BY books.id",
             in_library_sql("books.id")
         );
         let rows = sqlx::query(&sql).fetch_all(self.pool()).await?;
@@ -304,18 +304,21 @@ impl Storage {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let external = sqlx::query("SELECT source, external_id, book_id FROM external_ids")
-            .fetch_all(self.pool())
-            .await?
-            .iter()
-            .map(|r| {
-                Ok((
-                    r.try_get("source")?,
-                    r.try_get("external_id")?,
-                    r.try_get("book_id")?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let external = sqlx::query(&format!(
+            "SELECT source, external_id, book_id FROM external_ids WHERE {}",
+            super::present_sql("external_ids.book_id")
+        ))
+        .fetch_all(self.pool())
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get("source")?,
+                r.try_get("external_id")?,
+                r.try_get("book_id")?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
         Ok(LibraryIdentities { books, external })
     }
 }

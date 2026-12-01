@@ -29,7 +29,8 @@ pub enum StatusFilter {
     NoReading,
 }
 
-/// `Default` is every book, so filtered and unfiltered calls share one path.
+/// `Default` is every book but those in Recently deleted, so filtered and unfiltered calls share
+/// one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BookFilter {
     pub status: Option<StatusFilter>,
@@ -57,12 +58,17 @@ pub enum LibraryScope {
 }
 
 impl LibraryScope {
+    /// Every scope leaves out books in Recently deleted.
     pub(crate) fn clause(self, book_id: &str) -> Option<String> {
-        match self {
-            LibraryScope::All => None,
-            LibraryScope::InLibrary => Some(super::in_library_sql(book_id)),
-            LibraryScope::NotInLibrary => Some(format!("NOT {}", super::in_library_sql(book_id))),
-        }
+        Some(match self {
+            LibraryScope::All => super::present_sql(book_id),
+            LibraryScope::InLibrary => super::in_library_sql(book_id),
+            LibraryScope::NotInLibrary => format!(
+                "{} AND NOT {}",
+                super::present_sql(book_id),
+                super::in_library_sql(book_id)
+            ),
+        })
     }
 }
 
@@ -300,9 +306,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_filter_writes_no_clause() {
+    fn an_empty_filter_leaves_out_only_books_in_recently_deleted() {
         let p = BookFilter::default().predicate();
-        assert!(p.sql.is_empty());
+        assert_eq!(p.sql, "WHERE books.removed_at IS NULL");
         assert!(p.binds.is_empty());
         assert!(BookFilter::default().is_empty());
     }
@@ -314,7 +320,7 @@ mod tests {
             ..Default::default()
         }
         .predicate();
-        assert_eq!(p.sql, "WHERE cur.id IS NULL");
+        assert_eq!(p.sql, "WHERE cur.id IS NULL AND books.removed_at IS NULL");
         assert!(
             !p.sql.contains("status"),
             "no reading must not be spelled as a status value: {}",

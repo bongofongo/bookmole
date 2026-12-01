@@ -27,14 +27,15 @@ pub fn touched_sql(book_id: &str) -> String {
     )
 }
 
-/// SQL: is this book in the library? A copy whose `have_now` is not explicitly false, or any copy
-/// and
-/// touched. `have_now` is three-valued: only an explicit `false` removes a copy from the reckoning.
+/// SQL: is this book in the library? Not in Recently deleted, and a copy whose `have_now` is not
+/// explicitly false, or any copy and touched. `have_now` is three-valued: only an explicit
+/// `false` removes a copy from the reckoning.
 pub fn in_library_sql(book_id: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM copies il_c \
+        "({} AND (EXISTS (SELECT 1 FROM copies il_c \
                    WHERE il_c.book_id = {book_id} AND (il_c.have_now IS NULL OR il_c.have_now <> 0)) \
-          OR (EXISTS (SELECT 1 FROM copies il_a WHERE il_a.book_id = {book_id}) AND {}))",
+          OR (EXISTS (SELECT 1 FROM copies il_a WHERE il_a.book_id = {book_id}) AND {})))",
+        super::removals::present_sql(book_id),
         touched_sql(book_id)
     )
 }

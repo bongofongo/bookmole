@@ -71,7 +71,9 @@ impl Storage {
                LEFT JOIN notes rv ON rv.reading_id = readings.id AND rv.kind = 'review'
                LEFT JOIN review_ratings rr ON rr.note_id = rv.id
                LEFT JOIN rating_scales s ON s.id = rr.scale_id
-              ORDER BY {mine}"
+              WHERE {shown}
+              ORDER BY {mine}",
+            shown = super::present_sql("readings.book_id")
         );
         let rows = sqlx::query(&sql).fetch_all(self.pool()).await?;
         rows.iter()
@@ -94,11 +96,12 @@ impl Storage {
         from: Option<&str>,
         to: Option<&str>,
     ) -> Result<Vec<DayFact>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT book_id, day, minutes, pages, source FROM reading_events
-              WHERE (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2)
+              WHERE (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2) AND {}
               ORDER BY day, book_id, source",
-        )
+            super::present_sql("reading_events.book_id")
+        ))
         .bind(from)
         .bind(to)
         .fetch_all(self.pool())
@@ -118,11 +121,12 @@ impl Storage {
 
     /// A `ko_datetime` that cannot be read falls back to when the row was stored.
     pub(crate) async fn passage_stamps(&self) -> Result<Vec<MarkStamp>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT id, book_id, reading_id, source,
                     COALESCE(CAST(strftime('%s', ko_datetime) AS INTEGER), created_at) AS at
-               FROM highlights ORDER BY id",
-        )
+               FROM highlights WHERE {} ORDER BY id",
+            super::present_sql("highlights.book_id")
+        ))
         .fetch_all(self.pool())
         .await?;
         rows.iter()

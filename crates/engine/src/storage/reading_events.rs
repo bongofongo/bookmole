@@ -428,18 +428,20 @@ impl Storage {
         let (from, to) = (range.from(), range.to());
         let (start, end) = range.unix_bounds();
 
-        let books_finished: i64 = sqlx::query_scalar(
+        let books_finished: i64 = sqlx::query_scalar(&format!(
             "SELECT count(*) FROM readings
-              WHERE finished_at >= ? AND finished_at < ?",
-        )
+              WHERE finished_at >= ? AND finished_at < ? AND {}",
+            super::present_sql("readings.book_id")
+        ))
         .bind(start)
         .bind(end)
         .fetch_one(self.pool())
         .await?;
 
-        let activity_days: i64 = sqlx::query_scalar(
-            "SELECT count(DISTINCT day) FROM reading_events WHERE day BETWEEN ? AND ?",
-        )
+        let activity_days: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(DISTINCT day) FROM reading_events WHERE day BETWEEN ? AND ? AND {}",
+            super::present_sql("reading_events.book_id")
+        ))
         .bind(from)
         .bind(to)
         .fetch_one(self.pool())
@@ -462,10 +464,11 @@ impl Storage {
         .fetch_one(self.pool())
         .await?;
 
-        let totals = sqlx::query(
+        let totals = sqlx::query(&format!(
             "SELECT sum(minutes) AS minutes, sum(pages) AS pages
-               FROM reading_events WHERE day BETWEEN ? AND ?",
-        )
+               FROM reading_events WHERE day BETWEEN ? AND ? AND {}",
+            super::present_sql("reading_events.book_id")
+        ))
         .bind(from)
         .bind(to)
         .fetch_one(self.pool())
@@ -483,16 +486,17 @@ impl Storage {
     }
 
     pub(crate) async fn activity_by_day(&self, range: &DayRange) -> Result<Vec<DayActivity>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT day,
                     count(DISTINCT book_id) AS books,
                     sum(minutes)            AS minutes,
                     sum(pages)              AS pages
                FROM reading_events
-              WHERE day BETWEEN ? AND ?
+              WHERE day BETWEEN ? AND ? AND {}
               GROUP BY day
               ORDER BY day ASC",
-        )
+            super::present_sql("reading_events.book_id")
+        ))
         .bind(range.from())
         .bind(range.to())
         .fetch_all(self.pool())
@@ -512,17 +516,18 @@ impl Storage {
     /// Grouped by `substr(day, 1, 7)`; a month at the range edge covers only its days inside the
     /// range. Not derivable from `activity_by_day`: `None` minutes and distinct `books` do not sum.
     pub(crate) async fn activity_by_month(&self, range: &DayRange) -> Result<Vec<MonthActivity>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT substr(day, 1, 7)    AS month,
                     count(DISTINCT book_id) AS books,
                     count(DISTINCT day)     AS activity_days,
                     sum(minutes)            AS minutes,
                     sum(pages)              AS pages
                FROM reading_events
-              WHERE day BETWEEN ? AND ?
+              WHERE day BETWEEN ? AND ? AND {}
               GROUP BY month
               ORDER BY month ASC",
-        )
+            super::present_sql("reading_events.book_id")
+        ))
         .bind(range.from())
         .bind(range.to())
         .fetch_all(self.pool())

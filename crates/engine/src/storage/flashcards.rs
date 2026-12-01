@@ -59,9 +59,9 @@ impl Storage {
         include_exported: bool,
     ) -> Result<Vec<FlashcardRow>> {
         let filter = if include_exported {
-            ""
+            "WHERE b.removed_at IS NULL"
         } else {
-            "WHERE f.exported = 0"
+            "WHERE b.removed_at IS NULL AND f.exported = 0"
         };
         let sql = format!(
             r#"SELECT {FLASHCARD_COLUMNS}

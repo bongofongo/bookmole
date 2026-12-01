@@ -273,7 +273,7 @@ fn reading_rows_sql(sort: ReadingSort, predicate: &Predicate) -> String {
     let mine = reading_age_key("readings");
     let sibling = reading_age_key("sib");
     let join = book_current_join!();
-    let where_sql = &predicate.sql;
+    let where_sql = shown_readings(predicate);
     let order = reading_order_by(sort);
     format!(
         "SELECT {BOOK_COLUMNS}, {reading},
@@ -286,6 +286,15 @@ fn reading_rows_sql(sort: ReadingSort, predicate: &Predicate) -> String {
            FROM readings JOIN books ON books.id = readings.book_id {join}
           {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
     )
+}
+
+/// `predicate` over readings joined to their books, leaving out books in Recently deleted. The
+/// year list does not: it reads only an index, and a year offered that lists nothing is the cost.
+fn shown_readings(predicate: &Predicate) -> String {
+    match predicate.sql.strip_prefix("WHERE ") {
+        Some(rest) => format!("WHERE books.removed_at IS NULL AND ({rest})"),
+        None => "WHERE books.removed_at IS NULL".to_string(),
+    }
 }
 
 /// Keep `FROM readings` without the `books` join: alone it is served by a covering index, the join
@@ -392,7 +401,7 @@ impl Storage {
         let sql = format!(
             "SELECT {BOOK_COLUMNS}, {reading} {BOOK_FROM}
              WHERE cur.id IS NOT NULL AND cur.finished_at IS NULL
-               AND cur.status = '{STATUS_READING}'
+               AND cur.status = '{STATUS_READING}' AND books.removed_at IS NULL
              ORDER BY MAX(books.last_modified, cur.last_modified) DESC, books.id DESC
              LIMIT ?"
         );
@@ -452,7 +461,7 @@ impl Storage {
     /// field on the rows.
     pub(crate) async fn count_readings(&self, filter: &ReadingFilter) -> Result<i64> {
         let predicate = filter.predicate();
-        let where_sql = &predicate.sql;
+        let where_sql = shown_readings(&predicate);
         let sql = format!(
             "SELECT COUNT(*) FROM readings JOIN books ON books.id = readings.book_id {where_sql}"
         );

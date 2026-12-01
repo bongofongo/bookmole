@@ -8931,3 +8931,40 @@ impl From<SyncIfDue> for SyncIfDueDto {
         }
     }
 }
+
+/// A book in Recently deleted.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovedBookDto {
+    pub book: BookDto,
+    /// When it was removed, unix seconds, by the clock of the device that removed it.
+    pub removed_at: i64,
+    /// The earliest this device expects it to go for good, unix seconds. Every device counts 30
+    /// days from when it learned of the removal (or of newer work), so it may go later, never
+    /// sooner.
+    pub goes_after: i64,
+    /// Work on the book (a highlight, a note, a reading, a day read, a card, a copy) was written
+    /// or arrived after it was removed; its 30 days started again then.
+    pub newer_work: bool,
+}
+
+impl From<bookmole::RemovedBook> for RemovedBookDto {
+    fn from(r: bookmole::RemovedBook) -> Self {
+        let bookmole::RemovedBook {
+            book,
+            removed_at,
+            goes_after,
+            newer_work,
+        } = r;
+        RemovedBookDto {
+            book: book.into(),
+            removed_at,
+            goes_after,
+            newer_work,
+        }
+    }
+}

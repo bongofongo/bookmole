@@ -45,12 +45,14 @@ pub(crate) fn registry() -> Result<Registry> {
             // Covers no provider can give back; every device fetches them unasked.
             .file_fetched("reader_cover", Fetch::Automatic)
             .file_fetched("file_cover", Fetch::Automatic)
+            .field("removed_at")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
             .local_dependent("book_files", "book_id")
             .local_dependent("device_books", "book_id")
-            .local_dependent("cover_backfill", "book_id"),
+            .local_dependent("cover_backfill", "book_id")
+            .local_dependent("book_removals", "book_id"),
         Collection::minted("rating_scales", "rating_scales", "id")
             .field("name")
             .field("min")
@@ -867,6 +869,8 @@ mod not_duplicates_tests;
 mod note_file_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod removal_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
 #[cfg(any(test, feature = "internals"))]

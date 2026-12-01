@@ -881,6 +881,10 @@ async fn copies_back_fill_puts_every_book_in_the_library() {
         (None, "unrecorded".into(), "migration".into(), s(&[]))
     );
 
+    // The library's rule reads columns later versions add.
+    for m in MIGRATIONS.iter().filter(|m| m.version > COPIES) {
+        conn.apply(m).await.expect("apply migration");
+    }
     let sql = format!(
         "SELECT count(*) FROM books b WHERE {}",
         bookmole::storage::in_library_sql("b.id")

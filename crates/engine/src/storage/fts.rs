@@ -212,7 +212,8 @@ impl Storage {
             "SELECT {columns},
                     snippet(highlights_fts, -1, '>>', '<<', '…', {SNIPPET_TOKENS}) AS snip
              FROM highlights_fts JOIN highlights h ON h.id = highlights_fts.rowid
-             WHERE highlights_fts MATCH ?{scope} ORDER BY rank LIMIT ?"
+             WHERE highlights_fts MATCH ?{scope} AND {shown} ORDER BY rank LIMIT ?",
+            shown = super::present_sql("h.book_id")
         );
         let mut q = sqlx::query(&sql).bind(prepared);
         if let Some(id) = book_id {
