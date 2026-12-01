@@ -530,8 +530,7 @@ async fn planted(server: &TestServer, a: &Device, bytes: &[u8]) {
         .await
         .unwrap();
     sync(a, server).await;
-    let super::identity::Stored::Found(identity) =
-        super::identity::read(&a.engine.config.sync_identity).unwrap()
+    let super::identity::Stored::Found(identity) = a.engine.identities().read().await.unwrap()
     else {
         panic!("a syncs");
     };

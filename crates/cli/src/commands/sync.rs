@@ -6,7 +6,7 @@ use std::io::{BufRead, IsTerminal};
 
 use anyhow::{Result, anyhow, bail};
 use bookmole::{
-    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, NoteFileNotice,
+    BooksAlike, DeviceProof, DuplicateKind, Engine, EngineError, HostedLink, NoteFileNotice,
     NoteFileNoticeKind, PossibleDuplicates, ReadingsAlike, SyncDevices, SyncDue, SyncError,
     SyncFeature, SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace,
     SyncRowTooLarge, SyncSchedule, SyncStatus, UnwrittenReason,
@@ -49,14 +49,41 @@ pub enum SyncCmd {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Make a hosted library from this one, paid by a subscription on the Bookmole site, and
+    /// print its recovery code
+    ///
+    /// Prints a code and a page of the site; open the page in a browser, sign in, type the code
+    /// and choose the subscription that pays. This waits until that is done, refused or expired,
+    /// then creates the library. A library that already syncs with the hosted server is linked as
+    /// it is, as when the site no longer accepts its earlier link.
+    Link {
+        /// What to call this device on the site, in `sync status` and in `sync devices`
+        /// [default: this computer's name]
+        #[arg(long)]
+        label: Option<String>,
+        /// The site's address [default: https://bookmole.app]
+        #[arg(long)]
+        site: Option<String>,
+        /// The hosted sync server's address [default: https://sync.bookmole.app]
+        #[arg(long)]
+        server: Option<String>,
+        /// Only finish a link already confirmed on the site, as after a failure once it was
+        #[arg(long)]
+        finish: bool,
+    },
     /// What the sync server says of the library: whether its subscription is current, and the
     /// file storage it counts
     ServerStatus,
-    /// Renew a lapsed library with a new entitlement token from the sync service
+    /// Renew a lapsed library: through this device's link to the Bookmole site, or else with a
+    /// new entitlement token from the sync service
     ///
-    /// The token is read from a hidden prompt, or from the first line of stdin when that is not
-    /// a terminal; it is never an argument, and never stored or printed.
-    Renew,
+    /// A token is read from a hidden prompt, or from the first line of stdin when that is not a
+    /// terminal; it is never an argument, and never stored or printed.
+    Renew {
+        /// Read a token even where this device is linked to the site
+        #[arg(long)]
+        token: bool,
+    },
     /// The library's devices, by name; or rename or remove one
     Devices {
         #[command(subcommand)]
@@ -188,8 +215,14 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             entitlement,
         } => create(engine, &server, label, entitlement, quiet).await,
         SyncCmd::Join { server, label } => join(engine, &server, label).await,
+        SyncCmd::Link {
+            label,
+            site,
+            server,
+            finish,
+        } => link(engine, label, site, server, finish, quiet).await,
         SyncCmd::ServerStatus => server_status(engine).await,
-        SyncCmd::Renew => renew(engine).await,
+        SyncCmd::Renew { token } => renew(engine, token).await,
         SyncCmd::Devices { cmd } => match cmd.unwrap_or(DevicesCmd::List) {
             DevicesCmd::List => devices(engine).await,
             DevicesCmd::Rename { device, name } => rename(engine, &device, &name).await,
@@ -281,6 +314,22 @@ fn explain(e: EngineError) -> anyhow::Error {
             "this server keeps every device it was given"
         }
         SyncError::NotOffered(_) => "the sync service renews the library from its own side",
+        SyncError::KeychainUnavailable => {
+            "unlock the system keychain, or allow bookmole to use it, then try again; nothing was \
+             changed"
+        }
+        SyncError::NeedsHttps => "give the server's https:// address",
+        SyncError::NotLinked => {
+            "`bookmole sync link` links this device to a subscription on the Bookmole site; \
+             `bookmole sync renew --token` renews with a token instead"
+        }
+        SyncError::LinkRevoked => "run `bookmole sync link`",
+        SyncError::LinkLost => "run `bookmole sync link` again; the library keeps its id",
+        SyncError::SiteBusy { .. } => "nothing is lost; wait, then run the same command again",
+        SyncError::SiteUnavailable => {
+            "check the connection, then run the same command again; nothing is lost"
+        }
+        SyncError::SiteRefused { .. } => "update bookmole, then try again",
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")
@@ -562,12 +611,107 @@ fn bytes(n: u64) -> String {
     }
 }
 
-async fn renew(engine: &Engine) -> Result<()> {
-    let token = read_token()?;
-    let standing = engine
-        .present_sync_entitlement(&token)
-        .await
-        .map_err(explain)?;
+/// Waits this long, at most, through a site that cannot be reached or is busy, before giving up.
+const SITE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn link(
+    engine: &Engine,
+    label: Option<String>,
+    site: Option<String>,
+    server: Option<String>,
+    finish: bool,
+    quiet: bool,
+) -> Result<()> {
+    if !finish {
+        let label = label.unwrap_or_else(bookmole::default_device_name);
+        let started = engine
+            .start_hosted_link(&label, site.as_deref(), server.as_deref())
+            .await
+            .map_err(explain)?;
+        eprintln!(
+            "open {} in a browser, sign in, and type this code: {}\n\
+             type it only if you started this yourself, just now. it expires in {} minutes; \
+             waiting for it…",
+            started.verification_uri,
+            started.user_code,
+            started.expires_in.div_ceil(60)
+        );
+    }
+    let mut troubled_since: Option<std::time::Instant> = None;
+    let code = loop {
+        match engine.poll_hosted_link().await {
+            Ok(HostedLink::Pending) => troubled_since = None,
+            Ok(HostedLink::Linked(code)) => break code,
+            Ok(HostedLink::Expired) => bail!(
+                "the code expired before it was confirmed; nothing was created — run `bookmole \
+                 sync link` again"
+            ),
+            Ok(HostedLink::Denied) => bail!(
+                "the link was refused on the site; nothing was created. if you did not start it, \
+                 nothing more is needed"
+            ),
+            Ok(_) => bail!("this version cannot read the site's answer — update bookmole"),
+            Err(EngineError::Sync(
+                e @ (SyncError::SiteUnavailable | SyncError::SiteBusy { .. }),
+            )) if troubled_since.is_none_or(|t| t.elapsed() < SITE_PATIENCE) => {
+                let first = troubled_since.is_none();
+                troubled_since.get_or_insert_with(std::time::Instant::now);
+                let wait = match e {
+                    SyncError::SiteBusy { retry_after } => retry_after,
+                    _ => 5,
+                };
+                if !quiet && first {
+                    eprintln!("{e}; trying again…");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            }
+            Err(e) => {
+                let linked = matches!(
+                    &e,
+                    EngineError::Sync(SyncError::SiteUnavailable | SyncError::SiteBusy { .. })
+                );
+                let e = explain(e);
+                if linked {
+                    bail!(
+                        "{e}. if the code was already confirmed, `bookmole sync link --finish` \
+                         creates the library without a new code"
+                    );
+                }
+                return Err(e);
+            }
+        }
+    };
+    if !quiet {
+        eprintln!(
+            "linked: this library now syncs with the hosted server; `bookmole sync now` sends it.\n\
+             below is its recovery code. `bookmole sync join <server>` on another device asks \
+             for it, and whoever has it can read and change the library: keep it somewhere \
+             safe. `bookmole sync recovery-code` shows it again."
+        );
+    }
+    println!("{}", code.as_str());
+    Ok(())
+}
+
+async fn renew(engine: &Engine, with_token: bool) -> Result<()> {
+    let linked = if with_token {
+        None
+    } else {
+        match engine.renew_hosted_library().await {
+            Err(EngineError::Sync(SyncError::NotLinked)) => None,
+            renewed => Some(renewed.map_err(explain)?),
+        }
+    };
+    let standing = match linked {
+        Some(standing) => standing,
+        None => {
+            let token = read_token()?;
+            engine
+                .present_sync_entitlement(&token)
+                .await
+                .map_err(explain)?
+        }
+    };
     if standing.entitled {
         println!("the subscription is current; `bookmole sync now` sends what waited.");
     } else {

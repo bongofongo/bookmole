@@ -2016,7 +2016,7 @@ fn sent(d: &Device, server: &TestServer) -> Vec<String> {
     use fongo_sync_sqlite::core::{Gid, Value};
 
     let super::identity::Stored::Found(identity) =
-        super::identity::read(&d.root.join(super::identity::FILE_NAME)).unwrap()
+        futures::executor::block_on(d.engine.identities().read()).unwrap()
     else {
         panic!("no identity");
     };
@@ -2992,7 +2992,8 @@ async fn an_identity_an_earlier_version_stored_syncs_and_is_stored_anew() {
     let server = TestServer::default();
     let (a, b) = synced_pair(&server).await;
     let path = b.root.join(super::identity::FILE_NAME);
-    let super::identity::Stored::Found(identity) = super::identity::read(&path).unwrap() else {
+    let super::identity::Stored::Found(identity) = b.engine.identities().read().await.unwrap()
+    else {
         panic!("no identity");
     };
     let library = identity.credentials.library();
@@ -3011,7 +3012,7 @@ async fn an_identity_an_earlier_version_stored_syncs_and_is_stored_anew() {
 
     add_book(&b, "Romola").await;
     assert!(sync(&b, &server).await.sent);
-    assert_eq!(std::fs::read(&path).unwrap()[4], 2);
+    assert_eq!(std::fs::read(&path).unwrap()[4], 3);
     let SyncStatus::On(state) = b.engine.sync_status().await.unwrap() else {
         panic!("sync is not on");
     };
@@ -3400,7 +3401,7 @@ async fn an_identity_file_a_newer_version_wrote_is_left_as_it_was() {
     let code = create(&a, &server).await;
     let path = b.root.join(super::identity::FILE_NAME);
     let mut later = std::fs::read(a.root.join(super::identity::FILE_NAME)).unwrap();
-    later[4] = 3;
+    later[4] = 4;
     std::fs::write(&path, &later).unwrap();
     let needs_update =
         |r: &crate::Result<()>| matches!(r, Err(EngineError::Sync(SyncError::SchemaMismatch)));

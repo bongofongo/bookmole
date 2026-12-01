@@ -1227,6 +1227,28 @@ pub enum Request {
     DropStoredFileCopy {
         file_id: i64,
     },
+    /// Starts linking this library to a subscription on the hosted site: answers the code to show
+    /// and the page to open. `site` defaults to `https://bookmole.app` and `server`, the hosted
+    /// sync server, to `https://sync.bookmole.app`; give them to use another. A library that
+    /// already syncs with `server` is linked as it is (after `hosted_link_revoked`), one syncing
+    /// elsewhere is `sync_already_on`. Safe to repeat: the library id stays. Then
+    /// `PollHostedLink` until it answers other than `pending`. Answered with `HostedLinkStarted`.
+    StartHostedLink {
+        device_label: String,
+        site: Option<String>,
+        server: Option<String>,
+    },
+    /// Asks the site once whether the reader confirmed the link, after waiting out the interval
+    /// the site asked for (a few seconds), so call it in a loop. Confirmed, the library is
+    /// created on the hosted server and its recovery code answered. After an error, call it
+    /// again: it carries on, also after a restart once the link was confirmed.
+    /// `hosted_not_linked` when no link was started. Answered with `HostedLink`.
+    PollHostedLink,
+    /// Renews the library through this device's link to the hosted site (no token passes
+    /// through the frontend) and answers its standing. `hosted_not_linked` when this device holds
+    /// no link, `hosted_link_revoked` when the site no longer accepts it. Answered with
+    /// `SyncStanding`.
+    RenewHostedLibrary,
     /// The rows written here that the last sync held back because a change to them is larger
     /// than the sync server accepts, each with the book and note it belongs to: tell the reader
     /// "this note is too long to sync; shorten it". Everything else syncs, and the next sync
@@ -1461,6 +1483,8 @@ pub enum Response {
     PossibleDuplicates(PossibleDuplicatesDto),
     SyncLibraryStatus(SyncLibraryStatusDto),
     SyncStanding(SyncStandingDto),
+    HostedLinkStarted(HostedLinkStartedDto),
+    HostedLink(HostedLinkDto),
     SyncDevices(SyncDevicesDto),
     SyncRemoval(SyncRemovalDto),
 

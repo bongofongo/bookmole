@@ -13,7 +13,7 @@ use sqlx::{ConnectOptions, Connection};
 use super::cover_store::CoverFiles;
 use super::file_store::{BookFiles, LibraryFiles};
 use super::http::{HttpTransport, Origin};
-use super::identity::{self, Identity, Stored};
+use super::identity::{Identity, Stored};
 use super::queue_hold::{Hold, Queue};
 use super::replica;
 use super::session::{SyncError, engine_error, now};
@@ -345,7 +345,7 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        match identity::read(&self.config.sync_identity)? {
+        match self.identities().read().await? {
             Stored::Found(identity) => Ok(identity),
             Stored::Newer => Err(SyncError::SchemaMismatch.into()),
             Stored::Missing | Stored::Unreadable => Err(SyncError::NeedsCredentials.into()),

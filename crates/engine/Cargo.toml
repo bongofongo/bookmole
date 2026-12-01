@@ -112,6 +112,10 @@ fongo-sync-client = { git = "https://github.com/bongofongo/fongo-sync", rev = "3
 # Clears the sync identity's bytes from memory once read or written. Already in the graph
 # through the client; MIT OR Apache-2.0.
 zeroize = "1"
+# This device's sync secret and its link to a hosted library live in the system keychain, through
+# the store below for each system; where none answers they stay in the data directory's 0600
+# identity file. MIT OR Apache-2.0, as are the stores.
+keyring-core = "1"
 
 # Which of this machine's addresses is on a LAN. The route-to-nowhere trick in
 # `plugin::this_lan_address` answers *which address would reach the world*, and
@@ -125,6 +129,15 @@ zeroize = "1"
 # `fs` and `dir`: the book store creates, renames and deletes through handles on folders held
 # open (`openat`, `renameat`, `unlinkat`), so a folder swapped for a link cannot redirect them.
 nix = { version = "0.31", default-features = false, features = ["net", "fs", "dir"] }
+
+# The login keychain, through the system's Security framework: no build dependency beyond the SDK.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+# The Secret Service (GNOME Keyring, KWallet) over D-Bus, spoken by zbus in pure Rust with
+# RustCrypto's ciphers: no libdbus or OpenSSL to build against.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 [dev-dependencies]
 # A package depending on itself, which cargo permits for dev-dependencies and

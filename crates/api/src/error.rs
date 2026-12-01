@@ -121,6 +121,27 @@ pub enum ErrorCode {
     /// The server lists this device as removed, so the create or join did not register it.
     /// Nothing here is lost, and making the same request again registers it as a new device.
     SyncRemovedBeforeRegistering,
+    /// This device's sync secret is in the system keychain, which could not be read (locked, or
+    /// access refused): unlock it and try again. Nothing was changed.
+    SyncKeychainUnavailable,
+    /// A server's or site's address is plain `http://` to a host that is neither this computer
+    /// nor on a private network: use `https://`.
+    SyncNeedsHttps,
+    /// This device holds no link to a hosted subscription, or no link was started to finish:
+    /// `StartHostedLink`.
+    HostedNotLinked,
+    /// The site no longer accepts this device's link (revoked, or the library unlinked on the
+    /// account page): `StartHostedLink` links it again.
+    HostedLinkRevoked,
+    /// The site no longer knows the link being confirmed: `StartHostedLink` again.
+    HostedLinkLost,
+    /// The site asked for fewer requests: try again after the seconds the message names.
+    HostedSiteBusy,
+    /// The site could not be reached, or cannot link devices or issue tokens just now: try
+    /// again later.
+    HostedSiteUnavailable,
+    /// The site refused a request this version made: the app may need an update.
+    HostedSiteRefused,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -241,6 +262,14 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::NotOffered(_) => ErrorCode::SyncNotOffered,
         SyncError::EntitlementNeeded => ErrorCode::SyncEntitlementNeeded,
         SyncError::RemovedBeforeRegistering => ErrorCode::SyncRemovedBeforeRegistering,
+        SyncError::KeychainUnavailable => ErrorCode::SyncKeychainUnavailable,
+        SyncError::NeedsHttps => ErrorCode::SyncNeedsHttps,
+        SyncError::NotLinked => ErrorCode::HostedNotLinked,
+        SyncError::LinkRevoked => ErrorCode::HostedLinkRevoked,
+        SyncError::LinkLost => ErrorCode::HostedLinkLost,
+        SyncError::SiteBusy { .. } => ErrorCode::HostedSiteBusy,
+        SyncError::SiteUnavailable => ErrorCode::HostedSiteUnavailable,
+        SyncError::SiteRefused { .. } => ErrorCode::HostedSiteRefused,
         _ => ErrorCode::Internal,
     }
 }

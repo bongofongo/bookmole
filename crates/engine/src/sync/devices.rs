@@ -12,7 +12,7 @@ use fongo_sync_client::{
 };
 
 use super::http::HttpTransport;
-use super::identity::{self, Identity, Registration, Stored};
+use super::identity::{Identity, Registration, Stored};
 use super::session::{SyncError, engine_error, entitlement_error, label, now};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -108,7 +108,7 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        match identity::read(&self.config.sync_identity)? {
+        match self.identities().read().await? {
             Stored::Found(identity) => Ok(*identity),
             Stored::Newer => Err(SyncError::SchemaMismatch.into()),
             Stored::Missing | Stored::Unreadable => Err(SyncError::NeedsCredentials.into()),
@@ -369,7 +369,7 @@ impl Engine {
         };
         if registration != identity.registration {
             identity.registration = registration;
-            identity::write(&self.config.sync_identity, &identity)?;
+            self.identities().write(&identity).await?;
         }
         self.clear_problem(|e| matches!(e, SyncError::DeviceRemoved | SyncError::NotAMember));
         self.resume_automatic_sync(|e| {

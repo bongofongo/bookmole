@@ -231,6 +231,9 @@ TidyStoredFiles dry_run
 StoredFileSync book_id
 FetchStoredFile file_id
 DropStoredFileCopy file_id
+StartHostedLink device_label site server
+PollHostedLink
+RenewHostedLibrary
 SyncRowsTooLarge
 SetBookCover book_id path
 ClearBookCover book_id

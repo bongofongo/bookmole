@@ -1102,8 +1102,7 @@ async fn a_hold_takes_only_a_row_no_one_holds_and_lets_go_only_of_its_own() {
     std::fs::rename(a.root.join("books"), a.root.join("books-away")).unwrap();
     sync(&a, &server).await;
     let file = fongo_sync_client::protocol::FileRef::of(&bytes);
-    let super::identity::Stored::Found(identity) =
-        super::identity::read(&a.engine.config.sync_identity).unwrap()
+    let super::identity::Stored::Found(identity) = a.engine.identities().read().await.unwrap()
     else {
         panic!("a syncs");
     };

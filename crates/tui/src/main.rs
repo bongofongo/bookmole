@@ -196,6 +196,7 @@ async fn main() -> Result<()> {
 
     let data_root = bookmole::data_dir::resolve(cli.data_dir.as_deref())?;
     let mut engine_config = EngineConfig::rooted_at(data_root);
+    engine_config.system_keychain = bookmole::system_keychain_wanted();
     let config_dir = config::default_dir();
     if engine_config.google_api_key.is_none() {
         engine_config.google_api_key = config_dir.as_deref().and_then(config::load_google_key);

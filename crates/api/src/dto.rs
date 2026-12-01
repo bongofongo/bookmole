@@ -7573,6 +7573,70 @@ impl std::fmt::Debug for EntitlementDto {
     }
 }
 
+/// What the reader needs to confirm a hosted link: show `user_code`, and open (or show)
+/// `verification_uri`, a page of the site, in the reader's browser.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedLinkStartedDto {
+    /// Like `BCDF-GHJK`; the reader types it on the site.
+    pub user_code: String,
+    pub verification_uri: String,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
+}
+
+impl From<bookmole::HostedLinkStarted> for HostedLinkStartedDto {
+    fn from(s: bookmole::HostedLinkStarted) -> Self {
+        let bookmole::HostedLinkStarted {
+            user_code,
+            verification_uri,
+            expires_in,
+        } = s;
+        HostedLinkStartedDto {
+            user_code,
+            verification_uri,
+            expires_in,
+        }
+    }
+}
+
+/// Where a hosted link stands after one poll.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HostedLinkDto {
+    /// The reader has not answered yet: `PollHostedLink` again.
+    Pending,
+    /// Confirmed, and the library created on the hosted server (or already syncing there). Show
+    /// the recovery code as after any create.
+    Linked { recovery_code: RecoveryCodeDto },
+    /// The code expired first: `StartHostedLink` again.
+    Expired,
+    /// The reader said on the site that they did not start this: stop.
+    Denied,
+}
+
+impl From<bookmole::HostedLink> for HostedLinkDto {
+    fn from(l: bookmole::HostedLink) -> Self {
+        match l {
+            bookmole::HostedLink::Linked(code) => HostedLinkDto::Linked {
+                recovery_code: code.into(),
+            },
+            bookmole::HostedLink::Expired => HostedLinkDto::Expired,
+            bookmole::HostedLink::Denied => HostedLinkDto::Denied,
+            _ => HostedLinkDto::Pending,
+        }
+    }
+}
+
 /// What the server says of the library's standing.
 #[cfg_attr(
     feature = "ts",

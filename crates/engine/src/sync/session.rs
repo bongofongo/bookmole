@@ -1,6 +1,7 @@
 //! Turning sync on for a library, and syncing it: [`Engine`]'s side of the kernel client.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::protocol::api::ErrorCode;
@@ -14,7 +15,8 @@ use sqlx::{ConnectOptions, Connection};
 use zeroize::Zeroizing;
 
 use super::http::{HttpTransport, Origin};
-use super::identity::{self, Identity, Purpose, Registration, Stored};
+use super::identity::{Hosted, Identities, Identity, Purpose, Registration, Stored};
+use super::keychain::Keychain;
 use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
@@ -135,6 +137,45 @@ pub enum SyncError {
     /// The server does not offer what was asked.
     #[error("this sync server cannot {0}")]
     NotOffered(SyncFeature),
+    /// This device's sync secret is in the system keychain, which could not be read: locked,
+    /// access refused, or not running. Nothing was changed.
+    #[error(
+        "the system keychain holding this device's sync secret could not be read; unlock it, let \
+         Bookmole use it, and try again"
+    )]
+    KeychainUnavailable,
+    /// A server's or site's address is plain `http://` to a host that is neither this computer
+    /// nor on a private network, where anyone on the way could read and change what is sent.
+    #[error(
+        "that address must start with https://; plain http:// is accepted only for this computer \
+         and private networks"
+    )]
+    NeedsHttps,
+    /// The library is not linked to a hosted subscription on this device, or no link was
+    /// started to finish.
+    #[error("this device is not linked to a hosted subscription; link it first")]
+    NotLinked,
+    /// The hosted site no longer accepts this device's link: the reader revoked it or unlinked
+    /// the library on the site's account page. Linking again puts it right.
+    #[error(
+        "the site no longer accepts this device's link (it was revoked or the library was \
+         unlinked on the account page); link this device again"
+    )]
+    LinkRevoked,
+    /// The site does not know the link being confirmed: it expired, or the answer carrying its
+    /// grant was lost on the way. Starting again links the same library.
+    #[error("the site no longer knows this link; start linking again")]
+    LinkLost,
+    /// The site asked for fewer requests; `retry_after` is in seconds.
+    #[error("the site is busy; try again in {retry_after} seconds")]
+    SiteBusy { retry_after: u64 },
+    /// The site could not be reached, or cannot link devices or issue tokens just now.
+    #[error("the site could not be reached or is not working just now; try again later")]
+    SiteUnavailable,
+    /// The site refused a request this version made; `code` is the site's name for it, such as
+    /// `invalid_request`. An update of the app may be needed.
+    #[error("the site refused the request ({code}); this version of the app may need an update")]
+    SiteRefused { code: String },
 }
 
 /// What a sync server may not offer, carried by [`SyncError::NotOffered`].
@@ -312,6 +353,19 @@ pub(crate) struct Slot {
     /// The turn of the one run of file transfers at a time; taken after `held` where both are.
     pub(crate) files: tokio::sync::Mutex<()>,
     pub(crate) auto: super::auto::Memory,
+    /// Where this device's sync secrets go, when not into its identity file.
+    pub(crate) keychain: std::sync::RwLock<Option<Arc<dyn Keychain>>>,
+    /// The link to a hosted site being confirmed, which lives in memory only.
+    pub(crate) link: tokio::sync::Mutex<Option<super::hosted::PendingLink>>,
+}
+
+impl Slot {
+    pub(crate) fn with_keychain(keychain: Option<Arc<dyn Keychain>>) -> Slot {
+        Slot {
+            keychain: std::sync::RwLock::new(keychain),
+            ..Slot::default()
+        }
+    }
 }
 
 /// The turn of the one sync, create or join running at a time. It holds no connection between
@@ -455,6 +509,43 @@ pub(super) fn label(device_label: &str) -> Result<String> {
 }
 
 impl Engine {
+    /// This device's identity file, with the keychain its secrets go to.
+    pub(super) fn identities(&self) -> Identities {
+        Identities {
+            path: self.config.sync_identity.clone(),
+            keychain: self
+                .sync
+                .keychain
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// Moves the secrets of an identity file that holds them, as an earlier version wrote, into
+    /// the keychain. Best effort, and only when no other engine is syncing: the file still
+    /// works where they stay.
+    pub(crate) async fn move_sync_secret_to_keychain(&self) {
+        let identities = self.identities();
+        if identities.keychain.is_none() || !identities.path.exists() {
+            return;
+        }
+        let Ok(_held) = self.sync.held.try_lock() else {
+            return;
+        };
+        let Ok(_lock) = self.sync_lock() else {
+            return;
+        };
+        match identities.move_to_keychain().await {
+            Ok(true) => tracing::info!("moved this device's sync secret into the system keychain"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "could not move this device's sync secret into the system keychain"
+            ),
+        }
+    }
+
     fn in_memory(&self) -> bool {
         self.config.db_url.contains(":memory:")
     }
@@ -475,7 +566,7 @@ impl Engine {
             .unwrap_or(std::path::Path::new("."))
     }
 
-    fn refuse_in_memory(&self) -> Result<()> {
+    pub(super) fn refuse_in_memory(&self) -> Result<()> {
         if self.in_memory() {
             return Err(EngineError::InvalidInput(
                 "sync needs a library stored on disk".into(),
@@ -491,12 +582,12 @@ impl Engine {
         if !self.sync_installed().await? {
             return Ok(SyncStatus::Off);
         }
-        let identity = match identity::read(&self.config.sync_identity)? {
+        let identity = match self.identities().peek()? {
             Stored::Found(identity) => identity,
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
             Stored::Missing | Stored::Unreadable => return Ok(SyncStatus::NeedsCredentials),
         };
-        let library = identity.credentials.library_id();
+        let library = identity.library;
         let mut conn = self.storage.pool().acquire().await?;
         let log_position = fongo_sync_client::cursor(&mut conn, library)
             .await
@@ -515,7 +606,7 @@ impl Engine {
         };
         let named: Option<String> =
             sqlx::query_scalar("SELECT name FROM device_names WHERE device_id = ?")
-                .bind(identity.credentials.device_id().to_hex())
+                .bind(identity.device.to_hex())
                 .fetch_optional(&mut *conn)
                 .await?;
         let kept = report::read(self.data_dir());
@@ -619,9 +710,9 @@ impl Engine {
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
         }
-        let credentials = match self.unfinished(&origin, Purpose::Create)? {
-            Some(credentials) => credentials,
-            None => Credentials::for_new_library().map_err(engine_error)?,
+        let (credentials, hosted) = match self.unfinished(&origin, Purpose::Create).await? {
+            Some(stored) => stored,
+            None => (Credentials::for_new_library().map_err(engine_error)?, None),
         };
         let code = RecoveryCode(Zeroizing::new(credentials.recovery_code()));
         let max = fongo_sync_client::max_envelope(transport)
@@ -633,9 +724,10 @@ impl Engine {
             credentials,
             purpose: Purpose::Create,
             registration: Registration::Pending,
+            hosted,
             format: 0,
         };
-        identity::write(&self.config.sync_identity, &identity)?;
+        self.identities().write(&identity).await?;
         let registered = match entitlement {
             Some(token) => {
                 fongo_sync_client::create_library_with_entitlement(
@@ -659,7 +751,7 @@ impl Engine {
             }
             answer => answer,
         };
-        identity.registration = self.registration(registered)?;
+        identity.registration = self.registration(registered).await?;
         self.install_identity(&mut held, &identity, max).await?;
         self.name_this_device(&identity).await;
         Ok(code)
@@ -695,8 +787,8 @@ impl Engine {
             return Err(SyncError::AlreadyOn.into());
         }
         let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
-        let credentials = match self.unfinished(&origin, Purpose::Join)? {
-            Some(stored) if stored.recovery_code() == fresh.recovery_code() => stored,
+        let credentials = match self.unfinished(&origin, Purpose::Join).await? {
+            Some((stored, _)) if stored.recovery_code() == fresh.recovery_code() => stored,
             _ => fresh,
         };
         let max = fongo_sync_client::max_envelope(transport)
@@ -708,12 +800,13 @@ impl Engine {
             credentials,
             purpose: Purpose::Join,
             registration: Registration::Pending,
+            hosted: None,
             format: 0,
         };
-        identity::write(&self.config.sync_identity, &identity)?;
+        self.identities().write(&identity).await?;
         let registered =
             fongo_sync_client::join_library_with(transport, &identity.credentials, now).await;
-        identity.registration = self.registration(registered)?;
+        identity.registration = self.registration(registered).await?;
         self.install_identity(&mut held, &identity, max).await?;
         self.name_this_device(&identity).await;
         Ok(())
@@ -721,13 +814,22 @@ impl Engine {
 
     /// The credentials a create or join for `purpose` on `origin` stored and did not finish, as
     /// when its answer was lost: registering them again registers nothing twice. Asked only
-    /// while sync is off.
+    /// while sync is off. With them, the hosted site they were linked through, if any.
     /// A file a newer version wrote is refused, never overwritten.
-    fn unfinished(&self, origin: &Origin, purpose: Purpose) -> Result<Option<Credentials>> {
-        Ok(match identity::read(&self.config.sync_identity)? {
+    pub(super) async fn unfinished(
+        &self,
+        origin: &Origin,
+        purpose: Purpose,
+    ) -> Result<Option<(Credentials, Option<Hosted>)>> {
+        Ok(match self.identities().read().await? {
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
             Stored::Found(stored) if stored.purpose == purpose && stored.origin == *origin => {
-                Some(stored.credentials)
+                let Identity {
+                    credentials,
+                    hosted,
+                    ..
+                } = *stored;
+                Some((credentials, hosted))
             }
             _ => None,
         })
@@ -738,7 +840,7 @@ impl Engine {
     /// device syncs, but cannot be sent a new library secret. Told the device was removed, it
     /// drops the stored credentials, since registering a removed key again restores it: a
     /// repeat registers a new device instead.
-    fn registration(
+    async fn registration(
         &self,
         answer: std::result::Result<Registered, ClientError>,
     ) -> Result<Registration> {
@@ -753,7 +855,7 @@ impl Engine {
                 code: ErrorCode::DeviceRemoved,
                 ..
             }) => {
-                identity::remove(&self.config.sync_identity)?;
+                self.identities().remove().await?;
                 Err(SyncError::RemovedBeforeRegistering.into())
             }
             Err(e) => Err(engine_error(e)),
@@ -776,7 +878,7 @@ impl Engine {
         identity: &Identity,
         max: Option<u64>,
     ) -> Result<()> {
-        identity::write(&self.config.sync_identity, identity)?;
+        self.identities().write(identity).await?;
         let replica = replica()?.with_max_envelope(max);
         let mut receiver = Receiver {
             vault: Some(self.config.vault_dir.clone()),
@@ -815,7 +917,7 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        match identity::read(&self.config.sync_identity)? {
+        match self.identities().read().await? {
             Stored::Found(identity) => Ok(RecoveryCode(Zeroizing::new(
                 identity.credentials.recovery_code(),
             ))),
@@ -838,8 +940,12 @@ impl Engine {
     /// changed nothing. It needs no server and tells none, so the server goes on listing this
     /// device; [`Engine::remove_sync_device`] naming this device, first, removes it there. The
     /// names of the library's devices go with it. Leaving a library that does not sync removes
-    /// any identity left in the data directory and is otherwise nothing.
+    /// any identity left in the data directory and is otherwise nothing. A link to a hosted site
+    /// goes too, being confirmed or confirmed: its grant leaves with the identity, and the site
+    /// keeps listing it until the reader revokes it on the account page.
     pub async fn leave_sync_library(&self) -> Result<()> {
+        let mut link = self.sync.link.lock().await;
+        *link = None;
         let mut held = self.sync.held.lock().await;
         let _files = self.sync.files.lock().await;
         #[cfg(test)]
@@ -848,12 +954,12 @@ impl Engine {
         let wait = LEAVE_WAIT;
         let _lock = self.sync_lock_within(wait).await?;
         held.last = None;
-        if matches!(identity::read(&self.config.sync_identity)?, Stored::Newer) {
+        if matches!(self.identities().peek()?, Stored::Newer) {
             return Err(SyncError::SchemaMismatch.into());
         }
         // Identity first: a stop between the two leaves `NeedsCredentials`, which syncs nothing
         // and which leaving again finishes, never a secret on disk under a status of off.
-        identity::remove(&self.config.sync_identity)?;
+        self.identities().remove().await?;
         #[cfg(test)]
         if held.fail_uninstall {
             return Err(SyncError::Interrupted.into());
@@ -974,7 +1080,7 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        let identity = match identity::read(&self.config.sync_identity)? {
+        let identity = match self.identities().read().await? {
             Stored::Found(identity) => identity,
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
             Stored::Missing | Stored::Unreadable => {
@@ -982,7 +1088,7 @@ impl Engine {
             }
         };
         if identity.of_earlier_format() {
-            identity::write(&self.config.sync_identity, &identity)?;
+            self.identities().write(&identity).await?;
         }
         let transport = transport(identity.origin.clone())?;
         self.name_this_device(&identity).await;

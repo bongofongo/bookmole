@@ -1,35 +1,51 @@
-//! Who this device is in a synced library: the library's credentials and the server's address,
-//! in one file in the data directory and never in the database, so a copy of the database
-//! carries no secret.
+//! Who this device is in a synced library: the library's credentials, the server's address and,
+//! for a hosted library, the site it was linked through and the grant that site gave. They are
+//! kept out of the database, so a copy of it carries no secret: the secrets in the system
+//! keychain where there is one, everything else in one file in the data directory.
 //!
-//! The file, `sync-identity`, is binary: the four bytes `BMSI` and a format byte. Format 2, the
+//! The file, `sync-identity`, is binary: the four bytes `BMSI` and a format byte. Format 3, the
 //! one written, follows it with a byte saying what the credentials were made for (1 to create a
-//! library, 2 to join one) and one saying how the server registered them (0 not yet known to be
+//! library, 2 to join one), one saying how the server registered them (0 not yet known to be
 //! registered, 1 registered with the device's wrap key and membership proof, 2 registered
-//! without them), then the server's origin and this device's label, each as a big-endian `u16`
-//! length and UTF-8 bytes, then [`Credentials::to_bytes`], and nothing after. Format 1, read
-//! only, has neither of the two bytes and 85 bytes of credentials, which hold no wrap secret.
+//! without them) and one saying where the secrets are (0 in this file, 1 in the keychain); then
+//! the server's origin, this device's label and the hosted site's origin (empty for none), each
+//! as a big-endian `u16` length and UTF-8 bytes; then the library's id and this device's id, 16
+//! bytes each. Secrets in the file follow as the grant (a `u16` length and its bytes, empty for
+//! none) and [`Credentials::to_bytes`] to the end. Secrets in the keychain are one item, named
+//! by the two ids, holding `BMSK`, a format byte 1, the grant and the credentials as above.
+//!
+//! Formats 2 and 1, read only, have the purpose and registration bytes (2) or neither (1), then
+//! the origin and the label, then the credentials to the end: format 1's 85 bytes hold no wrap
+//! secret.
+//!
 //! The file is written to a temporary file beside it, synced, and renamed over it, and is
 //! readable by its owner only on Unix (0600); elsewhere it takes the directory's default
-//! permissions.
+//! permissions. A keychain item is written, and read back, before the file that names it, so a
+//! stop between the two leaves the file as it was, which still reads.
 //!
 //! The credentials are stored before the server is asked to register them, so a create or join
 //! whose answer was lost is repeated with the same credentials, which registers nothing twice.
 
 use std::fmt;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fongo_sync_client::Credentials;
+use fongo_sync_client::protocol::{DeviceId, LibraryId};
 use zeroize::Zeroizing;
 
 use super::http::Origin;
+use super::keychain::{Keychain, KeychainError};
+use super::session::SyncError;
 use crate::error::Result;
 
 pub(crate) const FILE_NAME: &str = "sync-identity";
 
 const MAGIC: &[u8; 4] = b"BMSI";
-const FORMAT: u8 = 2;
+const FORMAT: u8 = 3;
+const SECRETS_MAGIC: &[u8; 4] = b"BMSK";
+const SECRETS_FORMAT: u8 = 1;
 const TEMPORARY: &str = ".sync-identity-";
 
 pub(crate) struct Identity {
@@ -38,7 +54,9 @@ pub(crate) struct Identity {
     pub(crate) credentials: Credentials,
     pub(crate) purpose: Purpose,
     pub(crate) registration: Registration,
-    /// The format the file was read in; [`write`] always writes the current one.
+    /// The site a hosted library was linked through; `None` for a library made otherwise.
+    pub(crate) hosted: Option<Hosted>,
+    /// The format the file was read in; [`Identities::write`] always writes the current one.
     pub(crate) format: u8,
 }
 
@@ -71,6 +89,35 @@ pub(crate) enum Registration {
     NotMember,
 }
 
+/// The hosted site a library was linked through.
+#[derive(Debug, Clone)]
+pub(crate) struct Hosted {
+    pub(crate) site: Origin,
+    /// What the site gave this device for this library once the reader confirmed the link: the
+    /// credential it takes for entitlement tokens. `None` until then.
+    pub(crate) grant: Option<Grant>,
+}
+
+/// A hosted site's grant. Never shown, logged or sent anywhere but its site.
+#[derive(Clone)]
+pub(crate) struct Grant(Zeroizing<String>);
+
+impl Grant {
+    pub(crate) fn new(grant: String) -> Grant {
+        Grant(Zeroizing::new(grant))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Grant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Grant(..)")
+    }
+}
+
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Identity")
@@ -79,67 +126,381 @@ impl fmt::Debug for Identity {
             .field("credentials", &self.credentials)
             .field("purpose", &self.purpose)
             .field("registration", &self.registration)
+            .field("hosted", &self.hosted)
             .finish()
     }
 }
 
+/// What the file says without the secrets, which needs no keychain.
+#[derive(Debug)]
+pub(crate) struct Header {
+    pub(crate) origin: Origin,
+    pub(crate) device_label: String,
+    pub(crate) registration: Registration,
+    pub(crate) library: LibraryId,
+    pub(crate) device: DeviceId,
+    pub(crate) site: Option<Origin>,
+}
+
 /// What the data directory holds.
 #[derive(Debug)]
-pub(crate) enum Stored {
+pub(crate) enum Stored<T> {
     Missing,
-    /// A file that is not one this version wrote; its contents are never shown.
+    /// A file that is not one this version wrote, or one whose secrets are gone from the
+    /// keychain; its contents are never shown.
     Unreadable,
     /// A file of a later format, written by a newer version of the app.
     Newer,
-    Found(Box<Identity>),
+    Found(T),
 }
 
-pub(crate) fn read(path: &Path) -> Result<Stored> {
+/// Where a file's secrets are.
+enum Secrets {
+    Here {
+        grant: Option<Grant>,
+        credentials: Box<Credentials>,
+    },
+    InKeychain,
+}
+
+/// Why a file's bytes are not an identity this version reads.
+enum Unread {
+    Unreadable,
+    Newer,
+}
+
+impl<T> From<Unread> for Stored<T> {
+    fn from(unread: Unread) -> Stored<T> {
+        match unread {
+            Unread::Unreadable => Stored::Unreadable,
+            Unread::Newer => Stored::Newer,
+        }
+    }
+}
+
+struct Decoded {
+    header: Header,
+    purpose: Purpose,
+    format: u8,
+    secrets: Secrets,
+}
+
+/// This device's identity in the data directory, with the keychain its secrets go to.
+pub(crate) struct Identities {
+    pub(crate) path: PathBuf,
+    pub(crate) keychain: Option<Arc<dyn Keychain>>,
+}
+
+impl Identities {
+    /// The file's header, read without the keychain.
+    pub(crate) fn peek(&self) -> Result<Stored<Box<Header>>> {
+        Ok(match read_file(&self.path)? {
+            Stored::Found(decoded) => Stored::Found(Box::new(decoded.header)),
+            Stored::Missing => Stored::Missing,
+            Stored::Unreadable => Stored::Unreadable,
+            Stored::Newer => Stored::Newer,
+        })
+    }
+
+    /// The identity, secrets and all. [`SyncError::KeychainUnavailable`] when its secrets are in
+    /// a keychain that cannot be read now.
+    pub(crate) async fn read(&self) -> Result<Stored<Box<Identity>>> {
+        let decoded = match read_file(&self.path)? {
+            Stored::Found(decoded) => decoded,
+            Stored::Missing => return Ok(Stored::Missing),
+            Stored::Unreadable => return Ok(Stored::Unreadable),
+            Stored::Newer => return Ok(Stored::Newer),
+        };
+        let Decoded {
+            header,
+            purpose,
+            format,
+            secrets,
+        } = decoded;
+        let (grant, credentials) = match secrets {
+            Secrets::Here { grant, credentials } => (grant, *credentials),
+            Secrets::InKeychain => {
+                let Some(keychain) = self.keychain.clone() else {
+                    return Err(SyncError::KeychainUnavailable.into());
+                };
+                let name = item_name(header.library, header.device);
+                let item = blocking(move || keychain.get(&name))
+                    .await
+                    .map_err(|_| SyncError::KeychainUnavailable)?;
+                let Some((grant, credentials)) = item.and_then(|item| decode_secrets(&item)) else {
+                    return Ok(Stored::Unreadable);
+                };
+                if credentials.library_id() != header.library
+                    || credentials.device_id() != header.device
+                {
+                    return Ok(Stored::Unreadable);
+                }
+                (grant, credentials)
+            }
+        };
+        let Header {
+            origin,
+            device_label,
+            registration,
+            site,
+            ..
+        } = header;
+        Ok(Stored::Found(Box::new(Identity {
+            origin,
+            device_label,
+            credentials,
+            purpose,
+            registration,
+            hosted: site.map(|site| Hosted { site, grant }),
+            format,
+        })))
+    }
+
+    /// Replaces the identity, all or nothing: its secrets into the keychain where one takes
+    /// them, else into the file.
+    pub(crate) async fn write(&self, identity: &Identity) -> Result<()> {
+        if self.to_keychain(identity).await.is_ok() {
+            return write_file(&self.path, identity, Place::Keychain);
+        }
+        write_file(&self.path, identity, Place::File)
+    }
+
+    /// Moves the secrets of a file that holds them into the keychain, leaving the device as it
+    /// was: the same credentials, now named by the file. Nothing changes where there is no
+    /// keychain, or it refuses. Whether they moved.
+    pub(crate) async fn move_to_keychain(&self) -> Result<bool> {
+        if self.keychain.is_none() {
+            return Ok(false);
+        }
+        let identity = match read_file(&self.path)? {
+            Stored::Found(Decoded {
+                secrets: Secrets::Here { .. },
+                ..
+            }) => match self.read().await? {
+                Stored::Found(identity) => identity,
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        if self.to_keychain(&identity).await.is_err() {
+            return Ok(false);
+        }
+        write_file(&self.path, &identity, Place::Keychain)?;
+        Ok(true)
+    }
+
+    /// Writes the secrets to the keychain and reads them back.
+    async fn to_keychain(&self, identity: &Identity) -> std::result::Result<(), KeychainError> {
+        let Some(keychain) = self.keychain.clone() else {
+            return Err(KeychainError::Unavailable);
+        };
+        let name = item_name(
+            identity.credentials.library_id(),
+            identity.credentials.device_id(),
+        );
+        let item = encode_secrets(
+            identity.hosted.as_ref().and_then(|h| h.grant.as_ref()),
+            &identity.credentials,
+        )
+        .ok_or(KeychainError::Failed)?;
+        let stored = blocking(move || {
+            keychain.set(&name, &item)?;
+            match keychain.get(&name)? {
+                Some(back) if back[..] == item[..] => Ok(()),
+                _ => Err(KeychainError::Failed),
+            }
+        })
+        .await;
+        if let Err(e) = stored {
+            match e {
+                KeychainError::Unavailable => {
+                    tracing::debug!(
+                        "no system keychain; this device's sync secret stays in its file"
+                    );
+                }
+                KeychainError::Failed => tracing::warn!(
+                    "the system keychain did not take this device's sync secret; it stays in the \
+                     data directory's identity file, readable by this user only"
+                ),
+            }
+        }
+        stored
+    }
+
+    /// Removes the identity: its keychain item, then the file, and any temporary a write that
+    /// stopped part-way left beside it. A keychain that cannot be asked keeps its item.
+    pub(crate) async fn remove(&self) -> Result<()> {
+        if let Stored::Found(Decoded {
+            header,
+            secrets: Secrets::InKeychain,
+            ..
+        }) = read_file(&self.path)?
+            && let Some(keychain) = self.keychain.clone()
+        {
+            let name = item_name(header.library, header.device);
+            if blocking(move || keychain.delete(&name)).await.is_err() {
+                tracing::warn!(
+                    "the system keychain could not be asked to remove this device's sync secret"
+                );
+            }
+        }
+        remove(&self.path)
+    }
+}
+
+/// Runs a keychain call off the executor: one may wait on the reader, or on a bus.
+async fn blocking<R: Send + 'static>(
+    call: impl FnOnce() -> std::result::Result<R, KeychainError> + Send + 'static,
+) -> std::result::Result<R, KeychainError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .unwrap_or(Err(KeychainError::Failed))
+}
+
+/// The keychain item of one device in one library. Names nothing secret.
+fn item_name(library: LibraryId, device: DeviceId) -> String {
+    format!("{}.{}", library.to_hex(), device.to_hex())
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    File,
+    Keychain,
+}
+
+fn read_file(path: &Path) -> Result<Stored<Decoded>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => Zeroizing::new(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Stored::Missing),
         Err(e) => return Err(e.into()),
     };
-    Ok(decode(&bytes).map_or_else(|stored| stored, |found| Stored::Found(Box::new(found))))
+    Ok(decode(&bytes).map_or_else(Stored::from, Stored::Found))
 }
 
-fn decode(bytes: &[u8]) -> std::result::Result<Identity, Stored> {
-    let rest = bytes.strip_prefix(MAGIC).ok_or(Stored::Unreadable)?;
-    let (&format, rest) = rest.split_first().ok_or(Stored::Unreadable)?;
-    let (purpose, registration, rest) = match format {
-        1 => (Purpose::Unknown, Registration::NotMember, rest),
-        FORMAT => {
+fn decode(bytes: &[u8]) -> std::result::Result<Decoded, Unread> {
+    let rest = bytes.strip_prefix(MAGIC).ok_or(Unread::Unreadable)?;
+    let (&format, rest) = rest.split_first().ok_or(Unread::Unreadable)?;
+    let (purpose, registration, keychain, rest) = match format {
+        1 => (Purpose::Unknown, Registration::NotMember, false, rest),
+        2 | FORMAT => {
             let [purpose, registration, rest @ ..] = rest else {
-                return Err(Stored::Unreadable);
+                return Err(Unread::Unreadable);
             };
             let purpose = match purpose {
                 0 => Purpose::Unknown,
                 1 => Purpose::Create,
                 2 => Purpose::Join,
-                _ => return Err(Stored::Unreadable),
+                _ => return Err(Unread::Unreadable),
             };
             let registration = match registration {
                 0 => Registration::Pending,
                 1 => Registration::Member,
                 2 => Registration::NotMember,
-                _ => return Err(Stored::Unreadable),
+                _ => return Err(Unread::Unreadable),
             };
-            (purpose, registration, rest)
+            let (keychain, rest) = if format == FORMAT {
+                match rest.split_first() {
+                    Some((0, rest)) => (false, rest),
+                    Some((1, rest)) => (true, rest),
+                    _ => return Err(Unread::Unreadable),
+                }
+            } else {
+                (false, rest)
+            };
+            (purpose, registration, keychain, rest)
         }
-        later if later > FORMAT => return Err(Stored::Newer),
-        _ => return Err(Stored::Unreadable),
+        later if later > FORMAT => return Err(Unread::Newer),
+        _ => return Err(Unread::Unreadable),
     };
-    let (origin, rest) = text(rest).ok_or(Stored::Unreadable)?;
-    let (device_label, rest) = text(rest).ok_or(Stored::Unreadable)?;
-    let credentials = Credentials::from_bytes(rest).map_err(|_| Stored::Unreadable)?;
-    Ok(Identity {
-        origin: Origin::parse(&origin).map_err(|_| Stored::Unreadable)?,
+    let (origin, rest) = text(rest).ok_or(Unread::Unreadable)?;
+    let (device_label, rest) = text(rest).ok_or(Unread::Unreadable)?;
+    let origin = Origin::parse(&origin).map_err(|_| Unread::Unreadable)?;
+    if format < FORMAT {
+        let credentials = Credentials::from_bytes(rest).map_err(|_| Unread::Unreadable)?;
+        return Ok(Decoded {
+            header: Header {
+                origin,
+                device_label,
+                registration,
+                library: credentials.library_id(),
+                device: credentials.device_id(),
+                site: None,
+            },
+            purpose,
+            format,
+            secrets: Secrets::Here {
+                grant: None,
+                credentials: Box::new(credentials),
+            },
+        });
+    }
+    let (site, rest) = text(rest).ok_or(Unread::Unreadable)?;
+    let site = match site.as_str() {
+        "" => None,
+        site => Some(Origin::parse(site).map_err(|_| Unread::Unreadable)?),
+    };
+    let (library, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
+    let (device, rest) = rest.split_first_chunk::<16>().ok_or(Unread::Unreadable)?;
+    let header = Header {
+        origin,
         device_label,
-        credentials,
-        purpose,
         registration,
+        library: LibraryId(*library),
+        device: DeviceId(*device),
+        site,
+    };
+    let secrets = if keychain {
+        if !rest.is_empty() {
+            return Err(Unread::Unreadable);
+        }
+        Secrets::InKeychain
+    } else {
+        let (grant, credentials) = secrets_of(rest).ok_or(Unread::Unreadable)?;
+        if credentials.library_id() != header.library || credentials.device_id() != header.device {
+            return Err(Unread::Unreadable);
+        }
+        Secrets::Here {
+            grant,
+            credentials: Box::new(credentials),
+        }
+    };
+    Ok(Decoded {
+        header,
+        purpose,
         format,
+        secrets,
     })
+}
+
+/// The grant and the credentials, as the file and the keychain item hold them.
+fn secrets_of(bytes: &[u8]) -> Option<(Option<Grant>, Credentials)> {
+    let (grant, rest) = text(bytes)?;
+    let grant = Zeroizing::new(grant);
+    let credentials = Credentials::from_bytes(rest).ok()?;
+    let grant = (!grant.is_empty()).then(|| Grant::new(grant.to_string()));
+    Some((grant, credentials))
+}
+
+fn decode_secrets(item: &[u8]) -> Option<(Option<Grant>, Credentials)> {
+    let rest = item.strip_prefix(SECRETS_MAGIC)?;
+    let (&SECRETS_FORMAT, rest) = rest.split_first()? else {
+        return None;
+    };
+    secrets_of(rest)
+}
+
+fn encode_secrets(grant: Option<&Grant>, credentials: &Credentials) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(256));
+    out.extend_from_slice(SECRETS_MAGIC);
+    out.push(SECRETS_FORMAT);
+    push_secrets(&mut out, grant, credentials)?;
+    Some(out)
+}
+
+fn push_secrets(out: &mut Vec<u8>, grant: Option<&Grant>, credentials: &Credentials) -> Option<()> {
+    push_text(out, grant.map_or("", Grant::expose))?;
+    out.extend_from_slice(&credentials.to_bytes());
+    Some(())
 }
 
 fn text(bytes: &[u8]) -> Option<(String, &[u8])> {
@@ -149,7 +510,13 @@ fn text(bytes: &[u8]) -> Option<(String, &[u8])> {
     Some((String::from_utf8(text.to_vec()).ok()?, rest))
 }
 
-fn encode(identity: &Identity) -> Option<Zeroizing<Vec<u8>>> {
+fn push_text(out: &mut Vec<u8>, text: &str) -> Option<()> {
+    out.extend_from_slice(&u16::try_from(text.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+    Some(())
+}
+
+fn encode(identity: &Identity, place: Place) -> Option<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::with_capacity(256));
     out.extend_from_slice(MAGIC);
     out.push(FORMAT);
@@ -163,17 +530,26 @@ fn encode(identity: &Identity) -> Option<Zeroizing<Vec<u8>>> {
         Registration::Member => 1,
         Registration::NotMember => 2,
     });
-    for text in [identity.origin.as_str(), &identity.device_label] {
-        out.extend_from_slice(&u16::try_from(text.len()).ok()?.to_be_bytes());
-        out.extend_from_slice(text.as_bytes());
+    out.push(match place {
+        Place::File => 0,
+        Place::Keychain => 1,
+    });
+    let site = identity.hosted.as_ref().map_or("", |h| h.site.as_str());
+    for text in [identity.origin.as_str(), &identity.device_label, site] {
+        push_text(&mut out, text)?;
     }
-    out.extend_from_slice(&identity.credentials.to_bytes());
+    out.extend_from_slice(&identity.credentials.library_id().0);
+    out.extend_from_slice(&identity.credentials.device_id().0);
+    if let Place::File = place {
+        let grant = identity.hosted.as_ref().and_then(|h| h.grant.as_ref());
+        push_secrets(&mut out, grant, &identity.credentials)?;
+    }
     Some(out)
 }
 
 /// Replaces the file at `path` with `identity`, all or nothing.
-pub(crate) fn write(path: &Path, identity: &Identity) -> Result<()> {
-    let bytes = encode(identity).ok_or_else(|| {
+fn write_file(path: &Path, identity: &Identity, place: Place) -> Result<()> {
+    let bytes = encode(identity, place).ok_or_else(|| {
         crate::error::EngineError::InvalidInput("the sync server's address is too long".into())
     })?;
     let dir = path
@@ -199,7 +575,7 @@ pub(crate) fn write(path: &Path, identity: &Identity) -> Result<()> {
 }
 
 /// Removes the file at `path`, and any temporary a write that stopped part-way left beside it.
-pub(crate) fn remove(path: &Path) -> Result<()> {
+fn remove(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -227,9 +603,12 @@ fn remove_temporaries(dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use fongo_sync_client::protocol::{LibraryId, LibraryKeys, SigningKey};
+    use fongo_sync_client::protocol::{LibraryKeys, SigningKey};
 
+    use super::super::keychain::MemoryKeychain;
     use super::*;
+
+    const GRANT: &str = "Z3JhbnQtb2YtTWlkZGxlbWFyY2gtZm9yLXRoZS1zdHVkeQ";
 
     fn identity() -> Identity {
         Identity {
@@ -242,179 +621,388 @@ mod tests {
             ),
             purpose: Purpose::Join,
             registration: Registration::Member,
+            hosted: None,
             format: FORMAT,
         }
     }
 
+    fn hosted() -> Identity {
+        Identity {
+            hosted: Some(Hosted {
+                site: Origin::parse("https://site.example.test").unwrap(),
+                grant: Some(Grant::new(GRANT.into())),
+            }),
+            purpose: Purpose::Create,
+            ..identity()
+        }
+    }
+
     fn secret_free(text: &str) {
-        for secret in ["5a5a", "6b6b", "90, 90", "107, 107"] {
+        for secret in ["5a5a", "6b6b", "90, 90", "107, 107", GRANT] {
             assert!(!text.contains(secret), "{text}");
         }
     }
 
-    fn found(path: &Path) -> Identity {
-        match read(path).unwrap() {
+    /// Whether `bytes` hold any of the secrets of [`identity`], or the grant.
+    fn holds_a_secret(bytes: &[u8]) -> bool {
+        let credentials = identity().credentials.to_bytes();
+        bytes
+            .windows(32)
+            .any(|w| w == [0x5a; 32] || w == [0x6b; 32])
+            || bytes
+                .windows(credentials.len())
+                .any(|w| w == &credentials[..])
+            || bytes.windows(GRANT.len()).any(|w| w == GRANT.as_bytes())
+    }
+
+    struct Dir {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    fn dir() -> Dir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        Dir { _dir: dir, path }
+    }
+
+    fn store(d: &Dir, keychain: Option<&Arc<MemoryKeychain>>) -> Identities {
+        Identities {
+            path: d.path.clone(),
+            keychain: keychain.map(|k| k.clone() as Arc<dyn Keychain>),
+        }
+    }
+
+    async fn found(store: &Identities) -> Identity {
+        match store.read().await.unwrap() {
             Stored::Found(found) => *found,
             other => panic!("not read back: {other:?}"),
         }
     }
 
-    #[test]
-    fn an_identity_round_trips_through_its_file_and_only_its_owner_can_read_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        assert!(matches!(read(&path).unwrap(), Stored::Missing));
-        write(&path, &identity()).unwrap();
-        write(&path, &identity()).unwrap();
-        let back = found(&path);
+    fn names(d: &Dir) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(d.path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_identity_round_trips_through_its_file_and_only_its_owner_can_read_it() {
+        let d = dir();
+        let store = store(&d, None);
+        assert!(matches!(store.read().await.unwrap(), Stored::Missing));
+        assert!(matches!(store.peek().unwrap(), Stored::Missing));
+        store.write(&hosted()).await.unwrap();
+        store.write(&hosted()).await.unwrap();
+        let back = found(&store).await;
         assert_eq!(back.origin.as_str(), "https://sync.example.test");
         assert_eq!(back.device_label, "Study");
-        assert_eq!(back.purpose, Purpose::Join);
+        assert_eq!(back.purpose, Purpose::Create);
         assert_eq!(back.registration, Registration::Member);
         assert!(!back.of_earlier_format());
         assert_eq!(
             back.credentials.to_bytes()[..],
             identity().credentials.to_bytes()[..]
         );
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, [FILE_NAME]);
+        let hosted = back.hosted.as_ref().unwrap();
+        assert_eq!(hosted.site.as_str(), "https://site.example.test");
+        assert_eq!(hosted.grant.as_ref().unwrap().expose(), GRANT);
+        let Stored::Found(header) = store.peek().unwrap() else {
+            panic!("no header");
+        };
+        assert_eq!(header.library, LibraryId([1; 16]));
+        assert_eq!(header.device, identity().credentials.device_id());
+        assert_eq!(
+            header.site.as_ref().unwrap().as_str(),
+            "https://site.example.test"
+        );
+        assert_eq!(names(&d), [FILE_NAME]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&d.path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         secret_free(&format!("{back:?}"));
-        remove(&path).unwrap();
-        remove(&path).unwrap();
-        assert!(matches!(read(&path).unwrap(), Stored::Missing));
+        secret_free(&format!("{header:?}"));
+        store.remove().await.unwrap();
+        store.remove().await.unwrap();
+        assert!(matches!(store.read().await.unwrap(), Stored::Missing));
+    }
+
+    /// With a keychain, the file names the device and holds no secret; the keychain item holds
+    /// them, and goes with the identity.
+    #[tokio::test]
+    async fn with_a_keychain_the_secrets_live_there_and_the_file_holds_none() {
+        let d = dir();
+        let keychain = Arc::new(MemoryKeychain::default());
+        let store = store(&d, Some(&keychain));
+        store.write(&hosted()).await.unwrap();
+        let file = std::fs::read(&d.path).unwrap();
+        assert!(!holds_a_secret(&file));
+        assert_eq!(keychain.names().len(), 1);
+        let back = found(&store).await;
+        assert_eq!(
+            back.credentials.to_bytes()[..],
+            identity().credentials.to_bytes()[..]
+        );
+        assert_eq!(
+            back.hosted.unwrap().grant.unwrap().expose(),
+            GRANT,
+            "the grant is in the keychain item"
+        );
+
+        let without = Identities {
+            path: d.path.clone(),
+            keychain: None,
+        };
+        assert!(matches!(
+            without.read().await,
+            Err(crate::EngineError::Sync(SyncError::KeychainUnavailable))
+        ));
+        assert!(matches!(without.peek().unwrap(), Stored::Found(_)));
+        keychain.fail(Some(KeychainError::Failed));
+        assert!(matches!(
+            store.read().await,
+            Err(crate::EngineError::Sync(SyncError::KeychainUnavailable))
+        ));
+        keychain.fail(None);
+
+        store.remove().await.unwrap();
+        assert!(keychain.names().is_empty());
+        assert!(!d.path.exists());
+    }
+
+    /// A keychain that refuses leaves the secrets in the file, where a later move takes them.
+    #[tokio::test]
+    async fn a_keychain_that_refuses_leaves_the_secrets_in_the_file() {
+        let d = dir();
+        let keychain = Arc::new(MemoryKeychain::default());
+        let store = store(&d, Some(&keychain));
+        for refusal in [KeychainError::Unavailable, KeychainError::Failed] {
+            keychain.fail(Some(refusal));
+            store.write(&identity()).await.unwrap();
+            assert!(holds_a_secret(&std::fs::read(&d.path).unwrap()));
+            assert!(!store.move_to_keychain().await.unwrap());
+            keychain.fail(None);
+            assert_eq!(found(&store).await.device_label, "Study");
+        }
+        assert!(store.move_to_keychain().await.unwrap());
+        assert!(!holds_a_secret(&std::fs::read(&d.path).unwrap()));
+        assert!(!store.move_to_keychain().await.unwrap());
+    }
+
+    /// An item gone from the keychain leaves an identity that cannot be read, never shown.
+    #[tokio::test]
+    async fn an_identity_whose_item_is_gone_is_unreadable() {
+        let d = dir();
+        let keychain = Arc::new(MemoryKeychain::default());
+        let store = store(&d, Some(&keychain));
+        store.write(&identity()).await.unwrap();
+        let name = keychain.names().pop().unwrap();
+        keychain
+            .items
+            .lock()
+            .unwrap()
+            .insert(name.clone(), b"BMSK\x01".to_vec());
+        assert!(matches!(store.read().await.unwrap(), Stored::Unreadable));
+        keychain.delete(&name).unwrap();
+        assert!(matches!(store.read().await.unwrap(), Stored::Unreadable));
     }
 
     /// Credentials made for a new library or from a recovery code carry a wrap secret, and are
     /// longer than those an earlier build stored; the file holds them whole.
-    #[test]
-    fn credentials_with_a_wrap_secret_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        for credentials in [
-            Credentials::for_new_library().unwrap(),
-            Credentials::for_recovery_code(&identity().credentials.recovery_code()).unwrap(),
-        ] {
-            assert!(credentials.wrap_secret().is_some());
-            let bytes = credentials.to_bytes();
-            let written = Identity {
-                credentials,
-                registration: Registration::Pending,
-                purpose: Purpose::Create,
-                ..identity()
-            };
-            write(&path, &written).unwrap();
-            let back = found(&path);
-            assert_eq!(back.credentials.to_bytes()[..], bytes[..]);
-            assert_eq!(back.registration, Registration::Pending);
-            assert_eq!(back.purpose, Purpose::Create);
+    #[tokio::test]
+    async fn credentials_with_a_wrap_secret_round_trip() {
+        let d = dir();
+        let keychain = Arc::new(MemoryKeychain::default());
+        for keychain in [None, Some(&keychain)] {
+            let store = store(&d, keychain);
+            for credentials in [
+                Credentials::for_new_library().unwrap(),
+                Credentials::for_recovery_code(&identity().credentials.recovery_code()).unwrap(),
+            ] {
+                assert!(credentials.wrap_secret().is_some());
+                let bytes = credentials.to_bytes();
+                let written = Identity {
+                    credentials,
+                    registration: Registration::Pending,
+                    purpose: Purpose::Create,
+                    ..identity()
+                };
+                store.write(&written).await.unwrap();
+                let back = found(&store).await;
+                assert_eq!(back.credentials.to_bytes()[..], bytes[..]);
+                assert_eq!(back.registration, Registration::Pending);
+                assert_eq!(back.purpose, Purpose::Create);
+                assert!(back.hosted.is_none());
+            }
         }
+    }
+
+    fn earlier_format(format: u8) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.push(format);
+        if format == 2 {
+            bytes.extend_from_slice(&[2, 1]);
+        }
+        for text in ["https://sync.example.test", "Study"] {
+            bytes.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes.extend_from_slice(&identity().credentials.to_bytes());
+        bytes
     }
 
     /// The file an earlier build wrote, format 1 with 85 bytes of credentials, is read as a device
     /// registered without a wrap key, and the next write brings it to the current format.
-    #[test]
-    fn a_file_of_the_first_format_is_read_and_written_anew() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let mut first = MAGIC.to_vec();
-        first.push(1);
-        for text in ["https://sync.example.test", "Study"] {
-            first.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
-            first.extend_from_slice(text.as_bytes());
-        }
+    #[tokio::test]
+    async fn a_file_of_the_first_format_is_read_and_written_anew() {
+        let d = dir();
+        let store = store(&d, None);
         let credentials = identity().credentials.to_bytes();
         assert_eq!(credentials.len(), 85);
-        first.extend_from_slice(&credentials);
-        std::fs::write(&path, &first).unwrap();
+        std::fs::write(&d.path, earlier_format(1)).unwrap();
 
-        let back = found(&path);
+        let back = found(&store).await;
         assert!(back.of_earlier_format());
         assert_eq!(back.purpose, Purpose::Unknown);
         assert_eq!(back.registration, Registration::NotMember);
         assert_eq!(back.device_label, "Study");
         assert_eq!(back.credentials.to_bytes()[..], credentials[..]);
 
-        write(&path, &back).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap()[4], FORMAT);
-        let again = found(&path);
+        store.write(&back).await.unwrap();
+        assert_eq!(std::fs::read(&d.path).unwrap()[4], FORMAT);
+        let again = found(&store).await;
         assert!(!again.of_earlier_format());
         assert_eq!(again.purpose, Purpose::Unknown);
         assert_eq!(again.registration, Registration::NotMember);
         assert_eq!(again.credentials.to_bytes()[..], credentials[..]);
     }
 
+    /// A device's file from before the keychain keeps working as it is, and moving its secrets
+    /// into the keychain keeps the device what it was: the same credentials, the same ids. A move
+    /// that stops after the keychain took the item and before the file changed leaves the file
+    /// as it was, which still reads, and the next move finishes.
+    #[tokio::test]
+    async fn an_earlier_file_moves_its_secret_into_the_keychain_keeping_the_device() {
+        let d = dir();
+        let earlier = earlier_format(2);
+        std::fs::write(&d.path, &earlier).unwrap();
+        let before = found(&store(&d, None)).await;
+        assert_eq!(before.purpose, Purpose::Join);
+        assert_eq!(before.registration, Registration::Member);
+
+        let keychain = Arc::new(MemoryKeychain::default());
+        let store = store(&d, Some(&keychain));
+        *keychain.sets_left.lock().unwrap() = Some(0);
+        assert!(!store.move_to_keychain().await.unwrap());
+        assert_eq!(std::fs::read(&d.path).unwrap(), earlier);
+
+        // The keychain took the item, and the process stopped before the file was replaced.
+        *keychain.sets_left.lock().unwrap() = None;
+        store.to_keychain(&before).await.unwrap();
+        assert_eq!(std::fs::read(&d.path).unwrap(), earlier);
+        assert_eq!(
+            found(&store).await.credentials.to_bytes()[..],
+            before.credentials.to_bytes()[..]
+        );
+
+        assert!(store.move_to_keychain().await.unwrap());
+        let file = std::fs::read(&d.path).unwrap();
+        assert_eq!(file[4], FORMAT);
+        assert!(!holds_a_secret(&file));
+        assert_eq!(keychain.names().len(), 1);
+        let after = found(&store).await;
+        assert_eq!(
+            after.credentials.to_bytes()[..],
+            before.credentials.to_bytes()[..]
+        );
+        assert_eq!(
+            after.credentials.device_id(),
+            before.credentials.device_id()
+        );
+        assert_eq!(after.purpose, Purpose::Join);
+        assert_eq!(after.registration, Registration::Member);
+        assert_eq!(after.origin, before.origin);
+        assert_eq!(after.device_label, before.device_label);
+        assert_eq!(names(&d), [FILE_NAME]);
+    }
+
     /// A write that stopped after filling its temporary leaves the secret on disk until the next
     /// write or removal, which take it away.
-    #[test]
-    fn a_temporary_left_by_a_stopped_write_is_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
+    #[tokio::test]
+    async fn a_temporary_left_by_a_stopped_write_is_removed() {
+        let d = dir();
+        let store = store(&d, None);
+        let dir = d.path.parent().unwrap().to_path_buf();
         let left = || {
-            let stray = dir.path().join(format!("{TEMPORARY}stopped"));
-            std::fs::write(&stray, encode(&identity()).unwrap()).unwrap();
+            let stray = dir.join(format!("{TEMPORARY}stopped"));
+            std::fs::write(&stray, encode(&identity(), Place::File).unwrap()).unwrap();
             stray
         };
         let stray = left();
-        write(&path, &identity()).unwrap();
+        store.write(&identity()).await.unwrap();
         assert!(!stray.exists());
-        assert!(path.exists());
+        assert!(d.path.exists());
         let stray = left();
-        remove(&path).unwrap();
+        store.remove().await.unwrap();
         assert!(!stray.exists());
-        assert!(!path.exists());
+        assert!(!d.path.exists());
         let stray = left();
-        remove(&path).unwrap();
+        store.remove().await.unwrap();
         assert!(!stray.exists());
     }
 
-    #[test]
-    fn a_file_this_version_did_not_write_is_unreadable_and_never_shown() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let good = encode(&identity()).unwrap();
+    #[tokio::test]
+    async fn a_file_this_version_did_not_write_is_unreadable_and_never_shown() {
+        let d = dir();
+        let store = store(&d, None);
+        let good = encode(&hosted(), Place::File).unwrap();
         let mut unknown_purpose = good.to_vec();
         unknown_purpose[5] = 9;
         let mut unknown_registration = good.to_vec();
         unknown_registration[6] = 9;
+        let mut unknown_place = good.to_vec();
+        unknown_place[7] = 9;
         let mut no_format = good.to_vec();
         no_format[4] = 0;
         let cut = good[..good.len() - 1].to_vec();
         let mut longer = good.to_vec();
         longer.push(0);
+        let mut other_device = encode(&hosted(), Place::File).unwrap().to_vec();
+        let ids = other_device.windows(16).position(|w| w == [1; 16]).unwrap();
+        other_device[ids + 16] ^= 1;
+        let mut keychain_with_secrets = good.to_vec();
+        keychain_with_secrets[7] = 1;
         for bytes in [
             unknown_purpose,
             unknown_registration,
+            unknown_place,
             no_format,
             cut,
             longer,
+            other_device,
+            keychain_with_secrets,
             b"BMSI".to_vec(),
             Vec::new(),
         ] {
-            std::fs::write(&path, &bytes).unwrap();
-            let stored = read(&path).unwrap();
+            std::fs::write(&d.path, &bytes).unwrap();
+            let stored = store.read().await.unwrap();
             assert!(matches!(stored, Stored::Unreadable), "{stored:?}");
         }
     }
 
     /// A later format is told apart from damage, so the reader is asked to update the app rather
     /// than to join again.
-    #[test]
-    fn a_file_of_a_later_format_is_newer() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(FILE_NAME);
-        let mut later = encode(&identity()).unwrap().to_vec();
+    #[tokio::test]
+    async fn a_file_of_a_later_format_is_newer() {
+        let d = dir();
+        let mut later = encode(&identity(), Place::File).unwrap().to_vec();
         later[4] = FORMAT + 1;
-        std::fs::write(&path, &later).unwrap();
-        let stored = read(&path).unwrap();
+        std::fs::write(&d.path, &later).unwrap();
+        let stored = store(&d, None).read().await.unwrap();
         assert!(matches!(stored, Stored::Newer), "{stored:?}");
     }
 }

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use bookmole::test_server::TestServer;
+use bookmole::test_site::TestSite;
 use bookmole::{Book, Engine, EngineConfig};
 
 struct Device {
@@ -807,5 +808,83 @@ fn automatic_sync_is_this_devices_to_turn_off_and_status_says_when_it_runs() {
             && !status.stdout.contains("checks again"),
         "{}",
         status.text()
+    );
+}
+
+/// `sync link` prints the code and the page, waits for the reader to confirm on the site, then
+/// creates the library and prints its recovery code alone on stdout; `sync renew` renews through
+/// the link without a token. Neither shows the site's secrets, and a public http address is
+/// refused with what to give instead.
+#[test]
+fn sync_link_creates_a_hosted_library_and_renew_uses_the_link() {
+    let site = TestSite::default();
+    site.pace(1, 600);
+    site.approve_after(2);
+    let site_served = site.serve().unwrap();
+    let server = TestServer::default();
+    server.require_entitlement(&site.token());
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let a = Device::new();
+    a.add("Middlemarch", "9780141439549");
+
+    let insecure = a.try_run(&["sync", "link", "--site", "http://site.example.test"]);
+    assert!(!insecure.ok);
+    assert!(insecure.stderr.contains("https://"), "{}", insecure.text());
+    let not_linked = a.try_run(&["sync", "link", "--finish"]);
+    assert!(!not_linked.ok);
+    assert!(
+        not_linked.stderr.contains("bookmole sync link"),
+        "{}",
+        not_linked.text()
+    );
+
+    let linked = a.run(&[
+        "sync",
+        "link",
+        "--label",
+        "Study",
+        "--site",
+        &site_served.url(),
+        "--server",
+        &http.url(),
+    ]);
+    let code = the_code(&linked);
+    assert!(
+        linked
+            .stderr
+            .contains(&format!("{}/link", site_served.url())),
+        "{}",
+        linked.text()
+    );
+    assert_eq!(site.count(bookmole::test_site::SiteEndpoint::Poll), 2);
+    assert_eq!(server.devices(), 1);
+    let status = a.run(&["sync", "status"]);
+    assert!(status.stdout.contains(&http.url()), "{}", status.text());
+    a.run(&["sync", "now"]);
+
+    server.lapse();
+    let renewed = a.run(&["sync", "renew"]);
+    assert!(renewed.stdout.contains("current"), "{}", renewed.text());
+    site.revoke();
+    let revoked = a.try_run(&["sync", "renew"]);
+    assert!(!revoked.ok);
+    assert!(
+        revoked.stderr.contains("bookmole sync link"),
+        "{}",
+        revoked.text()
+    );
+    for out in [&linked, &renewed, &revoked, &status] {
+        for secret in site.secrets() {
+            assert!(
+                !out.stdout.contains(&secret) && !out.stderr.contains(&secret),
+                "{}",
+                out.text()
+            );
+        }
+    }
+    assert_eq!(
+        a.run(&["sync", "recovery-code"]).stdout.trim_end(),
+        code.as_str()
     );
 }

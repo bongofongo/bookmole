@@ -76,7 +76,7 @@ pub use calibre::{
     ImportOptions as CalibreImportOptions, UnmatchedCalibreBook,
 };
 pub use cloud_folder::{CloudFolder, CloudService, LibraryLocation};
-pub use config::EngineConfig;
+pub use config::{EngineConfig, system_keychain_wanted};
 pub use copies::{
     BookStanding, Copy, CopyFacts, CopyFile, CopyForm, CopyHighlightSource, CopyPlace,
     CopyStanding, HighlightOriginFact, LearnedFrom, LibraryCopies, LibraryCopyCounts, NewCopy,
@@ -167,12 +167,17 @@ pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_server;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+pub use sync::test_site;
 pub use sync::{
-    DeviceProof, DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure,
-    FilesOutcome, FilesPaused, LetGo, RecoveryCode, SyncBackoff, SyncConflict, SyncDevice,
-    SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue, SyncLibraryStatus,
-    SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge, SyncSchedule, SyncStanding,
-    SyncState, SyncStatus, SyncTitled, SyncedFile, default_device_name,
+    DEFAULT_SERVER as DEFAULT_HOSTED_SERVER, DEFAULT_SITE as DEFAULT_HOSTED_SITE, DeviceProof,
+    DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
+    FilesPaused, HostedLink, HostedLinkStarted, LetGo, RecoveryCode, SyncBackoff, SyncConflict,
+    SyncDevice, SyncDevices, SyncDue, SyncEnded, SyncError, SyncFeature, SyncIfDue,
+    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowPlace, SyncRowTooLarge,
+    SyncSchedule, SyncStanding, SyncState, SyncStatus, SyncTitled, SyncedFile,
+    default_device_name,
 };
 pub use watch::{
     MOUNT_QUIET, MountEvent, MountStir, MountWatcher, VAULT_QUIET, VaultEvent, VaultStir,
@@ -594,7 +599,10 @@ impl Engine {
         let providers = build_providers(&client, key.clone(), &provider_choices, &manners);
         let calibre = Calibre::detect(config.calibre_bin_dir.as_deref());
         let wellknown = wellknown_loader(&config.db_url);
-        Ok(Engine {
+        let keychain: Option<Arc<dyn sync::keychain::Keychain>> = config
+            .system_keychain
+            .then(|| Arc::new(sync::keychain::SystemKeychain::default()) as _);
+        let engine = Engine {
             storage,
             config,
             providers: RwLock::new(Arc::new(providers)),
@@ -607,9 +615,11 @@ impl Engine {
             calibre,
             wireless: Arc::new(wireless::Listener::new()),
             apple_books_root: apple_books::default_root(),
-            sync: sync::Slot::default(),
+            sync: sync::Slot::with_keychain(keychain),
             covers: images::CoverClient::new()?,
-        })
+        };
+        engine.move_sync_secret_to_keychain().await;
+        Ok(engine)
     }
 
     /// For the engine's own integration tests; behind `internals` so shipped frontends cannot use it.
