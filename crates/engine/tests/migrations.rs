@@ -881,6 +881,12 @@ async fn copies_back_fill_puts_every_book_in_the_library() {
         (None, "unrecorded".into(), "migration".into(), s(&[]))
     );
 
+    let dup =
+        sqlx::query("INSERT INTO copy_places (copy_id, kind, ref) VALUES (1, 'calibre', 'uuid-c')")
+            .execute(&mut conn)
+            .await;
+    assert!(dup.is_err());
+
     // The library's rule reads columns later versions add.
     for m in MIGRATIONS.iter().filter(|m| m.version > COPIES) {
         conn.apply(m).await.expect("apply migration");
@@ -891,12 +897,6 @@ async fn copies_back_fill_puts_every_book_in_the_library() {
     );
     let n: i64 = sqlx::query_scalar(&sql).fetch_one(&mut conn).await.unwrap();
     assert_eq!(n, 5, "every book is in the library after the back-fill");
-
-    let dup =
-        sqlx::query("INSERT INTO copy_places (copy_id, kind, ref) VALUES (1, 'calibre', 'uuid-c')")
-            .execute(&mut conn)
-            .await;
-    assert!(dup.is_err());
 }
 
 const HIGHLIGHT_ORIGIN: i64 = 30;

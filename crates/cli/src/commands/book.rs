@@ -30,7 +30,10 @@ pub async fn add_isbn(engine: &Engine, isbn: &str, no_cover: bool) -> Result<()>
 }
 
 pub async fn import_epub(engine: &Engine, path: &Path) -> Result<()> {
-    let book = engine.import_epub(path).await?;
+    let (book, said) = engine.import_epub_reported(path).await?;
+    for w in &said {
+        eprintln!("warning: {w}");
+    }
     let mut stored = None;
     if let Some(id) = book.id {
         let report = engine.add_file_to_book(id, path).await?;

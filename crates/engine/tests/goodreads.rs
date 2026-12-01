@@ -888,3 +888,48 @@ async fn a_growing_read_count_does_not_copy_the_start() {
         "{all:?}"
     );
 }
+
+/// A Goodreads file is an import the reader runs to add books: a row that is a book in Recently
+/// deleted brings it back, says so, and never makes a second book. By ISBN and by title.
+#[tokio::test]
+async fn a_row_for_a_book_in_recently_deleted_restores_it() {
+    for isbn in [Some("9780141439549"), None] {
+        let (tmp, engine) = common::engine().await;
+        let id = engine
+            .save_book(&Book {
+                title: Some("Adam Bede".into()),
+                authors: vec!["George Eliot".into()],
+                isbn_13: isbn.map(Into::into),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        engine.ensure_unrecorded_copy(id).await.unwrap();
+        engine.update_progress(id, Some(10), None).await.unwrap();
+        let (csv, _) = engine.export_goodreads().await.unwrap();
+        let path = tmp_csv(tmp.path(), "export.csv", &csv);
+        engine.remove_book(id).await.unwrap();
+
+        let report = engine.import_goodreads(&path, plain()).await.unwrap();
+        assert_eq!(report.books.len(), 1, "{isbn:?}");
+        assert_eq!(report.books[0].book_id, Some(id), "{isbn:?}");
+        assert_ne!(report.books[0].matched_by, GoodreadsMatch::New, "{isbn:?}");
+        assert!(
+            report.warnings.iter().any(
+                |d| matches!(d.kind, DiagnosticKind::BookRestored { book_id, .. } if book_id == id)
+            ),
+            "{:?}",
+            report.warnings
+        );
+        assert!(engine.book_removal(id).await.unwrap().is_none(), "{isbn:?}");
+        assert_eq!(
+            engine
+                .count_books(&bookmole::BookFilter::default())
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}

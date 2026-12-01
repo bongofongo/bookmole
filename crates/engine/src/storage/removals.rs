@@ -90,11 +90,7 @@ impl Storage {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE book_removals SET since = ? WHERE book_id = ? AND since IS NULL")
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        settle_in(&mut tx, now).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -139,6 +135,13 @@ impl Storage {
         row.as_ref().map(|r| row_to_removed(r, now)).transpose()
     }
 
+    /// Every book, those in Recently deleted too, by id: what an import matches against.
+    pub(crate) async fn every_book(&self) -> Result<Vec<Book>> {
+        let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} ORDER BY books.id");
+        let rows = sqlx::query(&sql).fetch_all(self.pool()).await?;
+        rows.iter().map(row_to_book).collect()
+    }
+
     pub(crate) async fn removed_book_ids(&self) -> Result<std::collections::HashSet<i64>> {
         Ok(
             sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
@@ -159,30 +162,125 @@ impl Storage {
         )
     }
 
-    /// Brings `book_removals` in line with the books as they stand, with `now` as this device's
-    /// time: a start the triggers left open is written, a removed book this device has no
-    /// record of (one a merge brought in) starts now, and a record of a book in the library goes.
+    /// [`settle_in`] in a transaction of its own.
     pub async fn settle_removals(&self, now: i64) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO book_removals (book_id, since, newer_work)
-             SELECT id, NULL, 0 FROM books WHERE removed_at IS NOT NULL",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM book_removals
-              WHERE book_id IN (SELECT id FROM books WHERE removed_at IS NULL)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("UPDATE book_removals SET since = ? WHERE since IS NULL")
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        settle_in(&mut tx, now).await?;
         tx.commit().await?;
         Ok(())
     }
+
+    /// Work a reader's own device that had not heard of the removal brought to `book`, such as
+    /// highlights pulled from an e-reader: it is newer work, and the 30 days start again now. A
+    /// book in the library is left as it is.
+    pub async fn newer_work_on(&self, book: i64, now: i64) -> Result<()> {
+        newer_work_in(&mut *self.pool().acquire().await?, &[book], now).await
+    }
+}
+
+/// Brings `book_removals` in line with the books as they stand, with `now` as this device's
+/// time, in the caller's transaction: a start the triggers left open is written, a removed book
+/// this device has no record of (one a merge brought in) starts now, and a record of a book in
+/// the library goes. Called by every write that can change a removal, so a start is stored when
+/// it happens and never slides with the clock.
+pub(crate) async fn settle_in(conn: &mut sqlx::SqliteConnection, now: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO book_removals (book_id, since, newer_work)
+         SELECT id, NULL, 0 FROM books WHERE removed_at IS NOT NULL",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM book_removals
+          WHERE book_id IN (SELECT id FROM books WHERE removed_at IS NULL)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE book_removals SET since = ? WHERE since IS NULL")
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Marks newer work on those of `books` in Recently deleted and starts their 30 days at `now`.
+pub(crate) async fn newer_work_in(
+    conn: &mut sqlx::SqliteConnection,
+    books: &[i64],
+    now: i64,
+) -> Result<()> {
+    if books.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE book_removals SET since = ?1, newer_work = 1
+          WHERE book_id IN (SELECT value FROM json_each(?2))
+            AND book_id IN (SELECT id FROM books WHERE removed_at IS NOT NULL)",
+    )
+    .bind(now)
+    .bind(serde_json::to_string(books)?)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Collections whose rows are work on a book, with how to find the book from a row's key.
+const WORK: [(&str, &str); 7] = [
+    ("highlights", "SELECT book_id FROM highlights WHERE id = ?"),
+    ("readings", "SELECT book_id FROM readings WHERE id = ?"),
+    ("reading_events", "SELECT ?"),
+    ("flashcards", "SELECT book_id FROM flashcards WHERE id = ?"),
+    ("copies", "SELECT book_id FROM copies WHERE id = ?"),
+    ("notes", "SELECT book_id FROM notes WHERE id = ?"),
+    ("note_bodies", "SELECT book_id FROM notes WHERE id = ?"),
+];
+
+/// The books in Recently deleted, read in the caller's transaction.
+pub(crate) async fn removed_in(conn: &mut sqlx::SqliteConnection) -> Result<Vec<i64>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
+            .fetch_all(conn)
+            .await?,
+    )
+}
+
+/// What another device sent: rows of work an apply wrote are newer work on their books if those
+/// were in Recently deleted before it (`removed_before`); work arriving with the removal itself
+/// is judged by its own time, by the trigger that records the removal. Then [`settle_in`]. In
+/// the apply's transaction.
+pub(crate) async fn arrived_in(
+    conn: &mut sqlx::SqliteConnection,
+    touched: &[fongo_sync_sqlite::Touched],
+    removed_before: &[i64],
+    now: i64,
+) -> Result<()> {
+    let mut books = Vec::new();
+    for t in touched
+        .iter()
+        .filter(|t| !t.deleted && !removed_before.is_empty())
+    {
+        let Some((_, find)) = WORK.iter().find(|(c, _)| *c == t.collection) else {
+            continue;
+        };
+        let Some(first) = serde_json::from_str::<Vec<serde_json::Value>>(&t.key)
+            .ok()
+            .and_then(|k| k.first().and_then(serde_json::Value::as_i64))
+        else {
+            continue;
+        };
+        let book: Option<Option<i64>> = sqlx::query_scalar(find)
+            .bind(first)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some(Some(book)) = book
+            && removed_before.contains(&book)
+            && !books.contains(&book)
+        {
+            books.push(book);
+        }
+    }
+    settle_in(&mut *conn, now).await?;
+    newer_work_in(conn, &books, now).await
 }
 
 /// Whether either of two books folded into one is out of Recently deleted. A fold keeps the
@@ -209,7 +307,7 @@ pub(super) async fn shown_if(
     shown: bool,
 ) -> Result<()> {
     if shown {
-        sqlx::query("UPDATE books SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL")
+        sqlx::query("UPDATE books SET removed_at = NULL WHERE id = ?")
             .bind(book)
             .execute(conn)
             .await?;

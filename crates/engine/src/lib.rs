@@ -1486,6 +1486,7 @@ impl Engine {
         page: Option<i64>,
         finished: Option<bool>,
     ) -> Result<Book> {
+        self.refuse_removed(book_id).await?;
         self.storage.update_progress(book_id, page, finished).await
     }
 
@@ -1493,6 +1494,7 @@ impl Engine {
     /// `update_progress(finished: Some(true))` it refuses when no reading is open instead of opening
     /// one.
     pub async fn finish_reading_on(&self, book_id: i64, on: Option<&str>) -> Result<Book> {
+        self.refuse_removed(book_id).await?;
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
@@ -1532,6 +1534,7 @@ impl Engine {
     /// Closes the open reading and opens a new one. A put-down reading stays put down, closed at the
     /// instant it was put down; any other open reading is finished.
     pub async fn reread(&self, book_id: i64) -> Result<i64> {
+        self.refuse_removed(book_id).await?;
         self.storage.reread(book_id).await
     }
 
@@ -1539,6 +1542,7 @@ impl Engine {
     /// but it leaves the currently-reading list, reading-now and the timeline. Refused unless the open
     /// reading is in state `reading`.
     pub async fn put_down(&self, book_id: i64) -> Result<(Reading, Progress)> {
+        self.refuse_removed(book_id).await?;
         let open = self.open_reading_of(book_id, "put down").await?;
         if ReadingState::from(open.status.as_str()) != ReadingState::Reading {
             return Err(EngineError::InvalidInput(format!(
@@ -1553,6 +1557,7 @@ impl Engine {
     /// The reader picks a put-down reading back up: it is `reading` again and its put-down instant
     /// is cleared. Refused when the open reading is not put down.
     pub async fn pick_up(&self, book_id: i64) -> Result<(Reading, Progress)> {
+        self.refuse_removed(book_id).await?;
         let open = self.open_reading_of(book_id, "pick up").await?;
         if !self.storage.pick_up_reading(book_id).await? {
             return Err(EngineError::InvalidInput(format!(
@@ -1696,6 +1701,15 @@ impl Engine {
     /// Falls back to the epub's own metadata when there is no usable ISBN or providers are unreachable.
     #[tracing::instrument(skip(self), fields(path = %path.display()))]
     pub async fn import_epub(&self, path: &Path) -> Result<Book> {
+        Ok(self.import_epub_reported(path).await?.0)
+    }
+
+    /// [`Engine::import_epub`], saying what the reader should know: that the file brought a book
+    /// back from Recently deleted. Such a book is matched by the file's ISBN, by the file itself
+    /// (its KOReader identity), or by title and author, and comes back with all it had rather
+    /// than a second book being made.
+    pub async fn import_epub_reported(&self, path: &Path) -> Result<(Book, Vec<Diagnostic>)> {
+        let mut said = Vec::new();
         let mut file = epub::EpubFile::open(path)?;
         let info = file.info();
         let mut seed = match &info.isbn {
@@ -1743,7 +1757,16 @@ impl Engine {
             from_epub.cover_path = Some(cover.path.display().to_string());
         }
 
-        let id = self.storage.upsert_book(&seed, None).await?;
+        let removed = self.removed_match_for_epub(path, &seed, &from_epub).await?;
+        let id = match removed {
+            Some(id) => id,
+            None => self.storage.upsert_book(&seed, None).await?,
+        };
+        if let Some(id) = removed
+            && let Some(restored) = self.restored_by_import(id, false).await?
+        {
+            said.push(restored);
+        }
         if self.storage.shown_cover_of(id).await?.is_some() {
             // The book's cover is one sync carries, which may not have arrived yet.
             from_epub.cover_path = None;
@@ -1780,7 +1803,47 @@ impl Engine {
                 .link_device_book(&md5, id, storage::LinkedBy::Auto)
                 .await?;
         }
-        Ok(saved)
+        Ok((saved, said))
+    }
+
+    /// The book in Recently deleted an EPUB is, if any: by ISBN, by the file's KOReader
+    /// identity, then by a title and author match sure enough to take unasked.
+    async fn removed_match_for_epub(
+        &self,
+        path: &Path,
+        seed: &Book,
+        from_epub: &Book,
+    ) -> Result<Option<i64>> {
+        let removed = |b: Option<Book>| async move {
+            Ok::<_, EngineError>(match b.and_then(|b| b.id) {
+                Some(id) if self.storage.is_removed(id).await? => Some(id),
+                _ => None,
+            })
+        };
+        for isbn in [&seed.isbn_13, &seed.isbn_10].into_iter().flatten() {
+            if let Some(id) = removed(self.storage.find_book_by_isbn(isbn).await?).await? {
+                return Ok(Some(id));
+            }
+        }
+        if seed.isbn_13.is_some() || seed.isbn_10.is_some() {
+            return Ok(None);
+        }
+        let md5 = partial_md5::partial_md5(path)?;
+        if let Some(id) = removed(self.storage.find_book_by_partial_md5(&md5).await?).await? {
+            return Ok(Some(id));
+        }
+        let title = seed.title.as_deref().or(from_epub.title.as_deref());
+        let authors = if seed.authors.is_empty() {
+            &from_epub.authors
+        } else {
+            &seed.authors
+        };
+        let scored =
+            koreader::scores_for(&self.storage, &matching::Query::new(title, authors)).await?;
+        Ok(scored
+            .first()
+            .filter(|s| s.can_auto && s.removed)
+            .and_then(|s| s.book.id))
     }
 
     /// Takes ownership of an ebook file: copies it into the content store and attaches the row. Creates
@@ -1794,6 +1857,12 @@ impl Engine {
         opts: files::ImportOptions,
     ) -> Result<FileImportReport> {
         let mut report = files::import(self, path, opts).await?;
+        // Adding a file is adding its book: one in Recently deleted comes back.
+        if report.outcome != FileOutcome::Unmatched
+            && let Some(id) = report.book_id
+        {
+            self.restored_by_import(id, false).await?;
+        }
         self.copy_in_when_home(&mut report, path).await?;
         Ok(report)
     }
@@ -2236,12 +2305,30 @@ impl Engine {
 
     #[tracing::instrument(skip(self), fields(path = %path.display()))]
     pub async fn import_koreader(&self, path: &Path, dry_run: bool) -> Result<ImportReport> {
-        koreader::import(&self.storage, path, dry_run).await
+        let mut report = koreader::import(&self.storage, path, dry_run).await?;
+        let mut said = Vec::new();
+        for stats in &report.imported {
+            self.koreader_pulled(stats, dry_run, &mut said).await?;
+        }
+        report.warnings.extend(said);
+        Ok(report)
+    }
+
+    /// Says, in each report, which books pulled into are in Recently deleted.
+    async fn pulled_reports(&self, reports: &mut [PullReport]) -> Result<()> {
+        for r in reports {
+            self.koreader_pulled(&r.stats, false, &mut r.warnings)
+                .await?;
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(path = %sidecar.display()))]
     pub async fn pull_book_from_sidecar(&self, sidecar: &Path) -> Result<PullReport> {
-        koreader::import_book_from_sidecar(&self.storage, sidecar).await
+        let mut report = koreader::import_book_from_sidecar(&self.storage, sidecar).await?;
+        self.pulled_reports(std::slice::from_mut(&mut report))
+            .await?;
+        Ok(report)
     }
 
     #[tracing::instrument(skip(self), fields(root = %root.display()))]
@@ -2252,7 +2339,9 @@ impl Engine {
     /// Pulls a selection of the device in, one report per book.
     /// Deliberately does not import statistics; see [`Engine::import_device_statistics`].
     pub async fn sync_device(&self, paths: &[PathBuf]) -> Result<Vec<PullReport>> {
-        device::sync_device(&self.storage, paths).await
+        let mut reports = device::sync_device(&self.storage, paths).await?;
+        self.pulled_reports(&mut reports).await?;
+        Ok(reports)
     }
 
     /// The plugin's state on this reader, and whether the reader it says it is paired with is known
@@ -2396,7 +2485,9 @@ impl Engine {
             &plugin::mint_id(16)?,
         )
         .await?;
-        Ok(report.pulled)
+        let mut pulled = report.pulled;
+        self.pulled_reports(&mut pulled).await?;
+        Ok(pulled)
     }
 
     fn rendezvous_targets() -> Vec<std::net::SocketAddr> {
@@ -2487,7 +2578,8 @@ impl Engine {
             Some(id) => self.storage.paired_device(id).await?.map(|d| d.device_id),
             None => None,
         };
-        let reports = device::sync_device_for(&self.storage, &paths, known.as_deref()).await?;
+        let mut reports = device::sync_device_for(&self.storage, &paths, known.as_deref()).await?;
+        self.pulled_reports(&mut reports).await?;
         let device_id = match device_id {
             Some(id) if self.storage.stamp_device_sync(&id).await? => Some(id),
             // A `pairing.lua` with no row of ours belongs to another install; record nothing about it.
@@ -2540,6 +2632,9 @@ impl Engine {
     }
 
     pub async fn create_note(&self, input: NewNoteInput) -> Result<CreatedNote> {
+        if let Some(id) = input.book_id {
+            self.refuse_removed(id).await?;
+        }
         let book = match input.book_id {
             Some(id) => self.storage.get_book(id).await?,
             None => None,
@@ -3144,6 +3239,7 @@ impl Engine {
         word: &str,
         context: Option<&str>,
     ) -> Result<bool> {
+        self.refuse_removed(book_id).await?;
         // Trimmed because `UNIQUE(book_id, word)` is the dedup and " mot" and "mot" are one word.
         let word = word.trim();
         if word.is_empty() {
@@ -3346,6 +3442,7 @@ impl Engine {
         book_id: i64,
         note: Option<&str>,
     ) -> Result<ListEntry> {
+        self.refuse_removed(book_id).await?;
         self.storage.add_to_list(list_id, book_id, note).await
     }
 
@@ -3417,14 +3514,18 @@ impl Engine {
                     .ok_or_else(|| EngineError::Other("a stored book has an id".into()))?
             }
         };
+        // Putting a book found again on a list is adding it: one in Recently deleted comes back.
+        self.restored_by_import(book_id, false).await?;
         self.storage.add_to_list(list_id, book_id, note).await
     }
 
     pub async fn remove_from_list(&self, list_id: i64, book_id: i64) -> Result<()> {
+        self.refuse_removed(book_id).await?;
         self.storage.remove_from_list(list_id, book_id).await
     }
 
     pub async fn move_in_list(&self, list_id: i64, book_id: i64, to: usize) -> Result<()> {
+        self.refuse_removed(book_id).await?;
         self.storage.move_in_list(list_id, book_id, to).await
     }
 
@@ -3434,6 +3535,7 @@ impl Engine {
         book_id: i64,
         note: Option<&str>,
     ) -> Result<()> {
+        self.refuse_removed(book_id).await?;
         self.storage.set_list_note(list_id, book_id, note).await
     }
 
@@ -3461,6 +3563,7 @@ impl Engine {
     // copy and has been touched. Only the reader changes `have_now`; copies never delete a book.
 
     pub async fn add_copy(&self, new: &NewCopy) -> Result<Copy> {
+        self.refuse_removed(new.book_id).await?;
         self.storage.create_copy(new).await
     }
 
@@ -3492,6 +3595,7 @@ impl Engine {
     /// For frontends with no "how do you have it" step: records one `unrecorded` copy so a created book
     /// stays on the shelf. Returns `None` if the book has any copy; call only after a creating save.
     pub async fn ensure_unrecorded_copy(&self, book_id: i64) -> Result<Option<Copy>> {
+        self.refuse_removed(book_id).await?;
         if !self.storage.copies_for_book(book_id).await?.is_empty() {
             return Ok(None);
         }
@@ -4034,7 +4138,19 @@ impl Engine {
         root: &Path,
         dry_run: bool,
     ) -> Result<AppleBooksReport> {
-        apple_books::import_apple_books(&self.storage, root, dry_run).await
+        let mut report = apple_books::import_apple_books(&self.storage, root, dry_run).await?;
+        for book in &report.books {
+            let (apple_books::AssetOutcome::Matched { book_id, .. }
+            | apple_books::AssetOutcome::Created { book_id }) = book.outcome
+            else {
+                continue;
+            };
+            let added = book.summary.inserted + book.summary.updated > 0;
+            if let Some(said) = self.pulled_into(book_id, added, dry_run).await? {
+                report.diagnostics.push(said);
+            }
+        }
+        Ok(report)
     }
 
     pub async fn link_apple_books_asset(&self, asset_id: &str, book_id: i64) -> Result<i64> {
@@ -4051,7 +4167,10 @@ impl Engine {
         dry_run: bool,
     ) -> Result<kindle_clippings::KindleClippingsReport> {
         named_file(path, &["txt"], "a Kindle clippings file")?;
-        kindle_clippings::import_kindle_clippings(&self.storage, path, dry_run).await
+        let mut report =
+            kindle_clippings::import_kindle_clippings(&self.storage, path, dry_run).await?;
+        self.kindle_pulled(&mut report).await?;
+        Ok(report)
     }
 
     pub async fn import_mounted_kindle_clippings(
@@ -4060,8 +4179,9 @@ impl Engine {
     ) -> Result<Vec<(PathBuf, kindle_clippings::KindleClippingsReport)>> {
         let mut out = Vec::new();
         for path in self.find_kindle_clippings() {
-            let report =
+            let mut report =
                 kindle_clippings::import_kindle_clippings(&self.storage, &path, dry_run).await?;
+            self.kindle_pulled(&mut report).await?;
             out.push((path, report));
         }
         Ok(out)
@@ -4075,14 +4195,16 @@ impl Engine {
         dry_run: bool,
     ) -> Result<kindle_clippings::KindleClippingsReport> {
         named_file(path, &["txt"], "a Kindle clippings file")?;
-        kindle_clippings::import_kindle_clippings_into(
+        let mut report = kindle_clippings::import_kindle_clippings_into(
             &self.storage,
             path,
             title_line,
             book_id,
             dry_run,
         )
-        .await
+        .await?;
+        self.kindle_pulled(&mut report).await?;
+        Ok(report)
     }
 
     pub async fn import_kindle_notebook(
@@ -4092,7 +4214,15 @@ impl Engine {
         dry_run: bool,
     ) -> Result<kindle_notebook::KindleNotebookReport> {
         named_file(path, &["html", "htm"], "a Kindle notebook export")?;
-        kindle_notebook::import_kindle_notebook(&self.storage, path, book_id, dry_run).await
+        let mut report =
+            kindle_notebook::import_kindle_notebook(&self.storage, path, book_id, dry_run).await?;
+        if let Some(id) = report.book_id {
+            let added = report.summary.inserted + report.summary.updated > 0;
+            if let Some(said) = self.pulled_into(id, added, dry_run).await? {
+                report.summary.diagnostics.push(said);
+            }
+        }
+        Ok(report)
     }
 }
 

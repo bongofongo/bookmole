@@ -109,6 +109,11 @@ pub fn write_isbnless_epub(path: &std::path::Path, title: &str) {
 /// The matcher reads authors, so "the same book from elsewhere" must carry the same author on
 /// both sides.
 pub fn write_isbnless_epub_by(path: &std::path::Path, title: &str, author: &str) {
+    write_epub(path, title, author, None);
+}
+
+/// An epub whose package identifier is `isbn` when given.
+pub fn write_epub(path: &std::path::Path, title: &str, author: &str, isbn: Option<&str>) {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -134,13 +139,17 @@ pub fn write_isbnless_epub_by(path: &std::path::Path, title: &str, author: &str)
     )
     .unwrap();
 
+    let identifier = match isbn {
+        Some(isbn) => format!("urn:isbn:{isbn}"),
+        None => "urn:uuid:00000000-0000-4000-8000-000000000000".to_string(),
+    };
     zip.start_file("OEBPS/content.opf", opts).unwrap();
     zip.write_all(
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="bookid">urn:uuid:00000000-0000-4000-8000-000000000000</dc:identifier>
+    <dc:identifier id="bookid">{identifier}</dc:identifier>
     <dc:title>{title}</dc:title>
     <dc:creator>{author}</dc:creator>
     <dc:language>en</dc:language>
@@ -170,4 +179,13 @@ pub fn write_isbnless_epub_by(path: &std::path::Path, title: &str, author: &str)
     )
     .unwrap();
     zip.finish().unwrap();
+}
+
+/// Every book, in the library or in Recently deleted.
+pub async fn all_books(engine: &Engine) -> i64 {
+    engine
+        .count_books(&bookmole::BookFilter::default())
+        .await
+        .unwrap()
+        + engine.removed_books().await.unwrap().len() as i64
 }

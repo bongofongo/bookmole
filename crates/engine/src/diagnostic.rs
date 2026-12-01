@@ -237,6 +237,17 @@ pub enum DiagnosticKind {
         path: PathBuf,
         title: Option<String>,
     },
+    /// An import that adds books matched one in Recently deleted, and brought it back.
+    BookRestored {
+        book_id: i64,
+        title: String,
+    },
+    /// A pull from a reader's device matched a book in Recently deleted: what was new is kept
+    /// under it, and it stays there.
+    BookInRecentlyDeleted {
+        book_id: i64,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,6 +597,35 @@ impl Diagnostic {
         }
     }
 
+    pub fn book_restored(book_id: i64, title: &str) -> Self {
+        Diagnostic {
+            kind: DiagnosticKind::BookRestored {
+                book_id,
+                title: title.to_string(),
+            },
+            severity: Severity::Warning,
+            detail: "was in Recently deleted; this import brought it back".into(),
+        }
+    }
+
+    /// `added`: something new was kept under the book.
+    pub fn book_in_recently_deleted(book_id: i64, title: &str, added: bool) -> Self {
+        Diagnostic {
+            kind: DiagnosticKind::BookInRecentlyDeleted {
+                book_id,
+                title: title.to_string(),
+            },
+            severity: Severity::Warning,
+            detail: if added {
+                "is in Recently deleted; what was new is kept under it there, and its 30 days \
+                 start again"
+                    .into()
+            } else {
+                "is in Recently deleted; nothing new for it".into()
+            },
+        }
+    }
+
     pub fn kindle_notebook_unmatched(path: PathBuf, title: Option<&str>) -> Self {
         Diagnostic {
             kind: DiagnosticKind::KindleNotebookUnmatched {
@@ -708,7 +748,9 @@ impl fmt::Display for Diagnostic {
             | DiagnosticKind::KindleNotebookUnmatched { path, .. } => {
                 write!(f, "{}: {}", path.display(), self.detail)
             }
-            DiagnosticKind::KindleTitleUnmatched { title, .. } => {
+            DiagnosticKind::KindleTitleUnmatched { title, .. }
+            | DiagnosticKind::BookRestored { title, .. }
+            | DiagnosticKind::BookInRecentlyDeleted { title, .. } => {
                 write!(f, "{title}: {}", self.detail)
             }
         }

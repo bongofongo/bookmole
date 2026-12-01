@@ -200,6 +200,7 @@ mod tests {
                     authors_display: vec!["George Eliot".into()],
                     publish_year: Some(2017),
                     score: 0.72,
+                    in_recently_deleted: false,
                 }],
             }))
             .contains("72%")

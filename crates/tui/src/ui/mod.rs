@@ -437,6 +437,7 @@ fn confirm_prompt(app: &App) -> Option<String> {
         crate::app::Confirm::RemoveBook { title, .. } => {
             format!("move {title} to Recently deleted?  y / n")
         }
+        crate::app::Confirm::RestoreBook { title, .. } => format!("restore {title}?  y / n"),
         crate::app::Confirm::DeleteNote(n) => format!("delete “{}”?  y / n", n.title),
         crate::app::Confirm::DiscardDraft => "discard note?  y / n".to_string(),
         crate::app::Confirm::SearchOnline(q) => {
