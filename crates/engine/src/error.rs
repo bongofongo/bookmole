@@ -79,6 +79,13 @@ pub enum EngineError {
         root: std::path::PathBuf,
         reason: crate::book_store::AdoptRefusal,
     },
+    /// A save from a stated base found the value changed since that base was read, most likely
+    /// by a sync. Nothing was written; `now` is what is stored, to show beside what was typed.
+    #[error("{what} changed since it was opened, most likely on another device; nothing was saved")]
+    ChangedSinceRead {
+        what: String,
+        now: Box<crate::based::StoredNow>,
+    },
     #[error("{0}")]
     Other(String),
 }

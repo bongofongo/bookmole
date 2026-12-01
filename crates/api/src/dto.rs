@@ -896,6 +896,11 @@ pub struct NoteDto {
     /// Unix seconds; stamped by the engine on every insert and body save.
     #[serde(default)]
     pub last_modified: Option<i64>,
+    /// The base of the note's body, for `UpdateNoteBodyFrom` and `UpdateNotePartFrom`. Filled by
+    /// `GetNote` only; `null` in every list, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub body_base: Option<String>,
 }
 
 #[cfg_attr(
@@ -988,6 +993,7 @@ impl From<NoteRecord> for NoteDto {
             kind,
             created_at: created_at.map(|t| t.unix_timestamp()),
             last_modified: last_modified.map(|t| t.unix_timestamp()),
+            body_base: None,
         }
     }
 }
@@ -7584,6 +7590,11 @@ pub enum SyncStatusDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         hosted: Option<HostedLinkStatusDto>,
+        /// What the last sync that succeeded found standing, until a later one finds otherwise;
+        /// kept across restarts. `null` before one has, or from a build that does not say.
+        #[serde(default)]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        stops: Option<SyncStopsDto>,
     },
 }
 
@@ -8027,6 +8038,7 @@ impl From<SyncStatus> for SyncStatusDto {
                 last_succeeded_at,
                 secrets_kept: Some(secrets_kept.into()),
                 hosted: None,
+                stops: None,
             },
         }
     }
@@ -8216,6 +8228,11 @@ pub struct SyncOutcomeDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub note_files: Option<NoteFilesOutcomeDto>,
+    /// The ids of the notices this sync kept of what it told, as `SyncNotices` lists them until
+    /// marked seen: a frontend that shows this outcome marks them seen with
+    /// `MarkSyncNoticesSeen`. Empty from a build that does not say.
+    #[serde(default)]
+    pub notices: Vec<i64>,
 }
 
 wire_enum! {
@@ -8361,6 +8378,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             too_large,
             covers,
             note_files,
+            notices,
         } = o;
         SyncOutcomeDto {
             received,
@@ -8378,6 +8396,7 @@ impl From<SyncOutcome> for SyncOutcomeDto {
             too_large: Some(map_vec(too_large)),
             covers: covers.map(Into::into),
             note_files: note_files.map(Into::into),
+            notices,
         }
     }
 }
@@ -9111,4 +9130,189 @@ impl From<bookmole::RemovedBook> for RemovedBookDto {
             newer_work,
         }
     }
+}
+
+/// What the last sync that succeeded found standing: it holds until a later sync finds
+/// otherwise, so it is told as the current state, never piled up per sync.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStopsDto {
+    /// Unix seconds of that sync.
+    pub at: i64,
+    /// Reading stopped at a change a newer version of Bookmole wrote: nothing after it arrives
+    /// until this one is updated.
+    pub needs_update: bool,
+    /// Reading stopped at a change from a device the server does not list yet; later syncs try
+    /// again.
+    pub blocked: bool,
+    /// Why sending book files stopped for the whole library (`over_allowance`, `library_full`,
+    /// ...); `null` when it did not, or that sync moved no book files.
+    #[serde(default)]
+    pub files_stopped: Option<FileRefusalDto>,
+    /// The same for covers.
+    #[serde(default)]
+    pub covers_stopped: Option<FileRefusalDto>,
+}
+
+impl From<bookmole::SyncStops> for SyncStopsDto {
+    fn from(s: bookmole::SyncStops) -> Self {
+        let bookmole::SyncStops {
+            at,
+            needs_update,
+            blocked,
+            files_stopped,
+            covers_stopped,
+        } = s;
+        SyncStopsDto {
+            at,
+            needs_update,
+            blocked,
+            files_stopped: files_stopped.map(Into::into),
+            covers_stopped: covers_stopped.map(Into::into),
+        }
+    }
+}
+
+/// What a kept sync notice tells; each means what the same-named part of `SyncOutcomeDto`
+/// means.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncToldDto {
+    /// A field edited here and elsewhere at once; the newer edit was kept.
+    Conflict {
+        row: SyncRowDto,
+        field: String,
+        remote_won: bool,
+    },
+    /// A row from another device that could not be written yet; later syncs try again.
+    Held { row: SyncRowDto },
+    /// A note from another device whose path is not a markdown file inside the vault.
+    RefusedNote { note_id: i64 },
+    /// Another copy of this device's library syncs as this device; one copy should leave and
+    /// join again.
+    CopiedDevice,
+    /// Two copies of another device's library sync as that one device.
+    CopiedOtherDevice,
+    /// A cover another device named was refused here and is never shown.
+    CoverDeclined,
+    /// Work on book files (`covers`: on covers) stopped short; the rows synced all the same.
+    FilesFailed { covers: bool, message: String },
+    /// A note's file could not be written; later syncs try again.
+    NoteFileUnwritten {
+        note_id: i64,
+        reason: UnwrittenReasonDto,
+    },
+    /// Work on notes' files stopped short; the next sync carries on.
+    NoteFilesFailed { message: String },
+    /// A notice this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One thing a sync told, kept until marked seen.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNoticeDto {
+    /// Stable while kept: a sync telling the same thing again keeps the id and refreshes `at`.
+    pub id: i64,
+    /// Unix seconds of the sync that last told it.
+    pub at: i64,
+    pub told: SyncToldDto,
+    /// The book it belongs to: as it stands now, or as it was when told if removed since.
+    #[serde(default)]
+    pub book: Option<SyncTitledDto>,
+    /// The note it belongs to, the same way.
+    #[serde(default)]
+    pub note: Option<SyncTitledDto>,
+    /// The book or note it belonged to when told was removed since: `book` and `note` hold
+    /// their titles then.
+    pub place_removed: bool,
+}
+
+impl From<bookmole::SyncNotice> for SyncNoticeDto {
+    fn from(n: bookmole::SyncNotice) -> Self {
+        let bookmole::SyncNotice {
+            id,
+            at,
+            told,
+            place,
+            place_removed,
+        } = n;
+        use bookmole::SyncTold as T;
+        let told = match told {
+            T::Conflict {
+                row,
+                field,
+                remote_won,
+            } => SyncToldDto::Conflict {
+                row: row.into(),
+                field,
+                remote_won,
+            },
+            T::Held { row } => SyncToldDto::Held { row: row.into() },
+            T::RefusedNote { note_id } => SyncToldDto::RefusedNote { note_id },
+            T::CopiedHere => SyncToldDto::CopiedDevice,
+            T::CopiedElsewhere => SyncToldDto::CopiedOtherDevice,
+            T::CoverDeclined => SyncToldDto::CoverDeclined,
+            T::FilesFailed { covers, message } => SyncToldDto::FilesFailed { covers, message },
+            T::NoteFileUnwritten { note_id, reason } => SyncToldDto::NoteFileUnwritten {
+                note_id,
+                reason: reason.into(),
+            },
+            T::NoteFilesFailed { message } => SyncToldDto::NoteFilesFailed { message },
+        };
+        SyncNoticeDto {
+            id,
+            at,
+            told,
+            book: place.book.map(Into::into),
+            note: place.note.map(Into::into),
+            place_removed,
+        }
+    }
+}
+
+/// A note's body with its base: what a save from it names as the text the editor was given.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasedBodyDto {
+    pub body: String,
+    /// Opaque: give it back unchanged.
+    pub base: String,
+}
+
+impl From<bookmole::BasedBody> for BasedBodyDto {
+    fn from(b: bookmole::BasedBody) -> Self {
+        let bookmole::BasedBody { body, base } = b;
+        BasedBodyDto { body, base }
+    }
+}
+
+/// A note's parts after a based save, and the base to save from next.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasedNotePartsDto {
+    pub parts: Vec<NotePartDto>,
+    pub base: String,
 }

@@ -356,6 +356,9 @@ pub struct SyncOutcome {
     /// What happened to notes' files once the rows were synced: written from what other devices
     /// sent, or kept and left for the reader. `None` when no file was written, kept or left.
     pub note_files: Option<crate::note_files::NoteFilesOutcome>,
+    /// The ids of the notices this sync kept of what it told, as [`Engine::sync_notices`] lists
+    /// them until marked seen: a caller that shows this outcome marks them seen.
+    pub notices: Vec<i64>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -1051,6 +1054,7 @@ impl Engine {
         self.uninstall().await?;
         report::remove(self.data_dir())?;
         super::auto::remove(self.data_dir())?;
+        self.storage.forget_sync_notices().await?;
         sqlx::query("DELETE FROM device_names")
             .execute(self.storage.pool())
             .await?;
@@ -1151,6 +1155,7 @@ impl Engine {
         let moved = self.move_files(&transport, &identity).await;
         outcome.files = moved.books;
         outcome.covers = moved.covers;
+        self.keep_told(&mut outcome).await;
         Ok(outcome)
     }
 

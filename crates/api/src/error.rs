@@ -147,6 +147,11 @@ pub enum ErrorCode {
     HostedLinkUnderWay,
     /// Which site hosts that sync server is not known: name `site` in `StartHostedLink`.
     HostedSiteNeeded,
+    /// A save from a stated base (`UpdateNoteBodyFrom`, `UpdateNotePartFrom`,
+    /// `SetAnnotationFrom`) found the value changed since that base was read, most likely by a
+    /// sync. Nothing was written; `detail` holds what is stored now, to show beside what was
+    /// typed. Saving again from it succeeds.
+    ChangedSinceRead,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -162,6 +167,30 @@ pub struct ApiError {
     pub code: ErrorCode,
     /// The engine's own `Display`, already scrubbed of API keys.
     pub message: String,
+    /// What the error carries beyond its message, for the codes that say they carry it; `null`
+    /// otherwise, or from a build that does not say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub detail: Option<ApiErrorDetail>,
+}
+
+/// What `changed_since_read` carries: the value stored now. The reader's own text is in it, so
+/// show it, never log it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "now", rename_all = "snake_case")]
+pub enum ApiErrorDetail {
+    /// A note's body as stored now, and its base: save from this base to replace it.
+    NoteBody { body: String, base: String },
+    /// A highlight's annotation as stored now (`null` for none): give it as `was` to replace it.
+    Annotation { annotation: Option<String> },
+    /// A detail this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ApiError {
@@ -169,6 +198,7 @@ impl ApiError {
         ApiError {
             code,
             message: message.into(),
+            detail: None,
         }
     }
 
@@ -187,9 +217,22 @@ impl std::error::Error for ApiError {}
 
 impl From<EngineError> for ApiError {
     fn from(e: EngineError) -> Self {
+        let detail = match &e {
+            EngineError::ChangedSinceRead { now, .. } => Some(match now.as_ref() {
+                bookmole::StoredNow::NoteBody(b) => ApiErrorDetail::NoteBody {
+                    body: b.body.clone(),
+                    base: b.base.clone(),
+                },
+                bookmole::StoredNow::Annotation(a) => ApiErrorDetail::Annotation {
+                    annotation: a.clone(),
+                },
+            }),
+            _ => None,
+        };
         ApiError {
             code: code_for(&e),
             message: e.to_string(),
+            detail,
         }
     }
 }
@@ -221,6 +264,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::Sync(e) => sync_code(e),
         EngineError::StoreUnavailable { .. } => ErrorCode::StoreUnavailable,
         EngineError::StoreNeedsAdopting { .. } => ErrorCode::StoreNeedsAdopting,
+        EngineError::ChangedSinceRead { .. } => ErrorCode::ChangedSinceRead,
     }
 }
 

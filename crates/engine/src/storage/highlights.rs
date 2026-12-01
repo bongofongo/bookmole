@@ -421,6 +421,39 @@ impl Storage {
         Ok(())
     }
 
+    /// [`Storage::set_annotation`] only while the annotation is still `was`. `Ok(None)` when it
+    /// wrote; `Ok(Some(now))` with the annotation stored now when it was not `was`, writing
+    /// nothing. `NotFound` for no highlight.
+    pub async fn set_annotation_from(
+        &self,
+        highlight_id: i64,
+        was: Option<&str>,
+        annotation: Option<&str>,
+    ) -> Result<Option<Option<String>>> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let now: Option<Option<String>> =
+            sqlx::query_scalar("SELECT annotation FROM highlights WHERE id = ?")
+                .bind(highlight_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(now) = now else {
+            return Err(crate::error::EngineError::NotFound(format!(
+                "highlight id {highlight_id}"
+            )));
+        };
+        let was = was.filter(|a| !is_blank(a));
+        if now.as_deref() != was {
+            return Ok(Some(now));
+        }
+        sqlx::query("UPDATE highlights SET annotation = ? WHERE id = ?")
+            .bind(annotation.filter(|a| !is_blank(a)))
+            .bind(highlight_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(None)
+    }
+
     /// Restricted to `source = 'koreader'` so other highlights cannot make a sidecar look imported.
     pub(crate) async fn device_highlight_digest(&self, book_id: i64) -> Result<String> {
         let rows = sqlx::query(

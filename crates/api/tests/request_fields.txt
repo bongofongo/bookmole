@@ -249,3 +249,10 @@ RemoveBook id
 RestoreBook id
 RemovedBooks
 BookRemoval id
+SyncNotices
+MarkSyncNoticesSeen ids
+MarkAllSyncNoticesSeen
+NoteBodyBased note_id
+UpdateNoteBodyFrom note_id base body
+UpdateNotePartFrom note_id n base body
+SetAnnotationFrom highlight_id was annotation

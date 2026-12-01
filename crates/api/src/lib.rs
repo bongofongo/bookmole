@@ -18,7 +18,7 @@ use bookmole::{
 pub use bookmole::data_dir;
 pub use bookmole::data_dir::{DATA_DIR_ENV, DataDirError, LIBRARY_FOLDER_NAME};
 pub use dto::*;
-pub use error::{ApiError, ApiResult, ErrorCode};
+pub use error::{ApiError, ApiErrorDetail, ApiResult, ErrorCode};
 pub use protocol::{API_VERSION, CRATE_VERSION, Call, Outcome, Reply, Request, Response};
 
 #[derive(Clone)]
@@ -639,7 +639,13 @@ impl Api {
     }
 
     pub async fn get_note(&self, id: i64) -> ApiResult<Option<NoteDto>> {
-        Ok(self.engine.get_note(id).await?.map(Into::into))
+        let Some(note) = self.engine.get_note(id).await? else {
+            return Ok(None);
+        };
+        let base = self.engine.note_body_based(&note).await.ok().map(|b| b.base);
+        let mut dto = NoteDto::from(note);
+        dto.body_base = base;
+        Ok(Some(dto))
     }
 
     /// One older note for the caller's local day. `today` must be
@@ -677,6 +683,72 @@ impl Api {
     pub async fn note_body(&self, note_id: i64) -> ApiResult<String> {
         let note = self.note(note_id).await?;
         Ok(self.engine.note_body(&note)?)
+    }
+
+    pub async fn note_body_based(&self, note_id: i64) -> ApiResult<BasedBodyDto> {
+        let note = self.note(note_id).await?;
+        Ok(self.engine.note_body_based(&note).await?.into())
+    }
+
+    pub async fn update_note_body_from(
+        &self,
+        note_id: i64,
+        base: &str,
+        body: &str,
+    ) -> ApiResult<BasedBodyDto> {
+        let note = self.note(note_id).await?;
+        Ok(self
+            .engine
+            .update_note_body_from(&note, base, body)
+            .await?
+            .into())
+    }
+
+    pub async fn update_note_part_from(
+        &self,
+        note_id: i64,
+        n: i64,
+        base: &str,
+        body: &str,
+    ) -> ApiResult<BasedNotePartsDto> {
+        let (parts, base) = self
+            .engine
+            .update_note_part_from(note_id, n, base, body)
+            .await?;
+        Ok(BasedNotePartsDto {
+            parts: map(parts),
+            base,
+        })
+    }
+
+    pub async fn set_annotation_from(
+        &self,
+        highlight_id: i64,
+        was: Option<&str>,
+        annotation: Option<&str>,
+    ) -> ApiResult<()> {
+        Ok(self
+            .engine
+            .set_annotation_from(highlight_id, was, annotation)
+            .await?)
+    }
+
+    pub async fn sync_notices(&self) -> ApiResult<Vec<SyncNoticeDto>> {
+        Ok(self
+            .engine
+            .sync_notices()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn mark_sync_notices_seen(&self, ids: &[i64]) -> ApiResult<()> {
+        Ok(self.engine.mark_sync_notices_seen(ids).await?)
+    }
+
+    pub async fn mark_all_sync_notices_seen(&self) -> ApiResult<()> {
+        Ok(self.engine.mark_all_sync_notices_seen().await?)
     }
 
     pub async fn update_note_body(&self, note_id: i64, body: &str) -> ApiResult<()> {
@@ -2240,6 +2312,39 @@ impl Api {
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
+            R::SyncNotices => Response::SyncNotices(self.sync_notices().await?),
+            R::MarkSyncNoticesSeen { ids } => {
+                self.mark_sync_notices_seen(&ids).await?;
+                Response::Unit
+            }
+            R::MarkAllSyncNoticesSeen => {
+                self.mark_all_sync_notices_seen().await?;
+                Response::Unit
+            }
+            R::NoteBodyBased { note_id } => Response::BasedBody(self.note_body_based(note_id).await?),
+            R::UpdateNoteBodyFrom {
+                note_id,
+                base,
+                body,
+            } => Response::BasedBody(self.update_note_body_from(note_id, &base, &body).await?),
+            R::UpdateNotePartFrom {
+                note_id,
+                n,
+                base,
+                body,
+            } => Response::BasedNoteParts(
+                self.update_note_part_from(note_id, n, &base, &body)
+                    .await?,
+            ),
+            R::SetAnnotationFrom {
+                highlight_id,
+                was,
+                annotation,
+            } => {
+                self.set_annotation_from(highlight_id, was.as_deref(), annotation.as_deref())
+                    .await?;
+                Response::Unit
+            }
             R::DismissNoteFileNotice { id } => {
                 self.dismiss_note_file_notice(id).await?;
                 Response::Unit

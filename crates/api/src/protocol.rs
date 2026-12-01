@@ -206,6 +206,8 @@ pub enum Request {
     CardPassageCandidates {
         reading_id: i64,
     },
+    /// Writes whatever the annotation holds now. Unsafe across a sync for an editor that was
+    /// open meanwhile: it saves with `SetAnnotationFrom`.
     SetAnnotation {
         highlight_id: i64,
         #[serde(default)]
@@ -409,6 +411,7 @@ pub enum Request {
         book_id: Option<i64>,
         limit: i64,
     },
+    /// One note; its `body_base` is filled, for an editor that saves from it.
     GetNote {
         id: i64,
     },
@@ -430,6 +433,9 @@ pub enum Request {
     NoteBody {
         note_id: i64,
     },
+    /// Replaces a note's body whatever it holds now. Unsafe across a sync: an editor open while
+    /// another device's text arrives writes over it, and no conflict is recorded. An editor
+    /// saves with `UpdateNoteBodyFrom`.
     UpdateNoteBody {
         note_id: i64,
         body: String,
@@ -496,7 +502,8 @@ pub enum Request {
         page: Option<i64>,
     },
     /// Rewrite part `n` (1-based) and nothing else — markers untouched.
-    /// `UpdateNoteBody` still means the whole raw body, markers included.
+    /// `UpdateNoteBody` still means the whole raw body, markers included. Unsafe across a sync
+    /// as `UpdateNoteBody` is: an editor saves with `UpdateNotePartFrom`.
     UpdateNotePart {
         note_id: i64,
         n: i64,
@@ -1352,6 +1359,56 @@ pub enum Request {
     BookRemoval {
         id: i64,
     },
+    /// What syncs on this device told and the reader has not yet been shown, newest first: each
+    /// with a stable id, what it tells, when, and the book or note it belongs to. A sync that
+    /// runs unasked keeps what it tells here, as `SyncNow` and `SyncIfDue` do. Kept across
+    /// restarts until marked seen, at most `SYNC_NOTICES_PER_KIND` of each kind, newest kept;
+    /// leaving the library forgets them. What stands rather than happened (an update needed, a
+    /// device not listed yet, files stopped) is `stops` in `SyncStatus` instead. Answered with
+    /// `SyncNotices`.
+    SyncNotices,
+    /// Stops telling these notices, once shown; an id no longer kept is not an error. Answered
+    /// with `Unit`.
+    MarkSyncNoticesSeen {
+        ids: Vec<i64>,
+    },
+    /// Stops telling every notice kept now. A sync running meanwhile may keep one that goes
+    /// unshown: mark by id where that matters. Answered with `Unit`.
+    MarkAllSyncNoticesSeen,
+    /// A note's body as `NoteBody` answers it, with its base for `UpdateNoteBodyFrom` and
+    /// `UpdateNotePartFrom`. While another device's text has arrived and is not yet written to
+    /// the note's file, the body is that text. Answered with `BasedBody`.
+    NoteBodyBased {
+        note_id: i64,
+    },
+    /// `UpdateNoteBody` only while the note's body is still the one `base` names, as
+    /// `NoteBodyBased`, `GetNote` or an earlier save answered it. Otherwise nothing is written
+    /// and the error is `changed_since_read`, with the body stored now and its base in `detail`;
+    /// saving from that base succeeds. Answered with `BasedBody`: the body saved and its base,
+    /// to save from next.
+    UpdateNoteBodyFrom {
+        note_id: i64,
+        base: String,
+        body: String,
+    },
+    /// `UpdateNotePart` only while the note's whole body is still the one `base` names; refused
+    /// as `UpdateNoteBodyFrom` is. Answered with `BasedNoteParts`: every part and the new base.
+    UpdateNotePartFrom {
+        note_id: i64,
+        n: i64,
+        base: String,
+        body: String,
+    },
+    /// `SetAnnotation` only while the highlight's annotation is still `was` (`null` or blank for
+    /// none), as the editor was given it. Otherwise nothing is written and the error is
+    /// `changed_since_read`, with the annotation stored now in `detail`. Answered with `Unit`.
+    SetAnnotationFrom {
+        highlight_id: i64,
+        #[serde(default)]
+        was: Option<String>,
+        #[serde(default)]
+        annotation: Option<String>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1544,6 +1601,9 @@ pub enum Response {
     RemovedBook(RemovedBookDto),
     RemovedBooks(Vec<RemovedBookDto>),
     BookRemoval(Option<RemovedBookDto>),
+    SyncNotices(Vec<SyncNoticeDto>),
+    BasedBody(BasedBodyDto),
+    BasedNoteParts(BasedNotePartsDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod apple_books;
+mod based;
 pub mod book;
 pub mod book_store;
 pub mod calibre;
@@ -125,6 +126,7 @@ pub use lists::{
     BookList, EntryShow, EntrySort, ListEntry, ListMembership, ListSort, ListSummary, ListTimeline,
     ShelfSuggestion, TIMELINE_MIN_DATED,
 };
+pub use based::{BasedBody, StoredNow, both_versions, holds_version_markers};
 pub use note_files::{NoteFileUnwritten, NoteFilesOutcome, UnwrittenReason};
 pub use note_graph::{GraphEdgeKind, GraphScope};
 pub use notebook::{
@@ -172,6 +174,7 @@ pub use sync::test_server;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_site;
+pub use sync::{SYNC_NOTICES_PER_KIND, SyncNotice, SyncStops, SyncTold};
 pub use sync::{
     DEFAULT_SERVER as DEFAULT_HOSTED_SERVER, DEFAULT_SITE as DEFAULT_HOSTED_SITE, DeviceProof,
     DropOutcome, FetchOutcome, FileRefusal, FileSync, FileTransfer, FilesFailure, FilesOutcome,
