@@ -264,7 +264,7 @@ async fn write_events(
         report.events.updated += stats.updated;
         let added = stats.inserted + stats.updated > 0;
         if let Some(said) = storage
-            .pulled_into(*book, added, false, crate::storage::now_unix())
+            .pulled_into(*book, added, false, storage.removal_now())
             .await?
         {
             report.warnings.push(said);

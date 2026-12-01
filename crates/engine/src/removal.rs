@@ -9,10 +9,7 @@ use crate::storage::RemovedBook;
 impl Engine {
     /// This device's time for counting removals, in unix seconds.
     pub(crate) fn removal_now(&self) -> i64 {
-        let now = crate::storage::now_unix();
-        #[cfg(test)]
-        let now = now + self.clock_ahead.load(std::sync::atomic::Ordering::Relaxed);
-        now
+        self.storage.removal_now()
     }
 
     /// Puts a book in Recently deleted. Its readings, highlights, copies, files, covers and list

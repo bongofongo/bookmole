@@ -71,6 +71,15 @@ const REMOVED_SELECT: &str = "books.removed_at AS rm_removed_at, br.since AS rm_
      br.newer_work AS rm_newer_work";
 
 impl Storage {
+    /// This device's time for removals, in unix seconds: the one clock every part of the rule
+    /// reads.
+    pub(crate) fn removal_now(&self) -> i64 {
+        let now = super::now_unix();
+        #[cfg(test)]
+        let now = now + self.clock_ahead.load(std::sync::atomic::Ordering::Relaxed);
+        now
+    }
+
     /// Puts a book in Recently deleted as of `now`. False when it was there already, which
     /// changes nothing: the 30 days are not restarted by removing it again.
     pub async fn remove_book(&self, id: i64, now: i64) -> Result<bool> {
@@ -259,14 +268,24 @@ pub(crate) async fn newer_work_in(
 }
 
 /// Collections whose rows are work on a book, with how to find the book from a row's key.
-const WORK: [(&str, &str); 7] = [
-    ("highlights", "SELECT book_id FROM highlights WHERE id = ?"),
-    ("readings", "SELECT book_id FROM readings WHERE id = ?"),
-    ("reading_events", "SELECT ?"),
-    ("flashcards", "SELECT book_id FROM flashcards WHERE id = ?"),
-    ("copies", "SELECT book_id FROM copies WHERE id = ?"),
-    ("notes", "SELECT book_id FROM notes WHERE id = ?"),
-    ("note_bodies", "SELECT book_id FROM notes WHERE id = ?"),
+/// Collections whose rows are work on a book, keyed by a row id, each with how to read a row's
+/// book and the time it was recorded, which the trigger that records a removal reads too.
+const WORK: [(&str, &str); 6] = [
+    (
+        "highlights",
+        "SELECT id, book_id, created_at FROM highlights",
+    ),
+    (
+        "readings",
+        "SELECT id, book_id, last_modified FROM readings",
+    ),
+    (
+        "flashcards",
+        "SELECT id, book_id, created_at FROM flashcards",
+    ),
+    ("copies", "SELECT id, book_id, updated_at FROM copies"),
+    ("notes", "SELECT id, book_id, created_at FROM notes"),
+    ("note_bodies", "SELECT id, book_id, created_at FROM notes"),
 ];
 
 /// What an apply is judged against, read in its transaction before it: the books in Recently
@@ -307,47 +326,90 @@ pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<Be
 
 /// What another device sent: rows of work an apply wrote are newer work on their books if those
 /// were in Recently deleted before it ([`before_apply`]), passages and notes only when new; work
-/// arriving with the removal itself is judged by its own time, by the trigger that records the
-/// removal. Then [`settle_in`]. In the apply's transaction.
+/// arriving in the same apply as the removal is newer work when recorded after the removal, as
+/// the trigger that records a removal judges work already there. Then [`settle_in`]. In the
+/// apply's transaction.
 pub(crate) async fn arrived_in(
     conn: &mut sqlx::SqliteConnection,
     touched: &[fongo_sync_sqlite::Touched],
     before: &BeforeApply,
     now: i64,
 ) -> Result<()> {
-    let removed_before = &before.removed;
+    let removed: std::collections::HashMap<i64, i64> =
+        sqlx::query_as("SELECT id, removed_at FROM books WHERE removed_at IS NOT NULL")
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
     let mut books = Vec::new();
-    for t in touched
-        .iter()
-        .filter(|t| !t.deleted && !removed_before.is_empty())
-    {
-        let Some((_, find)) = WORK.iter().find(|(c, _)| *c == t.collection) else {
-            continue;
+    if !removed.is_empty() {
+        // A book removed before this apply takes any new work; one removed by it, as the trigger
+        // that recorded the removal judges, only work recorded after its removal.
+        let mut judge = |book: i64, at: Option<i64>| {
+            let newer = before.removed.contains(&book)
+                || matches!((removed.get(&book), at), (Some(r), Some(at)) if at > *r);
+            if newer && !books.contains(&book) {
+                books.push(book);
+            }
         };
-        let Some(first) = serde_json::from_str::<Vec<serde_json::Value>>(&t.key)
-            .ok()
-            .and_then(|k| k.first().and_then(serde_json::Value::as_i64))
-        else {
-            continue;
-        };
-        if let Some((collection, _)) = NEW_ONLY.iter().find(|(c, _)| *c == t.collection)
-            && before.existing.contains(&(*collection, first))
-        {
-            continue;
+        for (collection, select) in WORK {
+            let ids: Vec<i64> = touched
+                .iter()
+                .filter(|t| !t.deleted && t.collection == collection)
+                .filter_map(|t| first_key(&t.key))
+                .filter(|id| {
+                    !(NEW_ONLY.iter().any(|(c, _)| *c == collection)
+                        && before.existing.contains(&(collection, *id)))
+                })
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(&format!(
+                "{select} WHERE id IN (SELECT value FROM json_each(?))"
+            ))
+            .bind(serde_json::to_string(&ids)?)
+            .fetch_all(&mut *conn)
+            .await?;
+            for (_, book, at) in rows {
+                if let Some(book) = book.filter(|b| removed.contains_key(b)) {
+                    judge(book, at);
+                }
+            }
         }
-        let book: Option<Option<i64>> = sqlx::query_scalar(find)
-            .bind(first)
+        // A day read is keyed by its book, day and source.
+        for t in touched
+            .iter()
+            .filter(|t| !t.deleted && t.collection == "reading_events")
+        {
+            let Ok(key) = serde_json::from_str::<(i64, String, String)>(&t.key) else {
+                continue;
+            };
+            if !removed.contains_key(&key.0) {
+                continue;
+            }
+            let at: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT created_at FROM reading_events WHERE book_id = ? AND day = ? AND source = ?",
+            )
+            .bind(key.0)
+            .bind(&key.1)
+            .bind(&key.2)
             .fetch_optional(&mut *conn)
             .await?;
-        if let Some(Some(book)) = book
-            && removed_before.contains(&book)
-            && !books.contains(&book)
-        {
-            books.push(book);
+            judge(key.0, at.flatten());
         }
     }
     settle_in(&mut *conn, now).await?;
     newer_work_in(conn, &books, now).await
+}
+
+/// The first value of a row's key, as the capture triggers write keys: the row id of a minted
+/// row.
+fn first_key(key: &str) -> Option<i64> {
+    serde_json::from_str::<Vec<serde_json::Value>>(key)
+        .ok()?
+        .first()?
+        .as_i64()
 }
 
 /// Whether either of two books folded into one is out of Recently deleted. A fold keeps the
