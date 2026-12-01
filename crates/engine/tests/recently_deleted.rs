@@ -132,8 +132,9 @@ async fn writes_to_a_removed_book_are_refused_and_its_notes_stay_editable() {
     let before = engine.remove_book(id).await.unwrap();
 
     let refused = |r: bookmole::Result<()>| match r {
-        Err(bookmole::EngineError::InvalidInput(m)) => {
-            assert!(m.contains("Recently deleted"), "{m}")
+        Err(e @ bookmole::EngineError::InRecentlyDeleted { book_id }) => {
+            assert_eq!(book_id, id);
+            assert!(e.to_string().contains("Recently deleted"), "{e}");
         }
         other => panic!("{other:?}"),
     };

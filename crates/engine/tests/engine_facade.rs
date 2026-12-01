@@ -1100,3 +1100,26 @@ async fn an_epub_of_a_book_in_recently_deleted_restores_it() {
         assert_eq!(books, 1, "{isbn:?}");
     }
 }
+
+/// Adding a file of a book in Recently deleted brings the book back, and the report says so.
+#[tokio::test]
+async fn a_file_import_says_when_it_brought_a_book_back() {
+    let (tmp, engine) = engine().await;
+    engine.replace_providers(Vec::new());
+    let path = tmp.path().join("adam-bede.epub");
+    common::write_epub(&path, "Adam Bede", "George Eliot", Some("9780141439549"));
+    let first = engine
+        .import_file(&path, bookmole::FileImportOptions::default())
+        .await
+        .unwrap();
+    assert!(!first.restored);
+    let id = first.book_id.unwrap();
+    engine.remove_book(id).await.unwrap();
+    let again = engine
+        .import_file(&path, bookmole::FileImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.book_id, Some(id));
+    assert!(again.restored);
+    assert!(engine.book_removal(id).await.unwrap().is_none());
+}

@@ -138,6 +138,33 @@ pub struct BookDto {
     pub created_at: Option<i64>,
     #[serde(default)]
     pub last_modified: Option<i64>,
+    /// `GetBook` only: the book's place in Recently deleted, `null` when it is in the library.
+    /// Every other answer, and older builds, leave it `null`. Read-only.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub recently_deleted: Option<RecentlyDeletedDto>,
+    /// `SaveSearchResult` and `ImportEpub` only: whether saving brought the book back from
+    /// Recently deleted. Every other answer, and older builds, leave it `null`. Read-only.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub restored_from_recently_deleted: Option<bool>,
+}
+
+/// Where a book stands in Recently deleted, as `RemovedBooks` lists it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentlyDeletedDto {
+    /// When it was removed, unix seconds, by the clock of the device that removed it.
+    pub removed_at: i64,
+    /// When this device removes it for good, unix seconds by its own clock; see
+    /// `RemovedBookDto::goes_after`.
+    pub goes_after: i64,
+    /// Work on the book arrived after it was removed.
+    pub newer_work: bool,
 }
 
 impl From<Book> for BookDto {
@@ -228,6 +255,8 @@ impl From<Book> for BookDto {
             shape,
             created_at: created_at.map(|t| t.unix_timestamp()),
             last_modified: last_modified.map(|t| t.unix_timestamp()),
+            recently_deleted: None,
+            restored_from_recently_deleted: None,
         }
     }
 }
@@ -2059,6 +2088,11 @@ pub struct FileImportReportDto {
     /// itself stands.
     #[serde(default)]
     pub store_error: Option<String>,
+    /// The file brought its book back from Recently deleted (`ImportFile`); `AddFileToBook`
+    /// attaches to the book named and never does. `null` from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub restored_from_recently_deleted: Option<bool>,
 }
 
 impl From<FileImportReport> for FileImportReportDto {
@@ -2073,10 +2107,12 @@ impl From<FileImportReport> for FileImportReportDto {
             candidates,
             store_file,
             store_error,
+            restored,
         } = r;
         FileImportReportDto {
             store_file: store_file.map(Into::into),
             store_error,
+            restored_from_recently_deleted: Some(restored),
             outcome: outcome.into(),
             book_id,
             matched_by: matched_by.map(Into::into),
@@ -5742,6 +5778,11 @@ pub struct ListEntryDto {
     #[serde(default)]
     pub publish_year: Option<i64>,
     pub in_library: bool,
+    /// `AddSearchResultToList` only: whether putting the book on the list brought it back from
+    /// Recently deleted. Every other answer, and older builds, leave it `null`.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub restored_from_recently_deleted: Option<bool>,
 }
 
 impl From<bookmole::ListEntry> for ListEntryDto {
@@ -5764,6 +5805,7 @@ impl From<bookmole::ListEntry> for ListEntryDto {
             year_is_edition,
             publish_year,
             in_library,
+            restored_from_recently_deleted: None,
         }
     }
 }

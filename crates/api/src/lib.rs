@@ -111,11 +111,13 @@ impl Api {
         claims: Vec<FieldClaimDto>,
     ) -> ApiResult<BookDto> {
         let claims: Vec<FieldClaim> = claims.into_iter().map(Into::into).collect();
-        Ok(self
+        let (saved, restored) = self
             .engine
-            .save_search_result(&book.into(), &claims)
-            .await?
-            .into())
+            .save_search_result_reported(&book.into(), &claims)
+            .await?;
+        let mut dto = BookDto::from(saved);
+        dto.restored_from_recently_deleted = Some(restored);
+        Ok(dto)
     }
 
     pub async fn list_books(&self, query: BookQueryDto) -> ApiResult<Vec<BookDto>> {
@@ -133,7 +135,17 @@ impl Api {
     }
 
     pub async fn get_book(&self, id: i64) -> ApiResult<Option<BookDto>> {
-        Ok(self.engine.get_book(id).await?.map(Into::into))
+        let Some(book) = self.engine.get_book(id).await? else {
+            return Ok(None);
+        };
+        let removal = self.engine.book_removal(id).await?;
+        let mut dto = BookDto::from(book);
+        dto.recently_deleted = removal.map(|r| RecentlyDeletedDto {
+            removed_at: r.removed_at,
+            goes_after: r.goes_after,
+            newer_work: r.newer_work,
+        });
+        Ok(Some(dto))
     }
 
     /// Empty means nothing matched; more than one means ambiguous. Both are answers, not errors.
@@ -441,11 +453,16 @@ impl Api {
     }
 
     pub async fn import_epub(&self, path: &Path) -> ApiResult<BookDto> {
-        let book = self.engine.import_epub(path).await?;
+        let (book, said) = self.engine.import_epub_reported(path).await?;
         if let Some(id) = book.id {
             self.engine.add_file_to_book(id, path).await?;
         }
-        Ok(book.into())
+        let restored = said
+            .iter()
+            .any(|d| matches!(d.kind, bookmole::DiagnosticKind::BookRestored { .. }));
+        let mut dto = BookDto::from(book);
+        dto.restored_from_recently_deleted = Some(restored);
+        Ok(dto)
     }
 
     pub async fn import_file(&self, path: &Path, new: bool) -> ApiResult<FileImportReportDto> {
@@ -2517,11 +2534,13 @@ impl Api {
         note: Option<&str>,
     ) -> ApiResult<ListEntryDto> {
         let claims: Vec<FieldClaim> = claims.into_iter().map(Into::into).collect();
-        Ok(self
+        let (entry, restored) = self
             .engine
-            .add_search_result_to_list(list_id, &book.into(), &claims, note)
-            .await?
-            .into())
+            .add_search_result_to_list_reported(list_id, &book.into(), &claims, note)
+            .await?;
+        let mut dto = ListEntryDto::from(entry);
+        dto.restored_from_recently_deleted = Some(restored);
+        Ok(dto)
     }
 
     pub async fn remove_from_list(&self, list_id: i64, book_id: i64) -> ApiResult<()> {

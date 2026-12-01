@@ -147,6 +147,15 @@ pub enum ErrorCode {
     HostedLinkUnderWay,
     /// Which site hosts that sync server is not known: name `site` in `StartHostedLink`.
     HostedSiteNeeded,
+    /// The book is in Recently deleted, and this is a write only a reader who sees the book would
+    /// make; `RestoreBook` allows it. Answered by `UpdateProgress`, `Reread`, `PutDown`, `PickUp`,
+    /// `FinishReadingOn`, `OpenReflection`, `OpenReview`, `OpenReflectionRecord`,
+    /// `CreateHighlight`, `SetCardPassage`, `MergeReadings`, `AddCopy`, `UpdateCopy`, `DeleteCopy`,
+    /// `KeepCopyHere`, `MergeCopies`, `EnsureUnrecordedCopy` and the other requests that write a
+    /// copy or place one, `CreateFlashcard`, `AddToList`, `MoveInList`, `RemoveFromList`, and
+    /// `CreateNote` for a new note about the book. Older builds answered these with
+    /// `invalid_input`.
+    InRecentlyDeleted,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -198,6 +207,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
     match e {
         EngineError::NotFound(_) => ErrorCode::NotFound,
         EngineError::InvalidInput(_) => ErrorCode::InvalidInput,
+        EngineError::InRecentlyDeleted { .. } => ErrorCode::InRecentlyDeleted,
         EngineError::InvalidIsbn(_) => ErrorCode::InvalidIsbn,
         EngineError::UnmappedRating { .. } => ErrorCode::UnmappedRating,
         EngineError::CalibreMissing { .. } => ErrorCode::CalibreMissing,

@@ -32,6 +32,10 @@ pub enum EngineError {
     InvalidIsbn(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// A write only a reader who sees the book would make, to a book in Recently deleted.
+    /// Restoring the book allows it.
+    #[error("book id {book_id} is in Recently deleted; restore it to change it")]
+    InRecentlyDeleted { book_id: i64 },
     #[error("epub error: {0}")]
     Epub(String),
     /// The bytes are not a parseable PDF. A PDF that parses without a length is `PdfInfo { page_count:

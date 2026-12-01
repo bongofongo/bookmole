@@ -1057,6 +1057,18 @@ impl Engine {
         self.save_book_claimed(book, &claims).await
     }
 
+    /// [`Engine::save_search_result`], and whether it brought the book back from Recently
+    /// deleted, as saving a book a removed one has the ISBN of does.
+    pub async fn save_search_result_reported(
+        &self,
+        book: &Book,
+        claims: &[FieldClaim],
+    ) -> Result<(Book, bool)> {
+        let before = self.removed_now().await?;
+        let saved = self.save_search_result(book, claims).await?;
+        Ok((saved, self.restored_since(&before).await?))
+    }
+
     async fn save_book_claimed(
         &self,
         book: &Book,
@@ -1846,7 +1858,7 @@ impl Engine {
         if report.outcome != FileOutcome::Unmatched
             && let Some(id) = report.book_id
         {
-            self.restored_by_import(id, false).await?;
+            report.restored = self.restored_by_import(id, false).await?.is_some();
         }
         self.copy_in_when_home(&mut report, path).await?;
         Ok(report)
@@ -3435,6 +3447,22 @@ impl Engine {
         let claims = claimed_columns(claims)?;
         self.add_claimed_candidate_to_list(list_id, candidate, &claims, note)
             .await
+    }
+
+    /// [`Engine::add_search_result_to_list`], and whether it brought the book back from Recently
+    /// deleted.
+    pub async fn add_search_result_to_list_reported(
+        &self,
+        list_id: i64,
+        candidate: &Book,
+        claims: &[FieldClaim],
+        note: Option<&str>,
+    ) -> Result<(ListEntry, bool)> {
+        let before = self.removed_now().await?;
+        let entry = self
+            .add_search_result_to_list(list_id, candidate, claims, note)
+            .await?;
+        Ok((entry, self.restored_since(&before).await?))
     }
 
     async fn add_claimed_candidate_to_list(
