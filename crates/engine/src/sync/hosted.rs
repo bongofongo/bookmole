@@ -79,6 +79,7 @@ pub enum HostedLink {
 /// A link being confirmed. In memory only: a restart forgets it, and the reader starts again.
 pub(crate) struct PendingLink {
     site: Origin,
+    server: Origin,
     library: LibraryId,
     device_code: Zeroizing<String>,
     interval: Duration,
@@ -100,6 +101,7 @@ impl fmt::Debug for PendingLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingLink")
             .field("site", &self.site)
+            .field("server", &self.server)
             .field("library", &self.library)
             .field("interval", &self.interval)
             .finish_non_exhaustive()
@@ -392,10 +394,10 @@ impl Engine {
     /// answers anything but [`HostedLink::Pending`].
     ///
     /// The library's credentials are stored first, so starting again, after a lost answer or an
-    /// expired code, links the same library id. A library that already syncs with `server` (or
-    /// with any server, when `server` is `None`) is linked as it is, as when the site no longer
-    /// accepts its earlier link ([`SyncError::LinkRevoked`]); one that syncs elsewhere is
-    /// [`SyncError::AlreadyOn`].
+    /// expired code, links the same library id. A library that already syncs with `server` is
+    /// linked as it is, as when the site no longer accepts its earlier link
+    /// ([`SyncError::LinkRevoked`]); one that syncs with any other server, the default included
+    /// when `server` is `None`, is [`SyncError::AlreadyOn`].
     pub async fn start_hosted_link(
         &self,
         device_label: &str,
@@ -414,10 +416,8 @@ impl Engine {
     ) -> Result<HostedLinkStarted> {
         self.refuse_in_memory()?;
         let device_label = site_label(device_label)?;
-        let server = server.map(Origin::parse).transpose()?;
-        if let Some(server) = &server {
-            server.require_secure()?;
-        }
+        let server = Origin::parse(server.unwrap_or(DEFAULT_SERVER))?;
+        server.require_secure()?;
         let mut link = self.sync.link.lock().await;
         let library = {
             let _held = self.sync.held.lock().await;
@@ -430,15 +430,14 @@ impl Engine {
                         return Err(SyncError::NeedsCredentials.into());
                     }
                 };
-                if server.as_ref().is_some_and(|s| *s != identity.origin) {
+                if server != identity.origin {
                     return Err(SyncError::AlreadyOn.into());
                 }
                 Identity {
-                    hosted: Some(hosted_at(identity.hosted.clone(), &site.origin)),
+                    hosted: Some(hosted_at(identity.hosted.clone(), &site.origin, &server)),
                     ..*identity
                 }
             } else {
-                let server = server.unwrap_or(Origin::parse(DEFAULT_SERVER)?);
                 let (credentials, hosted) = match self.unfinished(&server, Purpose::Create).await? {
                     Some(stored) => stored,
                     None => (
@@ -447,12 +446,12 @@ impl Engine {
                     ),
                 };
                 Identity {
-                    origin: server,
+                    hosted: Some(hosted_at(hosted, &site.origin, &server)),
+                    origin: server.clone(),
                     device_label: device_label.clone(),
                     credentials,
                     purpose: Purpose::Create,
                     registration: Registration::Pending,
-                    hosted: Some(hosted_at(hosted, &site.origin)),
                     format: 0,
                 }
             };
@@ -463,6 +462,7 @@ impl Engine {
         let now = Instant::now();
         *link = Some(PendingLink {
             site: site.origin,
+            server,
             library,
             device_code: started.device_code,
             interval: seconds(started.interval),
@@ -534,9 +534,13 @@ impl Engine {
                 Polled::Granted(grant) => pending.granted = Some(grant),
             }
         }
-        let (site, library) = (pending.site.clone(), pending.library);
+        let (site, server, library) = (
+            pending.site.clone(),
+            pending.server.clone(),
+            pending.library,
+        );
         if let Some(grant) = pending.granted.clone() {
-            match self.store_grant(&site, library, grant).await {
+            match self.store_grant(site, server, library, grant).await {
                 Err(EngineError::Sync(SyncError::LinkLost)) => {
                     *link = None;
                     return Err(SyncError::LinkLost.into());
@@ -550,16 +554,27 @@ impl Engine {
     }
 
     /// Stores the grant with the identity it was given for, under the sync lock.
-    async fn store_grant(&self, site: &Origin, library: LibraryId, grant: Grant) -> Result<()> {
+    async fn store_grant(
+        &self,
+        site: Origin,
+        server: Origin,
+        library: LibraryId,
+        grant: Grant,
+    ) -> Result<()> {
         let _held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
         let mut identity = match self.identities().read().await? {
-            Stored::Found(identity) if identity.credentials.library_id() == library => identity,
+            Stored::Found(identity)
+                if identity.credentials.library_id() == library && identity.origin == server =>
+            {
+                identity
+            }
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
             _ => return Err(SyncError::LinkLost.into()),
         };
         identity.hosted = Some(Hosted {
-            site: site.clone(),
+            site,
+            server,
             grant: Some(grant),
         });
         self.identities().write(&identity).await
@@ -571,6 +586,8 @@ impl Engine {
         &self,
         transport: impl FnOnce(Origin) -> Result<T>,
     ) -> Result<HostedLink> {
+        // One finish at a time, so a second poll waits and then finds the library created.
+        let _finishing = self.sync.finishing.lock().await;
         let identity = match self.identities().read().await? {
             Stored::Found(identity) => identity,
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
@@ -579,7 +596,8 @@ impl Engine {
         let Some(Hosted {
             site,
             grant: Some(grant),
-        }) = identity.hosted.clone()
+            ..
+        }) = linked(&identity)
         else {
             return Err(SyncError::NotLinked.into());
         };
@@ -621,12 +639,13 @@ impl Engine {
         let Some(Hosted {
             site,
             grant: Some(grant),
-        }) = &identity.hosted
+            ..
+        }) = linked(&identity)
         else {
             return Err(SyncError::NotLinked.into());
         };
-        let token = Site::new(site.clone())?
-            .token(grant, identity.credentials.library_id())
+        let token = Site::new(site)?
+            .token(&grant, identity.credentials.library_id())
             .await?;
         let transport = transport(identity.origin.clone())?;
         self.present_sync_entitlement_via(&identity, &token, &transport)
@@ -634,11 +653,23 @@ impl Engine {
     }
 }
 
-/// The hosted part of an identity being linked at `site`: a grant from that site is kept until
-/// a new one replaces it.
-fn hosted_at(stored: Option<Hosted>, site: &Origin) -> Hosted {
+/// The hosted part of an identity being linked at `site` for `server`: a grant from that site
+/// for that server is kept until a new one replaces it.
+fn hosted_at(stored: Option<Hosted>, site: &Origin, server: &Origin) -> Hosted {
     Hosted {
         site: site.clone(),
-        grant: stored.filter(|h| h.site == *site).and_then(|h| h.grant),
+        server: server.clone(),
+        grant: stored
+            .filter(|h| h.site == *site && h.server == *server)
+            .and_then(|h| h.grant),
     }
+}
+
+/// The identity's link, if it was made for the server the library syncs with: a token goes to
+/// no other.
+fn linked(identity: &Identity) -> Option<Hosted> {
+    identity
+        .hosted
+        .clone()
+        .filter(|h| h.server == identity.origin)
 }

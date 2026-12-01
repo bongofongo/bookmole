@@ -357,6 +357,8 @@ pub(crate) struct Slot {
     pub(crate) keychain: std::sync::RwLock<Option<Arc<dyn Keychain>>>,
     /// The link to a hosted site being confirmed, which lives in memory only.
     pub(crate) link: tokio::sync::Mutex<Option<super::hosted::PendingLink>>,
+    /// The turn of the one finish of a hosted link at a time.
+    pub(crate) finishing: tokio::sync::Mutex<()>,
 }
 
 impl Slot {
