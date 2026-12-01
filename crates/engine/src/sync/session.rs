@@ -1103,6 +1103,7 @@ impl Engine {
         mut receiver: Receiver,
     ) -> Result<SyncOutcome> {
         receiver.vault = Some(self.config.vault_dir.clone());
+        receiver.clock_ahead = self.removal_now() - crate::storage::now_unix();
         let attempt = self.sync_starting().await;
         let rows = self.sync_rows(&mut held, transport, receiver).await;
         self.sync_ended(
@@ -1483,6 +1484,7 @@ pub(super) async fn prepare(
         Step::Install,
         rows,
         receiver.vault.as_deref(),
+        receiver.now(),
     )
     .await?;
     tx.commit().await?;
@@ -1511,8 +1513,15 @@ async fn install_step(
     let rows = PACE_COLLECT;
     let began = std::time::Instant::now();
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-    let (collected, _, _) =
-        step_and_repair(&mut tx, replica, step, rows, receiver.vault.as_deref()).await?;
+    let (collected, _, _) = step_and_repair(
+        &mut tx,
+        replica,
+        step,
+        rows,
+        receiver.vault.as_deref(),
+        receiver.now(),
+    )
+    .await?;
     tx.commit().await?;
     #[cfg(test)]
     held.install_steps

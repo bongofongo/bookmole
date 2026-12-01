@@ -188,6 +188,7 @@ mod tests {
                 authors_display: vec!["George Eliot".into()],
                 publish_year: Some(2017),
                 score: 0.72,
+                in_recently_deleted: false,
             }]),
             CalibreRowState::Candidates(Vec::new()),
             CalibreRowState::Unreadable(Diagnostic {
@@ -211,6 +212,7 @@ mod tests {
             authors_display: vec!["George Eliot".into()],
             publish_year: Some(2017),
             score: 0.72,
+            in_recently_deleted: false,
         }]));
         let detail = detail(&r);
         assert!(detail.contains("l to link"), "{detail}");

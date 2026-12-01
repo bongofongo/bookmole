@@ -260,6 +260,22 @@ async fn a_removal_on_one_device_hides_the_book_on_both_and_keeps_all_it_had() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].book.id, Some(on_b));
     assert_eq!(listed[0].removed_at, removed.removed_at);
+    // The count began when the removal arrived, and stays where it was as days pass.
+    pass(a, 5);
+    pass(b, 5);
+    assert_eq!(
+        b.engine.removed_books().await.unwrap()[0].goes_after,
+        listed[0].goes_after
+    );
+    assert_eq!(
+        a.engine
+            .book_removal(on_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .goes_after,
+        removed.goes_after
+    );
 
     // Everything stays: the note is still a note of the book, and the file is on disk and on
     // the server.
@@ -370,11 +386,26 @@ async fn newer_work_from_a_device_that_had_not_heard_restarts_the_thirty_days() 
         .await
         .unwrap();
     sync(b, &server).await;
+    let before = a.engine.removal_now();
     sync(a, &server).await;
+    let after = a.engine.removal_now();
 
     let on_a_now = a.engine.book_removal(on_a).await.unwrap().unwrap();
     assert!(on_a_now.newer_work);
-    assert!(on_a_now.goes_after >= removed.removed_at + 10 * DAY + REMOVAL_WAIT_SECS);
+    assert!(
+        (before + REMOVAL_WAIT_SECS..=after + REMOVAL_WAIT_SECS).contains(&on_a_now.goes_after),
+        "the count starts again when the work arrives"
+    );
+    pass(a, 5);
+    assert_eq!(
+        a.engine
+            .book_removal(on_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .goes_after,
+        on_a_now.goes_after
+    );
     assert_eq!(a.engine.list_highlights(on_a).await.unwrap().len(), 2);
     let on_b_now = b.engine.book_removal(on_b).await.unwrap().unwrap();
     assert!(on_b_now.newer_work, "the writer is told too");
@@ -390,12 +421,17 @@ async fn a_removal_dated_ahead_counts_on_the_other_device_from_its_arrival() {
     pass(a, 400);
     let removed = a.engine.remove_book(on_a).await.unwrap();
     sync(a, &server).await;
+    let before = b.engine.removal_now();
     sync(b, &server).await;
+    let after = b.engine.removal_now();
     let on_b = b.engine.removed_books().await.unwrap().remove(0);
     assert_eq!(on_b.removed_at, removed.removed_at);
-    let now = b.engine.removal_now();
-    assert!(on_b.goes_after >= now + REMOVAL_WAIT_SECS - 60);
-    assert!(on_b.goes_after <= now + REMOVAL_WAIT_SECS + 60);
+    assert!((before + REMOVAL_WAIT_SECS..=after + REMOVAL_WAIT_SECS).contains(&on_b.goes_after));
+    pass(b, 5);
+    assert_eq!(
+        b.engine.removed_books().await.unwrap()[0].goes_after,
+        on_b.goes_after
+    );
 }
 
 /// A device on a build from before this version keeps showing a book removed elsewhere, and
@@ -445,41 +481,133 @@ async fn a_library_that_synced_before_this_version_hides_the_book_once_updated()
     assert_eq!(b.removed_books(2_000).await.unwrap().len(), 1);
 }
 
-/// Folding a removed book with one in the library leaves the book in the library; folding two
-/// removed books leaves the one in Recently deleted.
+/// Folding a removed book with one in the library leaves the book in the library, on the
+/// device that folds and on the one the fold arrives at; folding two removed books leaves the
+/// one in Recently deleted. In a library that syncs, the two become one record, whose every
+/// field shows its latest write, so the fold must write the removal last.
 #[tokio::test]
 async fn a_fold_with_a_removed_book_keeps_the_book_in_the_library() {
-    let s = crate::Storage::open("sqlite::memory:").await.unwrap();
+    use super::tests::{installed_pair, send};
     let book = |title: &str| Book {
         title: Some(title.into()),
         authors: vec!["George Eliot".into()],
         ..Default::default()
     };
     for (removed_src, removed_dst) in [(true, false), (false, true), (true, true)] {
-        let src = s.upsert_book(&book("Middlemarch"), None).await.unwrap();
-        let dst = s
+        let ((ra, a), (rb, b)) = installed_pair().await;
+        let src = a.upsert_book(&book("Middlemarch"), None).await.unwrap();
+        let dst = a
             .upsert_book(&book("Middlemarch, a study"), None)
             .await
             .unwrap();
-        s.insert_highlight(src, &passage("Kept through the fold."))
+        a.insert_highlight(src, &passage("Kept through the fold."))
             .await
             .unwrap();
+        send((&ra, &a), (&rb, &b)).await;
         if removed_src {
-            s.remove_book(src, 1_000).await.unwrap();
+            a.remove_book(src, 1_000).await.unwrap();
         }
         if removed_dst {
-            s.remove_book(dst, 1_000).await.unwrap();
+            a.remove_book(dst, 1_001).await.unwrap();
         }
-        let report = s.merge_books(src, dst).await.unwrap();
+        send((&ra, &a), (&rb, &b)).await;
+        let report = a.merge_books(src, dst).await.unwrap();
+        send((&ra, &a), (&rb, &b)).await;
+        let removed = removed_src && removed_dst;
         assert_eq!(
-            s.is_removed(report.remains).await.unwrap(),
-            removed_src && removed_dst,
-            "{removed_src} {removed_dst}"
+            a.is_removed(report.remains).await.unwrap(),
+            removed,
+            "folding here: {removed_src} {removed_dst}"
         );
-        assert_eq!(s.list_highlights(report.remains).await.unwrap().len(), 1);
-        sqlx::query("DELETE FROM books")
-            .execute(s.pool())
+        assert_eq!(a.list_highlights(report.remains).await.unwrap().len(), 1);
+        let on_b: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
+            .fetch_all(b.pool())
             .await
             .unwrap();
+        assert_eq!(on_b.len(), 1, "the fold arrived as one book");
+        assert_eq!(
+            b.is_removed(on_b[0]).await.unwrap(),
+            removed,
+            "the fold arriving: {removed_src} {removed_dst}"
+        );
     }
+}
+
+fn png() -> Vec<u8> {
+    let img =
+        image::RgbImage::from_fn(6, 9, |x, y| image::Rgb([7, (x * 40) as u8, (y * 25) as u8]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// Rule 2: while a book is in Recently deleted its files keep moving as any book's do. Its file
+/// goes up from the device that holds it, a fetch asked for before the removal completes, its
+/// cover reaches the other device, and its note's file is written there.
+#[tokio::test]
+async fn a_removed_books_files_cover_and_notes_still_move() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    server.offer_files(false);
+    let on_a = furnished(&server, &devices).await;
+    let chosen = a.root.join("chosen.png");
+    std::fs::write(&chosen, png()).unwrap();
+    a.engine.set_book_cover(on_a, &chosen).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let on_b = book_on(b).await;
+    let file = b.engine.stored_files(on_b).await.unwrap()[0].id;
+    let asked = b
+        .engine
+        .fetch_stored_file_via(file, |_| Ok(server.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(asked, super::FetchOutcome::Waiting { .. }),
+        "{asked:?}"
+    );
+
+    a.engine.remove_book(on_a).await.unwrap();
+    server.offer_files(true);
+    sync(a, &server).await;
+    assert_eq!(server.files(), 2, "the book's file and its cover went up");
+    sync(b, &server).await;
+    assert!(b.engine.book_removal(on_b).await.unwrap().is_some());
+    let held = &b.engine.stored_files(on_b).await.unwrap()[0];
+    assert_eq!(
+        held.presence,
+        crate::Presence::Present,
+        "the fetch asked for completed"
+    );
+    let cover = b.engine.get_book(on_b).await.unwrap().unwrap().cover_path;
+    assert!(
+        cover.is_some_and(|p| std::fs::read(p).unwrap() == png()),
+        "the cover arrived"
+    );
+    let note = &b
+        .engine
+        .list_notes(NoteScope::of_book(Some(on_b)), None)
+        .await
+        .unwrap()[0];
+    let body = std::fs::read_to_string(b.engine.note_path(note).unwrap()).unwrap();
+    assert!(body.contains("Her ardour"), "{body}");
+}
+
+/// A later removal of a book already removed (another device removed it too, unaware) restarts
+/// its count but never unsays newer work that arrived.
+#[tokio::test]
+async fn a_later_removal_arriving_keeps_newer_work() {
+    let s = crate::Storage::open("sqlite::memory:").await.unwrap();
+    let book = s.upsert_book(&middlemarch(), None).await.unwrap();
+    s.remove_book(book, 1_000).await.unwrap();
+    s.newer_work_on(book, 2_000).await.unwrap();
+    sqlx::query("UPDATE books SET removed_at = 1500 WHERE id = ?")
+        .bind(book)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    s.settle_removals(3_000).await.unwrap();
+    let now = s.book_removal(book, 3_000).await.unwrap().unwrap();
+    assert!(now.newer_work);
+    assert_eq!(now.goes_after, 3_000 + REMOVAL_WAIT_SECS);
 }

@@ -441,6 +441,10 @@ pub enum Confirm {
         id: i64,
         title: String,
     },
+    RestoreBook {
+        id: i64,
+        title: String,
+    },
     DeleteNote(NoteRecord),
     DiscardDraft,
     /// Asked, not done: the fallback reaches the network and adds books.
@@ -493,6 +497,8 @@ pub struct App {
     pub library_filter: Option<String>,
     /// Applied in `refresh_library` like the filter, so indices into `self.library` stay valid.
     pub library_sort: crate::ui::library::Sort,
+    /// The library screen lists Recently deleted instead of the library.
+    pub library_removed: bool,
     /// The `Reading` is the open one, not `Book`'s projection of the current reading; it carries
     /// the device's percentage.
     pub reading: Vec<(Book, Reading)>,
@@ -582,6 +588,7 @@ impl App {
             library_state: ListState::default(),
             library_filter: None,
             library_sort: crate::ui::library::Sort::default(),
+            library_removed: false,
             reading: Vec::new(),
             reading_state: ListState::default(),
             view: None,
@@ -659,10 +666,18 @@ impl App {
     pub async fn refresh_library(&mut self) -> Result<()> {
         // Fetched by recency and sorted below: SQL `ORDER BY … LIMIT 200` would let the sort key pick which
         // 200 books show. Sound over one page only; a second page needs the sort moved into SQL.
-        self.library = self
-            .engine
-            .list_books(&BookQuery::new(200, BookSort::LastModified))
-            .await?;
+        self.library = if self.library_removed {
+            self.engine
+                .removed_books()
+                .await?
+                .into_iter()
+                .map(|r| r.book)
+                .collect()
+        } else {
+            self.engine
+                .list_books(&BookQuery::new(200, BookSort::LastModified))
+                .await?
+        };
         if let Some(q) = self.library_filter.clone() {
             self.library.retain(|b| matches_book(b, &q));
         }
@@ -914,12 +929,19 @@ impl App {
             (Screen::Library, Action::Back) => {
                 if self.library_filter.is_some() {
                     self.clear_library_filter().await?;
+                } else if self.library_removed {
+                    self.show_removed(false).await?;
                 } else {
                     self.back();
                 }
             }
+            (Screen::Library, Action::ShowRemoved) => {
+                self.show_removed(!self.library_removed).await?;
+            }
             (Screen::Library, Action::CycleSort) => self.cycle_library_sort().await?,
             (Screen::Library, Action::Delete) => self.ask_remove_selected(),
+            // A book in Recently deleted is restored, not opened.
+            (Screen::Library, Action::Select) if self.library_removed => {}
             (Screen::Library, Action::Select) => {
                 if let Some(book) = self
                     .library_state
@@ -2835,17 +2857,31 @@ impl App {
             .and_then(|i| self.library.get(i))
             && let Some(id) = book.id
         {
-            self.confirm = Some(Confirm::RemoveBook {
-                id,
-                title: book.display_title().to_string(),
+            let title = book.display_title().to_string();
+            self.confirm = Some(if self.library_removed {
+                Confirm::RestoreBook { id, title }
+            } else {
+                Confirm::RemoveBook { id, title }
             });
         }
+    }
+
+    /// Lists Recently deleted on the library screen (`on`), or the library again.
+    async fn show_removed(&mut self, on: bool) -> Result<()> {
+        self.library_removed = on;
+        self.library_state.select(None);
+        self.refresh_library().await
     }
 
     async fn resolve_confirm(&mut self, yes: bool) -> Result<()> {
         let confirm = self.confirm.take();
         self.dirty = true;
         match confirm {
+            Some(Confirm::RestoreBook { id, title }) if yes => {
+                self.engine.restore_book(id).await?;
+                self.refresh_library().await?;
+                self.status = Some(format!("restored {title}"));
+            }
             Some(Confirm::RemoveBook { id, title }) if yes => {
                 self.engine.remove_book(id).await?;
                 self.refresh_library().await?;
@@ -3964,6 +4000,7 @@ mod tests {
                     authors_display: vec!["Susanna Clarke".into()],
                     publish_year: Some(2020),
                     score: 0.71,
+                    in_recently_deleted: false,
                 }],
                 state: ListState::default(),
             });
@@ -4047,6 +4084,7 @@ mod tests {
                     authors_display: vec!["Ursula K. Le Guin".into()],
                     publish_year: Some(1974),
                     score: 0.78,
+                    in_recently_deleted: false,
                 }],
                 state: ListState::default(),
             });
@@ -4111,6 +4149,7 @@ mod tests {
                     authors_display: vec!["Ursula K. Le Guin".into()],
                     publish_year: Some(1974),
                     score: 0.78,
+                    in_recently_deleted: false,
                 }]),
             ),
             row(
@@ -4161,6 +4200,7 @@ mod tests {
                         authors_display: vec!["Natsume Sōseki".into()],
                         publish_year: Some(1914),
                         score: 0.71,
+                        in_recently_deleted: false,
                     }],
                 },
             ],
@@ -5529,6 +5569,7 @@ mod tests {
                 authors_display: vec!["Emily St. John Mandel".into()],
                 publish_year: Some(2014),
                 score: 0.72,
+                in_recently_deleted: false,
             }],
         };
         app.handle(Action::Link).await.expect("link");
@@ -5560,6 +5601,7 @@ mod tests {
                 authors_display: Vec::new(),
                 publish_year: None,
                 score: 0.7,
+                in_recently_deleted: false,
             }],
             state: ListState::default(),
         });
@@ -5988,6 +6030,7 @@ mod tests {
                             authors_display: vec!["Susanna Clarke".into()],
                             publish_year: Some(2020),
                             score: 0.78,
+                            in_recently_deleted: false,
                         },
                         MatchCandidate {
                             book_id: 2,
@@ -5995,6 +6038,7 @@ mod tests {
                             authors_display: vec!["Susanna Clarke".into()],
                             publish_year: Some(2021),
                             score: 0.64,
+                            in_recently_deleted: false,
                         },
                     ],
                     state,
@@ -6379,6 +6423,7 @@ mod tests {
             authors_display: app.library[0].authors_in_display_order(),
             publish_year: app.library[0].publish_year,
             score: 0.78,
+            in_recently_deleted: false,
         }]);
 
         app.handle(Action::Link).await.expect("l");
@@ -7088,5 +7133,33 @@ mod tests {
         let input = app.input.as_mut().expect("the rating prompt closed");
         assert_eq!(input.context, InputContext::ReviewRating);
         assert_eq!(input.state.take(), "4.3");
+    }
+
+    /// `d` moves a book to Recently deleted; `z` lists it there, where `d` restores it.
+    #[tokio::test]
+    async fn a_removed_book_is_restored_from_the_library_screen() {
+        let mut app = test_app().await;
+        app.menu_index = menu_row(MenuItem::Library);
+        app.handle(Action::Select).await.expect("library");
+        assert_eq!(app.library.len(), 1);
+        press(&mut app, KeyCode::Char('d')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.library.is_empty());
+
+        press(&mut app, KeyCode::Char('z')).await;
+        assert!(app.library_removed);
+        assert_eq!(app.library.len(), 1);
+        assert!(screen_text(&mut app, 80, 24).contains("recently deleted"));
+        press(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.screen, Screen::Library, "a removed book is not opened");
+        press(&mut app, KeyCode::Char('d')).await;
+        press(&mut app, KeyCode::Char('y')).await;
+        assert!(app.library.is_empty());
+        assert_eq!(app.status.as_deref(), Some("restored Station Eleven"));
+
+        press(&mut app, KeyCode::Esc).await;
+        assert!(!app.library_removed);
+        assert_eq!(app.screen, Screen::Library);
+        assert_eq!(app.library.len(), 1);
     }
 }

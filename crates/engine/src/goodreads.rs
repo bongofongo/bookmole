@@ -367,6 +367,11 @@ pub async fn import(engine: &Engine, path: &Path, opts: ImportOptions) -> Result
             Matched::Ambiguous(_) | Matched::Nothing => (None, GoodreadsMatch::New),
         };
 
+        if let Some(id) = book_id
+            && let Some(said) = engine.restored_by_import(id, opts.dry_run).await?
+        {
+            report.warnings.push(said);
+        }
         if opts.dry_run {
             report
                 .books

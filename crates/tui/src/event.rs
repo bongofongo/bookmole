@@ -38,6 +38,8 @@ pub enum Action {
     EditApiKey,
     CycleAmbient,
     CycleSort,
+    /// The library's Recently deleted, and back.
+    ShowRemoved,
     Mark,
     Sync,
     Link,
@@ -166,6 +168,7 @@ pub fn map_key(key: KeyEvent) -> Option<Action> {
         // Global is safe because the import shelves claim `s` for `Sync` in their own maps, which run
         // first.
         KeyCode::Char('s') => Some(Action::CycleSort),
+        KeyCode::Char('z') => Some(Action::ShowRemoved),
         _ => None,
     }
 }

@@ -288,8 +288,7 @@ fn reading_rows_sql(sort: ReadingSort, predicate: &Predicate) -> String {
     )
 }
 
-/// `predicate` over readings joined to their books, leaving out books in Recently deleted. The
-/// year list does not: it reads only an index, and a year offered that lists nothing is the cost.
+/// `predicate` over readings joined to their books, leaving out books in Recently deleted.
 fn shown_readings(predicate: &Predicate) -> String {
     match predicate.sql.strip_prefix("WHERE ") {
         Some(rest) => format!("WHERE books.removed_at IS NULL AND ({rest})"),
@@ -302,6 +301,21 @@ fn shown_readings(predicate: &Predicate) -> String {
 /// `strftime` stays in the projection, never the `WHERE`, or the index is skipped.
 fn reading_years_sql(predicate: &Predicate) -> String {
     let where_sql = &predicate.sql;
+    format!(
+        "SELECT CAST(strftime('%Y', readings.finished_at, 'unixepoch') AS INTEGER) AS year
+           FROM readings {where_sql}
+          GROUP BY year ORDER BY year DESC"
+    )
+}
+
+/// [`reading_years_sql`] leaving out readings of books in Recently deleted, which needs the
+/// books: asked only while some book is there, so a library with none keeps the index-only read.
+fn shown_reading_years_sql(predicate: &Predicate) -> String {
+    let shown = super::present_sql("readings.book_id");
+    let where_sql = match predicate.sql.strip_prefix("WHERE ") {
+        Some(rest) => format!("WHERE {shown} AND ({rest})"),
+        None => format!("WHERE {shown}"),
+    };
     format!(
         "SELECT CAST(strftime('%Y', readings.finished_at, 'unixepoch') AS INTEGER) AS year
            FROM readings {where_sql}
@@ -476,7 +490,15 @@ impl Storage {
     /// With `finished_in` set `open` is false; with `open: Some(true)` `years` is empty.
     pub(crate) async fn reading_years(&self, filter: &ReadingFilter) -> Result<ReadingYears> {
         let predicate = filter.predicate();
-        let sql = reading_years_sql(&predicate);
+        let any_removed: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM books WHERE removed_at IS NOT NULL)")
+                .fetch_one(self.pool())
+                .await?;
+        let sql = if any_removed {
+            shown_reading_years_sql(&predicate)
+        } else {
+            reading_years_sql(&predicate)
+        };
         let rows = bind_all(sqlx::query(&sql), &predicate.binds)
             .fetch_all(self.pool())
             .await?;

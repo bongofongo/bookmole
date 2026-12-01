@@ -999,3 +999,37 @@ async fn a_rescan_with_other_formats_replaces_the_recorded_paths() {
         lib.join("Jacob Grimm/Grimms' Fairy Tales (1)/Grimms' Fairy Tales (retitled).pdf")
     );
 }
+
+/// A calibre library is an import the reader runs to add books: a row whose uuid names a book in
+/// Recently deleted brings it back and says so, and never makes a second book.
+#[tokio::test]
+async fn a_row_for_a_book_in_recently_deleted_restores_it() {
+    let work = tempfile::tempdir().unwrap();
+    let lib = library(&work.path().join("lib"), &[]);
+    let fake = Fake::new();
+    fake.calibredb(&json_rooted(&work.path().join("lib")));
+    let (_tmp, engine) = common::engine_with_calibre(Some(fake.path())).await;
+    let opts = ImportOptions {
+        library: Some(lib),
+        ..Default::default()
+    };
+    let first = engine.import_calibre_library(&opts).await.unwrap();
+    let id = first.books[0].book_id.unwrap();
+    let books = || async { common::all_books(&engine).await };
+    let before = books().await;
+    engine.remove_book(id).await.unwrap();
+
+    let again = engine.import_calibre_library(&opts).await.unwrap();
+    let row = again.books.iter().find(|b| b.book_id == Some(id)).unwrap();
+    assert_eq!(row.matched_by, CalibreMatch::Uuid);
+    assert!(
+        again.warnings.iter().any(|d| matches!(
+            d.kind,
+            bookmole::DiagnosticKind::BookRestored { book_id, .. } if book_id == id
+        )),
+        "{:?}",
+        again.warnings
+    );
+    assert!(engine.book_removal(id).await.unwrap().is_none());
+    assert_eq!(books().await, before);
+}

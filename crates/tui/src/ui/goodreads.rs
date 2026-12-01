@@ -279,6 +279,7 @@ mod tests {
             authors_display: vec!["Natsume Sōseki".into()],
             publish_year: Some(1914),
             score: 0.71,
+            in_recently_deleted: false,
         };
         let with_id = row(&unmatched(Some("9000001"), vec![candidate.clone()]), false);
         let text: String = with_id
@@ -307,6 +308,7 @@ mod tests {
             authors_display: vec!["Natsume Sōseki".into()],
             publish_year: Some(1914),
             score: 0.71,
+            in_recently_deleted: false,
         };
         for id in [Some("9000001"), None] {
             let text: String = row(&unmatched(id, vec![long.clone()]), false)

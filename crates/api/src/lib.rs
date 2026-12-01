@@ -1423,7 +1423,9 @@ impl Api {
 
     /// Run one call and produce a reply that is always well-formed; never returns `Err`.
     pub async fn call(&self, call: Call) -> Reply {
-        match self.dispatch(call.request).await {
+        // Boxed: `dispatch`'s future is as large as its largest arm, and a caller's own future,
+        // often on a thread's stack, would hold it whole.
+        match Box::pin(self.dispatch(call.request)).await {
             Ok(response) => Reply::ok(call.id, response),
             Err(error) => Reply::err(call.id, error),
         }

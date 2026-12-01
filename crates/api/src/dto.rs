@@ -2636,6 +2636,17 @@ pub enum DiagnosticKindDto {
         path: String,
         title: Option<String>,
     },
+    /// An import that adds books matched one in Recently deleted, and brought it back.
+    BookRestored {
+        book_id: i64,
+        title: String,
+    },
+    /// A pull from a reader's device matched a book in Recently deleted: what was new is kept
+    /// under it, and it stays there.
+    BookInRecentlyDeleted {
+        book_id: i64,
+        title: String,
+    },
 }
 
 impl From<DiagnosticKind> for DiagnosticKindDto {
@@ -2821,6 +2832,12 @@ impl From<DiagnosticKind> for DiagnosticKindDto {
                     title,
                 }
             }
+            K::BookRestored { book_id, title } => {
+                DiagnosticKindDto::BookRestored { book_id, title }
+            }
+            K::BookInRecentlyDeleted { book_id, title } => {
+                DiagnosticKindDto::BookInRecentlyDeleted { book_id, title }
+            }
         }
     }
 }
@@ -2874,6 +2891,11 @@ pub struct MatchCandidateDto {
     #[serde(default)]
     pub publish_year: Option<i64>,
     pub score: f64,
+    /// The book is in Recently deleted: choosing it in an import that adds books brings it back;
+    /// a pull from a reader's device keeps what is new under it there. `null` from a build
+    /// before Recently deleted.
+    #[serde(default)]
+    pub in_recently_deleted: Option<bool>,
 }
 
 impl From<MatchCandidate> for MatchCandidateDto {
@@ -2884,6 +2906,7 @@ impl From<MatchCandidate> for MatchCandidateDto {
             authors_display,
             publish_year,
             score,
+            in_recently_deleted,
         } = c;
         MatchCandidateDto {
             book_id,
@@ -2891,6 +2914,7 @@ impl From<MatchCandidate> for MatchCandidateDto {
             authors_display,
             publish_year,
             score,
+            in_recently_deleted: Some(in_recently_deleted),
         }
     }
 }
@@ -8581,6 +8605,7 @@ mod tests {
             authors_display: vec!["Frank Herbert".into()],
             publish_year: Some(1965),
             score: 0.71,
+            in_recently_deleted: false,
         });
         let json = serde_json::to_string(&dto).unwrap();
         let back: MatchCandidateDto = serde_json::from_str(&json).unwrap();

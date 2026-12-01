@@ -327,6 +327,9 @@ pub(crate) struct Receiver {
     /// about once the sync is done. Only ever added to: an apply repeated after a rollback brings
     /// in the same rows again.
     pub(crate) arrived: Arrived,
+    /// Seconds this device's clock for removals runs ahead of the wall clock: the engine's own,
+    /// which tests move.
+    pub(crate) clock_ahead: i64,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -399,7 +402,7 @@ impl Apply for Receiver {
     ) -> std::result::Result<Applied, ClientError> {
         let vault = self.vault.as_deref();
         let (applied, timing, arrived) =
-            apply_and_repair(conn, replica, changes, false, vault).await?;
+            apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
         self.arrived.extend(arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
@@ -428,8 +431,15 @@ impl Apply for Receiver {
         replica: &Replica,
         rows: usize,
     ) -> std::result::Result<Collected, ClientError> {
-        let (collected, timing, arrived) =
-            step_and_repair(conn, replica, Step::Collect, rows, self.vault.as_deref()).await?;
+        let (collected, timing, arrived) = step_and_repair(
+            conn,
+            replica,
+            Step::Collect,
+            rows,
+            self.vault.as_deref(),
+            self.now(),
+        )
+        .await?;
         self.arrived.extend(arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
@@ -455,7 +465,7 @@ impl Apply for Receiver {
             return Err(application(EngineError::Other("injected failure".into())));
         }
         let (applied, _, arrived) =
-            apply_and_repair(conn, replica, &[], true, self.vault.as_deref()).await?;
+            apply_and_repair(conn, replica, &[], true, self.vault.as_deref(), self.now()).await?;
         self.arrived.extend(arrived);
         Ok(Some(applied))
     }
@@ -496,6 +506,11 @@ impl Apply for Receiver {
 }
 
 impl Receiver {
+    /// This device's time for removals, in unix seconds.
+    pub(crate) fn now(&self) -> i64 {
+        crate::storage::now_unix() + self.clock_ahead
+    }
+
     /// [`Pace::collect`].
     pub(crate) fn collect_rows(&self) -> usize {
         #[cfg(test)]
@@ -548,9 +563,13 @@ async fn apply_and_repair(
     changes: &[Change],
     give_way: bool,
     vault: Option<&Path>,
+    now: i64,
 ) -> std::result::Result<(Applied, Timing, Arrived), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
+    let removed_before = crate::storage::removed_in(conn)
+        .await
+        .map_err(application)?;
     let mut applied = replica.apply(conn, changes).await?;
     let mut touched = applied.touched.clone();
     for _ in 0..SETTLE_ROUNDS {
@@ -568,6 +587,9 @@ async fn apply_and_repair(
     }
     let kernel = started.elapsed();
     let repaired = synced::repair(conn, &touched, vault)
+        .await
+        .map_err(application)?;
+    crate::storage::removals_arrived(conn, &touched, &removed_before, now)
         .await
         .map_err(application)?;
     let contested: Vec<i64> = applied
@@ -613,6 +635,7 @@ pub(crate) async fn step_and_repair(
     step: Step,
     rows: usize,
     vault: Option<&Path>,
+    now: i64,
 ) -> std::result::Result<(Collected, Timing, Arrived), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
@@ -622,6 +645,9 @@ pub(crate) async fn step_and_repair(
     };
     let kernel = started.elapsed();
     let repaired = synced::repair(conn, &collected.touched, vault)
+        .await
+        .map_err(application)?;
+    crate::storage::settle_removals_in(conn, now)
         .await
         .map_err(application)?;
     let ended = std::time::Instant::now();

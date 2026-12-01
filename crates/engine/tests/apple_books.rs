@@ -986,3 +986,44 @@ async fn the_facade_reads_the_root_it_was_given_and_says_absent_without_one() {
         none.diagnostics
     );
 }
+
+/// A pull from Apple Books that matches a book in Recently deleted keeps what is new under it,
+/// leaves it there, says so, and starts its 30 days again; nothing makes a second book.
+#[tokio::test]
+async fn a_pull_into_a_removed_book_keeps_it_removed_and_says_so() {
+    let (tmp, e) = engine().await;
+    let book = seed(&e, LEFT_HAND, LE_GUIN).await;
+    e.remove_book(book).await.unwrap();
+    let root = tmp.path().join("apple");
+    write_library(
+        &root,
+        &[store_asset("ASSET-1", LEFT_HAND, LE_GUIN, "1234567")],
+    )
+    .await;
+    write_annotations(
+        &root,
+        &[hl("U-HL", "ASSET-1", "Light is the left hand of darkness")],
+    )
+    .await;
+
+    let r = e.import_apple_books_from(&root, false).await.unwrap();
+    assert_eq!(
+        only_book(&r).outcome,
+        AssetOutcome::Matched {
+            book_id: book,
+            by: AssetMatch::Title
+        }
+    );
+    assert!(
+        r.diagnostics.iter().any(|d| matches!(
+            d.kind,
+            bookmole::DiagnosticKind::BookInRecentlyDeleted { book_id, .. } if book_id == book
+        )),
+        "{:?}",
+        r.diagnostics
+    );
+    let removal = e.book_removal(book).await.unwrap().expect("still removed");
+    assert!(removal.newer_work);
+    let books: i64 = common::all_books(&e).await;
+    assert_eq!(books, 1);
+}

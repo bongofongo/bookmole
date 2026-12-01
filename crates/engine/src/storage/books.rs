@@ -1095,7 +1095,7 @@ impl Storage {
         let (stays, goes) = super::survivor(&mut tx, "books", dst, src).await?;
         report.remains = stays;
         let covers = merged_covers(&mut tx, dst, src).await?;
-        move_dependents(&mut tx, goes, stays, &mut report).await?;
+        let shown = move_dependents(&mut tx, goes, stays, &mut report).await?;
 
         // Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and
         // every field `dst` says when `src`'s row remains and takes `dst`'s details.
@@ -1194,6 +1194,7 @@ impl Storage {
         }
 
         write_covers(&mut tx, stays, &covers).await?;
+        super::removals::shown_if(&mut tx, stays, shown).await?;
 
         // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
         refresh_sort_keys(&mut tx, stays).await?;
@@ -1680,15 +1681,16 @@ impl Storage {
 }
 
 /// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
-/// `goes` is deleted, because deleting first would cascade.
+/// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
+/// of Recently deleted before anything moved; the fold restores the remaining row only after its
+/// declaration and field writes, since a declared row shows each field's latest write.
 async fn move_dependents(
     conn: &mut SqliteConnection,
     goes: i64,
     stays: i64,
     report: &mut MergeReport,
-) -> Result<()> {
+) -> Result<bool> {
     let shown = super::removals::either_shown(&mut *conn, goes, stays).await?;
-    super::removals::shown_if(&mut *conn, stays, shown).await?;
     // A highlight's hash does not name its book, so the same highlight on both books collides.
     let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
         .bind(goes)
@@ -1815,7 +1817,7 @@ async fn move_dependents(
 
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
-    Ok(())
+    Ok(shown)
 }
 
 #[cfg(test)]

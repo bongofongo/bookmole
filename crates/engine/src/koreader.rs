@@ -371,6 +371,9 @@ pub struct MatchCandidate {
     pub authors_display: Vec<String>,
     pub publish_year: Option<i64>,
     pub score: f64,
+    /// The book is in Recently deleted. Matching sees such books, so that nothing makes a
+    /// second book for one; a candidate says so, for the reader to know.
+    pub in_recently_deleted: bool,
 }
 
 #[derive(Debug)]
@@ -516,6 +519,7 @@ pub(crate) struct Scored {
     pub score: f64,
     pub can_auto: bool,
     pub book: Book,
+    pub removed: bool,
 }
 
 /// The scan, given whatever the other system knows. The one matcher for every source.
@@ -524,9 +528,11 @@ pub(crate) async fn scores_for(storage: &Storage, query: &Query<'_>) -> Result<V
     let Some(prepared) = Prepared::new(query) else {
         return Ok(Vec::new());
     };
-    // Every book, uncapped: a book outside the window would get a duplicate, not a match.
+    // Every book, uncapped, those in Recently deleted too: a book left out would get a
+    // duplicate, not a match.
+    let removed = storage.removed_book_ids().await?;
     let mut scored: Vec<Scored> = storage
-        .list_books(&crate::BookQuery::default())
+        .every_book()
         .await?
         .into_iter()
         .filter_map(|book| {
@@ -534,6 +540,7 @@ pub(crate) async fn scores_for(storage: &Storage, query: &Query<'_>) -> Result<V
             Some(Scored {
                 score: v.score,
                 can_auto: v.can_auto,
+                removed: book.id.is_some_and(|id| removed.contains(&id)),
                 book,
             })
         })
@@ -554,6 +561,7 @@ pub(crate) fn band(scored: Vec<Scored>) -> Vec<MatchCandidate> {
                 authors_display: s.book.authors_in_display_order(),
                 publish_year: s.book.publish_year,
                 score: s.score,
+                in_recently_deleted: s.removed,
             })
         })
         .collect()

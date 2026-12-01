@@ -604,6 +604,11 @@ pub async fn import(engine: &Engine, opts: &ImportOptions) -> Result<CalibreRepo
             Matched::Ambiguous(_) | Matched::Nothing => (None, CalibreMatch::New),
         };
 
+        if let Some(id) = book_id
+            && let Some(said) = engine.restored_by_import(id, opts.dry_run).await?
+        {
+            report.warnings.push(said);
+        }
         if opts.dry_run {
             report
                 .books

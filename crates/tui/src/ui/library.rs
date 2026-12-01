@@ -70,6 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     // A narrowed list says so, so a short list does not look like lost books; the sort is always
     // named, including the default, so a rearranged list never goes unexplained.
     let title = match &app.library_filter {
+        _ if app.library_removed => format!(" recently deleted · {} ", app.library.len()),
         Some(q) => format!(
             " library · “{q}” · by {} · {} ",
             app.library_sort.label(),
@@ -82,7 +83,11 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         ),
     };
 
-    let keys = key_bar(app.library_filter.is_some());
+    let keys = if app.library_removed {
+        removed_key_bar()
+    } else {
+        key_bar(app.library_filter.is_some())
+    };
     let widest = rows.iter().map(|l| l.width() as u16).max().unwrap_or(0);
     let area = super::list_box(
         area,
@@ -123,6 +128,19 @@ fn row(b: &Book, selected: bool) -> Line<'static> {
         spans.push(Span::styled(format!("  {tag}"), theme::accent()));
     }
     Line::from(spans)
+}
+
+fn removed_key_bar() -> Line<'static> {
+    Line::from(vec![
+        Span::styled(" d", theme::key()),
+        Span::styled(" restore  ", theme::dim()),
+        Span::styled("/", theme::key()),
+        Span::styled(" find  ", theme::dim()),
+        Span::styled("z", theme::key()),
+        Span::styled(" library  ", theme::dim()),
+        Span::styled("esc", theme::key()),
+        Span::styled(" back ", theme::dim()),
+    ])
 }
 
 fn key_bar(filtered: bool) -> Line<'static> {

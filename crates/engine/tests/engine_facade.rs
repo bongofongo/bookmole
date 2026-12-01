@@ -1065,3 +1065,38 @@ async fn subjects_and_series_can_be_made_the_users_own() {
         );
     }
 }
+
+/// An EPUB is an import the reader runs to add a book: one that is a book in Recently deleted
+/// brings it back, with all it had, and says so; it never makes a second book. With an ISBN it
+/// is matched by the ISBN; without one, by the file itself.
+#[tokio::test]
+async fn an_epub_of_a_book_in_recently_deleted_restores_it() {
+    for isbn in [Some("9780141439549"), None] {
+        let (tmp, engine) = engine().await;
+        engine.replace_providers(Vec::new());
+        let path = tmp.path().join("adam-bede.epub");
+        common::write_epub(&path, "Adam Bede", "George Eliot", isbn);
+        let first = engine.import_epub(&path).await.unwrap().id.unwrap();
+        engine
+            .storage()
+            .insert_highlight(
+                first,
+                &common::highlight("Hetty's face", "2026-01-01 10:00:00"),
+            )
+            .await
+            .unwrap();
+        engine.remove_book(first).await.unwrap();
+
+        let (again, said) = engine.import_epub_reported(&path).await.unwrap();
+        assert_eq!(again.id, Some(first), "{isbn:?}");
+        assert!(
+            said.iter()
+                .any(|d| matches!(d.kind, bookmole::DiagnosticKind::BookRestored { .. })),
+            "{said:?}"
+        );
+        assert!(engine.book_removal(first).await.unwrap().is_none());
+        assert_eq!(engine.list_highlights(first).await.unwrap().len(), 1);
+        let books: i64 = common::all_books(&engine).await;
+        assert_eq!(books, 1, "{isbn:?}");
+    }
+}

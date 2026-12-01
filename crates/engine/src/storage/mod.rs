@@ -84,6 +84,9 @@ pub use readings::{
     STATUS_FINISHED, STATUS_READING, ko_datetime_to_unix,
 };
 pub use removals::{REMOVAL_WAIT_SECS, RemovedBook, present_sql, removed_sql};
+pub(crate) use removals::{
+    arrived_in as removals_arrived, removed_in, settle_in as settle_removals_in,
+};
 pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};
 pub use settings::{SETTING_KEY_MAX, Setting, is_setting_key};
@@ -420,6 +423,7 @@ async fn collect_all(
             crate::sync::Step::Collect,
             crate::sync::PACE_COLLECT,
             vault,
+            now_unix(),
         )
         .await
         .map_err(crate::sync::client_error)?;
@@ -467,6 +471,7 @@ pub(crate) async fn settle_capture(
             .await
             .map_err(crate::sync::kernel)?;
         synced::repair(&mut tx, &resumed.touched, vault).await?;
+        removals::settle_in(&mut tx, now_unix()).await?;
     } else {
         crate::sync::step_and_repair(
             &mut tx,
@@ -474,6 +479,7 @@ pub(crate) async fn settle_capture(
             crate::sync::Step::Install,
             OPEN_COLLECT,
             vault,
+            now_unix(),
         )
         .await
         .map_err(crate::sync::client_error)?;

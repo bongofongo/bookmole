@@ -106,7 +106,14 @@ pub fn page(screen: Screen) -> Help {
                     ("enter", "open the book"),
                     ("/", "narrow the list"),
                     ("s", "cycle the order"),
-                    ("d", "remove the book from the library"),
+                    (
+                        "d",
+                        "move the book to Recently deleted, or restore it from there",
+                    ),
+                    (
+                        "z",
+                        "list Recently deleted, where a removed book waits 30 days",
+                    ),
                 ],
             }],
         },
