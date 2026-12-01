@@ -390,6 +390,9 @@ pub(crate) struct Faults {
     pub(crate) paces: Option<std::sync::Arc<std::sync::Mutex<Vec<std::time::Duration>>>>,
     /// Called inside the first apply that is given changes, with its transaction open.
     pub(crate) in_first_apply: Option<Box<dyn FnOnce() + Send>>,
+    /// Awaited in the first gap between transactions after `in_first_apply` was called.
+    pub(crate) after_first_apply:
+        Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     /// The pace, in place of the engine's; its `held` is the receiver's own.
     pub(crate) pace: Option<Pace>,
 }
@@ -497,6 +500,11 @@ impl Apply for Receiver {
     ) -> std::result::Result<(), ClientError> {
         if let Some(gaps) = &self.faults.gaps {
             gaps.lock().unwrap().push(std::time::Instant::now());
+        }
+        if self.faults.in_first_apply.is_none()
+            && let Some(gap) = self.faults.after_first_apply.take()
+        {
+            gap.await;
         }
         Ok(())
     }
