@@ -4552,3 +4552,75 @@ async fn the_book_store_crosses_the_seam() {
         "calibre is still the home"
     );
 }
+
+/// A book in Recently deleted: writes to it are refused with a code of their own, `GetBook`
+/// says where it stands, and saving it again from a search brings it back and says so.
+#[tokio::test]
+async fn a_book_in_recently_deleted_is_said_on_the_wire() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    match ok(api.dispatch(Request::GetBook { id }).await) {
+        Response::Book(Some(book)) => assert_eq!(book.recently_deleted, None),
+        other => panic!("{other:?}"),
+    }
+    ok(api.dispatch(Request::RemoveBook { id }).await);
+
+    let refused = api
+        .dispatch(Request::UpdateProgress {
+            book_id: id,
+            page: Some(12),
+            finished: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InRecentlyDeleted);
+    assert!(refused.message.contains("Recently deleted"), "{refused:?}");
+    let wire = serde_json::to_value(&refused).unwrap();
+    assert_eq!(wire["code"], "in_recently_deleted");
+
+    match ok(api.dispatch(Request::GetBook { id }).await) {
+        Response::Book(Some(book)) => {
+            let removed = book.recently_deleted.expect("in Recently deleted");
+            assert!(removed.goes_after > removed.removed_at);
+            assert!(!removed.newer_work);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let again = BookDto {
+        title: Some("Station Eleven".into()),
+        isbn_13: Some("9781447268963".into()),
+        ..Default::default()
+    };
+    let saved = |r| match ok(r) {
+        Response::Book(Some(book)) => book,
+        other => panic!("{other:?}"),
+    };
+    let first = saved(
+        api.dispatch(Request::SaveSearchResult {
+            book: again.clone(),
+            claims: Vec::new(),
+        })
+        .await,
+    );
+    assert_eq!(first.id, Some(id));
+    assert_eq!(first.restored_from_recently_deleted, Some(true));
+    let second = saved(
+        api.dispatch(Request::SaveSearchResult {
+            book: again,
+            claims: Vec::new(),
+        })
+        .await,
+    );
+    assert_eq!(second.restored_from_recently_deleted, Some(false));
+    match ok(api.dispatch(Request::GetBook { id }).await) {
+        Response::Book(Some(book)) => {
+            assert_eq!(book.recently_deleted, None);
+            assert_eq!(
+                book.restored_from_recently_deleted, None,
+                "only a save says it"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

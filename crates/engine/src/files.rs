@@ -85,6 +85,8 @@ pub struct FileImportReport {
     pub store_file: Option<crate::book_store::StoredFile>,
     /// When Bookmole is the home and the book store could not take the file now.
     pub store_error: Option<String>,
+    /// The file brought its book back from Recently deleted.
+    pub restored: bool,
 }
 
 /// `<files_dir>/<first two hex>/<sha>.<ext>`.
@@ -396,6 +398,7 @@ fn report_for(
         candidates: Vec::new(),
         store_file: None,
         store_error: None,
+        restored: false,
     }
 }
 
@@ -633,6 +636,7 @@ pub async fn import(
             candidates: id.candidates,
             store_file: None,
             store_error: None,
+            restored: false,
         });
     }
 

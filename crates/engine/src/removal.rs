@@ -248,15 +248,32 @@ impl Engine {
         Ok(())
     }
 
+    /// The books in Recently deleted now, to tell afterwards whether a call brought one back.
+    pub(crate) async fn removed_now(&self) -> Result<std::collections::HashSet<i64>> {
+        self.storage.removed_book_ids().await
+    }
+
+    /// Whether a book of `before` ([`Engine::removed_now`]) is back in the library.
+    pub(crate) async fn restored_since(
+        &self,
+        before: &std::collections::HashSet<i64>,
+    ) -> Result<bool> {
+        let now = self.storage.removed_book_ids().await?;
+        for id in before.difference(&now) {
+            if self.storage.get_book(*id).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Refuses a write to a book in Recently deleted that only a reader who sees the book would
     /// make: progress, a reading, a card, a copy, a place on a list, a new note about it. Notes
     /// already written stay notes and can be edited. Pulls from a reader's device and other
     /// devices' syncs are not refused: they did not know.
     pub(crate) async fn refuse_removed(&self, book_id: i64) -> Result<()> {
         if self.storage.is_removed(book_id).await? {
-            return Err(EngineError::InvalidInput(format!(
-                "book id {book_id} is in Recently deleted; restore it to change it"
-            )));
+            return Err(EngineError::InRecentlyDeleted { book_id });
         }
         Ok(())
     }
