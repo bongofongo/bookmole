@@ -281,6 +281,9 @@ pub struct SyncOutcome {
     /// give back, which move between devices unasked whatever the file home. `None` where the
     /// library names none.
     pub covers: Option<super::FilesOutcome>,
+    /// What happened to notes' files once the rows were synced: written from what other devices
+    /// sent, or kept and left for the reader. `None` when no file was written, kept or left.
+    pub note_files: Option<crate::note_files::NoteFilesOutcome>,
 }
 
 /// A row named by its table and its key as the JSON array of its key columns (`[7]` for a row
@@ -995,6 +998,9 @@ impl Engine {
         let mut prepared_wrote = false;
         let mut too_large: Vec<TooLarge>;
         let mut prepared_too_large = Vec::new();
+        if let Err(e) = crate::note_files::take_stock(&self.storage, &self.config.vault_dir).await {
+            tracing::warn!(class = ?crate::ErrorClass::from(&e), "could not look at notes' files");
+        }
         loop {
             let mut conn = match SyncConnection::open(self, held).await {
                 Ok(conn) => conn,
@@ -1100,6 +1106,7 @@ impl Engine {
         outcome.too_large = too_large;
         outcome.covers_to_fetch = after.covers_to_fetch;
         outcome.refused_notes = after.refused_notes;
+        outcome.note_files = after.note_files;
         Ok(outcome)
     }
 
@@ -1141,12 +1148,14 @@ impl Engine {
             }
         }
         reported.extend(fresh);
-        let after = super::after_sync(
+        let mut after = super::after_sync(
             &self.storage,
             &self.config.images_dir,
             &self.config.vault_dir,
         )
         .await?;
+        after.note_files =
+            super::bring_in_note_files(&self.storage, &self.config.vault_dir, &reported).await;
         let mut conn = self.storage.pool().acquire().await?;
         let mut held = Vec::with_capacity(too_large.len());
         for t in too_large {

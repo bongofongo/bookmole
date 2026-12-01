@@ -1240,6 +1240,17 @@ pub enum Request {
     ClearBookCover {
         book_id: i64,
     },
+    /// Files in the vault that sync kept or left rather than write over or remove, for the
+    /// reader to settle: a note's file kept with another device's text beside it, the old file
+    /// of a note moved on another device, the file of a note deleted on another device. Each is
+    /// listed until the file it is about is gone or it is dismissed. Answered with
+    /// `NoteFileNotices`.
+    NoteFileNotices,
+    /// Stops listing one notice; its files stay as they are. Answered with `Unit`, or
+    /// `not_found` for no such notice.
+    DismissNoteFileNotice {
+        id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1422,6 +1433,7 @@ pub enum Response {
     FetchedFile(FetchedFileDto),
     DroppedCopy(DropOutcomeDto),
     SyncRowsTooLarge(Vec<SyncRowTooLargeDto>),
+    NoteFileNotices(Vec<NoteFileNoticeDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

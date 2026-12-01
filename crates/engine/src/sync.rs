@@ -638,6 +638,7 @@ const COVER_SETTLE: std::time::Duration = std::time::Duration::from_secs(60 * 60
 pub(crate) struct After {
     pub covers_to_fetch: Vec<i64>,
     pub refused_notes: Vec<i64>,
+    pub note_files: Option<crate::note_files::NoteFilesOutcome>,
 }
 
 /// Removes cover files no book uses, and reads the books whose covers are to be fetched and the
@@ -670,7 +671,36 @@ pub(crate) async fn after_sync(
     Ok(After {
         covers_to_fetch: storage.covers_to_fetch(COVERS_TO_FETCH).await?,
         refused_notes,
+        note_files: None,
     })
+}
+
+/// Writes notes' files once a sync's rows are in, as [`crate::note_files::bring_in`] does.
+/// `conflicts` are the sync's; a note whose body another device's edit won over one made here
+/// keeps its file. Never fails: a failure is said in the outcome. `None` when nothing happened.
+pub(crate) async fn bring_in_note_files(
+    storage: &Storage,
+    vault: &Path,
+    conflicts: &[SyncConflict],
+) -> Option<crate::note_files::NoteFilesOutcome> {
+    let contested: std::collections::HashSet<i64> = conflicts
+        .iter()
+        .filter(|c| c.remote_won && c.row.collection == "note_bodies")
+        .filter_map(|c| c.row.key.as_deref())
+        .filter_map(|k| serde_json::from_str::<Vec<i64>>(k).ok())
+        .filter_map(|k| k.first().copied())
+        .collect();
+    let outcome = match crate::note_files::bring_in(storage, vault, &contested).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!(class = ?crate::ErrorClass::from(&e), "work on notes' files stopped");
+            crate::note_files::NoteFilesOutcome {
+                failed: Some(FilesFailure::Other(e.to_string())),
+                ..Default::default()
+            }
+        }
+    };
+    (!outcome.is_empty()).then_some(outcome)
 }
 
 /// Notes whose path is never resolved to a file: outside the vault, or naming a file another
@@ -824,6 +854,8 @@ mod engine_tests;
 mod file_tests;
 #[cfg(test)]
 mod not_duplicates_tests;
+#[cfg(test)]
+mod note_file_tests;
 #[cfg(test)]
 mod notice_tests;
 #[cfg(any(test, feature = "internals"))]

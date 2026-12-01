@@ -243,13 +243,13 @@ fn floor_char(s: &str, mut i: usize) -> usize {
     i
 }
 
-fn frontmatter(
+pub(crate) fn frontmatter(
     book: Option<&Book>,
     reading_id: Option<i64>,
     highlight_id: Option<i64>,
     page: Option<i64>,
     location: Option<&str>,
-    kind: NoteKind,
+    kind: &str,
     created: &str,
 ) -> String {
     let mut fm = String::from("---\n");
@@ -277,7 +277,7 @@ fn frontmatter(
     if let Some(l) = location {
         fm.push_str(&format!("location: \"{}\"\n", l.replace('"', "'")));
     }
-    fm.push_str(&format!("kind: {}\n", kind.as_str()));
+    fm.push_str(&format!("kind: {kind}\n"));
     fm.push_str(&format!("created: {created}\n"));
     fm.push_str("---\n\n");
     fm
@@ -721,6 +721,7 @@ pub async fn create_note(
     book: Option<&Book>,
     input: NewNoteInput,
 ) -> Result<CreatedNote> {
+    check_body_size(&input.body)?;
     let title = title_for(input.title.as_deref(), &input.body);
 
     let book_dir = book
@@ -761,7 +762,7 @@ pub async fn create_note(
             input.highlight_id,
             input.page,
             input.location.as_deref(),
-            input.kind,
+            input.kind.as_str(),
             &created_str,
         ),
         input.body.trim_end()
@@ -796,6 +797,7 @@ pub async fn create_note(
             return Err(e);
         }
     };
+    record_written(storage, &rel_path, id, &title, &content, written_body).await;
 
     Ok(CreatedNote {
         id,
@@ -814,16 +816,93 @@ pub struct VaultReconcile {
     pub absent: usize,
 }
 
-/// A note file's body, or `None` when absent. Any other read error propagates.
-pub(crate) fn body_on_disk(path: &Path) -> Result<Option<String>> {
+/// A note file's whole content, or `None` when absent. Any other read error propagates.
+pub(crate) fn content_on_disk(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let (_, body) = frontmatter_and_body(&content);
-            Ok(Some(body.to_string()))
-        }
+        Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The longest note body the engine takes, in bytes, trailing whitespace trimmed: from the
+/// reader, from a file in the vault, or from another device.
+pub const NOTE_BODY_MAX: usize = 8 << 20;
+
+pub(crate) fn check_body_size(body: &str) -> Result<()> {
+    if body.trim_end().len() > NOTE_BODY_MAX {
+        return Err(EngineError::InvalidInput(format!(
+            "a note's text may be at most {} MiB",
+            NOTE_BODY_MAX >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// The SHA-256 of `bytes`, in lowercase hex.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The hash a body is recorded by: trailing whitespace is no change, as in the index.
+pub(crate) fn body_sha256(body: &str) -> String {
+    sha256_hex(body.trim_end().as_bytes())
+}
+
+/// Records that this device wrote `content`, holding `body`, to note `note_id`'s file. A
+/// failure is logged: the note is made, and the file is recorded when next read in.
+pub(crate) async fn record_written(
+    storage: &Storage,
+    file_path: &str,
+    note_id: i64,
+    title: &str,
+    content: &str,
+    body: &str,
+) {
+    if let Err(error) = storage
+        .record_note_file(
+            file_path,
+            note_id,
+            title,
+            Some(&sha256_hex(content.as_bytes())),
+            &body_sha256(body),
+        )
+        .await
+    {
+        tracing::warn!(%error, note_id, "could not record a note's file as written");
+    }
+}
+
+/// Reads a note's file into the index, as [`reindex_from_body`], and records the file as read
+/// in: its text is now what syncs, so a later change from another device may replace it.
+/// A body longer than [`NOTE_BODY_MAX`] is not read in.
+pub(crate) async fn take_in(
+    storage: &Storage,
+    note_id: i64,
+    file_path: &str,
+    title: &str,
+    content: &str,
+) -> Result<bool> {
+    let (_, body) = frontmatter_and_body(content);
+    if check_body_size(body).is_err() {
+        tracing::debug!(note_id, "a note's file is too long to read in");
+        return Ok(false);
+    }
+    let changed = reindex_from_body(storage, note_id, title, body).await?;
+    storage
+        .record_note_file(
+            file_path,
+            note_id,
+            title,
+            Some(&sha256_hex(content.as_bytes())),
+            &body_sha256(body),
+        )
+        .await?;
+    Ok(changed)
 }
 
 /// Brings one note's index in line with a body read from its file: the single path for the
@@ -849,8 +928,8 @@ pub const NOTE_PATH_MAX: usize = 1024;
 /// Whether `file_path` can name a note: a relative, `/`-separated path of names every platform
 /// accepts (no root, drive, `.`, `..`, control character or any of `\ : < > " | ? *`, no name
 /// ending in a dot or space, no Windows device name), at most [`NOTE_PATH_MAX`] bytes, ending in
-/// `.md`. Reads the text only. A row from another device that fails this is never resolved to a
-/// file.
+/// `.md` and not named as a conflict copy ([`is_conflict_copy_name`]). Reads the text only. A
+/// row from another device that fails this is never resolved to a file.
 pub fn note_path_is_plain(file_path: &str) -> bool {
     let path = Path::new(file_path);
     !file_path.is_empty()
@@ -862,6 +941,10 @@ pub fn note_path_is_plain(file_path: &str) -> bool {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         && file_path.split('/').all(portable_name)
+        && !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_conflict_copy_name)
         && path
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -880,6 +963,22 @@ pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64, PathBuf)> {
     {
         Some((0, 0, std::fs::canonicalize(path).ok()?))
     }
+}
+
+/// Whether `name` is one sync gives a conflict copy: `<stem>.conflict.md` or
+/// `<stem>.conflict-<n>.md`, in any case. Never a note's own file, so never indexed as a note.
+pub(crate) fn is_conflict_copy_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let Some(stem) = lower.strip_suffix(".md") else {
+        return false;
+    };
+    let Some((_, tail)) = stem.rsplit_once(".conflict") else {
+        return false;
+    };
+    tail.is_empty()
+        || tail
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// One name of a note's path that any platform can hold.
@@ -983,11 +1082,11 @@ pub(crate) async fn reconcile_vault(storage: &Storage, vault: &Path) -> Result<V
         if !newer {
             continue;
         }
-        let Some(body) = body_on_disk(&path)? else {
+        let Some(content) = content_on_disk(&path)? else {
             report.absent += 1;
             continue;
         };
-        if reindex_from_body(storage, note.id, &note.title, &body).await? {
+        if take_in(storage, note.id, &note.file_path, &note.title, &content).await? {
             report.reindexed += 1;
         }
     }
@@ -1025,6 +1124,8 @@ pub(crate) fn hostile_note_paths() -> Vec<String> {
         "notes /x.md".into(),
         "x?.md".into(),
         ".md/..".into(),
+        "notes/prelude.conflict.md".into(),
+        "notes/Prelude.CONFLICT-2.md".into(),
     ]
 }
 
@@ -1212,7 +1313,7 @@ mod tests {
             Some(3),
             Some(42),
             Some("Chapter 2"),
-            NoteKind::Session,
+            NoteKind::Session.as_str(),
             "2026-07-23T10:00:00Z",
         );
         let content = format!("{fm}The body text with [[Link]].\n");

@@ -34,6 +34,7 @@ pub mod lists;
 /// The one answer to "is this the book I already have"; internal, frontends use import paths.
 pub(crate) mod matching;
 pub mod names;
+mod note_files;
 pub mod note_graph;
 mod notebook;
 pub mod notes;
@@ -122,6 +123,7 @@ pub use lists::{
     BookList, EntryShow, EntrySort, ListEntry, ListMembership, ListSort, ListSummary, ListTimeline,
     ShelfSuggestion, TIMELINE_MIN_DATED,
 };
+pub use note_files::{NoteFileUnwritten, NoteFilesOutcome, UnwrittenReason};
 pub use note_graph::{GraphEdgeKind, GraphScope};
 pub use notebook::{
     GraphEdgeView, GraphNodeView, LinkPreview, MAX_UTC_OFFSET_MINUTES, NoteGraphView, NoteLink,
@@ -160,7 +162,7 @@ pub use storage::{
     ReadingsAlike, RefillReport, ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit,
     SearchSource, Setting, Source, StatusFilter, Storage, parse_local_date,
 };
-pub use storage::{FileHome, FileHomeRow};
+pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_server;
@@ -464,6 +466,26 @@ fn existing_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// On a library that syncs, writes the files of notes that arrived before this version or whose
+/// writing a sync did not finish. A failure is logged; the next sync carries on.
+async fn bring_in_note_files(storage: &Storage, vault: &Path) {
+    let synced = match storage.pool().acquire().await {
+        Ok(mut conn) => sync::installed(&mut conn).await.unwrap_or(false),
+        Err(_) => false,
+    };
+    if !synced {
+        return;
+    }
+    let done = async {
+        note_files::take_stock(storage, vault).await?;
+        note_files::bring_in(storage, vault, &std::collections::HashSet::new()).await
+    }
+    .await;
+    if let Err(e) = done {
+        tracing::warn!(class = ?ErrorClass::from(&e), "could not write notes' files at open");
+    }
+}
+
 async fn reconcile_book_store(storage: &Storage, default_root: &Path) {
     let reconciled = async {
         let location = store_location_of(storage, default_root).await?;
@@ -558,6 +580,7 @@ impl Engine {
         let storage = Storage::open_with_vault(&config.db_url, Some(&config.vault_dir)).await?;
         reroot_covers(&storage, &config.images_dir).await;
         reconcile_book_store(&storage, &config.books_dir).await;
+        bring_in_note_files(&storage, &config.vault_dir).await;
         if let Err(e) = storage.purge_search_cache(storage::now_unix()).await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not purge kept searches");
         }
@@ -2623,15 +2646,27 @@ impl Engine {
 
     /// Replaces a note's body, keeping its frontmatter, and reindexes FTS and wikilink edges.
     pub async fn update_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
+        notes::check_body_size(body)?;
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
         let (header, _) = notes::frontmatter_and_body(&content);
         let body = body.trim_end();
-        std::fs::write(&file, format!("{header}{body}\n"))?;
+        let written = format!("{header}{body}\n");
+        std::fs::write(&file, &written)?;
         let links = notes::extract_wikilinks(body);
         self.storage
             .reindex_note(note.id, &note.title, body, &links)
-            .await
+            .await?;
+        notes::record_written(
+            &self.storage,
+            &note.file_path,
+            note.id,
+            &note.title,
+            &written,
+            body,
+        )
+        .await;
+        Ok(())
     }
 
     /// Removes the markdown file, then the row and FTS entry; a missing file is not an error, and
@@ -2652,9 +2687,29 @@ impl Engine {
     pub async fn refresh_note_from_disk(&self, note: &NoteRecord) -> Result<()> {
         let file = self.owned_note_file(note).await?;
         let content = std::fs::read_to_string(&file)?;
-        let (_, body) = notes::frontmatter_and_body(&content);
-        notes::reindex_from_body(&self.storage, note.id, &note.title, body).await?;
+        notes::take_in(
+            &self.storage,
+            note.id,
+            &note.file_path,
+            &note.title,
+            &content,
+        )
+        .await?;
         Ok(())
+    }
+
+    /// Files in the vault that sync kept or left rather than write over or remove, for the reader
+    /// to settle: a note's file kept with another device's text beside it, the old file of a
+    /// note moved elsewhere, the file of a note deleted elsewhere. A notice goes once the file it
+    /// is about does (for a conflict, the copy beside the kept file), or when dismissed.
+    pub async fn note_file_notices(&self) -> Result<Vec<NoteFileNotice>> {
+        note_files::settle_notices(&self.storage, &self.config.vault_dir).await?;
+        self.storage.note_file_notices().await
+    }
+
+    /// Stops listing a notice; its files stay as they are. `false` when there was none.
+    pub async fn dismiss_note_file_notice(&self, id: i64) -> Result<bool> {
+        self.storage.forget_note_file_notice(id).await
     }
 
     /// Follows the vault so outside edits stay searchable. The caller polls it; it spawns nothing.

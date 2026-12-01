@@ -54,7 +54,7 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{AtFlags, OFlag, openat, renameat};
     use nix::sys::stat::{FileStat, Mode, SFlag, fstatat, mkdirat};
-    use nix::unistd::{UnlinkatFlags, fsync, unlinkat};
+    use nix::unistd::{UnlinkatFlags, fsync, linkat, unlinkat};
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::MetadataExt;
 
@@ -166,9 +166,28 @@ mod imp {
             Ok(())
         }
 
-        fn unlink(&self, name: &str) -> io::Result<()> {
+        pub(crate) fn unlink(&self, name: &str) -> io::Result<()> {
             unlinkat(&self.fd, name, UnlinkatFlags::NoRemoveDir)?;
             Ok(())
+        }
+
+        /// Gives the file `name` the further name `to_name` in `to`, never replacing what is
+        /// there: `Ok(false)` when that name is taken, a link or folder included. A disk that
+        /// keeps one name per file is given a rename instead, after a check that leaves the
+        /// window between check and use.
+        pub(crate) fn link_new(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<bool> {
+            match linkat(&self.fd, name, &to.fd, to_name, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(Errno::EEXIST) => Ok(false),
+                Err(Errno::EPERM | Errno::ENOTSUP | Errno::EMLINK | Errno::ENOSYS) => {
+                    if to.stat(to_name)?.is_some() {
+                        return Ok(false);
+                    }
+                    self.rename(name, to, to_name)?;
+                    Ok(true)
+                }
+                Err(e) => Err(e.into()),
+            }
         }
 
         pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
@@ -388,6 +407,20 @@ mod imp {
 
         pub(crate) fn remove_dir(&self, name: &str) -> io::Result<()> {
             std::fs::remove_dir(self.path.join(name))
+        }
+
+        pub(crate) fn unlink(&self, name: &str) -> io::Result<()> {
+            let path = self.path.join(name);
+            refuse_link(&path)?;
+            std::fs::remove_file(path)
+        }
+
+        pub(crate) fn link_new(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<bool> {
+            match std::fs::hard_link(self.path.join(name), to.path.join(to_name)) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
         }
 
         pub(crate) fn names(&self) -> io::Result<Vec<String>> {

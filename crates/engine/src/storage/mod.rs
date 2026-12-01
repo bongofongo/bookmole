@@ -14,6 +14,7 @@ mod history;
 mod imported_highlights;
 mod lists;
 mod moments;
+mod note_files;
 mod note_rows;
 mod notes;
 mod paired_devices;
@@ -57,6 +58,8 @@ pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
 pub use imported_highlights::imported_identity_hash;
 pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
+pub use note_files::{NoteFileNotice, NoteFileNoticeKind};
+pub(crate) use note_files::{NoteFileRecord, NoteToWrite};
 pub use note_rows::{LinkEdge, NoteRowFacts, NoteRowFilter, NoteStamp};
 pub use notes::{
     NewNoteMeta, NoteCitations, NoteFile, NoteRecord, NoteScope, OutgoingLink, RESURFACE_REST_DAYS,

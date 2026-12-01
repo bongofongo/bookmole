@@ -637,6 +637,12 @@ impl Storage {
             .bind(note_id)
             .execute(&mut *tx)
             .await?;
+        for sql in [
+            "DELETE FROM note_files WHERE note_id = ?",
+            "DELETE FROM note_files_due WHERE note_id = ?",
+        ] {
+            sqlx::query(sql).bind(note_id).execute(&mut *tx).await?;
+        }
         if let Some(path) = path {
             let keys = [path_key(&path)].into();
             settle_groups(
