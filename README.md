@@ -105,7 +105,8 @@ printf '{"id":1,"request":{"method":"list_books","params":{"limit":5}}}\n' \
 ```
 
 One JSON object per line in each direction, each reply carrying the `id` of
-the request it answers.
+the request it answers. While it runs, a synced library syncs on its own when
+the engine says a sync is due; `--no-auto-sync` leaves syncing to clients.
 
 ## Building from source
 
