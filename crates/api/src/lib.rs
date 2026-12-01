@@ -1592,9 +1592,7 @@ impl Api {
 
     /// One arm per request, and no arm decides anything: a rule here would skip in-process callers.
     pub async fn dispatch(&self, request: Request) -> ApiResult<Response> {
-        // The arms are split in parts, and only the part a request needs is polled, boxed: a
-        // debug build gives every arm's temporaries their own stack slots, so one match of
-        // every request made a poll frame larger than a test thread's stack could spare.
+        // Split so a debug poll frame stays within a test thread's stack; keep each part small.
         match dispatch_part(&request) {
             0 => Box::pin(self.dispatch_part_1(request)).await,
             1 => Box::pin(self.dispatch_part_2(request)).await,
@@ -1603,7 +1601,8 @@ impl Api {
             4 => Box::pin(self.dispatch_part_5(request)).await,
             5 => Box::pin(self.dispatch_part_6(request)).await,
             6 => Box::pin(self.dispatch_part_7(request)).await,
-            _ => Box::pin(self.dispatch_part_8(request)).await,
+            7 => Box::pin(self.dispatch_part_8(request)).await,
+            _ => unreachable!("dispatch_part answers 0 to 7"),
         }
     }
 
@@ -3363,5 +3362,82 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::TidyStoredFiles { .. }
         | R::AllStoredFiles { .. }
         | R::CheckStoreLocation { .. } => 7,
+    }
+}
+
+#[cfg(test)]
+mod dispatch_parts {
+    use std::collections::BTreeMap;
+
+    /// `R::Name` at the head of each line of `text` that starts an arm or a pattern alternative.
+    fn heads(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|l| {
+                let l = l.trim_start().trim_start_matches("| ");
+                let name = l.strip_prefix("R::")?;
+                let end = name
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(name.len());
+                Some(name[..end].to_owned())
+            })
+            .collect()
+    }
+
+    /// The body of the function whose signature starts with `head`, to its closing brace at the
+    /// indent `close`.
+    fn body<'a>(src: &'a str, head: &str, close: &str) -> &'a str {
+        let start = src.find(head).unwrap_or_else(|| panic!("{head} not found"));
+        let rest = &src[start..];
+        &rest[..rest.find(close).expect("its end")]
+    }
+
+    #[test]
+    fn every_request_dispatch_part_routes_has_its_arm_in_that_part_alone() {
+        let src = include_str!("lib.rs");
+        let routing = body(src, "fn dispatch_part(request: &Request) -> u8 {", "\n}\n");
+        let mut routed: BTreeMap<String, usize> = BTreeMap::new();
+        let mut names: Vec<String> = Vec::new();
+        for line in routing.lines() {
+            names.extend(heads(line));
+            if let Some(n) = line
+                .trim_end()
+                .strip_suffix(',')
+                .and_then(|l| l.rsplit("=> ").next())
+                && let Ok(part) = n.parse::<usize>()
+            {
+                for name in names.drain(..) {
+                    routed.insert(name, part);
+                }
+            }
+        }
+        assert!(
+            routed.len() > 200,
+            "the scan found {} requests",
+            routed.len()
+        );
+
+        let mut armed: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for part in 0..8 {
+            let head = format!("async fn dispatch_part_{}(", part + 1);
+            for name in heads(body(src, &head, "\n    }\n")) {
+                armed.entry(name).or_default().push(part);
+            }
+        }
+        for (name, part) in &routed {
+            assert_eq!(
+                armed.get(name),
+                Some(&vec![*part]),
+                "`{name}` is routed to part {} but has its arm in {:?}",
+                part + 1,
+                armed
+                    .get(name)
+                    .map(|p| p.iter().map(|n| n + 1).collect::<Vec<_>>())
+            );
+        }
+        let stray: Vec<&String> = armed.keys().filter(|n| !routed.contains_key(*n)).collect();
+        assert!(
+            stray.is_empty(),
+            "arms dispatch_part routes nowhere: {stray:?}"
+        );
     }
 }
