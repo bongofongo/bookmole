@@ -546,7 +546,7 @@ impl Engine {
                 let site = Site::new(site_for(named, stored, &server)?)?;
                 (site, identity.credentials.library_id())
             } else {
-                if self.grant_stored().await? {
+                if Box::pin(self.grant_stored()).await? {
                     return Err(SyncError::LinkUnderWay.into());
                 }
                 let (credentials, hosted) = match self.unfinished(&server, Purpose::Create).await? {
@@ -770,7 +770,7 @@ impl Engine {
                 Stored::Found(header)
                     if header.registration == Registration::Pending && header.hosted.is_some() =>
                 {
-                    let grant_stored = self.grant_stored().await?;
+                    let grant_stored = Box::pin(self.grant_stored()).await?;
                     self.identities().remove_whole().await?;
                     stored = header.hosted.map(|(site, _)| (site, grant_stored));
                 }

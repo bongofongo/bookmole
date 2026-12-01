@@ -792,7 +792,7 @@ impl Engine {
             return Err(SyncError::AlreadyOn.into());
         }
         if !finishing_link {
-            self.refuse_link_under_way().await?;
+            Box::pin(self.refuse_link_under_way()).await?;
         }
         let (credentials, hosted) = match self.unfinished(&origin, Purpose::Create).await? {
             Some(stored) => stored,
@@ -870,7 +870,7 @@ impl Engine {
         if self.sync_installed().await? {
             return Err(SyncError::AlreadyOn.into());
         }
-        self.refuse_link_under_way().await?;
+        Box::pin(self.refuse_link_under_way()).await?;
         let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
         let credentials = match self.unfinished(&origin, Purpose::Join).await? {
             Some((stored, _)) if stored.recovery_code() == fresh.recovery_code() => stored,
