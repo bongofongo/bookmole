@@ -1060,3 +1060,87 @@ async fn bytes_held_only_as_a_cover_are_still_fetched_for_a_book_file_naming_the
     );
     assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), image);
 }
+
+#[tokio::test]
+async fn a_hold_takes_only_a_row_no_one_holds_and_lets_go_only_of_its_own() {
+    use super::queue_hold::{Hold, PREFIX, Queue};
+    let (server, a, _b) = pair().await;
+    let book = add_book(&a).await;
+    let bytes = bytes_of(300);
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, &bytes).unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    std::fs::rename(a.root.join("books"), a.root.join("books-away")).unwrap();
+    sync(&a, &server).await;
+    let file = fongo_sync_client::protocol::FileRef::of(&bytes);
+    let super::identity::Stored::Found(identity) =
+        super::identity::read(&a.engine.config.sync_identity).unwrap()
+    else {
+        panic!("a syncs");
+    };
+    let library = identity.credentials.library_id();
+    let pool = a.engine.storage().pool();
+    let row = async || -> (Option<Vec<u8>>, i64) {
+        sqlx::query_as("SELECT lease_owner, lease_until FROM fongo_client_uploads WHERE hash = ?")
+            .bind(&file.hash.0[..])
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let lease = async |owner: Option<Vec<u8>>, until: i64| {
+        sqlx::query("UPDATE fongo_client_uploads SET lease_owner = ?, lease_until = ?")
+            .bind(owner)
+            .bind(until)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let now = super::session::now();
+    let at = |t: u64| i64::try_from(t).unwrap();
+    let hold = Hold::new().unwrap();
+    assert_ne!(hold.owner().len(), 16, "never a run's own token");
+    assert!(hold.owner().starts_with(PREFIX));
+    let mut conn = pool.acquire().await.unwrap();
+
+    let stalled = Some(vec![7u8; 16]);
+    for until in [at(now) - 60, at(now) + 600] {
+        lease(stalled.clone(), until).await;
+        let taken = hold
+            .take(&mut conn, library, Queue::Uploads, &[file], now)
+            .await
+            .unwrap();
+        assert_eq!(
+            taken, 0,
+            "a row a run holds, its lease run out or not, is not taken"
+        );
+        hold.release(&mut conn, library).await.unwrap();
+        assert_eq!(row().await, (stalled.clone(), until), "and not let go of");
+    }
+
+    lease(None, 5).await;
+    let taken = hold
+        .take(&mut conn, library, Queue::Uploads, &[file], now)
+        .await
+        .unwrap();
+    assert_eq!(taken, 1);
+    let (owner, until) = row().await;
+    assert_eq!(owner.as_deref(), Some(hold.owner()));
+    hold.release(&mut conn, library).await.unwrap();
+    assert_eq!(
+        row().await,
+        (None, until),
+        "let go of back to no one, its lease time as it was"
+    );
+
+    let other = Hold::new().unwrap();
+    other
+        .take(&mut conn, library, Queue::Uploads, &[file], now)
+        .await
+        .unwrap();
+    hold.release(&mut conn, library).await.unwrap();
+    assert_eq!(
+        row().await.0.as_deref(),
+        Some(other.owner()),
+        "another hold's row is left to it"
+    );
+}

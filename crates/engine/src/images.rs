@@ -333,6 +333,18 @@ static WRITTEN: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Forgets that `path` was put in the covers folder by this process, as if another wrote it:
+/// tests run several libraries in one process, and the record is by file name alone.
+#[cfg(test)]
+pub(crate) fn forget_written(path: &Path) {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name);
+    }
+}
+
 /// Records that `path` was just put in the covers folder.
 pub(crate) fn written(path: &Path) {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
