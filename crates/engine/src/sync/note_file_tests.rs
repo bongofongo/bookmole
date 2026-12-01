@@ -842,6 +842,40 @@ async fn a_file_saved_with_crlf_and_a_byte_order_mark_takes_the_arriving_body_in
     }
 }
 
+#[tokio::test]
+async fn stray_carriage_returns_settle_after_one_trip_and_stay_in_both_files() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let on_b_path = file(&b, &on_b.file_path);
+    let on_a_path = file(&a, &on_a.file_path);
+    let body = "Here and there\r\nis born a Saint Theresa,\nfoundress\rof nothing.";
+    let saved = read(&on_b_path)
+        .replace('\n', "\r\n")
+        .replace(PRELUDE, &body.replace('\n', "\r\n"));
+    assert!(saved.contains("there\r\r\nis") && saved.contains("foundress\rof"));
+    std::fs::write(&on_b_path, &saved).unwrap();
+    b.engine.refresh_note_from_disk(&on_b).await.unwrap();
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    let a_file = read(&on_a_path);
+    assert!(a_file.contains(body), "{a_file:?}");
+
+    for (d, note) in [(&a, &on_a), (&b, &on_b)] {
+        d.engine.refresh_note_from_disk(note).await.unwrap();
+    }
+    for d in [&a, &b, &a] {
+        let again = sync(d, &server).await;
+        assert!(!again.sent, "{again:?}");
+        assert_eq!(again.note_files, None, "{again:?}");
+    }
+    assert_eq!(read(&on_b_path), saved, "the reader's file was rewritten");
+    assert_eq!(read(&on_a_path), a_file);
+    for (d, id) in [(&a, on_a.id), (&b, on_b.id)] {
+        assert_eq!(indexed_body(d, id).await, body);
+    }
+}
+
 const HOSTILE_KIND: &str = "note\n---\n\nInjected line.";
 
 #[tokio::test]

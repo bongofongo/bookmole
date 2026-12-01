@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use crate::error::{EngineError, Result};
-use crate::notes::{self, NOTE_BODY_MAX, body_sha256, frontmatter_and_body, sha256_hex};
+use crate::notes::{self, NOTE_BODY_MAX, body_sha256, sha256_hex};
 use crate::storage::{
     Looked, NoteFileNotice, NoteFileNoticeKind, NoteFileRecord, NoteToWrite, Storage,
 };
@@ -351,7 +351,7 @@ pub(crate) async fn take_stock(storage: &Storage, vault_dir: &Path) -> Result<()
             Err(_) => continue,
         };
         match text {
-            Some(text) if notes::same_body(frontmatter_and_body(&text).1, &body) => {
+            Some(text) if notes::note_body(&text).trim_end() == body.trim_end() => {
                 storage
                     .record_note_file(
                         &path,
@@ -442,7 +442,7 @@ impl Writer<'_> {
             return false;
         };
         rec.file_sha256.as_deref() == Some(&sha256_hex(text.as_bytes()))
-            || body_sha256(frontmatter_and_body(text).1) == rec.body_sha256
+            || body_sha256(&notes::note_body(text)) == rec.body_sha256
     }
 
     /// The file a note leaves behind when it moves: moved along when it is this device's own,
@@ -624,9 +624,9 @@ impl Writer<'_> {
             Err(e) => return Ok(self.refused(id, &e)),
         };
         if let Some(text) = &text {
-            let (_, on_disk) = frontmatter_and_body(text);
+            let on_disk = notes::note_body(text);
             let sha = sha256_hex(text.as_bytes());
-            if notes::same_body(on_disk, body) {
+            if on_disk.trim_end() == body.trim_end() {
                 if rec.is_none_or(|r| {
                     r.file_sha256.as_deref() != Some(&sha) || r.body_sha256 != incoming
                 }) {

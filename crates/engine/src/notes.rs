@@ -375,33 +375,32 @@ pub fn frontmatter_and_body(content: &str) -> (&str, &str) {
     content.split_at(content.len() - body.len())
 }
 
-/// A note file's body as the index holds it and sync carries it: line endings as `\n`.
-pub fn note_body(content: &str) -> std::borrow::Cow<'_, str> {
-    lf(frontmatter_and_body(content).1)
+/// Whether a note file's lines end in CRLF: its first line does.
+fn crlf(content: &str) -> bool {
+    content
+        .find('\n')
+        .is_some_and(|i| content[..i].ends_with('\r'))
 }
 
-fn lf(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("\r\n") {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+/// A note file's body as the index holds it and sync carries it, where a line ends in `\n`. In a
+/// CRLF file each `\r\n` is one line end; any other `\r`, and every `\r` in a file whose lines
+/// end in `\n`, is the reader's text. [`with_body`] writes exactly this back.
+pub fn note_body(content: &str) -> std::borrow::Cow<'_, str> {
+    let body = frontmatter_and_body(content).1;
+    if crlf(content) && body.contains("\r\n") {
+        std::borrow::Cow::Owned(body.replace("\r\n", "\n"))
     } else {
-        std::borrow::Cow::Borrowed(text)
+        std::borrow::Cow::Borrowed(body)
     }
 }
 
-/// Whether two bodies are the same text, whatever their line endings and trailing whitespace.
-pub(crate) fn same_body(a: &str, b: &str) -> bool {
-    lf(a).trim_end() == lf(b).trim_end()
-}
-
-/// The note file `content` with `body` in place of its own: the reader's header and byte-order
-/// mark kept as they are, and the body written in the file's own line endings.
+/// The note file `content` with `body` (as [`note_body`] gives one) in place of its own: the
+/// reader's header and byte-order mark kept as they are, and the body written in the file's own
+/// line endings, so that `note_body` reads `body` back.
 pub(crate) fn with_body(content: &str, body: &str) -> String {
     let (header, _) = frontmatter_and_body(content);
-    let body = format!("{}\n", lf(body).trim_end());
-    let crlf = content
-        .find('\n')
-        .is_some_and(|i| content[..i].ends_with('\r'));
-    if crlf {
+    let body = format!("{}\n", body.trim_end());
+    if crlf(content) {
         format!("{header}{}", body.replace('\n', "\r\n"))
     } else {
         format!("{header}{body}")
@@ -948,7 +947,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// The hash a body is recorded by: trailing whitespace is no change, as in the index.
 pub(crate) fn body_sha256(body: &str) -> String {
-    sha256_hex(lf(body).trim_end().as_bytes())
+    sha256_hex(body.trim_end().as_bytes())
 }
 
 /// Records that this device wrote `content`, holding `body`, to note `note_id`'s file. A
@@ -1571,11 +1570,38 @@ mod tests {
             "\u{feff}---\r\nkind: note\r\ntags: eliot\r\n---\r\n\r\nNew text,\r\nover two lines.\r\n"
         );
         assert_eq!(
-            with_body(lf, "New text,\r\nover two lines."),
+            with_body(lf, "New text,\nover two lines."),
             "---\nkind: note\ntags: eliot\n---\n\nNew text,\nover two lines.\n"
         );
-        assert!(same_body("a\r\nb\r\n", "a\nb"));
-        assert_eq!(body_sha256("a\r\nb\r\n"), body_sha256("a\nb"));
+    }
+
+    #[test]
+    fn a_body_with_stray_carriage_returns_reads_back_as_written_in_either_file() {
+        let lf = "---\nkind: note\n---\n\nOld text.\n";
+        let crlf = lf.replace('\n', "\r\n");
+        for body in [
+            "ends in a stray CR\r\nthen a line",
+            "a lone\rCR inside",
+            "two\r\r\nCRs at the end of a line",
+            "\rleading CR",
+        ] {
+            for file in [lf, crlf.as_str()] {
+                let written = with_body(file, body);
+                assert_eq!(
+                    note_body(&written).trim_end(),
+                    body.trim_end(),
+                    "{file:?} {body:?}"
+                );
+                assert_eq!(
+                    with_body(&written, &note_body(&written)),
+                    written,
+                    "{file:?} {body:?}: writing what was read changes nothing"
+                );
+            }
+        }
+        let saved = "---\r\nkind: note\r\n---\r\n\r\nx\r\r\ny\rz\r\n";
+        assert_eq!(note_body(saved), "x\r\ny\rz\n");
+        assert_eq!(with_body(saved, &note_body(saved)), saved);
     }
 
     #[test]
