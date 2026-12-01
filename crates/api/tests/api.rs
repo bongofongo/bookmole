@@ -4428,7 +4428,7 @@ async fn alternative_annotations_agree_across_dispatch_and_are_rechecked() {
 
 #[tokio::test]
 async fn the_book_store_crosses_the_seam() {
-    use bookmole_api::{AddOutcomeDto, FileHomeDto, PresenceDto, StoreStateDto};
+    use bookmole_api::{AddOutcomeDto, AdoptRefusalDto, FileHomeDto, PresenceDto, StoreStateDto};
 
     let (api, tmp) = api().await;
     let id = seed(&api).await;
@@ -4441,6 +4441,44 @@ async fn the_book_store_crosses_the_seam() {
     let elsewhere = tempfile::tempdir().unwrap();
     let chosen = elsewhere.path().join("Books");
     std::fs::create_dir_all(&chosen).unwrap();
+    let busy = elsewhere.path().join("Documents");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(busy.join("letter.txt"), b"dear reader").unwrap();
+    let check = |path: &std::path::Path| Request::CheckStoreLocation {
+        path: Some(path.display().to_string()),
+    };
+    let Response::StoreLocationCheck(would) = ok(api.dispatch(check(&busy)).await) else {
+        panic!("CheckStoreLocation answers StoreLocationCheck");
+    };
+    assert_eq!(would.needs_taking, Some(AdoptRefusalDto::OtherFiles));
+    assert_eq!(would.adoption.map(|a| a.unknown), Some(1));
+    assert!(
+        !busy.join(".bookmole-store").exists(),
+        "a dry run writes nothing"
+    );
+    let refused = api
+        .dispatch(Request::SetStoreLocation {
+            path: Some(busy.display().to_string()),
+            adopt: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StoreNeedsAdopting);
+    let Response::StoreLocationCheck(would) = ok(api.dispatch(check(&chosen)).await) else {
+        panic!("CheckStoreLocation answers StoreLocationCheck");
+    };
+    assert_eq!((would.needs_taking, would.adoption), (None, None));
+    assert_eq!(
+        api.dispatch(Request::CheckStoreLocation {
+            path: Some("Books".into())
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidInput,
+        "refused as SetStoreLocation refuses it"
+    );
+
     let Response::StoreLocation(location) = ok(api
         .dispatch(Request::SetStoreLocation {
             path: Some(chosen.display().to_string()),

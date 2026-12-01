@@ -1675,3 +1675,192 @@ async fn the_whole_store_is_listed_problems_first_by_sizes_alone_with_each_books
         "every listing names the book"
     );
 }
+
+/// Every entry under `dir` with its bytes (a folder as a name ending in `/`): what a dry run must
+/// leave as it was.
+fn everything_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                out.push((format!("{rel}/"), Vec::new()));
+                stack.push(p);
+            } else {
+                out.push((rel, std::fs::read(&p).unwrap_or_default()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Asks what choosing `path` would do, sees that asking wrote nothing, then chooses it: without
+/// the reader's word, then, where the dry run said it needs it, with it. Every answer must be
+/// what the dry run said.
+async fn dry_run_then_choose(
+    engine: &Engine,
+    path: Option<&Path>,
+    default: &Path,
+) -> bookmole::Result<bookmole::StoreCheck> {
+    let folder = path.unwrap_or(default);
+    let before = (engine.file_home().await.unwrap(), everything_in(folder));
+    let checked = engine.check_store_location(path).await;
+    assert_eq!(
+        (engine.file_home().await.unwrap(), everything_in(folder)),
+        before,
+        "the dry run for {folder:?} wrote something"
+    );
+    let plain = engine.set_store_location(path, false).await;
+    match (&checked, &plain) {
+        (Err(dry), Err(real)) => assert_eq!(
+            std::mem::discriminant(dry),
+            std::mem::discriminant(real),
+            "{dry:?} / {real:?}"
+        ),
+        (Ok(dry), Err(EngineError::StoreNeedsAdopting { reason, .. })) => {
+            assert!(path.is_some(), "the default folder is never refused");
+            assert_eq!(dry.needs_taking, Some(*reason));
+        }
+        (Ok(dry), Ok(location)) => match dry.needs_taking {
+            None => assert!(dry.adoption.is_none()),
+            Some(_) => {
+                assert!(path.is_none(), "{folder:?} needed taking: {dry:?}");
+                assert_eq!(location.state, StoreState::NotThisStore);
+            }
+        },
+        (dry, real) => panic!("for {folder:?} the dry run said {dry:?} and the call {real:?}"),
+    }
+    if let Ok(bookmole::StoreCheck {
+        needs_taking: Some(_),
+        adoption,
+    }) = &checked
+    {
+        let taken = engine.set_store_location(path, true).await.unwrap();
+        assert_eq!(taken.adoption, *adoption, "{folder:?}");
+        assert_eq!(taken.state, StoreState::Ready);
+    }
+    checked
+}
+
+#[tokio::test]
+async fn a_dry_run_of_choosing_a_folder_says_what_choosing_it_does_and_writes_nothing() {
+    let (tmp, engine) = engine().await;
+    let default = tmp.path().join("data/books");
+    let dry = async |path: Option<&Path>| dry_run_then_choose(&engine, path, &default).await;
+    let taken = |reason: AdoptRefusal, adoption: Adoption| bookmole::StoreCheck {
+        needs_taking: Some(reason),
+        adoption: Some(adoption),
+    };
+    let found = |present, missing, unknown, other_library| Adoption {
+        present,
+        missing,
+        unknown,
+        other_library,
+    };
+
+    assert_eq!(
+        dry(None).await.unwrap(),
+        bookmole::StoreCheck::default(),
+        "the default folder, not made yet"
+    );
+    for refused in [
+        PathBuf::from("books"),
+        tmp.path().join("not yet"),
+        tmp.path().join("data/vault/books"),
+    ] {
+        std::fs::create_dir_all(tmp.path().join("data/vault/books")).unwrap();
+        assert!(
+            matches!(dry(Some(&refused)).await, Err(EngineError::InvalidInput(_))),
+            "{refused:?}"
+        );
+    }
+    assert!(!tmp.path().join("not yet").exists());
+
+    let theirs = tmp.path().join("Another Library");
+    write(&theirs, MARKER, b"fedcba9876543210fedcba9876543210");
+    write(&theirs, "Romola.epub", b"theirs");
+    let restored_dir = tempfile::tempdir().unwrap();
+    let restored = Engine::open(EngineConfig::in_memory(restored_dir.path().join("data")))
+        .await
+        .unwrap();
+    assert_eq!(
+        dry_run_then_choose(&restored, Some(&theirs), &default)
+            .await
+            .unwrap(),
+        taken(AdoptRefusal::RecordsRestored, found(0, 0, 1, false))
+    );
+
+    let busy = tmp.path().join("Documents");
+    write(&busy, "letter.txt", b"dear reader");
+    write(&busy.join("drafts"), "first.txt", b"draft");
+    assert_eq!(
+        dry(Some(&busy)).await.unwrap(),
+        taken(AdoptRefusal::OtherFiles, found(0, 0, 2, false))
+    );
+    assert_eq!(
+        dry(Some(&theirs)).await.unwrap(),
+        taken(AdoptRefusal::OtherLibrary, found(0, 0, 1, true))
+    );
+    let odd = tmp.path().join("Odd");
+    write(&odd, MARKER, b"not a store id");
+    assert_eq!(
+        dry(Some(&odd)).await.unwrap().needs_taking,
+        Some(AdoptRefusal::MarkerUnreadable)
+    );
+
+    let books = tmp.path().join("Books");
+    write(&books, ".DS_Store", b"");
+    assert_eq!(
+        dry(Some(&books)).await.unwrap(),
+        bookmole::StoreCheck::default()
+    );
+    assert!(books.join(MARKER).is_file(), "choosing it marked it");
+    assert_eq!(
+        dry(Some(&books)).await.unwrap(),
+        bookmole::StoreCheck::default(),
+        "this library's store already"
+    );
+
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    std::fs::rename(books.join(MARKER), books.join("marker (conflicted copy)")).unwrap();
+    assert_eq!(
+        dry(Some(&books)).await.unwrap(),
+        taken(AdoptRefusal::MarkerMissing, found(1, 0, 1, false)),
+        "the conflicted copy of the marker is a file the records do not know"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = tmp.path().join("Read Only");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let checked = dry(Some(&ro)).await;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(checked, Err(EngineError::Io(_))), "{checked:?}");
+    }
+
+    let (tmp, engine) = self::engine().await;
+    let default = tmp.path().join("data/books");
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    std::fs::remove_file(default.join(MARKER)).unwrap();
+    assert_eq!(
+        dry_run_then_choose(&engine, None, &default).await.unwrap(),
+        taken(AdoptRefusal::MarkerMissing, found(1, 0, 0, false)),
+        "the default folder is pointed at without the reader's word, and taken with it"
+    );
+}
