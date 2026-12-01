@@ -54,3 +54,52 @@ pub fn edit_in_editor(initial: &str) -> Result<String> {
     let text = std::fs::read_to_string(&path)?;
     Ok(text.trim().to_string())
 }
+
+/// Edits a note's body in $EDITOR and saves it from the body the editor was given. When a sync
+/// changed the note meanwhile, nothing is written: the editor opens again with both versions
+/// between marker lines, and the reader keeps what they want. Leaving a marker line in saves
+/// nothing and keeps the draft in a file.
+pub async fn edit_note(
+    engine: &bookmole::Engine,
+    note: &bookmole::NoteRecord,
+    what: &str,
+) -> Result<()> {
+    let given = engine.note_body_based(note).await?;
+    let (mut base, mut shown) = (given.base, given.body.clone());
+    let mut buffer = given.body;
+    loop {
+        let edited = edit_in_editor(&buffer)?;
+        if bookmole::holds_version_markers(&edited) {
+            let kept = tempfile::Builder::new()
+                .prefix("bookmole-note-")
+                .suffix(".md")
+                .tempfile()?
+                .into_temp_path()
+                .keep()?;
+            std::fs::write(&kept, &edited)?;
+            anyhow::bail!(
+                "not saved: the marker lines are still in; your draft is kept at {}",
+                kept.display()
+            );
+        }
+        if edited.trim() == shown.trim() {
+            return Ok(());
+        }
+        match engine.update_note_body_from(note, &base, &edited).await {
+            Ok(_) => return Ok(()),
+            Err(bookmole::EngineError::ChangedSinceRead { now, .. }) => {
+                let bookmole::StoredNow::NoteBody(now) = *now else {
+                    anyhow::bail!("not saved: the {what} changed meanwhile");
+                };
+                eprintln!(
+                    "this {what} changed on another device while it was open, so nothing was saved; \
+                     both versions are in the editor: keep what you want and remove the marker lines"
+                );
+                buffer = bookmole::both_versions(&edited, &now.body);
+                base = now.base;
+                shown = now.body;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}

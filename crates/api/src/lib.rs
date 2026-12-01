@@ -1372,6 +1372,9 @@ impl Api {
                 .await?
                 .map(Into::into);
         }
+        if let SyncStatusDto::On { stops, .. } = &mut status {
+            *stops = self.engine.sync_stops().await?.map(Into::into);
+        }
         Ok(status)
     }
 
@@ -1400,7 +1403,8 @@ impl Api {
     }
 
     pub async fn sync_now(&self) -> ApiResult<SyncOutcomeDto> {
-        Ok(self.engine.sync_now().await?.into())
+        // Boxed: a sync's future is large, and inline it would size every dispatch.
+        Ok(Box::pin(self.engine.sync_now()).await?.into())
     }
 
     pub async fn sync_recovery_code(&self) -> ApiResult<RecoveryCodeDto> {
@@ -1469,7 +1473,7 @@ impl Api {
     }
 
     pub async fn sync_if_due(&self) -> ApiResult<SyncIfDueDto> {
-        Ok(self.engine.sync_if_due().await?.into())
+        Ok(Box::pin(self.engine.sync_if_due()).await?.into())
     }
 
     pub async fn sync_schedule(&self) -> ApiResult<SyncScheduleDto> {

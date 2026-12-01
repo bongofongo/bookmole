@@ -4679,3 +4679,103 @@ async fn a_book_in_recently_deleted_is_said_on_the_wire() {
         other => panic!("{other:?}"),
     }
 }
+
+/// An editor saves from the base it was given; a save over text changed meanwhile is refused
+/// with what is stored, writes nothing, and succeeds from the base the refusal carried.
+#[tokio::test]
+async fn a_note_saved_from_a_stale_base_is_refused_with_what_is_stored() {
+    let (api, _tmp) = api().await;
+    let created = api
+        .create_note(NewNoteDto {
+            body: "Dorothea at the window.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let opened = api.get_note(created.id).await.unwrap().expect("the note");
+    let base = opened.body_base.expect("GetNote fills the base");
+    let read = match ok(api
+        .dispatch(Request::NoteBodyBased {
+            note_id: created.id,
+        })
+        .await)
+    {
+        Response::BasedBody(b) => b,
+        other => panic!("expected a based body, got {other:?}"),
+    };
+    assert_eq!(
+        (read.body.as_str(), read.base.as_str()),
+        ("Dorothea at the window.", base.as_str())
+    );
+
+    api.update_note_body(created.id, "Saved elsewhere meanwhile.")
+        .await
+        .unwrap();
+    let refused = api
+        .dispatch(Request::UpdateNoteBodyFrom {
+            note_id: created.id,
+            base: base.clone(),
+            body: "Typed here.".into(),
+        })
+        .await;
+    let Err(e) = refused else {
+        panic!("expected a refusal, got {refused:?}");
+    };
+    assert_eq!(e.code, ErrorCode::ChangedSinceRead);
+    let Some(bookmole_api::ApiErrorDetail::NoteBody { body, base: now }) = e.detail else {
+        panic!("expected the stored body, got {e:?}");
+    };
+    assert_eq!(body, "Saved elsewhere meanwhile.");
+    assert!(
+        !e.message.contains("Saved elsewhere"),
+        "a note's text in the message"
+    );
+    assert_eq!(
+        api.note_body(created.id).await.unwrap(),
+        "Saved elsewhere meanwhile."
+    );
+
+    let saved = match ok(api
+        .dispatch(Request::UpdateNoteBodyFrom {
+            note_id: created.id,
+            base: now,
+            body: "Typed here, after reading both.".into(),
+        })
+        .await)
+    {
+        Response::BasedBody(b) => b,
+        other => panic!("expected a based body, got {other:?}"),
+    };
+    assert_eq!(saved.body, "Typed here, after reading both.");
+    match ok(api
+        .dispatch(Request::UpdateNotePartFrom {
+            note_id: created.id,
+            n: 1,
+            base: saved.base,
+            body: "One part, rewritten.".into(),
+        })
+        .await)
+    {
+        Response::BasedNoteParts(p) => assert_eq!(p.parts.len(), 1),
+        other => panic!("expected parts, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn sync_notices_are_empty_and_marking_none_seen_is_fine_where_nothing_synced() {
+    let (api, _tmp) = api().await;
+    match ok(api.dispatch(Request::SyncNotices).await) {
+        Response::SyncNotices(n) => assert!(n.is_empty()),
+        other => panic!("expected notices, got {other:?}"),
+    }
+    assert!(matches!(
+        ok(api
+            .dispatch(Request::MarkSyncNoticesSeen { ids: vec![7] })
+            .await),
+        Response::Unit
+    ));
+    assert!(matches!(
+        ok(api.dispatch(Request::MarkAllSyncNoticesSeen).await),
+        Response::Unit
+    ));
+}

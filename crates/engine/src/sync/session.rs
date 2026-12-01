@@ -1178,7 +1178,7 @@ impl Engine {
         let moved = self.move_files(&transport, &identity).await;
         outcome.files = moved.books;
         outcome.covers = moved.covers;
-        self.keep_told(&mut outcome).await;
+        Box::pin(self.keep_told(&mut outcome)).await;
         Ok(outcome)
     }
 

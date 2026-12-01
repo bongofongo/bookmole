@@ -932,3 +932,60 @@ fn the_book_store_is_reachable_from_the_binary_and_previews_before_it_copies() {
     cli.run(&["files", "location", "--default", "--adopt"])
         .has("adopted: 1 recorded file(s) found in place");
 }
+
+/// The note changes under an open editor (here its file, as a sync writes it): nothing is saved,
+/// the editor opens again with both versions marked, and what the reader keeps is saved.
+#[cfg(unix)]
+#[test]
+fn a_reflection_changed_while_its_editor_was_open_is_shown_both_ways_before_saving() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Unmatched.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let id = cli.run(&["list"]).book_id();
+    cli.run(&["reflect", &id, "--no-edit"]);
+
+    let vault = cli.data_dir().join("vault");
+    let count = cli.root.path().join("editor-runs");
+    let editor = cli.root.path().join("editor.sh");
+    std::fs::write(
+        &editor,
+        format!(
+            r#"#!/bin/sh
+n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{count}'
+if [ "$n" = 1 ]; then
+  find '{vault}' -name '*.md' -exec sh -c 'printf "\nWritten elsewhere meanwhile.\n" >> "$1"' _ {{}} \;
+  printf 'Typed here.\n' > "$1"
+else
+  grep -q 'Typed here.' "$1" && grep -q 'Written elsewhere meanwhile.' "$1" || exit 1
+  printf 'Typed here, and kept what came.\n' > "$1"
+fi
+"#,
+            count = count.display(),
+            vault = vault.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = cli
+        .command()
+        .env("EDITOR", &editor)
+        .args([
+            "--data-dir",
+            cli.data_dir().to_str().unwrap(),
+            "reflect",
+            &id,
+        ])
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("changed on another device"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "2");
+    cli.run(&["reflect", &id, "--show"])
+        .has("Typed here, and kept what came.")
+        .lacks("Written elsewhere meanwhile.");
+}
