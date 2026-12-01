@@ -1199,3 +1199,117 @@ async fn a_copy_on_a_device_that_does_not_sync_is_known_not_to_be_let_go_without
         "a reference sync cannot read is a file it does not carry"
     );
 }
+
+/// What letting go of `file` on `d` does, beside what `let_go` said of it just before.
+async fn hint_then_drop(
+    d: &Device,
+    server: &TestServer,
+    file: i64,
+) -> (Option<LetGo>, std::result::Result<DropOutcome, String>) {
+    let hint = let_go_of(d, file).await;
+    let dropped = d
+        .engine
+        .drop_stored_file_copy_via(file, |_| Ok(server.clone()))
+        .await
+        .map_err(|e| e.to_string());
+    (hint, dropped)
+}
+
+#[tokio::test]
+async fn letting_a_copy_go_does_what_its_hint_said() {
+    let mut seen = Vec::new();
+
+    let (server, a, b) = pair().await;
+    server.offer_files(false);
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the recorded bytes").unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    sync(&a, &server).await;
+    let file = only_file(&a, book).await;
+    let path = file.path.clone().unwrap();
+    seen.push(("not sent", hint_then_drop(&a, &server, file.id).await));
+
+    std::fs::write(&path, b"someone else's, and longer").unwrap();
+    seen.push(("other size", hint_then_drop(&a, &server, file.id).await));
+    std::fs::write(&path, b"the recorded bytes").unwrap();
+
+    server.offer_files(true);
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    a.engine.set_file_home(FileHome::Calibre).await.unwrap();
+    seen.push(("calibre home", hint_then_drop(&a, &server, file.id).await));
+    assert!(path.is_file(), "a copy nothing would fetch back is kept");
+    a.engine.set_file_home(FileHome::Bookmole).await.unwrap();
+    std::fs::write(&path, b"someone else's!!!!").unwrap();
+    seen.push(("same size", hint_then_drop(&a, &server, file.id).await));
+    std::fs::write(&path, b"the recorded bytes").unwrap();
+
+    let on_b = book_on(&b).await;
+    let held_elsewhere = only_file(&b, on_b).await;
+    seen.push((
+        "not here",
+        hint_then_drop(&b, &server, held_elsewhere.id).await,
+    ));
+    seen.push(("on the server", hint_then_drop(&a, &server, file.id).await));
+
+    let (server, a, b) = pair().await;
+    shared(&server, &a, &b, b"Casaubon").await;
+    let gone = book_on(&a).await;
+    let file = only_file(&a, gone).await;
+    a.engine.delete_book(gone).await.unwrap();
+    sync(&a, &server).await;
+    seen.push(("no book", hint_then_drop(&a, &server, file.id).await));
+
+    let alone = device(FileHome::Bookmole).await;
+    let book = add_book(&alone).await;
+    let src = alone.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the only copy").unwrap();
+    alone.engine.add_stored_file(book, &src).await.unwrap();
+    let file = only_file(&alone, book).await;
+    seen.push(("sync off", hint_then_drop(&alone, &server, file.id).await));
+    sqlx::query("UPDATE store_files SET content = X'00' WHERE id = ?")
+        .bind(file.id)
+        .execute(alone.engine.storage().pool())
+        .await
+        .unwrap();
+    seen.push((
+        "not carried",
+        hint_then_drop(&alone, &server, file.id).await,
+    ));
+
+    let hints: Vec<(&str, Option<LetGo>)> = seen.iter().map(|(s, (h, _))| (*s, *h)).collect();
+    assert_eq!(
+        hints,
+        [
+            ("not sent", Some(LetGo::NotSent)),
+            ("other size", Some(LetGo::BytesDiffer)),
+            ("calibre home", Some(LetGo::FilesDoNotMove)),
+            ("same size", Some(LetGo::Ask)),
+            ("not here", None),
+            ("on the server", Some(LetGo::Ask)),
+            ("no book", Some(LetGo::NoBook)),
+            ("sync off", Some(LetGo::FilesDoNotMove)),
+            ("not carried", Some(LetGo::NotCarried)),
+        ]
+    );
+    for (state, (hint, dropped)) in &seen {
+        match hint {
+            Some(LetGo::NotSent) => assert_eq!(dropped, &Ok(DropOutcome::Kept), "{state}"),
+            Some(LetGo::Ask) => {}
+            _ => assert!(dropped.is_err(), "{state}: {hint:?} but {dropped:?}"),
+        }
+    }
+    let asked: Vec<_> = seen
+        .iter()
+        .filter(|(_, (h, _))| *h == Some(LetGo::Ask))
+        .map(|(s, (_, d))| (*s, d.is_ok()))
+        .collect();
+    assert_eq!(
+        asked,
+        [("same size", false), ("on the server", true)],
+        "where only the server could say, the drop asked it; bytes of the record's size that are \
+         not its bytes are refused by the drop's own check"
+    );
+}

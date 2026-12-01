@@ -1221,7 +1221,8 @@ pub enum Request {
     /// Deletes this device's copy of a book's file, only where sync can promise it back: the
     /// server holds it whole and nothing written here naming it is unsent. Otherwise the copy is
     /// kept and the answer says so. The record stays; `FetchStoredFile` brings the file back.
-    /// `invalid_input` for a file whose book was removed, which nothing could fetch back.
+    /// `invalid_input` for a file whose book was removed, which nothing could fetch back, and
+    /// while the library's files live in calibre on this device, when nothing is fetched.
     /// Answered with `DroppedCopy`.
     DropStoredFileCopy {
         file_id: i64,
