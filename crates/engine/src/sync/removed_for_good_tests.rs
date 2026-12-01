@@ -12,15 +12,15 @@ use crate::notes::{NewNoteInput, NoteKind};
 use crate::storage::{FileHome, NewHighlight};
 use crate::{Book, Engine, Presence, RecoveryCode, RemovalNoticeKind, RemovedNow, SyncOutcome};
 
-const DAY: i64 = 86_400;
+pub(super) const DAY: i64 = 86_400;
 
-struct Device {
+pub(super) struct Device {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    engine: Engine,
+    pub(super) root: PathBuf,
+    pub(super) engine: Engine,
 }
 
-async fn device() -> Device {
+pub(super) async fn device() -> Device {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let engine = Engine::open(EngineConfig::rooted_at(&root)).await.unwrap();
@@ -32,12 +32,12 @@ async fn device() -> Device {
     }
 }
 
-fn origin() -> Origin {
+pub(super) fn origin() -> Origin {
     Origin::parse("https://sync.example.test").unwrap()
 }
 
 /// `n` devices of one library and a server that takes files.
-async fn library(n: usize) -> (TestServer, Vec<Device>) {
+pub(super) async fn library(n: usize) -> (TestServer, Vec<Device>) {
     let server = TestServer::default();
     server.offer_files(true);
     let first = device().await;
@@ -58,7 +58,7 @@ async fn library(n: usize) -> (TestServer, Vec<Device>) {
     (server, devices)
 }
 
-async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
+pub(super) async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
     d.engine
         .sync_now_with(|_| Ok(server.clone()), Receiver::default())
         .await
@@ -66,14 +66,14 @@ async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
 }
 
 /// Lets `days` pass on `d`'s clock for removals.
-fn pass(d: &Device, days: i64) {
+pub(super) fn pass(d: &Device, days: i64) {
     d.engine
         .storage()
         .clock_ahead
         .fetch_add(days * DAY, Ordering::Relaxed);
 }
 
-fn middlemarch() -> Book {
+pub(super) fn middlemarch() -> Book {
     Book {
         title: Some("Middlemarch".into()),
         authors: vec!["George Eliot".into()],
@@ -82,7 +82,7 @@ fn middlemarch() -> Book {
     }
 }
 
-fn passage(text: &str) -> NewHighlight {
+pub(super) fn passage(text: &str) -> NewHighlight {
     NewHighlight {
         text: text.into(),
         chapter: None,
@@ -97,21 +97,21 @@ fn passage(text: &str) -> NewHighlight {
     }
 }
 
-async fn scalar(d: &Device, sql: &str) -> i64 {
+pub(super) async fn scalar(d: &Device, sql: &str) -> i64 {
     sqlx::query_scalar(sql)
         .fetch_one(d.engine.storage().pool())
         .await
         .unwrap()
 }
 
-async fn book_on(d: &Device) -> Option<i64> {
+pub(super) async fn book_on(d: &Device) -> Option<i64> {
     sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch' ORDER BY id LIMIT 1")
         .fetch_optional(d.engine.storage().pool())
         .await
         .unwrap()
 }
 
-async fn note_on(d: &Device, book: i64, title: &str) -> i64 {
+pub(super) async fn note_on(d: &Device, book: i64, title: &str) -> i64 {
     d.engine
         .create_note(NewNoteInput {
             book_id: Some(book),
