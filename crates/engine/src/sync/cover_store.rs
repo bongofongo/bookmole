@@ -8,6 +8,10 @@
 //! [`COVER_LIMIT`] before any byte is fetched, and bytes that are not an image within the limits
 //! as they arrive. A refusal is recorded and stands, since a content never changes; such a cover
 //! is never shown.
+//!
+//! A known limit of naming the covers a library held before covers synced: a cover taken from a
+//! book file and later replaced by a download from its URL, before downloads were named apart,
+//! keeps its book file's recorded origin, and is sent as the file's cover.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +79,11 @@ fn sync_dir(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a book shows the cover sync carries that it names.
+pub(crate) fn shown(cover: &crate::storage::SyncedCover) -> bool {
+    shows(cover.cover_path.as_deref(), &cover.reference)
+}
+
 /// The files in the covers folder named for a content, by its SHA-256 in hex, from one listing.
 fn named_files(images_dir: &Path) -> std::collections::HashMap<String, Vec<PathBuf>> {
     let mut index: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
@@ -115,6 +124,13 @@ pub(crate) fn sweep_partials(images_dir: &Path) {
     std::fs::remove_dir(images_dir.join(INCOMING)).ok();
 }
 
+/// Copies `from` to `to`, which must not exist yet, for a disk that cannot link files.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut out = std::fs::File::create_new(to)?;
+    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
+    out.sync_all()
+}
+
 /// Places the checked bytes at `partial` in `dir` under the first of their names that is free or
 /// already holds them, and never over a file holding other bytes; where it landed.
 fn place(dir: &Path, partial: &Path, file: &FileRef) -> std::io::Result<PathBuf> {
@@ -128,8 +144,14 @@ fn place(dir: &Path, partial: &Path, file: &FileRef) -> std::io::Result<PathBuf>
     let sha256 = sha256_hex(&file.hash);
     for name in names(&sha256, crate::images::extension_of(&head)) {
         let target = dir.join(&name);
-        // A link never replaces a file; a disk that cannot link is not given the cover.
-        match std::fs::hard_link(partial, &target) {
+        // Neither a link nor an exclusive create ever replaces a file. A copy cut short leaves
+        // bytes at the name that fail their check, so nothing shows them and the cover lands
+        // beside them next time.
+        let placed = match std::fs::hard_link(partial, &target) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => copy_new(partial, &target),
+            linked => linked,
+        };
+        match placed {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !holds(&target, file) {
@@ -429,5 +451,24 @@ impl CoverFiles {
             _ => Ok(()),
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_for_a_disk_that_cannot_link_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, b"the cover").unwrap();
+        std::fs::write(&to, b"something else").unwrap();
+        let refused = copy_new(&from, &to).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"something else");
+        std::fs::remove_file(&to).unwrap();
+        copy_new(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"the cover");
     }
 }

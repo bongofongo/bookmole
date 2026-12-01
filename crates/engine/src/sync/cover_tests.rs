@@ -978,3 +978,172 @@ async fn a_device_with_no_cover_work_and_no_book_store_makes_no_transfer_run() {
     sync(&b, &server).await;
     assert_eq!(runs() - before, idle, "nothing left to move makes none");
 }
+
+/// Makes the file of `bytes` in `d`'s covers folder look written long before a sweep's margin,
+/// by its time and in this process's own record of what it wrote, which every library in the
+/// process shares by file name: only a test that alone uses these bytes may rely on this.
+async fn long_ago(d: &Device, bytes: &[u8]) -> PathBuf {
+    let path = d.engine.images_dir().join(format!("{}.png", sha(bytes)));
+    let old = std::time::SystemTime::now() - 2 * super::COVER_SETTLE;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    crate::images::forget_written(&path);
+    path
+}
+
+#[tokio::test]
+async fn a_file_cover_hidden_by_the_readers_is_kept_sent_and_shown_once_that_goes() {
+    let (server, a, b) = pair().await;
+    let from_file = png(31);
+    file_cover_on(&a, &from_file).await;
+    let path = long_ago(&a, &from_file).await;
+    set_cover(&a, &png(32)).await;
+    sync(&a, &server).await;
+    assert!(path.is_file(), "a cover a book names is never swept");
+
+    a.engine.clear_book_cover(book_on(&a).await).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert_eq!(shown(&a).await, Some(from_file.clone()));
+    assert_eq!(shown(&b).await, Some(from_file));
+}
+
+#[tokio::test]
+async fn a_cover_named_here_whose_file_was_lost_is_fetched_again() {
+    let (server, a, _b) = pair().await;
+    let from_file = png(33);
+    file_cover_on(&a, &from_file).await;
+    sync(&a, &server).await;
+    set_cover(&a, &png(34)).await;
+    sync(&a, &server).await;
+    let path = long_ago(&a, &from_file).await;
+    sync(&a, &server).await;
+    assert!(
+        path.is_file(),
+        "a cover a book names, shown or not, is never swept"
+    );
+    std::fs::remove_file(&path).unwrap();
+
+    a.engine.clear_book_cover(book_on(&a).await).await.unwrap();
+    let got = sync(&a, &server).await;
+    assert!(got.covers.unwrap().fetched);
+    assert_eq!(shown(&a).await, Some(from_file));
+}
+
+/// A book of `title` on `d` with a cover from its file and one the reader chose.
+async fn book_with_covers(
+    d: &Device,
+    title: &str,
+    from_file: Option<&[u8]>,
+    chosen: Option<&[u8]>,
+) -> i64 {
+    let id = d
+        .engine
+        .storage()
+        .upsert_book(
+            &Book {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    if let Some(bytes) = from_file {
+        let images = d.engine.images_dir().to_path_buf();
+        let held = bytes.to_vec();
+        let cover = tokio::task::spawn_blocking(move || crate::images::store_cover(&held, &images))
+            .await
+            .unwrap()
+            .unwrap();
+        let reference = crate::images::reference(bytes).unwrap();
+        d.engine
+            .storage()
+            .set_cover_as(id, &cover, None, CoverRef::File(&reference))
+            .await
+            .unwrap();
+    }
+    if let Some(bytes) = chosen {
+        let src = d.root.join(format!("{title}.png"));
+        std::fs::write(&src, bytes).unwrap();
+        d.engine.set_book_cover(id, &src).await.unwrap();
+    }
+    id
+}
+
+async fn references(d: &Device, title: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    sqlx::query_as("SELECT reader_cover, file_cover FROM books WHERE title = ?")
+        .bind(title)
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_fold_made_elsewhere_keeps_the_kept_books_covers_and_fills_its_gaps() {
+    let (server, a, b) = pair().await;
+    let reference = |bytes: &[u8]| crate::images::reference(bytes);
+    // Each book of the first fold has both covers; the kept book of the second has only its
+    // file's, and takes the reader's from the other.
+    let kept = book_with_covers(&a, "Romola", Some(&png(10)), Some(&png(11))).await;
+    let folded = book_with_covers(&a, "Romola, a romance", Some(&png(12)), Some(&png(13))).await;
+    let gap = book_with_covers(&a, "Felix Holt", Some(&png(20)), None).await;
+    let filler = book_with_covers(
+        &a,
+        "Felix Holt, the radical",
+        Some(&png(22)),
+        Some(&png(23)),
+    )
+    .await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+
+    a.engine.merge_books(folded, kept).await.unwrap();
+    a.engine.merge_books(filler, gap).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+
+    for d in [&a, &b] {
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+            .fetch_all(d.engine.storage().pool())
+            .await
+            .unwrap();
+        assert!(!titles.iter().any(|t| t.contains(", ")), "{titles:?}");
+        assert_eq!(
+            references(d, "Romola").await,
+            (reference(&png(11)), reference(&png(10)))
+        );
+        assert_eq!(
+            references(d, "Felix Holt").await,
+            (reference(&png(23)), reference(&png(20)))
+        );
+    }
+    let shows = async |d: &Device, title: &str| -> Vec<u8> {
+        let path: String = sqlx::query_scalar("SELECT cover_path FROM books WHERE title = ?")
+            .bind(title)
+            .fetch_one(d.engine.storage().pool())
+            .await
+            .unwrap();
+        std::fs::read(path).unwrap()
+    };
+    assert_eq!(shows(&b, "Romola").await, png(11));
+    assert_eq!(shows(&b, "Felix Holt").await, png(23));
+}
+
+#[tokio::test]
+async fn a_cover_still_to_be_sent_is_never_swept() {
+    let (server, a, _b) = pair().await;
+    server.allowance(Some(10));
+    let first = png(35);
+    set_cover(&a, &first).await;
+    sync(&a, &server).await;
+    set_cover(&a, &png(36)).await;
+    let path = long_ago(&a, &first).await;
+    sync(&a, &server).await;
+    assert!(path.is_file(), "the server may still be asked for it");
+}

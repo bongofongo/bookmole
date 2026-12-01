@@ -1180,7 +1180,12 @@ impl Storage {
                 .bind(src_cover)
                 .fetch_one(&mut *tx)
                 .await?;
-            if others == 0 {
+            // A file the merged book still names as a cover sync carries is not orphaned.
+            let named = [&covers.0, &covers.1]
+                .into_iter()
+                .flatten()
+                .any(|r| super::synced::shows(Some(src_cover), r));
+            if others == 0 && !named {
                 report.orphaned_cover = Some(src_cover.clone());
             }
         }
@@ -1341,6 +1346,26 @@ impl Storage {
         )
         .fetch_all(self.pool())
         .await?)
+    }
+
+    /// The SHA-256s, in hex, of the files the sync kernel still has to send from here, read
+    /// from its upload queue, which only it writes.
+    pub(crate) async fn queued_to_send(&self) -> Result<Vec<String>> {
+        let queued: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
+        )
+        .fetch_optional(self.pool())
+        .await?;
+        if queued.is_none() {
+            return Ok(Vec::new());
+        }
+        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_uploads")
+            .fetch_all(self.pool())
+            .await?;
+        Ok(hashes
+            .iter()
+            .map(|h| h.iter().map(|b| format!("{b:02x}")).collect())
+            .collect())
     }
 
     /// Whether a book names `reference` as a cover sync carries, shown or not.

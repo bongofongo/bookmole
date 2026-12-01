@@ -650,11 +650,12 @@ pub(crate) async fn after_sync(
     let kept = crate::images::Kept {
         names: storage.cover_file_names().await?,
         hashes: storage
-            .synced_covers(None)
+            .named_covers()
             .await?
             .iter()
-            .filter_map(|c| fongo_sync_client::protocol::FileRef::decode(&c.reference).ok())
+            .filter_map(|r| fongo_sync_client::protocol::FileRef::decode(r).ok())
             .map(|f| crate::storage::sha256_hex(&f.hash))
+            .chain(storage.queued_to_send().await?)
             .collect(),
     };
     let notes = storage.note_files().await?;
@@ -790,6 +791,7 @@ mod file_store;
 mod files;
 pub(crate) mod http;
 pub(crate) mod identity;
+mod queue_hold;
 mod report;
 mod session;
 

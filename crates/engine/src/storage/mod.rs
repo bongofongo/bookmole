@@ -35,8 +35,8 @@ pub use book_search::BookMatch;
 #[cfg(test)]
 pub(crate) use book_search::LibraryBook;
 pub(crate) use book_search::{HeldFacts, LibraryIdentities};
-pub(crate) use books::CoverRef;
 pub use books::{BookSort, MergeReport};
+pub(crate) use books::{CoverRef, SyncedCover};
 /// Lets enrichment name columns the merge table knows rather than column-like strings.
 pub(crate) use books::{
     field_pair, field_value, fields_said, merge_columns, merge_provider_record, provider_columns,

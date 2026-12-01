@@ -4,8 +4,8 @@
 //! moves any. Every transfer runs on a connection of its own, outside any transaction, and never
 //! holds the sync lock: what it does in the database is the kernel's own short transactions.
 
+use fongo_sync_client::protocol::FileRef;
 use fongo_sync_client::protocol::api::ErrorCode;
-use fongo_sync_client::protocol::{FileRef, LibraryId};
 use fongo_sync_client::{Error as ClientError, FileStatus, Transport};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{ConnectOptions, Connection};
@@ -14,6 +14,7 @@ use super::cover_store::CoverFiles;
 use super::file_store::{BookFiles, LibraryFiles};
 use super::http::{HttpTransport, Origin};
 use super::identity::{self, Identity, Stored};
+use super::queue_hold::{Hold, Queue};
 use super::replica;
 use super::session::{SyncError, engine_error, now};
 use crate::Engine;
@@ -155,78 +156,6 @@ struct Statuses {
     declined_unsaid: bool,
     /// The SHA-256 of every cover a book names.
     named: Vec<Vec<u8>>,
-}
-
-/// Rows of book files held away from a run of the kernel's.
-#[derive(Debug, Default)]
-struct Holding {
-    rows: usize,
-}
-
-/// How long a hold lasts if the run that took it never lets go.
-const HOLD_SECS: u64 = 60 * 60;
-
-/// Holds the rows of `files` in the kernel's queue `table` under a run's own owner, as a run of
-/// the kernel's holds a file it works on, so that the kernel's runs leave them as they are. Only
-/// the two lease columns are written, and only where no other run holds the row.
-async fn hold(
-    conn: &mut SqliteConnection,
-    library: LibraryId,
-    table: &str,
-    files: &[FileRef],
-    owner: &[u8; 16],
-) -> Result<Holding> {
-    let mut holding = Holding::default();
-    let exists: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-            .bind(table)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if exists.is_none() {
-        return Ok(holding);
-    }
-    let at = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
-    let now = now();
-    for file in files {
-        let size = i64::try_from(file.size).unwrap_or(i64::MAX);
-        holding.rows += sqlx::query(&format!(
-            "UPDATE {table} SET lease_owner = ?1, lease_until = ?2
-              WHERE library = ?3 AND hash = ?4 AND size = ?5
-                AND (lease_owner IS NULL OR lease_owner = ?1 OR lease_until <= ?6)"
-        ))
-        .bind(&owner[..])
-        .bind(at(now.saturating_add(HOLD_SECS)))
-        .bind(&library.0[..])
-        .bind(&file.hash.0[..])
-        .bind(size)
-        .bind(at(now))
-        .execute(&mut *conn)
-        .await?
-        .rows_affected() as usize;
-    }
-    Ok(holding)
-}
-
-/// Lets go of every row `owner` holds.
-async fn release(conn: &mut SqliteConnection, library: LibraryId, owner: &[u8; 16]) -> Result<()> {
-    for table in ["fongo_client_uploads", "fongo_client_downloads"] {
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-                .bind(table)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if exists.is_some() {
-            sqlx::query(&format!(
-                "UPDATE {table} SET lease_owner = NULL, lease_until = 0
-                  WHERE library = ?1 AND lease_owner = ?2"
-            ))
-            .bind(&library.0[..])
-            .bind(&owner[..])
-            .execute(&mut *conn)
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// What moving files did, book files and covers apart.
@@ -430,28 +359,21 @@ impl Engine {
         };
         let mut books = FilesOutcome::default();
         let mut covers = FilesOutcome::default();
-        let location = match &books_here {
-            Ok(true) => match self.store_location().await {
-                Ok(location) => Some(location),
-                Err(e) => {
-                    books.failed = Some(failure_of(e));
-                    None
-                }
-            },
-            Ok(false) => None,
-            Err(e) => {
-                books.failed = Some(e.clone());
-                None
-            }
-        };
-        if let Some(location) = &location
-            && !readable(location.state)
-        {
-            books.failed = Some(FilesFailure::StoreUnavailable(location.state));
-        }
+        let location = self.book_store_here(&books_here, &mut books).await;
         let store_usable = location.as_ref().is_some_and(|l| readable(l.state));
         let covers_store = CoverFiles::new(self.storage.clone(), self.config.images_dir.clone());
-        let cover_work = before.covers.iter().any(|(_, t)| *t != FileTransfer::Idle)
+        let lost = match self
+            .fetch_lost_covers(&covers_store, identity, &before)
+            .await
+        {
+            Ok(lost) => lost,
+            Err(e) => {
+                covers.failed = Some(failure_of(e));
+                Vec::new()
+            }
+        };
+        let cover_work = !lost.is_empty()
+            || before.covers.iter().any(|(_, t)| *t != FileTransfer::Idle)
             || covers_store.lacks_any(&before.covers.iter().map(|(f, _)| *f).collect::<Vec<_>>());
         let mut report = Report::default();
         if store_usable || cover_work {
@@ -477,6 +399,10 @@ impl Engine {
             Ok(after) => {
                 books.settle(&before.books, &after.books, &report, true);
                 covers.settle(&before.covers, &after.covers, &report, false);
+                covers.fetched |= after
+                    .covers
+                    .iter()
+                    .any(|(f, t)| *t == FileTransfer::Idle && lost.contains(f));
                 covers.declined = after.declined_unsaid;
                 if let Err(e) = self.storage.settle_declined_covers(&after.named).await {
                     covers.failed.get_or_insert(failure_of(e));
@@ -503,6 +429,35 @@ impl Engine {
         moved
     }
 
+    /// The book store, where this device keeps book files there, and why it cannot be used if
+    /// it cannot.
+    async fn book_store_here(
+        &self,
+        books_here: &std::result::Result<bool, FilesFailure>,
+        books: &mut FilesOutcome,
+    ) -> Option<StoreLocation> {
+        let location = match books_here {
+            Ok(true) => match self.store_location().await {
+                Ok(location) => Some(location),
+                Err(e) => {
+                    books.failed = Some(failure_of(e));
+                    None
+                }
+            },
+            Ok(false) => None,
+            Err(e) => {
+                books.failed = Some(e.clone());
+                None
+            }
+        };
+        if let Some(location) = &location
+            && !readable(location.state)
+        {
+            books.failed = Some(FilesFailure::StoreUnavailable(location.state));
+        }
+        location
+    }
+
     /// The kernel's runs of uploads, then downloads, over the store of every kind of file this
     /// device can hold now: book files only where `location` is the book store and can be read
     /// from (and, for downloads, written to). Where it cannot, the rows of `book_files` are held
@@ -524,24 +479,17 @@ impl Engine {
             covers: CoverFiles::new(self.storage.clone(), self.config.images_dir.clone()),
         };
         let library = identity.credentials.library_id();
-        let owner = fongo_sync_client::protocol::random_request_nonce()
-            .map_err(|_| FilesFailure::Other("no randomness for a hold".into()))?;
+        let hold = Hold::new().map_err(failure_of)?;
         let mut conn = self.file_connection().await.map_err(failure_of)?;
         let moved = async {
             let sending = store(|l| readable(l.state));
             let held = if sending.books.is_none() {
-                hold(
-                    &mut conn,
-                    library,
-                    "fongo_client_uploads",
-                    book_files,
-                    &owner,
-                )
-                .await
+                hold.take(&mut conn, library, Queue::Uploads, book_files, now())
+                    .await
+                    .map_err(failure_of)?
             } else {
-                Ok(Holding::default())
-            }
-            .map_err(failure_of)?;
+                0
+            };
             for _ in 0..RUNS {
                 let run = fongo_sync_client::upload(
                     &mut conn,
@@ -550,7 +498,7 @@ impl Engine {
                     &identity.credentials,
                     &sending,
                     now,
-                    RUN_FILES + held.rows,
+                    RUN_FILES + held,
                 )
                 .await
                 .map_err(failure)?;
@@ -562,24 +510,18 @@ impl Engine {
                     report.stopped = Some(refusal(stopped));
                     break;
                 }
-                if run.waiting <= held.rows || run.done + run.parked == 0 {
+                if run.waiting <= held || run.done + run.parked == 0 {
                     break;
                 }
             }
             let fetching = store(writable);
             let held = if fetching.books.is_none() {
-                hold(
-                    &mut conn,
-                    library,
-                    "fongo_client_downloads",
-                    book_files,
-                    &owner,
-                )
-                .await
+                hold.take(&mut conn, library, Queue::Downloads, book_files, now())
+                    .await
+                    .map_err(failure_of)?
             } else {
-                Ok(Holding::default())
-            }
-            .map_err(failure_of)?;
+                0
+            };
             for _ in 0..RUNS {
                 let run = fongo_sync_client::download(
                     &mut conn,
@@ -588,11 +530,11 @@ impl Engine {
                     &identity.credentials,
                     &fetching,
                     now,
-                    RUN_FILES + held.rows,
+                    RUN_FILES + held,
                 )
                 .await
                 .map_err(failure)?;
-                if run.waiting <= held.rows || run.done + run.parked == 0 {
+                if run.waiting <= held || run.done + run.parked == 0 {
                     break;
                 }
             }
@@ -602,7 +544,7 @@ impl Engine {
             Ok(())
         }
         .await;
-        release(&mut conn, library, &owner).await.ok();
+        hold.release(&mut conn, library).await.ok();
         conn.close().await.ok();
         moved
     }
@@ -700,6 +642,50 @@ impl Engine {
             self.storage.name_held_cover(book, reader, named).await?;
         }
         Ok(())
+    }
+
+    /// Queues for download each cover a book shows whose bytes are not here and that no queue
+    /// holds: one this device named itself and no longer holds, for whatever reason, is fetched
+    /// as any cover named elsewhere is. Those it queued.
+    async fn fetch_lost_covers(
+        &self,
+        covers: &CoverFiles,
+        identity: &Identity,
+        before: &Statuses,
+    ) -> Result<Vec<FileRef>> {
+        let idle: std::collections::HashSet<Vec<u8>> = before
+            .covers
+            .iter()
+            .filter(|(_, t)| *t == FileTransfer::Idle)
+            .map(|(f, _)| f.encode())
+            .collect();
+        let mut lost = Vec::new();
+        for cover in self.storage.synced_covers(None).await? {
+            if super::cover_store::shown(&cover) || !idle.contains(&cover.reference) {
+                continue;
+            }
+            let Ok(file) = FileRef::decode(&cover.reference) else {
+                continue;
+            };
+            if !lost.contains(&file) && covers.held(&file).await?.is_none() {
+                lost.push(file);
+            }
+        }
+        if lost.is_empty() {
+            return Ok(lost);
+        }
+        let mut changes = fongo_sync_client::sqlite::FileChanges::default();
+        changes.automatic.clone_from(&lost);
+        let mut conn = self.storage.pool().acquire().await?;
+        fongo_sync_client::note_files(
+            &mut conn,
+            identity.credentials.library_id(),
+            &changes,
+            now(),
+        )
+        .await
+        .map_err(engine_error)?;
+        Ok(lost)
     }
 
     /// Shows each cover sync carries whose bytes are here, where its book shows another.
