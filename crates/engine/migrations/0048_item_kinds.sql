@@ -92,7 +92,8 @@ CREATE TABLE item_suggestions (
 -- without knowing of a fold from one made knowing of it.
 --
 -- * `fold_mark`: written anew, a random token, by every fold of two books into
---   one (a reader's, or two items found to be one). NULL: never folded.
+--   one (a reader's, or two items found to be one) that keeps the book in the
+--   library. NULL: never so folded.
 -- * `removed_knowing`: written with `removed_at` when a book is removed: the
 --   `fold_mark` the device removing it held then.
 --

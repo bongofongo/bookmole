@@ -2238,3 +2238,35 @@ async fn a_removal_not_knowing_of_a_fold_on_a_third_device_is_undone() {
         assert_eq!(counts(d).await.books, 0);
     }
 }
+
+/// Recorded behaviour, not wanted behaviour: one device removes two books; the other, not yet
+/// told, joins them by a DOI. The joined book comes back to the library once, on both devices;
+/// removed again, it stays removed. The rule cannot tell one half removed from both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_a_join_of_books_both_removed_elsewhere_brings_them_back_once() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let one = paper(&a, "Middlemarch", None, None).await;
+    let other = paper(&a, "Middlemarch, notes", None, None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+
+    a.api.remove_book(one).await.unwrap();
+    a.api.remove_book(other).await.unwrap();
+    for title in ["Middlemarch", "Middlemarch, notes"] {
+        let id = titled(&b, title).await;
+        link(&b, id, "doi", "10.5555/middlemarch").await;
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(counts(d).await.books, 1, "back in the library");
+    }
+    let joined = a.api.resolve_books("").await.unwrap()[0].id.unwrap();
+    a.api.remove_book(joined).await.unwrap();
+    converge(&[&a, &b]).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(counts(d).await.books, 0, "removed again, it stays removed");
+    }
+}

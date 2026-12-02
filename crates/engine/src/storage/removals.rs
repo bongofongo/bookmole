@@ -839,21 +839,32 @@ pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Resul
 
 /// Marks a fold of two books into `book`, `shown` as [`either_shown`] said: a removal not
 /// knowing of this mark is undone ([`keep_folds_shown`]). A fold that leaves the book in
-/// Recently deleted marks its removal as knowing of the fold.
+/// Recently deleted makes no mark, since a mark says a fold kept the book; its removal comes to
+/// know the mark the book already carries, as a removal made here now would, so a removal of
+/// either book that knew an older mark is not undone by it.
 pub(crate) async fn mark_fold(
     conn: &mut sqlx::SqliteConnection,
     book: i64,
     shown: bool,
 ) -> Result<()> {
+    if !shown {
+        sqlx::query(
+            "UPDATE books SET removed_knowing = fold_mark
+              WHERE id = ? AND removed_knowing IS NOT fold_mark",
+        )
+        .bind(book)
+        .execute(conn)
+        .await?;
+        return Ok(());
+    }
     let mark: String = sqlx::query_scalar("SELECT lower(hex(randomblob(8)))")
         .fetch_one(&mut *conn)
         .await?;
-    let sql = if shown {
-        "UPDATE books SET fold_mark = ?1 WHERE id = ?2"
-    } else {
-        "UPDATE books SET fold_mark = ?1, removed_knowing = ?1 WHERE id = ?2"
-    };
-    sqlx::query(sql).bind(mark).bind(book).execute(conn).await?;
+    sqlx::query("UPDATE books SET fold_mark = ? WHERE id = ?")
+        .bind(mark)
+        .bind(book)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
