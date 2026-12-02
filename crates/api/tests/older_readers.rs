@@ -193,3 +193,21 @@ fn a_books_kind_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
     let from_older: BookDto = serde_json::from_value(wire).unwrap();
     assert_eq!(from_older.kind, None);
 }
+
+/// A way two books are alike that a client does not know reads as `other`, so the rest of the
+/// listing still reads.
+#[test]
+fn a_way_books_are_alike_that_a_client_does_not_know_reads_as_other() {
+    use bookmole_api::{BookDuplicatesDto, BooksAlikeDto};
+    let wire = serde_json::json!({
+        "book_ids": [1, 2],
+        "alike": ["title_and_author", "same_isni_some_day"],
+    });
+    let read: BookDuplicatesDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        read.alike,
+        [BooksAlikeDto::TitleAndAuthor, BooksAlikeDto::Other]
+    );
+    let same = serde_json::to_value(BooksAlikeDto::SameIdentifier).unwrap();
+    assert_eq!(same, "same_identifier");
+}

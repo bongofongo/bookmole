@@ -1378,10 +1378,11 @@ async fn the_provider_id_indexes_are_the_plan_the_planner_picks() {
 
 const ITEM_KINDS: i64 = 48;
 
-/// Only a row that says it is a book becomes one: an ISBN, or an EPUB file held for it. A title
-/// alone, or a PDF, is not known to be a book and stays NULL.
+/// Only a row whose ISBN says it is a book becomes one. A title alone, an EPUB or a PDF is not
+/// known to be a book and stays NULL: files are each device's own, and a back-fill that read
+/// them would leave devices disagreeing about one synced row.
 #[tokio::test]
-async fn kinds_back_fill_book_only_where_the_row_says_so() {
+async fn kinds_back_fill_book_only_where_an_isbn_says_so() {
     let mut conn = migrated_below(ITEM_KINDS).await;
     let with_isbn = plain_book(&mut conn, "Middlemarch").await;
     sqlx::query("UPDATE books SET isbn_13 = '9780141439549' WHERE id = ?")
@@ -1413,7 +1414,7 @@ async fn kinds_back_fill_book_only_where_the_row_says_so() {
             .unwrap();
         kinds.push(kind);
     }
-    assert_eq!(kinds, [Some("book".into()), Some("book".into()), None]);
+    assert_eq!(kinds, [Some("book".into()), None, None]);
 
     for table in ["item_identifiers", "item_fields", "item_suggestions"] {
         let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))

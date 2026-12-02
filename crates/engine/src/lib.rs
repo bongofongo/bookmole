@@ -2620,9 +2620,10 @@ impl Engine {
     }
 
     /// Gives a book an identifier the reader named (`scheme` as `identifiers` names it, the
-    /// value written any way the scheme accepts), and the identifiers it implies. Where another
-    /// book in the library holds a joining identifier this book now has, the two are made one,
-    /// unless they carry ISBNs of different books. Returns the id of the book that holds it now.
+    /// value written any way the scheme accepts), and the identifiers it implies. Where other
+    /// books in the library hold a joining identifier this book now has, they are made one with
+    /// it, unless two of them carry ISBNs of different books. The link and the joins are one
+    /// transaction: an error leaves neither. Returns the id of the book that holds it now.
     pub async fn link_item_identifier(
         &self,
         book_id: i64,
@@ -2630,10 +2631,18 @@ impl Engine {
         value: &str,
     ) -> Result<i64> {
         self.refuse_removed(book_id).await?;
-        self.storage
-            .link_item_identifier(book_id, scheme, value, Source::User)
+        let joined = self
+            .storage
+            .link_and_join(book_id, scheme, value, Source::User)
             .await?;
-        self.join_same_items(book_id).await?;
+        for &book in &joined.remains {
+            self.follow_book_in_store(book).await;
+        }
+        for cover in &joined.orphaned_covers {
+            let cover = PathBuf::from(cover);
+            std::fs::remove_file(images::thumb_path_of(&cover)).ok();
+            std::fs::remove_file(cover).ok();
+        }
         let normal = identifiers::normalise(scheme, value).unwrap_or_default();
         let holders = self.storage.books_for_identifier(scheme, &normal).await?;
         Ok(if holders.contains(&book_id) || holders.is_empty() {
@@ -2646,24 +2655,6 @@ impl Engine {
     /// The identifiers a book holds besides its ISBNs.
     pub async fn item_identifiers(&self, book_id: i64) -> Result<Vec<ItemIdentifier>> {
         self.storage.item_identifiers(book_id).await
-    }
-
-    async fn join_same_items(&self, book_id: i64) -> Result<()> {
-        let mut conn = self.storage.pool().acquire().await?;
-        let synced = sync::installed(&mut conn).await?;
-        drop(conn);
-        if synced {
-            sync::join_same_items(&self.storage, book_id, Some(&self.config.vault_dir)).await?;
-            return Ok(());
-        }
-        for report in self
-            .storage
-            .join_same_items_here(book_id, sync::MOST_SHARED)
-            .await?
-        {
-            self.after_merge(&report).await;
-        }
-        Ok(())
     }
 
     pub async fn create_note(&self, input: NewNoteInput) -> Result<CreatedNote> {

@@ -82,25 +82,22 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
         .then(|| &text[prefix.len()..])
 }
 
-/// A DOI, lowercase, without a resolver or `doi:` in front: `10.<registrant>/<suffix>`. The
-/// suffix is printable ASCII, which every registered DOI in practice is; anything else (spaces,
-/// controls, bidirectional marks) is refused rather than stored invisibly.
+/// The longest text looked at as a DOI, in bytes, before normalising: room for a resolver,
+/// quotes and percent-escapes around the longest DOI accepted.
+const MAX_DOI_INPUT: usize = 4 * MAX_DOI_LEN;
+
+/// A DOI, lowercase, percent-escapes decoded, without a resolver, `doi:` or `info:doi/` in
+/// front: `10.<registrant>/<suffix>`. The suffix is printable ASCII, which every registered DOI
+/// in practice is; anything else (spaces, controls, bidirectional marks) is refused rather than
+/// stored invisibly. A `%` that starts no escape is kept as written, so `%25` and a stray `%`
+/// are one value.
 pub fn normalise_doi(raw: &str) -> Option<String> {
-    let mut text = raw.trim().trim_start_matches(['"', '\'']).trim_start();
-    for prefix in [
-        "https://doi.org/",
-        "http://doi.org/",
-        "https://dx.doi.org/",
-        "http://dx.doi.org/",
-        "doi.org/",
-        "doi:",
-    ] {
-        if let Some(rest) = strip_prefix_ignore_case(text, prefix) {
-            text = rest.trim_start();
-            break;
-        }
+    if raw.len() > MAX_DOI_INPUT {
+        return None;
     }
-    let text = trim_trailing_punctuation(text.trim_end());
+    let text = raw.trim().trim_start_matches(['"', '\'', '<']).trim_start();
+    let decoded = percent_decode(without_resolver(text))?;
+    let text = trim_trailing_punctuation(decoded.trim_end());
     if text.len() > MAX_DOI_LEN {
         return None;
     }
@@ -118,28 +115,80 @@ pub fn normalise_doi(raw: &str) -> Option<String> {
     Some(text.to_ascii_lowercase())
 }
 
+/// `text` without `doi:`, `info:doi/` or a `doi.org` resolver (`https://`, `www.` and `dx.`
+/// optional) in front; unchanged where it has none.
+fn without_resolver(text: &str) -> &str {
+    for prefix in ["info:doi/", "doi:"] {
+        if let Some(rest) = strip_prefix_ignore_case(text, prefix) {
+            return rest.trim_start();
+        }
+    }
+    let host = ["https://", "http://"]
+        .iter()
+        .find_map(|p| strip_prefix_ignore_case(text, p))
+        .unwrap_or(text);
+    let host = ["www.", "dx."]
+        .iter()
+        .find_map(|p| strip_prefix_ignore_case(host, p))
+        .unwrap_or(host);
+    strip_prefix_ignore_case(host, "doi.org/").unwrap_or(text)
+}
+
+/// `%XX` escapes decoded; a `%` that starts none is kept. `None` where the bytes decoded are
+/// not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Punctuation that ends a sentence around a DOI rather than the DOI: a closing bracket counts
-/// only when the DOI does not open one, since suffixes like `(SICI)` are part of it.
-fn trim_trailing_punctuation(mut text: &str) -> &str {
-    loop {
-        let Some(last) = text.chars().last() else {
-            return text;
+/// only when the DOI does not open one, since suffixes like `(SICI)` are part of it. Linear:
+/// the brackets are counted once.
+fn trim_trailing_punctuation(text: &str) -> &str {
+    let count = |c: char| text.chars().filter(|&x| x == c).count();
+    let open = [count('('), count('['), count('<')];
+    let mut close = [count(')'), count(']'), count('>')];
+    let mut end = text.len();
+    for last in text.chars().rev() {
+        let pair = match last {
+            ')' => Some(0),
+            ']' => Some(1),
+            '>' => Some(2),
+            _ => None,
         };
-        let unbalanced = |open: char, close: char| {
-            text.chars().filter(|&c| c == close).count()
-                > text.chars().filter(|&c| c == open).count()
-        };
-        let strip = match last {
-            '.' | ',' | ';' | ':' | '"' | '\'' => true,
-            ')' => unbalanced('(', ')'),
-            ']' => unbalanced('[', ']'),
-            _ => false,
+        let strip = match pair {
+            Some(k) if close[k] > open[k] => {
+                close[k] -= 1;
+                true
+            }
+            Some(_) => false,
+            None => matches!(last, '.' | ',' | ';' | ':' | '"' | '\''),
         };
         if !strip {
-            return text;
+            break;
         }
-        text = &text[..text.len() - last.len_utf8()];
+        end -= last.len_utf8();
     }
+    &text[..end]
 }
 
 /// An arXiv id without `arXiv:` and without its version: `2401.00001`, or `hep-th/9901001` for
@@ -295,6 +344,74 @@ mod tests {
         ] {
             assert_eq!(normalise_doi(raw), None, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn a_doi_written_percent_escaped_or_behind_any_resolver_is_one_value() {
+        let plain = normalise_doi("10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-0");
+        assert_eq!(
+            plain.as_deref(),
+            Some("10.1002/(sici)1097-4571(199806)49:8<693::aid-asi4>3.0.co;2-0")
+        );
+        for raw in [
+            "10.1002/%28SICI%291097-4571%28199806%2949%3A8%3C693%3A%3AAID-ASI4%3E3.0.CO%3B2-0",
+            "https://doi.org/10.1002/%28sici%291097-4571%28199806%2949%3a8%3c693%3a%3aaid-asi4%3e3.0.co%3b2-0",
+            "<https://doi.org/10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-0>",
+            "info:doi/10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-0",
+        ] {
+            assert_eq!(normalise_doi(raw), plain, "{raw:?}");
+        }
+        for raw in [
+            "https://www.doi.org/10.5555/x",
+            "http://www.doi.org/10.5555/x",
+            "www.doi.org/10.5555/x",
+            "dx.doi.org/10.5555/x",
+            "https://dx.doi.org/10.5555/X",
+            "<https://doi.org/10.5555/x>",
+            "<doi:10.5555/x>.",
+            "INFO:DOI/10.5555/x",
+            "10.5555/%78",
+        ] {
+            assert_eq!(normalise_doi(raw).as_deref(), Some("10.5555/x"), "{raw:?}");
+        }
+        assert_eq!(normalise_doi("https://example.org/10.5555/x"), None);
+    }
+
+    #[test]
+    fn a_stray_percent_is_kept_and_an_escape_that_decodes_badly_is_refused() {
+        for raw in ["10.5555/100%", "10.5555/100%25"] {
+            assert_eq!(
+                normalise_doi(raw).as_deref(),
+                Some("10.5555/100%"),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(
+            normalise_doi("10.5555/a%zz").as_deref(),
+            Some("10.5555/a%zz")
+        );
+        assert_eq!(normalise_doi("10.5555/a%4").as_deref(), Some("10.5555/a%4"));
+        for raw in [
+            "10.5555/%FF",
+            "10.5555/a%20b",
+            "10.5555/a%00",
+            "10.5555/x%0Ay",
+        ] {
+            assert_eq!(normalise_doi(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn trailing_brackets_are_trimmed_in_linear_time_and_long_input_is_refused_first() {
+        let within = format!("10.5555/a{}", ")".repeat(MAX_DOI_INPUT - 9));
+        assert_eq!(within.len(), MAX_DOI_INPUT);
+        let started = std::time::Instant::now();
+        assert_eq!(normalise_doi(&within).as_deref(), Some("10.5555/a"));
+        assert_eq!(
+            normalise_doi(&format!("10.1/a{}", ")".repeat(40_000))),
+            None
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! - `device_books`: its key column is not declared NOT NULL, which a natural key needs.
 //! - `annotation_alternatives`: not yet decided whether set-aside annotations travel.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use fongo_sync_client::{Apply, Error as ClientError, Pace, merge_applied};
@@ -16,7 +17,7 @@ use fongo_sync_sqlite::{Applied, Collected, Collection, Fetch, LocalDefault, Reg
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
-use crate::storage::{Arrived, Storage, clashes, synced};
+use crate::storage::{Arrived, ArrivedFold, Storage, clashes, same_items, synced};
 
 #[expect(clippy::too_many_lines)]
 pub(crate) fn registry() -> Result<Registry> {
@@ -251,13 +252,16 @@ pub(crate) fn registry() -> Result<Registry> {
         .field("scheme")
         .field("value")
         .field("source")
-        .field("created_at"),
+        .field("created_at")
+        .together(&["source", "created_at"]),
+        // A value travels with who gave it, or another device's `user` could guard a provider's.
         Collection::natural("item_fields", "item_fields", &["book_id", "field"])
             .owner("book_id", "books")
             .field("field")
             .field("value")
             .field("source")
-            .field("fetched_at"),
+            .field("fetched_at")
+            .together(&["value", "source", "fetched_at"]),
     ])
     .map_err(kernel)
 }
@@ -365,6 +369,13 @@ pub(crate) struct Receiver {
     /// about once the sync is done. Only ever added to: an apply repeated after a rollback brings
     /// in the same rows again.
     pub(crate) arrived: Arrived,
+    /// Books that remain of pairs made one because they share an identifier, whose stored files
+    /// follow them once the sync is done. Only ever added to, as `arrived`.
+    pub(crate) joined: BTreeSet<i64>,
+    /// Folds made elsewhere that the applies of this sync brought in, kept shown once a pull has
+    /// read the whole log ([`crate::storage::keep_folds_shown`]). Only ever added to, as
+    /// `arrived`.
+    pub(crate) folds: Vec<ArrivedFold>,
     /// Seconds this device's clock for removals runs ahead of the wall clock: the engine's own,
     /// which tests move.
     pub(crate) clock_ahead: i64,
@@ -442,9 +453,10 @@ impl Apply for Receiver {
         changes: &[Change],
     ) -> std::result::Result<Applied, ClientError> {
         let vault = self.vault.as_deref();
-        let (applied, timing, arrived) =
-            apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
-        self.arrived.extend(arrived);
+        let (applied, timing, here) =
+            apply_and_repair(conn, replica, changes, false, vault, self.now(), &[]).await?;
+        self.arrived.extend(here.arrived);
+        self.folds.extend(here.folds);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -505,9 +517,18 @@ impl Apply for Receiver {
         if std::mem::take(&mut self.faults.fail_caught_up) {
             return Err(application(EngineError::Other("injected failure".into())));
         }
-        let (applied, _, arrived) =
-            apply_and_repair(conn, replica, &[], true, self.vault.as_deref(), self.now()).await?;
-        self.arrived.extend(arrived);
+        let (applied, _, here) = apply_and_repair(
+            conn,
+            replica,
+            &[],
+            true,
+            self.vault.as_deref(),
+            self.now(),
+            &self.folds,
+        )
+        .await?;
+        self.arrived.extend(here.arrived);
+        self.joined.extend(here.joined);
         Ok(Some(applied))
     }
 
@@ -602,7 +623,8 @@ impl Receiver {
 /// With `give_way`, rows here that lose a clash with a held row are given up
 /// ([`clashes::give_way`]) and the held rows tried again; that must happen only once a pull has
 /// read the whole log, never between pages, because a clash decided on part of what another
-/// device sent may be one its later changes already ended.
+/// device sent may be one its later changes already ended. Then, too, books sharing an
+/// identifier are made one ([`same_items`]); the books that remain of them are returned.
 async fn apply_and_repair(
     conn: &mut SqliteConnection,
     replica: &Replica,
@@ -610,7 +632,8 @@ async fn apply_and_repair(
     give_way: bool,
     vault: Option<&Path>,
     now: i64,
-) -> std::result::Result<(Applied, Timing, Arrived), ClientError> {
+    earlier_folds: &[ArrivedFold],
+) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
     let before = crate::storage::removals_before_apply(conn)
@@ -619,20 +642,28 @@ async fn apply_and_repair(
     let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
     let mut touched = applied.touched.clone();
+    let mut remains = BTreeSet::new();
     if give_way {
         settle_held(conn, replica, &mut applied, &mut touched).await?;
         // Once everything has arrived: a pair seen on part of the log may be one a later change
         // already joined or told apart.
-        let joined = same_items::declare(conn, replica, None)
+        let joined = same_items::join(conn, None, same_items::OnError::Skip)
             .await
             .map_err(application)?;
-        if joined.declared > 0 {
-            touched.extend(joined.touched);
+        if joined.joined > 0 {
+            remains = joined.remains;
             let again = replica.apply(conn, &[]).await?;
             touched.extend(again.touched.iter().cloned());
             merge_applied(&mut applied, again);
             settle_held(conn, replica, &mut applied, &mut touched).await?;
         }
+    }
+    let folds = crate::storage::folds_arrived(&touched, &before);
+    if give_way {
+        let all: Vec<ArrivedFold> = earlier_folds.iter().chain(&folds).cloned().collect();
+        crate::storage::keep_folds_shown(conn, replica, &all)
+            .await
+            .map_err(application)?;
     }
     let kernel = started.elapsed();
     let repaired = synced::repair(conn, &touched, vault)
@@ -664,7 +695,21 @@ async fn apply_and_repair(
         repair: ended - started - kernel,
         touched: touched.len(),
     };
-    Ok((applied, timing, repaired.arrived))
+    let here = AppliedHere {
+        arrived: repaired.arrived,
+        joined: remains,
+        folds,
+    };
+    Ok((applied, timing, here))
+}
+
+/// What an apply leaves for the rest of the sync.
+pub(crate) struct AppliedHere {
+    arrived: Arrived,
+    /// The books that remain of pairs made one by a shared identifier.
+    joined: BTreeSet<i64>,
+    /// Folds made elsewhere that arrived, to keep shown once the whole log is read.
+    folds: Vec<ArrivedFold>,
 }
 
 /// Gives up rows here that lose a clash with a held row ([`clashes::give_way`]) and tries the held
@@ -688,23 +733,6 @@ async fn settle_held(
         merge_applied(applied, again);
     }
     Ok(())
-}
-
-/// Makes one, outside a sync, the books in the library that share a joining identifier with
-/// `book_id` ([`same_items`]), and brings up to date what this device derives from the rows that
-/// wrote. A row the kernel holds back is settled by the next sync. Whether any were declared one.
-pub(crate) async fn join_same_items(
-    storage: &Storage,
-    book_id: i64,
-    vault: Option<&Path>,
-) -> Result<bool> {
-    let replica = replica()?;
-    let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
-    synced::watch_covers(&mut tx).await?;
-    let joined = same_items::declare(&mut tx, &replica, Some(book_id)).await?;
-    synced::repair(&mut tx, &joined.touched, vault).await?;
-    tx.commit().await?;
-    Ok(joined.declared > 0)
 }
 
 /// Which of the kernel's bounded steps [`step_and_repair`] takes.
@@ -947,8 +975,6 @@ pub(crate) mod keychain;
 mod notices;
 mod queue_hold;
 mod report;
-mod same_items;
-pub(crate) use same_items::MOST_SHARED;
 mod session;
 
 pub use files::{
@@ -989,6 +1015,8 @@ mod engine_tests;
 mod file_tests;
 #[cfg(test)]
 mod hosted_tests;
+#[cfg(test)]
+mod item_tests;
 #[cfg(test)]
 mod kept_notice_tests;
 #[cfg(test)]

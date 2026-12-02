@@ -117,8 +117,22 @@ fn watch_arrivals() -> Vec<String> {
             old.join(", ")
         ));
     }
+    // A book given an identifier may now share it with another: recorded by the row's rowid.
+    for (name, event) in [("arrived", "INSERT"), ("changed", "UPDATE OF book_id")] {
+        sql.push(format!(
+            "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_item_identifiers_{name}
+             AFTER {event} ON main.item_identifiers
+             BEGIN
+                INSERT OR IGNORE INTO bookmole_arrived
+                    VALUES ('{IDENTIFIED}', new.rowid, 1, NULL, NULL, NULL);
+             END"
+        ));
+    }
     sql
 }
+
+/// What [`watch_arrivals`] records an identifier given to a book under, by its row's rowid.
+pub(super) const IDENTIFIED: &str = "item_identifiers";
 
 /// The paths of notes the apply removed or moved, as [`watch_covers`] recorded them.
 async fn paths_before(conn: &mut SqliteConnection) -> Result<Vec<String>> {
@@ -165,7 +179,11 @@ async fn arrived(conn: &mut SqliteConnection) -> Result<Arrived> {
         sqlx::query_as("SELECT tbl, id, inserted, k1, k2, k3 FROM temp.bookmole_arrived")
             .fetch_all(&mut *conn)
             .await?;
-    for (table, _, _) in duplicates::KEYS {
+    for table in duplicates::KEYS
+        .iter()
+        .map(|(table, _, _)| *table)
+        .chain([IDENTIFIED])
+    {
         for change in ["arrived", "changed"] {
             sqlx::query(&format!(
                 "DROP TRIGGER IF EXISTS temp.bookmole_{table}_{change}"

@@ -1589,8 +1589,9 @@ impl Engine {
         if std::mem::take(&mut receiver.faults.fail_after_rounds) {
             return Err(EngineError::Other("injected failure".into()));
         }
-        #[cfg(not(test))]
-        let _ = receiver;
+        for &book in &receiver.joined {
+            self.follow_book_in_store(book).await;
+        }
         let fresh = self.conflicts_of(replica, conflicts.to_vec()).await?;
         let mut reported = Vec::with_capacity(carried.len() + fresh.len());
         if !carried.is_empty() {

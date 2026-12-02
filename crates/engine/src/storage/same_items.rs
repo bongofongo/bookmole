@@ -1,0 +1,507 @@
+//! Two items holding the same identifier of a scheme that joins (a DOI, an arXiv id) are one item.
+//! Each such pair of books in the library is folded as a reader's fold is ([`fold_books`]), with
+//! two differences: a value the user gave either book wins, and where sync refuses to declare
+//! the two one record the fold is undone and nothing is deleted. It is tried again by a later
+//! pass. In a library that syncs every device then holds one book with everything of both.
+//!
+//! Where two of the books sharing an identifier carry ISBNs of different books, none of them is
+//! joined: they stay apart and are listed as possible duplicates.
+
+use std::collections::BTreeSet;
+
+use sqlx::SqliteConnection;
+
+use super::books::{Fold, fold_books};
+use super::identifiers::{self, Shared};
+use super::{MergeReport, Survivors};
+use crate::error::Result;
+
+/// Most pairs one pass joins.
+pub(crate) const MOST_JOINS: usize = 64;
+/// Most pairs one pass tries, joined or refused.
+pub(crate) const MOST_TRIES: usize = 256;
+/// Shared identifiers read at once while a pass looks for pairs to join.
+const PAGE: usize = 256;
+
+/// What to do with a fold that fails for a reason other than sync refusing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnError {
+    /// Return the error; the caller's transaction is to be rolled back.
+    Stop,
+    /// Undo that fold, say so in the log, and go on: a sync must not stop for it.
+    Skip,
+}
+
+/// What one pass did.
+#[derive(Debug, Default)]
+pub(crate) struct Joined {
+    /// Pairs made one.
+    pub joined: usize,
+    /// The books that remain of them.
+    pub remains: BTreeSet<i64>,
+    /// Cover files no book names any longer.
+    pub orphaned_covers: Vec<String>,
+}
+
+/// Joins, in the caller's transaction, each pair of books in the library sharing a joining
+/// identifier; with `only`, just the identifiers that book holds. Groups that cannot be joined
+/// are passed over without counting towards [`MOST_TRIES`], so they never hide one that can.
+pub(crate) async fn join(
+    conn: &mut SqliteConnection,
+    only: Option<i64>,
+    on_error: OnError,
+) -> Result<Joined> {
+    let mut done = Joined::default();
+    let mut tries = 0;
+    let mut after: Option<(String, String)> = None;
+    let mut survivors: Option<Survivors> = None;
+    'pages: loop {
+        let cursor = after.as_ref().map(|(s, v)| (s.as_str(), v.as_str()));
+        let page = identifiers::shared(&mut *conn, only, cursor, PAGE).await?;
+        let Some(last) = page.last() else { break };
+        after = Some((last.scheme.clone(), last.value.clone()));
+        let more = page.len() == PAGE;
+        for listed in page {
+            // ISBNs are only ever added by a join, so a group in conflict stays in conflict.
+            if listed.isbns_conflict() {
+                continue;
+            }
+            // Read again: a join earlier in this pass may have moved or merged its books.
+            let group = holders(conn, &listed.scheme, &listed.value).await?;
+            if group.books.len() < 2 || group.isbns_conflict() {
+                continue;
+            }
+            if survivors.is_none() {
+                survivors = Some(Survivors::of(&mut *conn).await?);
+            }
+            let Some(survivors) = &survivors else {
+                continue;
+            };
+            let mut ranked = Vec::with_capacity(group.books.len());
+            for &id in &group.books {
+                ranked.push((survivors.rank(conn, "books", id).await?, id));
+            }
+            ranked.sort();
+            let mut keep = ranked[0].1;
+            for &(_, other) in &ranked[1..] {
+                if done.joined >= MOST_JOINS || tries >= MOST_TRIES {
+                    break 'pages;
+                }
+                tries += 1;
+                if let Some(report) = join_pair(conn, keep, other, on_error).await? {
+                    done.joined += 1;
+                    done.remains.remove(&keep);
+                    done.remains.remove(&other);
+                    done.remains.insert(report.remains);
+                    done.orphaned_covers.extend(report.orphaned_cover);
+                    keep = report.remains;
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// The live books holding one identifier, as they stand now.
+async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Result<Shared> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT b.id, b.isbn_10, b.isbn_13 FROM item_identifiers i
+           JOIN books b ON b.id = i.book_id
+          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
+          ORDER BY b.id",
+    )
+    .bind(scheme)
+    .bind(value)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Shared {
+        scheme: scheme.to_owned(),
+        value: value.to_owned(),
+        books: rows.iter().map(|r| r.0).collect(),
+        isbns: rows.into_iter().map(|(_, a, b)| (a, b)).collect(),
+    })
+}
+
+/// Folds `other` into `keep` inside a savepoint, undone where sync refuses (`None`), and where
+/// the fold fails and `on_error` says to go on.
+async fn join_pair(
+    conn: &mut SqliteConnection,
+    keep: i64,
+    other: i64,
+    on_error: OnError,
+) -> Result<Option<MergeReport>> {
+    sqlx::query("SAVEPOINT bookmole_same_item")
+        .execute(&mut *conn)
+        .await?;
+    let folded = fold_books(&mut *conn, other, keep, Fold::Join).await;
+    if let Ok(Some(report)) = folded {
+        sqlx::query("RELEASE bookmole_same_item")
+            .execute(&mut *conn)
+            .await?;
+        return Ok(Some(report));
+    }
+    // A failure of the kernel's can have ended the transaction, and the savepoint with it.
+    let undone = undo(conn).await;
+    match folded {
+        Ok(_) => {
+            undone?;
+            tracing::debug!(keep, other, "not made one; left as two");
+            Ok(None)
+        }
+        Err(e) if on_error == OnError::Skip && undone.is_ok() => {
+            tracing::warn!(
+                keep,
+                other,
+                class = ?crate::ErrorClass::from(&e),
+                "two books sharing an identifier were not made one"
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn undo(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query("ROLLBACK TO bookmole_same_item")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("RELEASE bookmole_same_item")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+impl super::Storage {
+    /// Gives book `book_id` an identifier and joins it with the books sharing one, in one
+    /// transaction: either both happen or neither does.
+    pub(crate) async fn link_and_join(
+        &self,
+        book_id: i64,
+        scheme: &str,
+        value: &str,
+        source: super::Source,
+    ) -> Result<Joined> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        identifiers::link_in(&mut tx, book_id, scheme, value, source).await?;
+        let joined = join(&mut tx, Some(book_id), OnError::Stop).await?;
+        tx.commit().await?;
+        Ok(joined)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::Connection;
+
+    use super::*;
+    use crate::book::Book;
+    use crate::storage::{NewHighlight, Source, Storage};
+
+    async fn synced() -> Storage {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        crate::sync::replica()
+            .unwrap()
+            .install(&mut s.pool().acquire().await.unwrap())
+            .await
+            .unwrap();
+        s
+    }
+
+    async fn paper(s: &Storage, title: &str, isbn_13: Option<&str>, doi: &str) -> i64 {
+        let id = s
+            .upsert_book(
+                &Book {
+                    title: Some(title.into()),
+                    isbn_13: isbn_13.map(Into::into),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        s.link_item_identifier(id, "doi", doi, Source::User)
+            .await
+            .unwrap();
+        s.insert_highlight(id, &passage(&format!("Marked in {title}.")))
+            .await
+            .unwrap();
+        id
+    }
+
+    fn passage(text: &str) -> NewHighlight {
+        NewHighlight {
+            text: text.into(),
+            chapter: None,
+            page: None,
+            pos0: None,
+            pos1: None,
+            ko_datetime: None,
+            ko_datetime_updated: None,
+            color: None,
+            note: None,
+            source: "manual".into(),
+        }
+    }
+
+    async fn pass(s: &Storage) -> Joined {
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let joined = join(&mut tx, None, OnError::Stop).await.unwrap();
+        tx.commit().await.unwrap();
+        joined
+    }
+
+    async fn scalar(s: &Storage, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(s.pool()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn books_sharing_a_doi_are_made_one_once_whether_the_library_syncs_or_not() {
+        for s in [
+            Storage::connect("sqlite::memory:").await.unwrap(),
+            synced().await,
+        ] {
+            let first = paper(&s, "Middlemarch", None, "10.5555/same").await;
+            paper(
+                &s,
+                "Middlemarch, again",
+                Some("9780141439549"),
+                "10.5555/same",
+            )
+            .await;
+            let joined = pass(&s).await;
+            assert_eq!(joined.joined, 1);
+            assert_eq!(joined.remains.iter().copied().collect::<Vec<_>>(), [first]);
+            assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 1);
+            assert_eq!(scalar(&s, "SELECT count(*) FROM highlights").await, 2);
+            assert_eq!(scalar(&s, "SELECT count(*) FROM item_identifiers").await, 1);
+            let book = s.get_book(first).await.unwrap().unwrap();
+            assert_eq!(book.isbn_13.as_deref(), Some("9780141439549"));
+            assert_eq!(pass(&s).await.joined, 0, "nothing left to join");
+        }
+    }
+
+    /// Where any two of the books sharing an identifier carry ISBNs of different books, none of
+    /// them is joined, not even the one without an ISBN.
+    #[tokio::test]
+    async fn a_group_with_two_isbns_of_different_books_is_left_whole() {
+        let s = synced().await;
+        paper(&s, "Middlemarch", Some("9780141439549"), "10.5555/same").await;
+        paper(&s, "Middlemarch, a study", None, "10.5555/same").await;
+        paper(&s, "Romola", Some("9780140434705"), "10.5555/same").await;
+        assert_eq!(pass(&s).await.joined, 0);
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 3);
+        let found = s.possible_duplicates().await.unwrap();
+        assert_eq!(found.books.len(), 1, "{found:?}");
+        assert_eq!(found.books[0].book_ids.len(), 3);
+    }
+
+    /// A fold sync refuses is undone whole, the moves before it included, and nothing deleted.
+    #[tokio::test]
+    async fn a_refused_join_changes_nothing() {
+        let s = synced().await;
+        let a = paper(&s, "Middlemarch", Some("9780141439549"), "10.5555/same").await;
+        let b = paper(&s, "Romola", Some("9780140434705"), "10.5555/same").await;
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        assert!(
+            join_pair(&mut tx, a, b, OnError::Stop)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tx.commit().await.unwrap();
+        drop(conn);
+        for id in [a, b] {
+            assert!(s.get_book(id).await.unwrap().is_some());
+            assert_eq!(s.list_highlights(id).await.unwrap().len(), 1);
+            assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
+        }
+    }
+
+    /// More groups that can never be joined than a pass looks at in one page, or tries, do not
+    /// keep a pass from the one group after them that can.
+    #[tokio::test]
+    async fn groups_that_cannot_be_joined_never_hide_one_that_can() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let unjoinable = PAGE.max(MOST_TRIES) + 40;
+        let mut tx = s.pool().begin().await.unwrap();
+        for n in 0..unjoinable {
+            for side in ["a", "b"] {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO books (title, isbn_13, created_at, last_modified)
+                     VALUES (?1, ?1, 0, 0) RETURNING id",
+                )
+                .bind(format!("{side}{n:05}"))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+                     VALUES (?, 'doi', ?, 'user', 0)",
+                )
+                .bind(id)
+                .bind(format!("10.5555/a{n:05}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        let keep = paper(&s, "Middlemarch", None, "10.5555/z").await;
+        paper(&s, "Middlemarch, again", None, "10.5555/z").await;
+        let joined = pass(&s).await;
+        assert_eq!(joined.joined, 1);
+        assert!(joined.remains.contains(&keep));
+        assert_eq!(
+            scalar(&s, "SELECT count(*) FROM books").await,
+            i64::try_from(2 * unjoinable + 1).unwrap()
+        );
+    }
+
+    /// A fold that fails for another reason than a refusal stops a link, which then leaves
+    /// nothing, and is passed over by a sync's pass, which goes on.
+    #[tokio::test]
+    async fn a_failing_fold_leaves_a_link_undone_and_a_sync_going_on() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let a = paper(&s, "Middlemarch", None, "10.5555/same").await;
+        let b = s
+            .upsert_book(
+                &Book {
+                    title: Some("Middlemarch, again".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        s.insert_highlight(b, &passage("Marked again."))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TEMP TRIGGER bookmole_fail BEFORE UPDATE OF book_id ON main.highlights
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .execute(s.pool())
+        .await
+        .unwrap();
+        assert!(
+            s.link_and_join(b, "doi", "10.5555/same", Source::User)
+                .await
+                .is_err()
+        );
+        assert!(s.item_identifiers(b).await.unwrap().is_empty(), "no link");
+
+        s.link_item_identifier(b, "doi", "10.5555/same", Source::User)
+            .await
+            .unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let joined = join(&mut tx, None, OnError::Skip).await.unwrap();
+        assert_eq!(joined.joined, 0);
+        tx.commit().await.unwrap();
+        drop(conn);
+        for id in [a, b] {
+            assert_eq!(s.list_highlights(id).await.unwrap().len(), 1);
+            assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
+        }
+    }
+
+    /// One pass joins a chain: one book shares a DOI with a second, which shares an arXiv id
+    /// with a third.
+    #[tokio::test]
+    async fn a_chain_of_shared_identifiers_is_one_book() {
+        let s = synced().await;
+        let x = paper(&s, "Middlemarch", None, "10.5555/x").await;
+        let y = paper(&s, "Middlemarch, preprint", None, "10.5555/x").await;
+        let z = paper(&s, "Middlemarch, notes", None, "10.5555/z").await;
+        for id in [y, z] {
+            s.link_item_identifier(id, "arxiv", "2401.00001", Source::User)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pass(&s).await.joined, 2);
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 1);
+        let remains = scalar(&s, "SELECT id FROM books").await;
+        assert!([x, y, z].contains(&remains));
+        assert_eq!(s.list_highlights(remains).await.unwrap().len(), 3);
+        let held: Vec<String> = s
+            .item_identifiers(remains)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.value)
+            .collect();
+        assert_eq!(held, ["2401.00001", "10.5555/x", "10.5555/z"]);
+    }
+
+    /// A value the user gave the book that does not remain wins over a provider's on the book
+    /// that does, and keeps its `user` claim; and the other way round.
+    #[tokio::test]
+    async fn a_join_keeps_what_the_user_gave_either_book() {
+        let s = synced().await;
+        let older = paper(&s, "Middlemarch", None, "10.5555/x").await;
+        let newer = paper(&s, "Middlemarch, preprint", None, "10.5555/x").await;
+        s.enrich_book(
+            older,
+            &Book {
+                title: Some("A Study of Provincial Life".into()),
+                kind: Some("paper".into()),
+                page_count: Some(12),
+                ..Default::default()
+            },
+            Some(Source::OpenLibrary),
+        )
+        .await
+        .unwrap();
+        s.enrich_book(
+            newer,
+            &Book {
+                title: Some("Middlemarch".into()),
+                kind: Some("book".into()),
+                ..Default::default()
+            },
+            Some(Source::User),
+        )
+        .await
+        .unwrap();
+        s.enrich_book(
+            newer,
+            &Book {
+                page_count: Some(900),
+                ..Default::default()
+            },
+            Some(Source::GoogleBooks),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pass(&s).await.joined, 1);
+        let book = s.get_book(older).await.unwrap().unwrap();
+        assert_eq!(book.title.as_deref(), Some("Middlemarch"));
+        assert_eq!(book.kind.as_deref(), Some("book"));
+        assert_eq!(
+            book.page_count,
+            Some(12),
+            "neither the user's: the kept book's"
+        );
+        let sources: Vec<(String, String)> = s
+            .field_provenance(older)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.field, f.source))
+            .filter(|(f, _)| ["title", "kind", "page_count"].contains(&f.as_str()))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                ("kind".to_string(), "user".to_string()),
+                ("page_count".to_string(), "openlibrary".to_string()),
+                ("title".to_string(), "user".to_string()),
+            ]
+        );
+    }
+}

@@ -820,8 +820,77 @@ pub(super) async fn either_shown(
     .await?)
 }
 
+/// A fold of two books made on another device, as it arrives here: the row kept, the record it
+/// stands for, and whether either book was out of Recently deleted here before.
+#[derive(Debug, Clone)]
+pub(crate) struct ArrivedFold {
+    kept: i64,
+    gid: fongo_sync_sqlite::core::Gid,
+    either_shown: bool,
+}
+
+/// The folds an apply that wrote `touched` brought in: a book row given up and the row kept for
+/// the two, under one record.
+pub(crate) fn folds_in(
+    touched: &[fongo_sync_sqlite::Touched],
+    before: &BeforeApply,
+) -> Vec<ArrivedFold> {
+    let books: Vec<&fongo_sync_sqlite::Touched> =
+        touched.iter().filter(|t| t.collection == "books").collect();
+    let mut folds = Vec::new();
+    for gone in books.iter().filter(|t| t.deleted) {
+        let Some(given_up) = first_key(&gone.key) else {
+            continue;
+        };
+        let kept = books
+            .iter()
+            .filter(|t| !t.deleted && t.gid == gone.gid)
+            .find_map(|t| first_key(&t.key))
+            .filter(|&k| k != given_up);
+        if let Some(kept) = kept {
+            folds.push(ArrivedFold {
+                kept,
+                gid: gone.gid,
+                either_shown: !before.removed.contains(&given_up)
+                    || !before.removed.contains(&kept),
+            });
+        }
+    }
+    folds
+}
+
+/// A fold made elsewhere keeps the book in the library if either of the two was here, as a fold
+/// made here does ([`either_shown`]), where what puts it in Recently deleted is a removal this
+/// device wrote before hearing of the fold. A removal written elsewhere, which may have been
+/// made after the fold, stands. Called once a pull has read the whole log, so a later removal
+/// is known.
+pub(crate) async fn keep_folds_shown(
+    conn: &mut sqlx::SqliteConnection,
+    replica: &fongo_sync_sqlite::Replica,
+    folds: &[ArrivedFold],
+) -> Result<()> {
+    for fold in folds.iter().filter(|f| f.either_shown) {
+        let removed: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
+                .bind(fold.kept)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if !matches!(removed, Some(Some(_))) {
+            continue;
+        }
+        let ours = replica
+            .written_here(&mut *conn, "books", fold.gid, &["removed_at"])
+            .await
+            .map_err(crate::sync::kernel)?;
+        if ours == Some(true) {
+            shown_if(conn, fold.kept, true).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Brings the book that remains of a fold out of Recently deleted when [`either_shown`] said so.
-pub(super) async fn shown_if(
+pub(crate) async fn shown_if(
     conn: &mut sqlx::SqliteConnection,
     book: i64,
     shown: bool,

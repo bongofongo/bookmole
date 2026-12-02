@@ -1064,152 +1064,19 @@ impl Storage {
     /// that another device made before hearing of the fold, which must be made again, while an
     /// edit made after it stands.
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
-        let mut report = MergeReport {
-            remains: dst,
-            ..MergeReport::default()
-        };
         if src == dst {
             // Not an error: merging a book into itself is already true, and proceeding would delete it.
-            report.src_existed = self.get_book(src).await?.is_some();
-            return Ok(report);
+            return Ok(MergeReport {
+                remains: dst,
+                src_existed: self.get_book(src).await?.is_some(),
+                ..MergeReport::default()
+            });
         }
-
-        // Nothing below may call back through `self`: an in-memory Storage has one connection and would
-        // deadlock. Immediate: a read before the write would otherwise fail at once on a sync's lock.
+        // Immediate: a read before the write would otherwise fail at once on a sync's lock.
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-
-        let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
-        let Some(keep_row) = sqlx::query(&sql).bind(dst).fetch_optional(&mut *tx).await? else {
-            // Nothing stored tells a repeat of a fold that kept `src`'s row from a wrong id.
-            let src_here = sqlx::query_scalar::<_, i64>("SELECT 1 FROM books WHERE id = ?")
-                .bind(src)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some();
-            return Err(EngineError::NotFound(if src_here {
-                format!(
-                    "book id {dst}; if it was already folded together with book {src}, \
-                     book {src} is the one that remains"
-                )
-            } else {
-                format!("book id {dst}")
-            }));
-        };
-        let keep = row_to_book(&keep_row)?;
-        let Some(other_row) = sqlx::query(&sql).bind(src).fetch_optional(&mut *tx).await? else {
-            // Already merged or never existed: an empty report makes merging twice equal merging once.
-            return Ok(report);
-        };
-        let other = row_to_book(&other_row)?;
-        report.src_existed = true;
-
-        let (stays, goes) = super::survivor(&mut tx, "books", dst, src).await?;
-        report.remains = stays;
-        let covers = merged_covers(&mut tx, dst, src).await?;
-        let shown = move_dependents(&mut tx, goes, stays, dst, &mut report).await?;
-
-        // Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and
-        // every field `dst` says when `src`'s row remains and takes `dst`'s details.
-        if stays == dst {
-            field_provenance::move_claims(&mut tx, goes, stays, &gap_fields(&keep, &other)).await?;
-        } else {
-            let mut said = fields_said(&keep);
-            said.push("sort_title");
-            field_provenance::take_claims(&mut tx, goes, stays, &said).await?;
-        }
-
-        // `goes` before the remaining row's details: isbn_10 and isbn_13 are UNIQUE, so the
-        // remaining row cannot take an ISBN `goes` still holds.
-        let created: i64 = sqlx::query_scalar("SELECT created_at FROM books WHERE id = ?")
-            .bind(stays)
-            .fetch_one(&mut *tx)
-            .await?;
-        let declared = super::fold_away(&mut tx, "books", stays, goes).await?;
-
-        // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
-        // off; both books are ours. Once declared one, the remaining row shows each field's latest
-        // write of either book, so `dst`'s values are written over it before `src` fills the gaps.
-        let writes: &[(Winner, &Book)] = if declared {
-            &[(Winner::Incoming, &keep), (Winner::Stored, &other)]
-        } else if stays == dst {
-            &[(Winner::Stored, &other)]
-        } else {
-            &[(Winner::Incoming, &keep)]
-        };
-        let (modified, id_param) = tail_params();
-        for &(winner, incoming) in writes {
-            let write = format!(
-                "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
-                merge_set(winner, false, |i, _| format!("?{}", i + 1))
-            );
-            bind_merge_columns(sqlx::query(&write), incoming)?
-                .bind(now_unix())
-                .bind(stays)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if declared {
-            sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
-                .bind(created)
-                .bind(stays)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if stays != dst {
-            // Kept only where `dst`'s claim on it came along; otherwise re-derived below.
-            sqlx::query("UPDATE books SET sort_title = ? WHERE id = ?")
-                .bind(&keep.sort_title)
-                .bind(stays)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        // Cover metrics describe the file they were measured from, so they come with it from the
-        // row removed.
-        let cover_from = if keep.cover_path.is_some() {
-            &keep
-        } else {
-            &other
-        };
-        if cover_from.id == Some(goes) && cover_from.cover_path.is_some() {
-            sqlx::query(
-                "UPDATE books SET cover_width = ?1, cover_height = ?2, cover_accent = ?3,
-                        cover_thumb_path = ?4 WHERE id = ?5",
-            )
-            .bind(cover_from.cover_width)
-            .bind(cover_from.cover_height)
-            .bind(cover_from.cover_accent)
-            .bind(cover_from.cover_thumb_path.clone())
-            .bind(stays)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Covers are content-addressed, so another book may share `src`'s file; only report a path nothing
-        // else references.
-        if keep.cover_path.is_some()
-            && let Some(src_cover) = &other.cover_path
-        {
-            let others: i64 = sqlx::query_scalar("SELECT count(*) FROM books WHERE cover_path = ?")
-                .bind(src_cover)
-                .fetch_one(&mut *tx)
-                .await?;
-            // A file the merged book still names as a cover sync carries is not orphaned.
-            let named = [&covers.0, &covers.1]
-                .into_iter()
-                .flatten()
-                .any(|r| super::synced::shows(Some(src_cover), r));
-            if others == 0 && !named {
-                report.orphaned_cover = Some(src_cover.clone());
-            }
-        }
-
-        write_covers(&mut tx, stays, &covers).await?;
-        super::removals::shown_if(&mut tx, stays, shown).await?;
-
-        // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
-        refresh_sort_keys(&mut tx, stays).await?;
-
+        let report = fold_books(&mut tx, src, dst, Fold::Manual)
+            .await?
+            .ok_or_else(|| EngineError::Other("a fold by hand was refused".into()))?;
         tx.commit().await?;
         Ok(report)
     }
@@ -1679,6 +1546,255 @@ impl Storage {
 /// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
 /// of Recently deleted before anything moved; the fold restores the remaining row only after its
 /// declaration and field writes, since a declared row shows each field's latest write.
+/// How a fold of two books ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fold {
+    /// The reader's ([`Storage::merge_books`]): `dst`'s details win, and where sync refuses, the
+    /// row removed is deleted.
+    Manual,
+    /// Two books found to be one item: a value the user gave either book wins over one they did
+    /// not, then `dst`'s; where sync refuses, the fold returns `None` for the caller to undo.
+    Join,
+}
+
+/// [`Storage::merge_books`] on a connection in the caller's transaction, `src != dst`.
+pub(crate) async fn fold_books(
+    conn: &mut SqliteConnection,
+    src: i64,
+    dst: i64,
+    how: Fold,
+) -> Result<Option<MergeReport>> {
+    let mut report = MergeReport {
+        remains: dst,
+        ..MergeReport::default()
+    };
+    let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
+    let Some(keep_row) = sqlx::query(&sql)
+        .bind(dst)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        // Nothing stored tells a repeat of a fold that kept `src`'s row from a wrong id.
+        let src_here = sqlx::query_scalar::<_, i64>("SELECT 1 FROM books WHERE id = ?")
+            .bind(src)
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some();
+        return Err(EngineError::NotFound(if src_here {
+            format!(
+                "book id {dst}; if it was already folded together with book {src}, \
+                 book {src} is the one that remains"
+            )
+        } else {
+            format!("book id {dst}")
+        }));
+    };
+    let Some(other_row) = sqlx::query(&sql)
+        .bind(src)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        // Already merged or never existed: an empty report makes merging twice equal merging once.
+        return Ok(Some(report));
+    };
+    let other = row_to_book(&other_row)?;
+    let (keep, user_wins) = kept_details(conn, row_to_book(&keep_row)?, &other, how).await?;
+    report.src_existed = true;
+
+    let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
+    report.remains = stays;
+    let covers = merged_covers(conn, dst, src).await?;
+    let shown = move_dependents(conn, goes, stays, dst, &mut report).await?;
+
+    move_field_claims(conn, (goes, stays, dst), &keep, &other, &user_wins).await?;
+
+    // `goes` before the remaining row's details: isbn_10 and isbn_13 are UNIQUE, so the
+    // remaining row cannot take an ISBN `goes` still holds.
+    let created: i64 = sqlx::query_scalar("SELECT created_at FROM books WHERE id = ?")
+        .bind(stays)
+        .fetch_one(&mut *conn)
+        .await?;
+    let declared = match how {
+        Fold::Manual => super::fold_away(conn, "books", stays, goes).await?,
+        Fold::Join => match super::fold_away_unless_refused(conn, "books", stays, goes).await? {
+            Some(declared) => declared,
+            None => return Ok(None),
+        },
+    };
+
+    // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
+    // off; both books are ours. Once declared one, the remaining row shows each field's latest
+    // write of either book, so `dst`'s values are written over it before `src` fills the gaps.
+    // A join writes `keep` whole either way: it may hold values of `src`'s the user gave.
+    let writes: &[(Winner, &Book)] = if declared || how == Fold::Join {
+        &[(Winner::Incoming, &keep), (Winner::Stored, &other)]
+    } else if stays == dst {
+        &[(Winner::Stored, &other)]
+    } else {
+        &[(Winner::Incoming, &keep)]
+    };
+    let (modified, id_param) = tail_params();
+    for &(winner, incoming) in writes {
+        let write = format!(
+            "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
+            merge_set(winner, false, |i, _| format!("?{}", i + 1))
+        );
+        bind_merge_columns(sqlx::query(&write), incoming)?
+            .bind(now_unix())
+            .bind(stays)
+            .execute(&mut *conn)
+            .await?;
+    }
+    if declared {
+        sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
+            .bind(created)
+            .bind(stays)
+            .execute(&mut *conn)
+            .await?;
+    }
+    if stays != dst {
+        // Kept only where `dst`'s claim on it came along; otherwise re-derived below.
+        sqlx::query("UPDATE books SET sort_title = ? WHERE id = ?")
+            .bind(&keep.sort_title)
+            .bind(stays)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    carry_cover_metrics(conn, &keep, &other, goes, stays).await?;
+
+    // Covers are content-addressed, so another book may share `src`'s file; only report a path nothing
+    // else references.
+    if keep.cover_path.is_some()
+        && let Some(src_cover) = &other.cover_path
+    {
+        let others: i64 = sqlx::query_scalar("SELECT count(*) FROM books WHERE cover_path = ?")
+            .bind(src_cover)
+            .fetch_one(&mut *conn)
+            .await?;
+        // A file the merged book still names as a cover sync carries is not orphaned.
+        let named = [&covers.0, &covers.1]
+            .into_iter()
+            .flatten()
+            .any(|r| super::synced::shows(Some(src_cover), r));
+        if others == 0 && !named {
+            report.orphaned_cover = Some(src_cover.clone());
+        }
+    }
+
+    write_covers(conn, stays, &covers).await?;
+    super::removals::shown_if(conn, stays, shown).await?;
+
+    // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
+    refresh_sort_keys(conn, stays).await?;
+
+    Ok(Some(report))
+}
+
+/// What a fold keeps of `keep` (`dst`'s row), and, for a join, the columns whose values it takes
+/// from `other` (`src`'s) because the user gave them there and not on `keep`.
+async fn kept_details(
+    conn: &mut SqliteConnection,
+    mut keep: Book,
+    other: &Book,
+    how: Fold,
+) -> Result<(Book, Vec<&'static str>)> {
+    let (Some(src), Some(dst)) = (other.id, keep.id) else {
+        return Ok((keep, Vec::new()));
+    };
+    let user_wins = match how {
+        Fold::Manual => Vec::new(),
+        Fold::Join => only_user_owned(conn, src, dst).await?,
+    };
+    for col in &user_wins {
+        if let Some(rule) = MERGE_RULES.iter().find(|r| r.col == *col) {
+            match rule.federated {
+                Federated::Fill(take) | Federated::Prefer(_, take) | Federated::WithPair(take) => {
+                    take(&mut keep, other);
+                }
+                Federated::Local => {}
+            }
+        }
+    }
+    Ok((keep, user_wins))
+}
+
+/// Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and every
+/// field `dst` says when `src`'s row remains and takes `dst`'s details. A join's user-owned
+/// values keep their `user` claims, wherever they were.
+async fn move_field_claims(
+    conn: &mut SqliteConnection,
+    (goes, stays, dst): (i64, i64, i64),
+    keep: &Book,
+    other: &Book,
+    user_wins: &[&'static str],
+) -> Result<()> {
+    if stays == dst {
+        field_provenance::move_claims(conn, goes, stays, &gap_fields(keep, other)).await?;
+        field_provenance::take_claims(conn, goes, stays, user_wins).await
+    } else {
+        let mut said = fields_said(keep);
+        said.retain(|f| !user_wins.contains(f));
+        said.push("sort_title");
+        field_provenance::take_claims(conn, goes, stays, &said).await
+    }
+}
+
+/// Cover metrics describe the file they were measured from, so they come with it from the row
+/// removed.
+async fn carry_cover_metrics(
+    conn: &mut SqliteConnection,
+    keep: &Book,
+    other: &Book,
+    goes: i64,
+    stays: i64,
+) -> Result<()> {
+    let cover_from = if keep.cover_path.is_some() {
+        keep
+    } else {
+        other
+    };
+    if cover_from.id == Some(goes) && cover_from.cover_path.is_some() {
+        sqlx::query(
+            "UPDATE books SET cover_width = ?1, cover_height = ?2, cover_accent = ?3,
+                    cover_thumb_path = ?4 WHERE id = ?5",
+        )
+        .bind(cover_from.cover_width)
+        .bind(cover_from.cover_height)
+        .bind(cover_from.cover_accent)
+        .bind(cover_from.cover_thumb_path.clone())
+        .bind(stays)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The merge columns the user owns on `src` and not on `dst`, either half of a pair counting for
+/// both, so a pair moves whole.
+async fn only_user_owned(
+    conn: &mut SqliteConnection,
+    src: i64,
+    dst: i64,
+) -> Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for rule in MERGE_RULES.iter() {
+        if matches!(rule.federated, Federated::Local) {
+            continue;
+        }
+        let halves = std::iter::once(rule.col).chain(rule.pair);
+        let (mut on_src, mut on_dst) = (false, false);
+        for col in halves {
+            on_src |= field_provenance::user_owns_now(conn, src, col).await?;
+            on_dst |= field_provenance::user_owns_now(conn, dst, col).await?;
+        }
+        if on_src && !on_dst {
+            out.push(rule.col);
+        }
+    }
+    Ok(out)
+}
+
 /// `keep` is the book of the two whose details the fold keeps.
 async fn move_dependents(
     conn: &mut SqliteConnection,
