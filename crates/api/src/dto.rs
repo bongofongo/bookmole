@@ -95,6 +95,11 @@ pub struct BookDto {
     pub series: Option<String>,
     #[serde(default)]
     pub series_index: Option<f64>,
+    /// What the item is (`book`, `paper`, `chapter`, ...), lowercase; `null` when not known. A
+    /// kind a client has no name for is still a valid one, shown as a generic item.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub kind: Option<String>,
     /// Cover a grid should load: the thumbnail if one exists, else the original, else absent.
     /// Read-only.
     #[serde(default)]
@@ -206,6 +211,7 @@ impl From<Book> for BookDto {
             subjects,
             series,
             series_index,
+            kind,
             cover_width: _,
             cover_height: _,
             cover_accent: _,
@@ -240,6 +246,7 @@ impl From<Book> for BookDto {
             subjects,
             series,
             series_index,
+            kind,
             cover_shelf_path,
             cover_aspect,
             cover_accent,
@@ -292,6 +299,7 @@ impl From<BookDto> for Book {
             subjects: d.subjects,
             series: d.series,
             series_index: d.series_index,
+            kind: d.kind,
             // Cover dimensions are not on the wire: `Storage::set_cover` writes them with the file or not
             // at all.
             cover_width: None,
@@ -1240,6 +1248,7 @@ impl From<Book> for BookFaceDto {
             subjects: _,
             series: _,
             series_index: _,
+            kind: _,
             cover_width: _,
             cover_height: _,
             cover_accent: _,
@@ -8708,6 +8717,9 @@ pub enum BooksAlikeDto {
     TitleAndAuthor,
     OpenLibraryId,
     GoogleBooksId,
+    /// The same DOI or arXiv id, on books that were not made one: they carry ISBNs of different
+    /// books, or sync refused.
+    SameIdentifier,
 }
 
 /// A kind of row `MarkNotDuplicates` marks.
@@ -8773,6 +8785,7 @@ impl From<PossibleDuplicates> for PossibleDuplicatesDto {
                             BooksAlike::TitleAndAuthor => BooksAlikeDto::TitleAndAuthor,
                             BooksAlike::OpenLibraryId => BooksAlikeDto::OpenLibraryId,
                             BooksAlike::GoogleBooksId => BooksAlikeDto::GoogleBooksId,
+                            BooksAlike::SameIdentifier => BooksAlikeDto::SameIdentifier,
                         })
                         .collect(),
                 })
@@ -8835,6 +8848,7 @@ mod tests {
             subjects: vec!["Fiction / Literary".into()],
             series: Some("Dune".into()),
             series_index: Some(2.0),
+            kind: Some("paper".into()),
             cover_width: Some(600),
             cover_height: Some(900),
             cover_accent: Some(0x00a0_2020),
@@ -8872,6 +8886,7 @@ mod tests {
         assert_eq!(back.subjects, book.subjects);
         assert_eq!(back.series, book.series);
         assert_eq!(back.series_index, book.series_index);
+        assert_eq!(back.kind, book.kind);
         // Storage stamps these; a client must not be able to backdate a row.
         assert_eq!(back.created_at, None);
         assert_eq!(back.last_modified, None);

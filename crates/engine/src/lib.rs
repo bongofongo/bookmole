@@ -25,9 +25,11 @@ pub mod folders;
 pub mod goodreads;
 pub mod highlight_origin;
 pub mod history;
+pub mod identifiers;
 pub mod images;
 pub mod kindle_clippings;
 pub mod kindle_notebook;
+pub mod kinds;
 pub mod ko_statistics;
 pub mod koreader;
 pub mod library;
@@ -159,14 +161,14 @@ pub use storage::imported_identity_hash;
 pub use storage::{
     ActivitySummary, AnnotationAlternative, BookDuplicates, BookFile, BookFilter, BookMatch,
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
-    DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, LibraryScope,
-    MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
-    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS,
-    RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
-    ReadingDuplicates, ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort,
-    ReadingYears, ReadingsAlike, RefillReport, RemovedBook, ResurfaceReason, Resurfaced,
-    ResurfacedPassage, SearchHit, SearchSource, Setting, Source, StatusFilter, Storage,
-    parse_local_date,
+    DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, ItemField,
+    ItemIdentifier, ItemSuggestion, LibraryScope, MergeReport, Moment, MomentKind, MonthActivity,
+    NewHighlight, NewReadingEvent, NoteCitations, NoteRecord, NoteScope, OutgoingLink,
+    PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS, RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating,
+    RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates, ReadingEvent, ReadingFilter,
+    ReadingQuery, ReadingRow, ReadingSort, ReadingYears, ReadingsAlike, RefillReport, RemovedBook,
+    ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit, SearchSource, Setting, Source,
+    StatusFilter, Storage, parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 pub use storage::{GoneBook, LeftBookFile, RemovalNotice, RemovalNoticeKind};
@@ -1077,7 +1079,9 @@ impl Engine {
         book: &Book,
         claims: &[(&'static str, storage::Source)],
     ) -> Result<Book> {
-        let id = self.storage.upsert_book_attributed(book, claims).await?;
+        let mut book = book.clone();
+        kinds::normalise_in(&mut book)?;
+        let id = self.storage.upsert_book_attributed(&book, claims).await?;
         self.storage
             .get_book(id)
             .await?
@@ -1297,6 +1301,9 @@ impl Engine {
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
+        let mut fields = fields.clone();
+        kinds::normalise_in(&mut fields)?;
+        let fields = &fields;
         self.storage
             .enrich_book(book_id, fields, Some(Source::User))
             .await?;
@@ -2599,13 +2606,64 @@ impl Engine {
 
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         let report = self.storage.merge_books(src, dst).await?;
+        self.after_merge(&report).await;
+        Ok(report)
+    }
+
+    async fn after_merge(&self, report: &MergeReport) {
         self.follow_book_in_store(report.remains).await;
         if let Some(cover) = &report.orphaned_cover {
             let cover = PathBuf::from(cover);
             std::fs::remove_file(images::thumb_path_of(&cover)).ok();
             std::fs::remove_file(cover).ok();
         }
-        Ok(report)
+    }
+
+    /// Gives a book an identifier the reader named (`scheme` as `identifiers` names it, the
+    /// value written any way the scheme accepts), and the identifiers it implies. Where another
+    /// book in the library holds a joining identifier this book now has, the two are made one,
+    /// unless they carry ISBNs of different books. Returns the id of the book that holds it now.
+    pub async fn link_item_identifier(
+        &self,
+        book_id: i64,
+        scheme: &str,
+        value: &str,
+    ) -> Result<i64> {
+        self.refuse_removed(book_id).await?;
+        self.storage
+            .link_item_identifier(book_id, scheme, value, Source::User)
+            .await?;
+        self.join_same_items(book_id).await?;
+        let normal = identifiers::normalise(scheme, value).unwrap_or_default();
+        let holders = self.storage.books_for_identifier(scheme, &normal).await?;
+        Ok(if holders.contains(&book_id) || holders.is_empty() {
+            book_id
+        } else {
+            holders[0]
+        })
+    }
+
+    /// The identifiers a book holds besides its ISBNs.
+    pub async fn item_identifiers(&self, book_id: i64) -> Result<Vec<ItemIdentifier>> {
+        self.storage.item_identifiers(book_id).await
+    }
+
+    async fn join_same_items(&self, book_id: i64) -> Result<()> {
+        let mut conn = self.storage.pool().acquire().await?;
+        let synced = sync::installed(&mut conn).await?;
+        drop(conn);
+        if synced {
+            sync::join_same_items(&self.storage, book_id, Some(&self.config.vault_dir)).await?;
+            return Ok(());
+        }
+        for report in self
+            .storage
+            .join_same_items_here(book_id, sync::MOST_SHARED)
+            .await?
+        {
+            self.after_merge(&report).await;
+        }
+        Ok(())
     }
 
     pub async fn create_note(&self, input: NewNoteInput) -> Result<CreatedNote> {
@@ -3622,9 +3680,11 @@ impl Engine {
         book: &Book,
         claims: &[(&'static str, storage::Source)],
     ) -> Result<Book> {
+        let mut book = book.clone();
+        kinds::normalise_in(&mut book)?;
         let id = self
             .storage
-            .upsert_book_with_first_copy(book, claims, |id| {
+            .upsert_book_with_first_copy(&book, claims, |id| {
                 NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User)
             })
             .await?;

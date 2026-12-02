@@ -148,8 +148,8 @@ pub enum SyncCmd {
     ///
     /// Copies of one book of the same form and tenure; readings of one book finished on one day,
     /// or put down having begun on one day; books without an ISBN under one title and author, or
-    /// one Open Library or Google Books id. Groups marked with `sync not-duplicates` are left
-    /// out. Nothing is changed.
+    /// one Open Library or Google Books id; books sharing a DOI or arXiv id that were not made
+    /// one. Groups marked with `sync not-duplicates` are left out. Nothing is changed.
     Duplicates {
         /// List the groups marked as not duplicates instead
         #[arg(long)]
@@ -1602,10 +1602,7 @@ async fn group_lines(
         }
     }
     if !found.books.is_empty() {
-        lines.push(format!(
-            "books without an ISBN that may be one book{}",
-            how("merge")
-        ));
+        lines.push(format!("books that may be one book{}", how("merge")));
         for g in &found.books {
             let why: Vec<&str> = g
                 .alike
@@ -1614,6 +1611,7 @@ async fn group_lines(
                     BooksAlike::TitleAndAuthor => "same title and author",
                     BooksAlike::OpenLibraryId => "same Open Library id",
                     BooksAlike::GoogleBooksId => "same Google Books id",
+                    BooksAlike::SameIdentifier => "same DOI or arXiv id",
                 })
                 .collect();
             lines.push(format!("  {} ({})", ids(&g.book_ids), why.join(", ")));

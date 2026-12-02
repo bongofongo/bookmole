@@ -11,7 +11,9 @@ mod flashcards;
 mod fts;
 mod highlights;
 mod history;
+pub(crate) mod identifiers;
 mod imported_highlights;
+mod item_fields;
 mod lists;
 mod moments;
 mod note_files;
@@ -58,7 +60,11 @@ pub use fts::{SearchHit, SearchSource};
 pub(crate) use highlights::DeviceDigest;
 pub use highlights::{Highlight, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
+pub use identifiers::ItemIdentifier;
 pub use imported_highlights::imported_identity_hash;
+pub use item_fields::{
+    ItemField, ItemSuggestion, MAX_FIELD_NAME_LEN, MAX_FIELD_VALUE_LEN, MAX_SUGGESTION_LEN,
+};
 pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub(crate) use note_files::{Looked, NoteFileRecord, NoteToWrite, note_bodies_contested};

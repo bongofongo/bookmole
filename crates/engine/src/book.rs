@@ -31,6 +31,9 @@ pub struct Book {
     pub series: Option<String>,
     /// Fractional on purpose: novellas are numbered 0.5 and 1.5.
     pub series_index: Option<f64>,
+    /// What the item is (`book`, `paper`, ...), lowercase; `None` when nothing has said. A kind
+    /// this build has no profile for is kept as written (see `kinds`).
+    pub kind: Option<String>,
     /// Measured by `Storage::set_cover` beside `cover_path`; merges ignore them. `None` means not
     /// measured yet, never "no cover".
     pub cover_width: Option<i64>,

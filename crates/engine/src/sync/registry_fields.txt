@@ -160,3 +160,14 @@ device_names.name
 books.file_cover
 books.reader_cover
 books.removed_at
+books.kind
+item_identifiers.book_id
+item_identifiers.scheme
+item_identifiers.value
+item_identifiers.source
+item_identifiers.created_at
+item_fields.book_id
+item_fields.field
+item_fields.value
+item_fields.source
+item_fields.fetched_at

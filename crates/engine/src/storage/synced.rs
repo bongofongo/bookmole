@@ -276,7 +276,7 @@ fn acceptable(vault: Option<&Path>, file_path: &str) -> bool {
 }
 
 /// The local ids in a key as the change-capture triggers write it: `[7]`, or `[3,7]`.
-pub(super) fn ids(key: &str) -> Vec<i64> {
+pub(crate) fn ids(key: &str) -> Vec<i64> {
     serde_json::from_str::<Vec<serde_json::Value>>(key)
         .unwrap_or_default()
         .iter()

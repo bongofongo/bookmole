@@ -48,6 +48,7 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("removed_at")
             .field("held_isbn")
             .field("rescued_from")
+            .field("kind")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
@@ -55,7 +56,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .local_dependent("device_books", "book_id")
             .local_dependent("cover_backfill", "book_id")
             .local_dependent("book_removals", "book_id")
-            .local_dependent("removal_notices", "book_id"),
+            .local_dependent("removal_notices", "book_id")
+            .local_dependent("item_suggestions", "book_id"),
         Collection::minted("rating_scales", "rating_scales", "id")
             .field("name")
             .field("min")
@@ -240,6 +242,22 @@ pub(crate) fn registry() -> Result<Registry> {
         Collection::natural("books_gone", "books_gone", &["book"])
             .field("book")
             .field("at"),
+        Collection::natural(
+            "item_identifiers",
+            "item_identifiers",
+            &["book_id", "scheme", "value"],
+        )
+        .owner("book_id", "books")
+        .field("scheme")
+        .field("value")
+        .field("source")
+        .field("created_at"),
+        Collection::natural("item_fields", "item_fields", &["book_id", "field"])
+            .owner("book_id", "books")
+            .field("field")
+            .field("value")
+            .field("source")
+            .field("fetched_at"),
     ])
     .map_err(kernel)
 }
@@ -601,18 +619,20 @@ async fn apply_and_repair(
     let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
     let mut touched = applied.touched.clone();
-    for _ in 0..SETTLE_ROUNDS {
-        if !give_way
-            || applied.held.is_empty()
-            || !clashes::give_way(conn, replica, &applied.held)
-                .await
-                .map_err(application)?
-        {
-            break;
+    if give_way {
+        settle_held(conn, replica, &mut applied, &mut touched).await?;
+        // Once everything has arrived: a pair seen on part of the log may be one a later change
+        // already joined or told apart.
+        let joined = same_items::declare(conn, replica, None)
+            .await
+            .map_err(application)?;
+        if joined.declared > 0 {
+            touched.extend(joined.touched);
+            let again = replica.apply(conn, &[]).await?;
+            touched.extend(again.touched.iter().cloned());
+            merge_applied(&mut applied, again);
+            settle_held(conn, replica, &mut applied, &mut touched).await?;
         }
-        let again = replica.apply(conn, &[]).await?;
-        touched.extend(again.touched.iter().cloned());
-        merge_applied(&mut applied, again);
     }
     let kernel = started.elapsed();
     let repaired = synced::repair(conn, &touched, vault)
@@ -645,6 +665,46 @@ async fn apply_and_repair(
         touched: touched.len(),
     };
     Ok((applied, timing, repaired.arrived))
+}
+
+/// Gives up rows here that lose a clash with a held row ([`clashes::give_way`]) and tries the held
+/// rows again, for at most [`SETTLE_ROUNDS`].
+async fn settle_held(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    applied: &mut Applied,
+    touched: &mut Vec<fongo_sync_sqlite::Touched>,
+) -> std::result::Result<(), ClientError> {
+    for _ in 0..SETTLE_ROUNDS {
+        if applied.held.is_empty()
+            || !clashes::give_way(conn, replica, &applied.held)
+                .await
+                .map_err(application)?
+        {
+            break;
+        }
+        let again = replica.apply(conn, &[]).await?;
+        touched.extend(again.touched.iter().cloned());
+        merge_applied(applied, again);
+    }
+    Ok(())
+}
+
+/// Makes one, outside a sync, the books in the library that share a joining identifier with
+/// `book_id` ([`same_items`]), and brings up to date what this device derives from the rows that
+/// wrote. A row the kernel holds back is settled by the next sync. Whether any were declared one.
+pub(crate) async fn join_same_items(
+    storage: &Storage,
+    book_id: i64,
+    vault: Option<&Path>,
+) -> Result<bool> {
+    let replica = replica()?;
+    let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
+    synced::watch_covers(&mut tx).await?;
+    let joined = same_items::declare(&mut tx, &replica, Some(book_id)).await?;
+    synced::repair(&mut tx, &joined.touched, vault).await?;
+    tx.commit().await?;
+    Ok(joined.declared > 0)
 }
 
 /// Which of the kernel's bounded steps [`step_and_repair`] takes.
@@ -887,6 +947,8 @@ pub(crate) mod keychain;
 mod notices;
 mod queue_hold;
 mod report;
+mod same_items;
+pub(crate) use same_items::MOST_SHARED;
 mod session;
 
 pub use files::{

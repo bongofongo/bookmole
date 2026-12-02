@@ -118,7 +118,7 @@ pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.sort_title, 
      books.translators, books.publisher, books.publish_year, books.first_published, books.language, books.isbn_10, \
      books.isbn_13, books.openlibrary_key, books.googlebooks_id, books.cover_url, \
      books.cover_path, books.page_count, books.description, books.first_sentence, \
-     books.subjects, books.series, books.series_index, \
+     books.subjects, books.series, books.series_index, books.kind, \
      books.cover_width, books.cover_height, books.cover_accent, books.cover_thumb_path, \
      cur.current_page AS current_page, \
      CASE WHEN cur.status = 'finished' THEN 1 ELSE 0 END AS finished, \
@@ -211,6 +211,7 @@ pub(super) fn row_to_book(row: &SqliteRow) -> Result<Book> {
         subjects: serde_json::from_str(&subjects).unwrap_or_default(),
         series: row.try_get("series")?,
         series_index: row.try_get("series_index")?,
+        kind: row.try_get("kind")?,
         cover_width: row.try_get("cover_width")?,
         cover_height: row.try_get("cover_height")?,
         cover_accent: row.try_get("cover_accent")?,
@@ -274,7 +275,7 @@ struct Rule {
 /// provenance stamp all generate from it so they cannot disagree about a column.
 /// Records are partial, so a missing value means unknown, unlike a device sidecar's complete state.
 /// `sort_title`, `sort_author` and the cover metrics are deliberately absent: each has one writer.
-const MERGE_RULES: [Rule; 19] = [
+const MERGE_RULES: [Rule; 20] = [
     Rule {
         col: "title",
         merge: Merge::NonEmptyText,
@@ -441,6 +442,15 @@ const MERGE_RULES: [Rule; 19] = [
         // Assigned unconditionally so a stale index clears, even when the provider has none; only a present
         // value is claimed.
         federated: Federated::WithPair(|d, s| d.series_index = s.series_index),
+    },
+    Rule {
+        // Normalised as bound: text that normalises to nothing says nothing.
+        col: "kind",
+        merge: Merge::Coalesce,
+        says: |b| b.kind.as_deref().and_then(crate::kinds::stored).is_some(),
+        show: |b| b.kind.as_deref().and_then(crate::kinds::stored),
+        pair: None,
+        federated: Federated::Fill(|d, s| d.kind = s.kind.clone()),
     },
 ];
 
@@ -731,7 +741,8 @@ fn bind_merge_columns<'q>(
         .bind(book.first_sentence.clone())
         .bind(serde_json::to_string(&book.subjects)?)
         .bind(book.series.clone())
-        .bind(book.series_index))
+        .bind(book.series_index)
+        .bind(book.kind.as_deref().and_then(crate::kinds::stored)))
 }
 
 impl Storage {
@@ -1095,7 +1106,7 @@ impl Storage {
         let (stays, goes) = super::survivor(&mut tx, "books", dst, src).await?;
         report.remains = stays;
         let covers = merged_covers(&mut tx, dst, src).await?;
-        let shown = move_dependents(&mut tx, goes, stays, &mut report).await?;
+        let shown = move_dependents(&mut tx, goes, stays, dst, &mut report).await?;
 
         // Claims travel with the values they attribute: the gaps' when `dst`'s row remains, and
         // every field `dst` says when `src`'s row remains and takes `dst`'s details.
@@ -1668,10 +1679,12 @@ impl Storage {
 /// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
 /// of Recently deleted before anything moved; the fold restores the remaining row only after its
 /// declaration and field writes, since a declared row shows each field's latest write.
+/// `keep` is the book of the two whose details the fold keeps.
 async fn move_dependents(
     conn: &mut SqliteConnection,
     goes: i64,
     stays: i64,
+    keep: i64,
     report: &mut MergeReport,
 ) -> Result<bool> {
     let shown = super::removals::either_shown(&mut *conn, goes, stays).await?;
@@ -1801,6 +1814,7 @@ async fn move_dependents(
 
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
+    super::item_fields::repoint_items(conn, goes, stays, keep).await?;
     Ok(shown)
 }
 
@@ -2137,6 +2151,131 @@ mod tests {
             )
             .await,
             1
+        );
+    }
+
+    /// Run with each book's row remaining in turn: identifiers and offers move once each, and of
+    /// two values of one detail the user's wins, then the kept book's.
+    #[tokio::test]
+    async fn a_merge_moves_identifiers_details_and_offers() {
+        for dst_first in [true, false] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let (dst, src) = if dst_first {
+                let dst = book(&s, "Middlemarch").await;
+                (dst, book(&s, "Middlemarch (dupe)").await)
+            } else {
+                let src = book(&s, "Middlemarch (dupe)").await;
+                (book(&s, "Middlemarch").await, src)
+            };
+            for (id, doi) in [
+                (dst, "10.5555/both"),
+                (src, "10.5555/both"),
+                (src, "10.5555/src"),
+            ] {
+                s.link_item_identifier(id, "doi", doi, Source::User)
+                    .await
+                    .unwrap();
+            }
+            for (id, field, value, source) in [
+                (dst, "volume", "dst", Source::OpenLibrary),
+                (src, "volume", "src", Source::OpenLibrary),
+                (dst, "issue", "dst", Source::OpenLibrary),
+                (src, "issue", "src", Source::User),
+                (src, "page", "src", Source::OpenLibrary),
+            ] {
+                s.set_item_field(id, field, value, source).await.unwrap();
+            }
+            for (id, key) in [(dst, "both"), (src, "both"), (src, "only")] {
+                s.suggest_for_item(id, "crossref", key, &format!("{{\"on\":{id}}}"))
+                    .await
+                    .unwrap();
+            }
+
+            let r = s.merge_books(src, dst).await.unwrap();
+            let held: Vec<String> = s
+                .item_identifiers(r.remains)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|i| i.value)
+                .collect();
+            assert_eq!(
+                held,
+                ["10.5555/both", "10.5555/src"],
+                "dst first: {dst_first}"
+            );
+            let details: Vec<String> = s
+                .item_fields(r.remains)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|f| format!("{}={}", f.field, f.value))
+                .collect();
+            assert_eq!(
+                details,
+                ["issue=src", "page=src", "volume=dst"],
+                "dst first: {dst_first}"
+            );
+            let offers: Vec<String> = s
+                .item_suggestions(r.remains)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|o| o.key)
+                .collect();
+            assert_eq!(offers, ["both", "only"], "dst first: {dst_first}");
+            for table in ["item_identifiers", "item_fields", "item_suggestions"] {
+                assert_eq!(
+                    count(
+                        &s,
+                        &format!("SELECT count(*) FROM {table} WHERE book_id != ?"),
+                        r.remains
+                    )
+                    .await,
+                    0,
+                    "{table}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kind_is_filled_never_replaced_and_the_users_is_kept() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s, "Middlemarch").await;
+        let said = |kind: &str| Book {
+            kind: Some(kind.into()),
+            ..Default::default()
+        };
+        s.enrich_book(id, &said("paper"), Some(Source::OpenLibrary))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_book(id).await.unwrap().unwrap().kind.as_deref(),
+            Some("paper")
+        );
+        s.enrich_book(id, &said(" Book "), Some(Source::User))
+            .await
+            .unwrap();
+        s.enrich_book(id, &said("chapter"), Some(Source::GoogleBooks))
+            .await
+            .unwrap();
+        s.enrich_book(id, &Book::default(), Some(Source::GoogleBooks))
+            .await
+            .unwrap();
+        let got = s.get_book(id).await.unwrap().unwrap();
+        assert_eq!(
+            got.kind.as_deref(),
+            Some("book"),
+            "stored normalised, the user's kept"
+        );
+        s.enrich_book(id, &said(""), Some(Source::User))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_book(id).await.unwrap().unwrap().kind.as_deref(),
+            Some("book"),
+            "empty text says nothing"
         );
     }
 
@@ -3990,7 +4129,7 @@ mod tests_support {
     /// One writer per `MERGE_RULES` column; tests assert its names equal the table's, so a new rule
     /// fails loudly.
     #[allow(clippy::type_complexity)]
-    pub const PROBES: [(&str, fn(&mut Book, u32)); 19] = [
+    pub const PROBES: [(&str, fn(&mut Book, u32)); 20] = [
         ("title", |b, n| b.title = Some(format!("title-{n}"))),
         ("authors", |b, n| b.authors = vec![format!("author-{n}")]),
         ("translators", |b, n| {
@@ -4030,6 +4169,7 @@ mod tests_support {
         ("series_index", |b, n| {
             b.series_index = Some(f64::from(n) + 0.5)
         }),
+        ("kind", |b, n| b.kind = Some(format!("kind-{n}"))),
     ];
 
     pub fn says_everything(n: u32) -> Book {

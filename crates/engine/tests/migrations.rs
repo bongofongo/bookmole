@@ -1375,3 +1375,61 @@ async fn the_provider_id_indexes_are_the_plan_the_planner_picks() {
     assert!(after.contains("idx_books_openlibrary_key"), "{after}");
     assert!(after.contains("idx_books_googlebooks_id"), "{after}");
 }
+
+const ITEM_KINDS: i64 = 48;
+
+/// Only a row that says it is a book becomes one: an ISBN, or an EPUB file held for it. A title
+/// alone, or a PDF, is not known to be a book and stays NULL.
+#[tokio::test]
+async fn kinds_back_fill_book_only_where_the_row_says_so() {
+    let mut conn = migrated_below(ITEM_KINDS).await;
+    let with_isbn = plain_book(&mut conn, "Middlemarch").await;
+    sqlx::query("UPDATE books SET isbn_13 = '9780141439549' WHERE id = ?")
+        .bind(with_isbn)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let with_epub = plain_book(&mut conn, "Felix Holt").await;
+    let with_pdf = plain_book(&mut conn, "On the Study of Novels").await;
+    for (sha, book, format) in [("e", with_epub, "epub"), ("p", with_pdf, "pdf")] {
+        sqlx::query(
+            "INSERT INTO book_files (sha256, book_id, format, size, added_at)
+             VALUES (?, ?, ?, 1, 0)",
+        )
+        .bind(sha)
+        .bind(book)
+        .bind(format)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    apply(&mut conn, ITEM_KINDS).await;
+    let mut kinds = Vec::new();
+    for id in [with_isbn, with_epub, with_pdf] {
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM books WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        kinds.push(kind);
+    }
+    assert_eq!(kinds, [Some("book".into()), Some("book".into()), None]);
+
+    for table in ["item_identifiers", "item_fields", "item_suggestions"] {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{table} starts empty");
+    }
+    for book in [with_isbn, with_epub] {
+        sqlx::query(
+            "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+             VALUES (?, 'doi', '10.5555/one', 'user', 0)",
+        )
+        .bind(book)
+        .execute(&mut conn)
+        .await
+        .expect("one identifier on two items is allowed");
+    }
+}

@@ -1,0 +1,392 @@
+//! Bibliographic details of an item beyond the book's own columns (`item_fields`), one per CSL
+//! variable, and the records providers offer for an item (`item_suggestions`, this device's
+//! only).
+
+use sqlx::{Row, SqliteConnection};
+
+use super::field_provenance::USER;
+use super::{Source, Storage, now_unix};
+use crate::error::{EngineError, Result};
+
+/// The longest field name accepted, in bytes.
+pub const MAX_FIELD_NAME_LEN: usize = 64;
+/// The longest field value accepted, in bytes.
+pub const MAX_FIELD_VALUE_LEN: usize = 16 * 1024;
+/// The longest suggestion record accepted, in bytes.
+pub const MAX_SUGGESTION_LEN: usize = 256 * 1024;
+
+/// One detail of an item, as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemField {
+    /// A CSL variable name: `container-title`, `volume`, `page`, ...
+    pub field: String,
+    /// Plain text, or CSL-JSON text for a list of names.
+    pub value: String,
+    /// Who supplied it. Text, since a newer build may write a source this one does not name.
+    pub source: String,
+    /// Unix seconds.
+    pub fetched_at: i64,
+}
+
+/// A record a provider offered for an item, not dismissed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSuggestion {
+    pub id: i64,
+    pub book_id: i64,
+    pub provider: String,
+    /// The record's identity at its provider.
+    pub key: String,
+    /// The record, as JSON.
+    pub record: String,
+    /// Unix seconds.
+    pub found_at: i64,
+}
+
+fn field_name(field: &str) -> Result<&str> {
+    let field = field.trim();
+    if field.is_empty() || field.len() > MAX_FIELD_NAME_LEN {
+        return Err(EngineError::InvalidInput(format!(
+            "a field name is 1 to {MAX_FIELD_NAME_LEN} bytes"
+        )));
+    }
+    Ok(field)
+}
+
+fn row_to_field(r: &sqlx::sqlite::SqliteRow) -> Result<ItemField> {
+    Ok(ItemField {
+        field: r.try_get("field")?,
+        value: r.try_get("value")?,
+        source: r.try_get("source")?,
+        fetched_at: r.try_get("fetched_at")?,
+    })
+}
+
+impl Storage {
+    /// Sets one detail of an item. A value the user gave is never replaced by another source's:
+    /// returns whether the value was written.
+    pub async fn set_item_field(
+        &self,
+        book_id: i64,
+        field: &str,
+        value: &str,
+        source: Source,
+    ) -> Result<bool> {
+        let field = field_name(field)?;
+        if value.len() > MAX_FIELD_VALUE_LEN {
+            return Err(EngineError::InvalidInput(format!(
+                "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
+            )));
+        }
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
+            .bind(book_id)
+            .fetch_optional(self.pool())
+            .await?;
+        if exists.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        let done = sqlx::query(
+            "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (book_id, field) DO UPDATE
+                SET value = excluded.value, source = excluded.source,
+                    fetched_at = excluded.fetched_at
+              WHERE item_fields.source != ?6 OR excluded.source = ?6",
+        )
+        .bind(book_id)
+        .bind(field)
+        .bind(value)
+        .bind(source.as_str())
+        .bind(now_unix())
+        .bind(USER)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn item_field(&self, book_id: i64, field: &str) -> Result<Option<ItemField>> {
+        let row = sqlx::query(
+            "SELECT field, value, source, fetched_at FROM item_fields
+              WHERE book_id = ? AND field = ?",
+        )
+        .bind(book_id)
+        .bind(field.trim())
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(row_to_field).transpose()
+    }
+
+    /// Every detail of an item, by field name.
+    pub async fn item_fields(&self, book_id: i64) -> Result<Vec<ItemField>> {
+        let rows = sqlx::query(
+            "SELECT field, value, source, fetched_at FROM item_fields
+              WHERE book_id = ? ORDER BY field",
+        )
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(row_to_field).collect()
+    }
+
+    /// Records a provider's offer for an item, or keeps the one already recorded under the same
+    /// provider and key, dismissed or not. Returns its id.
+    pub async fn suggest_for_item(
+        &self,
+        book_id: i64,
+        provider: &str,
+        key: &str,
+        record: &str,
+    ) -> Result<i64> {
+        if record.len() > MAX_SUGGESTION_LEN {
+            return Err(EngineError::InvalidInput(format!(
+                "a suggestion is at most {MAX_SUGGESTION_LEN} bytes"
+            )));
+        }
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO item_suggestions (book_id, provider, key, record, found_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (book_id, provider, key) DO NOTHING",
+        )
+        .bind(book_id)
+        .bind(provider)
+        .bind(key)
+        .bind(record)
+        .bind(now_unix())
+        .execute(&mut *tx)
+        .await?;
+        let id = sqlx::query_scalar(
+            "SELECT id FROM item_suggestions WHERE book_id = ? AND provider = ? AND key = ?",
+        )
+        .bind(book_id)
+        .bind(provider)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// The offers for an item not dismissed, oldest first.
+    pub async fn item_suggestions(&self, book_id: i64) -> Result<Vec<ItemSuggestion>> {
+        let rows = sqlx::query(
+            "SELECT id, book_id, provider, key, record, found_at FROM item_suggestions
+              WHERE book_id = ? AND dismissed_at IS NULL ORDER BY found_at, id",
+        )
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(ItemSuggestion {
+                    id: r.try_get("id")?,
+                    book_id: r.try_get("book_id")?,
+                    provider: r.try_get("provider")?,
+                    key: r.try_get("key")?,
+                    record: r.try_get("record")?,
+                    found_at: r.try_get("found_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the offer stood and is now dismissed; it stays recorded, so the same offer made
+    /// again stays dismissed.
+    pub async fn dismiss_item_suggestion(&self, id: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE item_suggestions SET dismissed_at = ? WHERE id = ? AND dismissed_at IS NULL",
+        )
+        .bind(now_unix())
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether there was such an offer.
+    pub async fn delete_item_suggestion(&self, id: i64) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM item_suggestions WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+}
+
+/// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two), moves the
+/// identifiers, details and offers of `goes`, before `goes` is deleted.
+pub(super) async fn repoint_items(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    stays: i64,
+    keep: i64,
+) -> Result<()> {
+    super::identifiers::repoint(&mut *conn, goes, stays).await?;
+    repoint_fields(&mut *conn, goes, stays, keep).await?;
+    repoint_suggestions(conn, goes, stays).await
+}
+
+/// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two): each field
+/// either holds goes to `stays`, the user's value over any other source's, and otherwise
+/// `keep`'s.
+async fn repoint_fields(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    stays: i64,
+    keep: i64,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM item_fields AS s
+          WHERE s.book_id = ?1
+            AND EXISTS (SELECT 1 FROM item_fields g
+                         WHERE g.book_id = ?2 AND g.field = s.field
+                           AND ((g.source = ?4 AND s.source != ?4)
+                                OR (?2 = ?3 AND (g.source = ?4 OR s.source != ?4))))",
+    )
+    .bind(stays)
+    .bind(goes)
+    .bind(keep)
+    .bind(USER)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE OR IGNORE item_fields SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM item_fields WHERE book_id = ?")
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A fold of `goes` into `stays` gives `stays` the offers `goes` had; an offer both have stays
+/// as `stays` had it.
+async fn repoint_suggestions(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
+    sqlx::query("UPDATE OR IGNORE item_suggestions SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM item_suggestions WHERE book_id = ?")
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Book;
+
+    async fn book(s: &Storage) -> i64 {
+        s.upsert_book(
+            &Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_provider_fills_a_field_but_never_replaces_the_users() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        assert!(
+            s.set_item_field(id, "volume", "1", Source::OpenLibrary)
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.set_item_field(id, "volume", "2", Source::GoogleBooks)
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.set_item_field(id, " volume ", "3", Source::User)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !s.set_item_field(id, "volume", "4", Source::OpenLibrary)
+                .await
+                .unwrap()
+        );
+        let got = s.item_field(id, "volume").await.unwrap().unwrap();
+        assert_eq!((got.value.as_str(), got.source.as_str()), ("3", "user"));
+        assert!(
+            s.set_item_field(id, "volume", "5", Source::User)
+                .await
+                .unwrap()
+        );
+        s.set_item_field(id, "container-title", "Blackwood's", Source::User)
+            .await
+            .unwrap();
+        let all: Vec<String> = s
+            .item_fields(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| format!("{}={}", f.field, f.value))
+            .collect();
+        assert_eq!(all, ["container-title=Blackwood's", "volume=5"]);
+    }
+
+    #[tokio::test]
+    async fn a_field_with_no_name_a_long_value_or_no_book_is_refused() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        for (field, value) in [
+            ("", "x".to_string()),
+            ("  ", "x".to_string()),
+            (&*"f".repeat(MAX_FIELD_NAME_LEN + 1), "x".to_string()),
+            ("page", "9".repeat(MAX_FIELD_VALUE_LEN + 1)),
+        ] {
+            assert!(matches!(
+                s.set_item_field(id, field, &value, Source::User).await,
+                Err(EngineError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            s.set_item_field(id + 1, "page", "1", Source::User).await,
+            Err(EngineError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_offer_is_kept_once_listed_until_dismissed_and_deleted() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        let first = s
+            .suggest_for_item(id, "crossref", "10.5555/x", "{\"a\":1}")
+            .await
+            .unwrap();
+        let again = s
+            .suggest_for_item(id, "crossref", "10.5555/x", "{\"a\":2}")
+            .await
+            .unwrap();
+        assert_eq!(first, again);
+        let listed = s.item_suggestions(id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].record, "{\"a\":1}");
+        assert!(s.dismiss_item_suggestion(first).await.unwrap());
+        assert!(!s.dismiss_item_suggestion(first).await.unwrap());
+        assert!(s.item_suggestions(id).await.unwrap().is_empty());
+        assert_eq!(
+            s.suggest_for_item(id, "crossref", "10.5555/x", "{}")
+                .await
+                .unwrap(),
+            first
+        );
+        assert!(
+            s.item_suggestions(id).await.unwrap().is_empty(),
+            "stays dismissed"
+        );
+        assert!(s.delete_item_suggestion(first).await.unwrap());
+        assert!(!s.delete_item_suggestion(first).await.unwrap());
+    }
+}

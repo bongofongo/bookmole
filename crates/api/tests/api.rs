@@ -3964,6 +3964,46 @@ async fn a_book_sent_back_by_a_client_keeps_what_the_wire_does_not_carry() {
     }
 }
 
+/// A kind the reader sets is stored lowercase and is theirs; an empty one is refused.
+#[tokio::test]
+async fn a_kind_set_by_hand_is_normalised_and_owned_by_the_reader() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    assert_eq!(api.get_book(id).await.unwrap().unwrap().kind, None);
+    let set = api
+        .set_book_fields(
+            id,
+            BookDto {
+                kind: Some(" Paper ".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(set.kind.as_deref(), Some("paper"));
+    let sources = api.field_provenance(id).await.unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|f| f.field == "kind" && f.source == "user"),
+        "{sources:?}"
+    );
+    let refused = api
+        .dispatch(Request::SetBookFields {
+            book_id: id,
+            fields: BookDto {
+                kind: Some("   ".into()),
+                ..Default::default()
+            },
+        })
+        .await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidInput);
+    assert_eq!(
+        api.get_book(id).await.unwrap().unwrap().kind.as_deref(),
+        Some("paper")
+    );
+}
+
 fn claim(field: &str, provider: bookmole_api::ProviderIdDto) -> bookmole_api::FieldClaimDto {
     bookmole_api::FieldClaimDto {
         field: field.into(),
