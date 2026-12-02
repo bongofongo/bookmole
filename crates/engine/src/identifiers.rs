@@ -134,27 +134,39 @@ fn without_resolver(text: &str) -> &str {
     strip_prefix_ignore_case(host, "doi.org/").unwrap_or(text)
 }
 
-/// `%XX` escapes decoded; a `%` that starts none is kept. `None` where the bytes decoded are
-/// not UTF-8.
+/// The byte a `%XX` escape at the start of `bytes` stands for: two hex digits exactly.
+fn escape_at(bytes: &[u8]) -> Option<u8> {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    match bytes {
+        [b'%', hi, lo, ..] => u8::try_from(hex(*hi)? * 16 + hex(*lo)?).ok(),
+        _ => None,
+    }
+}
+
+/// `%XX` escapes decoded; a `%` that starts none is kept. A `%` the decoding leaves in front of
+/// two hex digits is written `%25` again, so decoding what this returns changes nothing.
+/// `None` where the bytes decoded are not UTF-8.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let escaped = (bytes[i] == b'%')
-            .then(|| bytes.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match escaped {
+        match escape_at(&bytes[i..]) {
             Some(byte) => {
-                out.push(byte);
+                decoded.push(byte);
                 i += 3;
             }
             None => {
-                out.push(bytes[i]);
+                decoded.push(bytes[i]);
                 i += 1;
             }
+        }
+    }
+    let mut out = Vec::with_capacity(decoded.len());
+    for (i, &b) in decoded.iter().enumerate() {
+        out.push(b);
+        if b == b'%' && escape_at(&decoded[i..]).is_some() {
+            out.extend_from_slice(b"25");
         }
     }
     String::from_utf8(out).ok()
@@ -391,6 +403,19 @@ mod tests {
             Some("10.5555/a%zz")
         );
         assert_eq!(normalise_doi("10.5555/a%4").as_deref(), Some("10.5555/a%4"));
+        assert_eq!(
+            normalise_doi("10.5555/a%2541").as_deref(),
+            Some("10.5555/a%2541"),
+            "an escaped percent stays escaped where it would read as an escape"
+        );
+        assert_eq!(
+            normalise_doi("10.5555/a%+A").as_deref(),
+            Some("10.5555/a%+a")
+        );
+        assert_eq!(
+            normalise_doi("10.5555/a%-1").as_deref(),
+            Some("10.5555/a%-1")
+        );
         for raw in [
             "10.5555/%FF",
             "10.5555/a%20b",
@@ -529,5 +554,36 @@ mod tests {
         assert!(scheme("isbn").is_none(), "ISBNs stay on the book's columns");
         assert_eq!(joining().collect::<Vec<_>>(), ["doi", "arxiv"]);
         assert_eq!(normalise("unknown", "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_normalised_doi_normalises_to_itself(
+            prefix in "(|doi:|DOI: |https://doi.org/|<https://dx.doi.org/|info:doi/|\")",
+            registrant in "[0-9]{1,6}(\\.[0-9]{1,3})?",
+            suffix in "([ -~]|%[0-9A-Fa-f+-]{2}|%25[0-9A-Fa-f]{2}){1,40}",
+            tail in "(|\\.|\\)|>|,)",
+        ) {
+            let raw = format!("{prefix}10.{registrant}/{suffix}{tail}");
+            if let Some(once) = normalise_doi(&raw) {
+                prop_assert_eq!(normalise_doi(&once), Some(once.clone()), "{:?}", raw);
+                prop_assert_eq!(classify(&once), Some(("doi", once.clone())));
+            }
+        }
+
+        #[test]
+        fn a_normalised_arxiv_id_normalises_to_itself(
+            raw in "(arXiv:)?([0-9]{4}\\.[0-9]{4,5}|[a-zA-Z-]{1,8}(\\.[A-Za-z]{2})?/[0-9]{7})(v[0-9]{1,2})?",
+        ) {
+            if let Some(once) = normalise_arxiv(&raw) {
+                prop_assert_eq!(normalise_arxiv(&once), Some(once.clone()));
+            }
+        }
     }
 }

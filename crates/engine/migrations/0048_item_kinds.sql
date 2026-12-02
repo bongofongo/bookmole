@@ -86,3 +86,31 @@ CREATE TABLE item_suggestions (
     dismissed_at INTEGER,
     UNIQUE (book_id, provider, key)
 );
+
+-- ---------------------------------------------------------------------------
+-- `books.fold_mark`, `books.removed_knowing`: synced. Tell a removal made
+-- without knowing of a fold from one made knowing of it.
+--
+-- * `fold_mark`: written anew, a random token, by every fold of two books into
+--   one (a reader's, or two items found to be one). NULL: never folded.
+-- * `removed_knowing`: written with `removed_at` when a book is removed: the
+--   `fold_mark` the device removing it held then.
+--
+-- A book in Recently deleted whose `removed_knowing` is not its `fold_mark`
+-- was removed by a device that had not heard of its latest fold, which kept it
+-- in the library; it is brought back. No back-fill: no book has been folded
+-- under these rules yet.
+-- ---------------------------------------------------------------------------
+ALTER TABLE books ADD COLUMN fold_mark TEXT;
+ALTER TABLE books ADD COLUMN removed_knowing TEXT;
+
+-- ---------------------------------------------------------------------------
+-- `item_join_cursor`: not synced. Where the last pass making items one stopped,
+-- as the identifier (`scheme`, `value`) it tried last, so the next pass starts
+-- after it and every shared identifier is tried in turn. At most one row.
+-- ---------------------------------------------------------------------------
+CREATE TABLE item_join_cursor (
+    id     INTEGER PRIMARY KEY CHECK (id = 1),
+    scheme TEXT NOT NULL,
+    value  TEXT NOT NULL
+);

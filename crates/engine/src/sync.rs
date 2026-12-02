@@ -17,7 +17,7 @@ use fongo_sync_sqlite::{Applied, Collected, Collection, Fetch, LocalDefault, Reg
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
-use crate::storage::{Arrived, ArrivedFold, Storage, clashes, same_items, synced};
+use crate::storage::{Arrived, Storage, clashes, same_items, synced};
 
 #[expect(clippy::too_many_lines)]
 pub(crate) fn registry() -> Result<Registry> {
@@ -50,6 +50,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("held_isbn")
             .field("rescued_from")
             .field("kind")
+            .field("fold_mark")
+            .field("removed_knowing")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
@@ -372,10 +374,8 @@ pub(crate) struct Receiver {
     /// Books that remain of pairs made one because they share an identifier, whose stored files
     /// follow them once the sync is done. Only ever added to, as `arrived`.
     pub(crate) joined: BTreeSet<i64>,
-    /// Folds made elsewhere that the applies of this sync brought in, kept shown once a pull has
-    /// read the whole log ([`crate::storage::keep_folds_shown`]). Only ever added to, as
-    /// `arrived`.
-    pub(crate) folds: Vec<ArrivedFold>,
+    /// Cover files those joins left no book naming, removed once the sync is done.
+    pub(crate) orphaned_covers: Vec<String>,
     /// Seconds this device's clock for removals runs ahead of the wall clock: the engine's own,
     /// which tests move.
     pub(crate) clock_ahead: i64,
@@ -454,9 +454,8 @@ impl Apply for Receiver {
     ) -> std::result::Result<Applied, ClientError> {
         let vault = self.vault.as_deref();
         let (applied, timing, here) =
-            apply_and_repair(conn, replica, changes, false, vault, self.now(), &[]).await?;
+            apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
         self.arrived.extend(here.arrived);
-        self.folds.extend(here.folds);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
             repair_ms = timing.repair.as_millis() as u64,
@@ -517,18 +516,11 @@ impl Apply for Receiver {
         if std::mem::take(&mut self.faults.fail_caught_up) {
             return Err(application(EngineError::Other("injected failure".into())));
         }
-        let (applied, _, here) = apply_and_repair(
-            conn,
-            replica,
-            &[],
-            true,
-            self.vault.as_deref(),
-            self.now(),
-            &self.folds,
-        )
-        .await?;
+        let (applied, _, here) =
+            apply_and_repair(conn, replica, &[], true, self.vault.as_deref(), self.now()).await?;
         self.arrived.extend(here.arrived);
-        self.joined.extend(here.joined);
+        self.joined.extend(here.joined.remains);
+        self.orphaned_covers.extend(here.joined.orphaned_covers);
         Ok(Some(applied))
     }
 
@@ -632,7 +624,6 @@ async fn apply_and_repair(
     give_way: bool,
     vault: Option<&Path>,
     now: i64,
-    earlier_folds: &[ArrivedFold],
 ) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
@@ -642,26 +633,23 @@ async fn apply_and_repair(
     let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
     let mut touched = applied.touched.clone();
-    let mut remains = BTreeSet::new();
+    let mut joined = same_items::Joined::default();
     if give_way {
         settle_held(conn, replica, &mut applied, &mut touched).await?;
         // Once everything has arrived: a pair seen on part of the log may be one a later change
         // already joined or told apart.
-        let joined = same_items::join(conn, None, same_items::OnError::Skip)
+        joined = same_items::join(conn, None, same_items::OnError::Skip)
             .await
             .map_err(application)?;
         if joined.joined > 0 {
-            remains = joined.remains;
             let again = replica.apply(conn, &[]).await?;
             touched.extend(again.touched.iter().cloned());
             merge_applied(&mut applied, again);
             settle_held(conn, replica, &mut applied, &mut touched).await?;
         }
     }
-    let folds = crate::storage::folds_arrived(&touched, &before);
     if give_way {
-        let all: Vec<ArrivedFold> = earlier_folds.iter().chain(&folds).cloned().collect();
-        crate::storage::keep_folds_shown(conn, replica, &all)
+        crate::storage::keep_folds_shown(conn)
             .await
             .map_err(application)?;
     }
@@ -697,8 +685,7 @@ async fn apply_and_repair(
     };
     let here = AppliedHere {
         arrived: repaired.arrived,
-        joined: remains,
-        folds,
+        joined,
     };
     Ok((applied, timing, here))
 }
@@ -706,10 +693,9 @@ async fn apply_and_repair(
 /// What an apply leaves for the rest of the sync.
 pub(crate) struct AppliedHere {
     arrived: Arrived,
-    /// The books that remain of pairs made one by a shared identifier.
-    joined: BTreeSet<i64>,
-    /// Folds made elsewhere that arrived, to keep shown once the whole log is read.
-    folds: Vec<ArrivedFold>,
+    /// What joins of books sharing an identifier left: the books that remain, and cover files
+    /// no book names any longer.
+    joined: same_items::Joined,
 }
 
 /// Gives up rows here that lose a clash with a held row ([`clashes::give_way`]) and tries the held

@@ -171,3 +171,5 @@ item_fields.field
 item_fields.value
 item_fields.source
 item_fields.fetched_at
+books.fold_mark
+books.removed_knowing

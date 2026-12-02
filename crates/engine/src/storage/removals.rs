@@ -299,7 +299,7 @@ impl Storage {
             Some(Some(_)) => return Ok(false),
             Some(None) => {}
         }
-        sqlx::query("UPDATE books SET removed_at = ? WHERE id = ?")
+        sqlx::query("UPDATE books SET removed_at = ?, removed_knowing = fold_mark WHERE id = ?")
             .bind(now)
             .bind(id)
             .execute(&mut *tx)
@@ -820,72 +820,40 @@ pub(super) async fn either_shown(
     .await?)
 }
 
-/// A fold of two books made on another device, as it arrives here: the row kept, the record it
-/// stands for, and whether either book was out of Recently deleted here before.
-#[derive(Debug, Clone)]
-pub(crate) struct ArrivedFold {
-    kept: i64,
-    gid: fongo_sync_sqlite::core::Gid,
-    either_shown: bool,
+/// Brings back each book in Recently deleted whose removal was made without knowing of its
+/// latest fold (`removed_knowing` is not `fold_mark`): a fold keeps the book in the library if
+/// either book was there ([`either_shown`]), and a device that had not heard of the fold could
+/// not have meant to remove what it joined. A removal made since the fold, here or elsewhere,
+/// knows of it and stands. The write is an ordinary edit, so it reaches every device. Read from
+/// the rows alone, so a sync that failed before getting here loses nothing.
+pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Result<usize> {
+    let done = sqlx::query(
+        "UPDATE books SET removed_at = NULL
+          WHERE removed_at IS NOT NULL AND fold_mark IS NOT NULL
+            AND removed_knowing IS NOT fold_mark",
+    )
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() as usize)
 }
 
-/// The folds an apply that wrote `touched` brought in: a book row given up and the row kept for
-/// the two, under one record.
-pub(crate) fn folds_in(
-    touched: &[fongo_sync_sqlite::Touched],
-    before: &BeforeApply,
-) -> Vec<ArrivedFold> {
-    let books: Vec<&fongo_sync_sqlite::Touched> =
-        touched.iter().filter(|t| t.collection == "books").collect();
-    let mut folds = Vec::new();
-    for gone in books.iter().filter(|t| t.deleted) {
-        let Some(given_up) = first_key(&gone.key) else {
-            continue;
-        };
-        let kept = books
-            .iter()
-            .filter(|t| !t.deleted && t.gid == gone.gid)
-            .find_map(|t| first_key(&t.key))
-            .filter(|&k| k != given_up);
-        if let Some(kept) = kept {
-            folds.push(ArrivedFold {
-                kept,
-                gid: gone.gid,
-                either_shown: !before.removed.contains(&given_up)
-                    || !before.removed.contains(&kept),
-            });
-        }
-    }
-    folds
-}
-
-/// A fold made elsewhere keeps the book in the library if either of the two was here, as a fold
-/// made here does ([`either_shown`]), where what puts it in Recently deleted is a removal this
-/// device wrote before hearing of the fold. A removal written elsewhere, which may have been
-/// made after the fold, stands. Called once a pull has read the whole log, so a later removal
-/// is known.
-pub(crate) async fn keep_folds_shown(
+/// Marks a fold of two books into `book`, `shown` as [`either_shown`] said: a removal not
+/// knowing of this mark is undone ([`keep_folds_shown`]). A fold that leaves the book in
+/// Recently deleted marks its removal as knowing of the fold.
+pub(crate) async fn mark_fold(
     conn: &mut sqlx::SqliteConnection,
-    replica: &fongo_sync_sqlite::Replica,
-    folds: &[ArrivedFold],
+    book: i64,
+    shown: bool,
 ) -> Result<()> {
-    for fold in folds.iter().filter(|f| f.either_shown) {
-        let removed: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
-                .bind(fold.kept)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if !matches!(removed, Some(Some(_))) {
-            continue;
-        }
-        let ours = replica
-            .written_here(&mut *conn, "books", fold.gid, &["removed_at"])
-            .await
-            .map_err(crate::sync::kernel)?;
-        if ours == Some(true) {
-            shown_if(conn, fold.kept, true).await?;
-        }
-    }
+    let mark: String = sqlx::query_scalar("SELECT lower(hex(randomblob(8)))")
+        .fetch_one(&mut *conn)
+        .await?;
+    let sql = if shown {
+        "UPDATE books SET fold_mark = ?1 WHERE id = ?2"
+    } else {
+        "UPDATE books SET fold_mark = ?1, removed_knowing = ?1 WHERE id = ?2"
+    };
+    sqlx::query(sql).bind(mark).bind(book).execute(conn).await?;
     Ok(())
 }
 
