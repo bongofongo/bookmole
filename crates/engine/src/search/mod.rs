@@ -586,6 +586,7 @@ mod tests {
         a.subjects = vec!["Fiction / Literary".into()];
         a.series = Some("Dune".into());
         a.series_index = Some(2.0);
+        a.kind = Some("book".into());
         let mut b = a.clone();
         b.googlebooks_id = Some("gb1".into());
         b.language = Some("en".into());

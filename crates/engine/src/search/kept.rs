@@ -31,6 +31,8 @@ pub(crate) struct KeptBook {
     subjects: Vec<String>,
     series: Option<String>,
     series_index: Option<f64>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 impl From<&Book> for KeptBook {
@@ -54,6 +56,7 @@ impl From<&Book> for KeptBook {
             subjects,
             series,
             series_index,
+            kind,
             id: _,
             sort_title: _,
             cover_path: _,
@@ -89,6 +92,7 @@ impl From<&Book> for KeptBook {
             subjects,
             series,
             series_index,
+            kind,
         }
     }
 }
@@ -114,6 +118,7 @@ impl From<KeptBook> for Book {
             subjects,
             series,
             series_index,
+            kind,
         } = k;
         Book {
             title,
@@ -134,6 +139,7 @@ impl From<KeptBook> for Book {
             subjects,
             series,
             series_index,
+            kind,
             ..Default::default()
         }
     }

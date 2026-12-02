@@ -1661,3 +1661,258 @@ async fn the_sync_status_tells_the_hosted_link_and_a_link_is_abandoned() {
     wire(&a, Request::LeaveSyncLibrary).await.unwrap();
     assert_eq!(status().await, None);
 }
+
+/// A paper on `d` with a print copy and a passage marked in it, given `doi` when there is one.
+async fn paper(d: &Device, title: &str, isbn_13: Option<&str>, doi: Option<&str>) -> i64 {
+    let id = d
+        .api
+        .save_book(BookDto {
+            title: Some(title.into()),
+            authors: vec!["George Eliot".into()],
+            isbn_13: isbn_13.map(Into::into),
+            kind: Some("paper".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    d.api
+        .add_copy(NewCopyDto {
+            book_id: id,
+            form: Some(CopyFormDto::Print),
+            tenure: TenureDto::Own,
+            have_now: None,
+            from_whom: None,
+            app: None,
+            location: None,
+            started_at: None,
+            due_at: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+    d.api
+        .create_highlight(id, &format!("Marked in {title}."), None, None)
+        .await
+        .unwrap();
+    if let Some(doi) = doi {
+        link(d, id, "doi", doi).await;
+    }
+    id
+}
+
+async fn link(d: &Device, book_id: i64, scheme: &str, value: &str) -> i64 {
+    d.api
+        .engine()
+        .link_item_identifier(book_id, scheme, value)
+        .await
+        .unwrap()
+}
+
+/// Every identifier every book on `d` holds, as `scheme value`, sorted.
+async fn identifiers_on(d: &Device) -> Vec<String> {
+    let mut out = Vec::new();
+    for book in d.api.resolve_books("").await.unwrap() {
+        for i in d
+            .api
+            .engine()
+            .item_identifiers(book.id.unwrap())
+            .await
+            .unwrap()
+        {
+            out.push(format!("{} {}", i.scheme, i.value));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `a` makes a library and `b`, holding what it holds already, joins it.
+async fn join(http: &HttpServer, a: &Device, b: &Device) {
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+}
+
+/// The same paper made on two devices before they joined one library, found by its DOI as
+/// written on each, is one book on both: both copies, both passages, the DOI once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_doi_on_two_devices_is_one_book_once_they_sync() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", None, Some("10.5555/Middlemarch.1871")).await;
+    paper(
+        &b,
+        "Middlemarch, a study",
+        None,
+        Some("https://doi.org/10.5555/middlemarch.1871"),
+    )
+    .await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (1, 2, 2), "{c:?}");
+        assert_eq!(identifiers_on(d).await, ["doi 10.5555/middlemarch.1871"]);
+        let book = &d.api.resolve_books("").await.unwrap()[0];
+        assert_eq!(book.kind.as_deref(), Some("paper"));
+        let found = duplicates(d).await;
+        assert!(found.books.is_empty(), "{found:?}");
+        assert_eq!(
+            found.copies.len(),
+            1,
+            "two print copies of one book: {found:?}"
+        );
+    }
+    assert_eq!(
+        a.api.resolve_books("").await.unwrap()[0].title,
+        b.api.resolve_books("").await.unwrap()[0].title
+    );
+
+    // Nothing more to do: another pass and another round of syncs change nothing.
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(!d.api.sync_now().await.unwrap().sent);
+        assert_eq!(counts(d).await.books, 1);
+    }
+}
+
+/// Two books carrying ISBNs of different books stay two whatever DOI they share, and are listed
+/// as possible duplicates on both devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_doi_on_books_with_different_isbns_is_left_as_two_and_listed() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(
+        &a,
+        "Middlemarch",
+        Some("9780141439549"),
+        Some("10.5555/one"),
+    )
+    .await;
+    paper(&b, "Romola", Some("9780140434705"), Some("10.5555/one")).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (2, 2, 2), "{c:?}");
+        assert_eq!(
+            identifiers_on(d).await,
+            ["doi 10.5555/one", "doi 10.5555/one"]
+        );
+        let found = duplicates(d).await;
+        assert_eq!(found.books.len(), 1, "{found:?}");
+        assert_eq!(found.books[0].alike, [BooksAlikeDto::SameIdentifier]);
+        assert_eq!(found.books[0].book_ids.len(), 2);
+    }
+
+    let ids = duplicates(&a).await.books[0].book_ids.clone();
+    let marked = wire(
+        &a,
+        Request::MarkNotDuplicates {
+            kind: DuplicateKindDto::Books,
+            ids,
+        },
+    )
+    .await;
+    assert_eq!(marked.unwrap(), Response::Unit);
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(is_empty(&duplicates(d).await));
+        assert_eq!(counts(d).await.books, 2);
+    }
+}
+
+/// A book given the DOI another device's book already has becomes that book at the next sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_doi_given_later_makes_the_book_one_with_the_book_that_had_it() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", None, Some("10.5555/middlemarch")).await;
+    let on_b = paper(&b, "Middlemarch, unread", None, None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(counts(d).await.books, 2);
+    }
+
+    let remains = link(&b, on_b, "doi", "doi:10.5555/MIDDLEMARCH").await;
+    assert_eq!(counts(&b).await.books, 1, "joined where it was linked");
+    assert!(b.api.get_book(remains).await.unwrap().is_some());
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (1, 2, 2), "{c:?}");
+        assert_eq!(identifiers_on(d).await, ["doi 10.5555/middlemarch"]);
+    }
+}
+
+/// One book has an arXiv id; the other has a DOI and that arXiv id. They are one book, holding
+/// both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_arxiv_id_joins_books_and_keeps_every_identifier() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let on_a = paper(&a, "Middlemarch", None, None).await;
+    link(&a, on_a, "arxiv", "arXiv:2401.00001v2").await;
+    let on_b = paper(&b, "Middlemarch", None, Some("10.5555/middlemarch")).await;
+    link(&b, on_b, "arxiv", "2401.00001").await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (1, 2, 2), "{c:?}");
+        assert_eq!(
+            identifiers_on(d).await,
+            ["arxiv 2401.00001", "doi 10.5555/middlemarch"]
+        );
+    }
+}
+
+/// Both devices find the same pair at once, each before hearing of the other's finding: they
+/// agree on one book and settle with nothing held, and linking the identifier again changes
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_joining_the_same_pair_agree_and_settle() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let on_a = paper(&a, "Middlemarch", None, None).await;
+    let on_b = paper(&b, "Felix Holt", None, None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    let felix_on_a = a.api.resolve_books("Felix Holt").await.unwrap()[0]
+        .id
+        .unwrap();
+    let middlemarch_on_b = b.api.resolve_books("Middlemarch").await.unwrap()[0]
+        .id
+        .unwrap();
+    for (d, x, y) in [(&a, on_a, felix_on_a), (&b, middlemarch_on_b, on_b)] {
+        link(d, x, "doi", "10.5555/same").await;
+        link(d, y, "doi", "10.5555/same").await;
+        assert_eq!(counts(d).await.books, 1);
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (1, 2, 2), "{c:?}");
+        assert_eq!(identifiers_on(d).await, ["doi 10.5555/same"]);
+        let id = d.api.resolve_books("").await.unwrap()[0].id.unwrap();
+        assert_eq!(link(d, id, "doi", "10.5555/SAME").await, id);
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(!d.api.sync_now().await.unwrap().sent);
+    }
+}

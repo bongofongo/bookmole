@@ -168,3 +168,28 @@ fn the_books_late_work_moved_to_are_ignored_by_an_older_reader_and_null_from_an_
     let from_older: SyncOutcomeDto = serde_json::from_value(wire).unwrap();
     assert_eq!(from_older.late_work_moved_books, None);
 }
+
+#[test]
+fn a_books_kind_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::BookDto;
+    #[derive(Deserialize)]
+    struct Before {
+        title: Option<String>,
+        series_index: Option<f64>,
+    }
+    let newer = BookDto {
+        title: Some("Middlemarch".into()),
+        series_index: Some(1.0),
+        kind: Some("paper".into()),
+        ..Default::default()
+    };
+    let read: Before = older(&newer);
+    assert_eq!(read.title.as_deref(), Some("Middlemarch"));
+    assert_eq!(read.series_index, Some(1.0));
+
+    let mut wire = serde_json::to_value(&newer).unwrap();
+    assert_eq!(wire["kind"], "paper");
+    wire.as_object_mut().unwrap().remove("kind");
+    let from_older: BookDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.kind, None);
+}

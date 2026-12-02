@@ -1497,3 +1497,76 @@ async fn rescued_work_reads_as_newer_work_wherever_it_arrives_however_it_is_date
         );
     }
 }
+
+/// Work rescued from a paper removed for good keeps what the paper was, but not its identifiers:
+/// they named the paper removed, and a book in the library holding them again would otherwise
+/// be made one with the rescued book.
+#[tokio::test]
+async fn work_rescued_from_a_paper_keeps_its_kind_and_not_its_identifiers() {
+    let (server, devices) = library(2).await;
+    let (a, c) = (&devices[0], &devices[1]);
+    let on_a = a
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            kind: Some("Paper".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    a.engine
+        .link_item_identifier(on_a, "doi", "10.5555/middlemarch")
+        .await
+        .unwrap();
+    sync(a, &server).await;
+    sync(c, &server).await;
+
+    a.engine.remove_book(on_a).await.unwrap();
+    sync(a, &server).await;
+    let on_c = book_on(c).await.unwrap();
+    assert_eq!(
+        c.engine
+            .storage()
+            .item_identifiers(on_c)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    c.engine
+        .storage()
+        .insert_highlight(on_c, &passage("Her full nature spent itself in channels."))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE highlights SET created_at = created_at + 60 WHERE book_id = ?")
+        .bind(on_c)
+        .execute(c.engine.storage().pool())
+        .await
+        .unwrap();
+    pass(a, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+
+    let moved = moved_from_middlemarch(&sync(c, &server).await);
+    let rescued = c.engine.storage().get_book(moved).await.unwrap().unwrap();
+    assert_eq!(rescued.kind.as_deref(), Some("paper"));
+    assert!(
+        c.engine
+            .storage()
+            .item_identifiers(moved)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scalar(c, "SELECT count(*) FROM item_identifiers").await,
+        0,
+        "the removed paper's identifier went with it"
+    );
+    sync(a, &server).await;
+    let listed = a.engine.removed_books().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].book.kind.as_deref(), Some("paper"));
+}

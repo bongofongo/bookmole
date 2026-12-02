@@ -71,6 +71,7 @@ pub fn book_details(b: &Book) -> String {
     };
     push("id", b.id.map(|i| i.to_string()));
     push("title", b.title.clone());
+    push("kind", b.kind.clone());
     push(
         "authors",
         (!b.authors.is_empty()).then(|| b.authors.join(", ")),

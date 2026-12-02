@@ -1,5 +1,6 @@
 //! Rows that may be one thing recorded twice and that nothing merges on its own: copies, readings,
-//! and books without an ISBN. Read from the rows each time and never stored; the reader decides,
+//! books without an ISBN, and books sharing an identifier that were not made one (they carry
+//! ISBNs of different books, or sync refused). Read from the rows each time and never stored; the reader decides,
 //! with `merge_copies`, `merge_readings` and `merge_books`, or marks rows as two things, which
 //! keeps their group out of the listing until a row joins it (`not_duplicates`).
 //!
@@ -53,7 +54,7 @@ pub enum ReadingsAlike {
     PutDownSameStart,
 }
 
-/// Books with neither ISBN that may be one book.
+/// Books with neither ISBN that may be one book, or books of any kind sharing an identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookDuplicates {
     pub book_ids: Vec<i64>,
@@ -67,6 +68,9 @@ pub enum BooksAlike {
     TitleAndAuthor,
     OpenLibraryId,
     GoogleBooksId,
+    /// The same identifier of a scheme that makes items one (a DOI, an arXiv id), held by books
+    /// that were not made one, ISBNs or not.
+    SameIdentifier,
 }
 
 /// A kind of row the reader can mark as not duplicates of one another.
@@ -383,7 +387,9 @@ fn among(sql: &str, books: Option<&str>) -> String {
 }
 
 /// The whole library's books without an ISBN, as `(id, title key, author key, openlibrary,
-/// googlebooks)`.
+/// googlebooks)`. Papers and other items rarely have an ISBN and are grouped here too, whatever
+/// their other identifiers: a preprint and its published version carry different DOIs and may
+/// still be one work to the reader.
 const BARE_BOOKS: &str = "
     SELECT id, COALESCE(sort_title, title) AS title, sort_author AS author,
            NULLIF(openlibrary_key, '') AS openlibrary, NULLIF(googlebooks_id, '') AS googlebooks
@@ -412,6 +418,30 @@ const BARE_BOOKS_NEAR: &str = "
      WHERE id IN (SELECT id FROM near) AND isbn_10 IS NULL AND isbn_13 IS NULL
        AND removed_at IS NULL";
 
+/// Books in the library sharing a joining identifier, as `(book, scheme, value)` ordered by
+/// identifier; `{which}` narrows to the identifiers some of the books a JSON array `?1` names
+/// hold, and `?2` is the JSON array of the joining schemes.
+const SHARED_IDENTIFIERS: &str = "
+    SELECT book_id, scheme, value FROM (
+        SELECT book_id, scheme, value,
+               count(*) OVER (PARTITION BY scheme, value) AS n
+          FROM item_identifiers
+         WHERE {which} AND scheme IN (SELECT value FROM json_each(?2)) AND {present})
+     WHERE n > 1
+     ORDER BY scheme, value, book_id";
+
+fn shared_identifiers(books: Option<&str>) -> String {
+    let which = if books.is_some() {
+        "(scheme, value) IN (SELECT scheme, value FROM item_identifiers
+                              WHERE book_id IN (SELECT value FROM json_each(?1)))"
+    } else {
+        "?1 IS NULL"
+    };
+    SHARED_IDENTIFIERS
+        .replace("{which}", which)
+        .replace("{present}", &super::present_sql("book_id"))
+}
+
 /// Splits rows already ordered by key into runs of one key, keeping the runs of two or more.
 fn runs<K: PartialEq>(rows: Vec<(i64, K)>) -> Vec<(K, Vec<i64>)> {
     let mut out: Vec<(K, Vec<i64>)> = Vec::new();
@@ -426,8 +456,8 @@ fn runs<K: PartialEq>(rows: Vec<(i64, K)>) -> Vec<(K, Vec<i64>)> {
 }
 
 /// Groups books by each way they can be alike; a set of books alike in several ways is one group
-/// naming each.
-fn book_groups(rows: Vec<BareBook>) -> Vec<BookDuplicates> {
+/// naming each. `identified` are the groups of books sharing an identifier.
+fn book_groups(rows: Vec<BareBook>, identified: Vec<Vec<i64>>) -> Vec<BookDuplicates> {
     let mut groups: BTreeMap<Vec<i64>, Vec<BooksAlike>> = BTreeMap::new();
     let mut by = |alike: BooksAlike, key: &dyn Fn(&BareBook) -> Option<String>| {
         let mut keyed: Vec<(i64, String)> = rows
@@ -449,6 +479,12 @@ fn book_groups(rows: Vec<BareBook>) -> Vec<BookDuplicates> {
     });
     by(BooksAlike::OpenLibraryId, &|b| b.openlibrary.clone());
     by(BooksAlike::GoogleBooksId, &|b| b.googlebooks.clone());
+    for ids in identified {
+        let alike = groups.entry(ids).or_default();
+        if !alike.contains(&BooksAlike::SameIdentifier) {
+            alike.push(BooksAlike::SameIdentifier);
+        }
+    }
     groups
         .into_iter()
         .map(|(book_ids, alike)| BookDuplicates { book_ids, alike })
@@ -531,7 +567,21 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
             googlebooks: r.try_get("googlebooks")?,
         });
     }
-    out.books = book_groups(bare);
+    let joining = serde_json::to_string(&crate::identifiers::joining().collect::<Vec<_>>())?;
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(&shared_identifiers(books))
+        .bind(books)
+        .bind(joining)
+        .fetch_all(&mut *conn)
+        .await?;
+    let identified = runs(
+        rows.into_iter()
+            .map(|(book, scheme, value)| (book, (scheme, value)))
+            .collect(),
+    )
+    .into_iter()
+    .map(|(_, ids)| ids)
+    .collect();
+    out.books = book_groups(bare, identified);
     Ok(out)
 }
 
@@ -599,6 +649,7 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
                     BooksAlike::TitleAndAuthor => 0,
                     BooksAlike::OpenLibraryId => 1,
                     BooksAlike::GoogleBooksId => 2,
+                    BooksAlike::SameIdentifier => return false,
                 };
                 any(&g.book_ids, joined_by("books", kind))
             })
