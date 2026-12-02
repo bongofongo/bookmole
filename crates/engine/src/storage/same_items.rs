@@ -43,66 +43,147 @@ pub(crate) struct Joined {
     pub orphaned_covers: Vec<String>,
 }
 
+/// A shared identifier, as `(scheme, value)`.
+type Key = (String, String);
+
 /// Joins, in the caller's transaction, each pair of books in the library sharing a joining
 /// identifier; with `only`, just the identifiers that book holds. Groups that cannot be joined
 /// are passed over without counting towards [`MOST_TRIES`], so they never hide one that can.
+/// A whole-library pass starts after the identifier the last one stopped at and wraps round
+/// once, so pairs tried and refused take their turn with the rest.
 pub(crate) async fn join(
     conn: &mut SqliteConnection,
     only: Option<i64>,
     on_error: OnError,
 ) -> Result<Joined> {
-    let mut done = Joined::default();
-    let mut tries = 0;
-    let mut after: Option<(String, String)> = None;
-    let mut survivors: Option<Survivors> = None;
+    let mut pass = Pass {
+        done: Joined::default(),
+        tries: 0,
+        survivors: None,
+        on_error,
+    };
+    let start = match only {
+        Some(_) => None,
+        None => cursor(conn).await?,
+    };
+    let mut after = start.clone();
+    let mut wrapped = start.is_none();
+    let mut last_done: Option<Key> = None;
+    let mut stopped_at: Option<Key> = None;
     'pages: loop {
-        let cursor = after.as_ref().map(|(s, v)| (s.as_str(), v.as_str()));
-        let page = identifiers::shared(&mut *conn, only, cursor, PAGE).await?;
-        let Some(last) = page.last() else { break };
-        after = Some((last.scheme.clone(), last.value.clone()));
+        let from = after.as_ref().map(|(s, v)| (s.as_str(), v.as_str()));
+        let page = identifiers::shared(&mut *conn, only, from, PAGE).await?;
         let more = page.len() == PAGE;
+        after = page.last().map(|l| (l.scheme.clone(), l.value.clone()));
         for listed in page {
-            // ISBNs are only ever added by a join, so a group in conflict stays in conflict.
-            if listed.isbns_conflict() {
-                continue;
+            let key = (listed.scheme.clone(), listed.value.clone());
+            if wrapped && start.as_ref().is_some_and(|s| key > *s) {
+                break 'pages;
             }
-            // Read again: a join earlier in this pass may have moved or merged its books.
-            let group = holders(conn, &listed.scheme, &listed.value).await?;
-            if group.books.len() < 2 || group.isbns_conflict() {
-                continue;
+            if !pass.group(conn, &listed).await? {
+                stopped_at = Some(key);
+                break 'pages;
             }
-            if survivors.is_none() {
-                survivors = Some(Survivors::of(&mut *conn).await?);
-            }
-            let Some(survivors) = &survivors else {
-                continue;
-            };
-            let mut ranked = Vec::with_capacity(group.books.len());
-            for &id in &group.books {
-                ranked.push((survivors.rank(conn, "books", id).await?, id));
-            }
-            ranked.sort();
-            let mut keep = ranked[0].1;
-            for &(_, other) in &ranked[1..] {
-                if done.joined >= MOST_JOINS || tries >= MOST_TRIES {
-                    break 'pages;
-                }
-                tries += 1;
-                if let Some(report) = join_pair(conn, keep, other, on_error).await? {
-                    done.joined += 1;
-                    done.remains.remove(&keep);
-                    done.remains.remove(&other);
-                    done.remains.insert(report.remains);
-                    done.orphaned_covers.extend(report.orphaned_cover);
-                    keep = report.remains;
-                }
-            }
+            last_done = Some(key);
         }
         if !more {
-            break;
+            if wrapped {
+                break;
+            }
+            wrapped = true;
+            after = None;
         }
     }
-    Ok(done)
+    if only.is_none() {
+        // Where it stopped, after the last group it finished, or the one it stopped in when it
+        // finished none, so a pass always moves on.
+        set_cursor(conn, stopped_at.map(|here| last_done.unwrap_or(here))).await?;
+    }
+    Ok(pass.done)
+}
+
+/// One pass's progress.
+struct Pass {
+    done: Joined,
+    tries: usize,
+    survivors: Option<Survivors>,
+    on_error: OnError,
+}
+
+impl Pass {
+    /// Joins the books sharing `listed`'s identifier where they may be joined. False when the
+    /// pass reached a cap before finishing the group.
+    async fn group(&mut self, conn: &mut SqliteConnection, listed: &Shared) -> Result<bool> {
+        // ISBNs are only ever added by a join, so a group in conflict stays in conflict.
+        if listed.isbns_conflict() {
+            return Ok(true);
+        }
+        // Read again: a join earlier in this pass may have moved or merged its books.
+        let group = holders(conn, &listed.scheme, &listed.value).await?;
+        if group.books.len() < 2
+            || group.isbns_conflict()
+            || super::books::user_values_differ(conn, &group.books).await?
+        {
+            return Ok(true);
+        }
+        if self.survivors.is_none() {
+            self.survivors = Some(Survivors::of(&mut *conn).await?);
+        }
+        let Some(survivors) = &self.survivors else {
+            return Ok(true);
+        };
+        let mut ranked = Vec::with_capacity(group.books.len());
+        for &id in &group.books {
+            ranked.push((survivors.rank(conn, "books", id).await?, id));
+        }
+        ranked.sort();
+        let mut keep = ranked[0].1;
+        for &(_, other) in &ranked[1..] {
+            if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
+                return Ok(false);
+            }
+            self.tries += 1;
+            if let Some(report) = join_pair(conn, keep, other, self.on_error).await? {
+                self.done.joined += 1;
+                self.done.remains.remove(&keep);
+                self.done.remains.remove(&other);
+                self.done.remains.insert(report.remains);
+                self.done.orphaned_covers.extend(report.orphaned_cover);
+                keep = report.remains;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Where the last whole-library pass stopped.
+async fn cursor(conn: &mut SqliteConnection) -> Result<Option<Key>> {
+    Ok(
+        sqlx::query_as("SELECT scheme, value FROM item_join_cursor WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+async fn set_cursor(conn: &mut SqliteConnection, at: Option<Key>) -> Result<()> {
+    match at {
+        Some((scheme, value)) => {
+            sqlx::query(
+                "INSERT INTO item_join_cursor (id, scheme, value) VALUES (1, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET scheme = excluded.scheme, value = excluded.value",
+            )
+            .bind(scheme)
+            .bind(value)
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM item_join_cursor")
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// The live books holding one identifier, as they stand now.
@@ -408,6 +489,118 @@ mod tests {
             assert_eq!(s.list_highlights(id).await.unwrap().len(), 1);
             assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
         }
+    }
+
+    /// Books the reader gave different values of one field are not joined, and are listed; equal
+    /// values the reader gave both are no obstacle.
+    #[tokio::test]
+    async fn books_the_reader_told_apart_are_not_joined() {
+        for (theirs, joins) in [("Middlemarch", true), ("Middlemarch, a study", false)] {
+            let s = synced().await;
+            let a = paper(&s, "One", None, "10.5555/x").await;
+            let b = paper(&s, "Two", None, "10.5555/x").await;
+            for (id, title) in [(a, "Middlemarch"), (b, theirs)] {
+                s.enrich_book(
+                    id,
+                    &Book {
+                        title: Some(title.into()),
+                        ..Default::default()
+                    },
+                    Some(Source::User),
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(pass(&s).await.joined, usize::from(joins), "{theirs}");
+            let listed = s.possible_duplicates().await.unwrap().books;
+            assert_eq!(listed.is_empty(), joins, "{theirs}: {listed:?}");
+        }
+    }
+
+    /// A series and its index are one value: the reader's index on one book and their series on
+    /// the other differ as a pair.
+    #[tokio::test]
+    async fn a_pair_of_fields_the_reader_gave_differs_as_one() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let a = paper(&s, "One", None, "10.5555/x").await;
+        let b = paper(&s, "Two", None, "10.5555/x").await;
+        let series = |name: &str, index: f64| Book {
+            series: Some(name.into()),
+            series_index: Some(index),
+            ..Default::default()
+        };
+        s.enrich_book(a, &series("Scenes", 1.0), Some(Source::User))
+            .await
+            .unwrap();
+        s.enrich_book(b, &series("Scenes", 2.0), Some(Source::User))
+            .await
+            .unwrap();
+        assert_eq!(pass(&s).await.joined, 0);
+    }
+
+    /// Pairs a pass tries and cannot join use up its tries, and the next pass starts after where
+    /// it stopped, so a group behind more of them than a pass tries is still reached.
+    #[tokio::test]
+    async fn pairs_that_keep_failing_take_their_turn_with_the_rest() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let failing = MOST_TRIES + 10;
+        let mut tx = s.pool().begin().await.unwrap();
+        for n in 0..failing {
+            for side in ["a", "b"] {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO books (title, created_at, last_modified)
+                     VALUES (?, 0, 0) RETURNING id",
+                )
+                .bind(format!("{side}{n:05}"))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+                     VALUES (?, 'doi', ?, 'user', 0)",
+                )
+                .bind(id)
+                .bind(format!("10.5555/a{n:05}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO highlights (book_id, text, identity_hash, created_at)
+                     VALUES (?, 'refused', ?, 0)",
+                )
+                .bind(id)
+                .bind(format!("{side}{n}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        paper(&s, "Middlemarch", None, "10.5555/z").await;
+        paper(&s, "Middlemarch, again", None, "10.5555/z").await;
+        sqlx::query(
+            "CREATE TEMP TRIGGER bookmole_fail BEFORE UPDATE OF book_id ON main.highlights
+             WHEN old.text = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .execute(s.pool())
+        .await
+        .unwrap();
+        let skip = async || {
+            let mut conn = s.pool().acquire().await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let joined = join(&mut tx, None, OnError::Skip).await.unwrap();
+            tx.commit().await.unwrap();
+            joined.joined
+        };
+        assert_eq!(
+            skip().await,
+            0,
+            "the tries run out before the group that can join"
+        );
+        assert_eq!(skip().await, 1, "the next pass goes on from there");
+        assert_eq!(skip().await, 0);
+        assert_eq!(skip().await, 0, "and wraps round");
     }
 
     /// One pass joins a chain: one book shares a DOI with a second, which shares an arXiv id

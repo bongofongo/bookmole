@@ -1062,7 +1062,9 @@ impl Storage {
     /// anything added under the removed book on a device that has not synced yet goes with it.
     /// Either way each field the fold changes is written as new: it beats an edit to that field
     /// that another device made before hearing of the fold, which must be made again, while an
-    /// edit made after it stands.
+    /// edit made after it stands. The exception is a removal: one another device made before
+    /// hearing of a fold that kept the book in the library is undone by the first sync that
+    /// reads the whole log with both ([`super::keep_folds_shown`]).
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         if src == dst {
             // Not an error: merging a book into itself is already true, and proceeding would delete it.
@@ -1542,10 +1544,6 @@ impl Storage {
     }
 }
 
-/// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
-/// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
-/// of Recently deleted before anything moved; the fold restores the remaining row only after its
-/// declaration and field writes, since a declared row shows each field's latest write.
 /// How a fold of two books ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fold {
@@ -1684,6 +1682,7 @@ pub(crate) async fn fold_books(
 
     write_covers(conn, stays, &covers).await?;
     super::removals::shown_if(conn, stays, shown).await?;
+    super::removals::mark_fold(conn, stays, shown).await?;
 
     // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
     refresh_sort_keys(conn, stays).await?;
@@ -1770,6 +1769,47 @@ async fn carry_cover_metrics(
     Ok(())
 }
 
+/// Whether two of `books` hold different values the user gave for one merge column, a pair
+/// counting as one: folding them automatically would drop one, so the reader chooses.
+pub(crate) async fn user_values_differ(conn: &mut SqliteConnection, books: &[i64]) -> Result<bool> {
+    let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
+    let mut held: Vec<(Book, Vec<String>)> = Vec::with_capacity(books.len());
+    for &id in books {
+        let Some(row) = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+        else {
+            continue;
+        };
+        let owned: Vec<String> = sqlx::query_scalar(
+            "SELECT field FROM field_provenance WHERE book_id = ? AND source = 'user'",
+        )
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+        held.push((row_to_book(&row)?, owned));
+    }
+    let unit = |rule: &Rule| std::iter::once(rule.col).chain(rule.pair);
+    for (i, (a, a_owns)) in held.iter().enumerate() {
+        for (b, b_owns) in &held[i + 1..] {
+            for rule in MERGE_RULES.iter() {
+                let owns = |owned: &Vec<String>| unit(rule).any(|c| owned.iter().any(|o| o == c));
+                if !(owns(a_owns) && owns(b_owns)) {
+                    continue;
+                }
+                let values = |book: &Book| -> Vec<Option<String>> {
+                    unit(rule).map(|c| field_value(book, c)).collect()
+                };
+                if values(a) != values(b) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The merge columns the user owns on `src` and not on `dst`, either half of a pair counting for
 /// both, so a pair moves whole.
 async fn only_user_owned(
@@ -1795,6 +1835,10 @@ async fn only_user_owned(
     Ok(out)
 }
 
+/// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
+/// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
+/// of Recently deleted before anything moved; the fold restores the remaining row only after its
+/// declaration and field writes, since a declared row shows each field's latest write.
 /// `keep` is the book of the two whose details the fold keeps.
 async fn move_dependents(
     conn: &mut SqliteConnection,

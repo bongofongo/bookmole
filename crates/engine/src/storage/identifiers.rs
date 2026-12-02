@@ -300,6 +300,23 @@ mod tests {
         assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
     }
 
+    /// A value as stored is found, and taken back, by that value: normalising it again keeps it.
+    #[tokio::test]
+    async fn a_stored_value_finds_its_book() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s, "Middlemarch", None).await;
+        s.link_item_identifier(id, "doi", "10.5555/a%2541", Source::User)
+            .await
+            .unwrap();
+        let stored = s.item_identifiers(id).await.unwrap().remove(0).value;
+        assert_eq!(s.books_for_identifier("doi", &stored).await.unwrap(), [id]);
+        s.link_item_identifier(id, "doi", &stored, Source::User)
+            .await
+            .unwrap();
+        assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
+        assert!(s.unlink_item_identifier(id, "doi", &stored).await.unwrap());
+    }
+
     #[tokio::test]
     async fn a_bad_identifier_or_scheme_or_book_is_refused() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();

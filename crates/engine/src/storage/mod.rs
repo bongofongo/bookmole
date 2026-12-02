@@ -92,14 +92,14 @@ pub use readings::{
     ReadCount, ReadNumbering, Reading, ReadingRow, ReadingSort, ReadingYears, STATUS_ABANDONED,
     STATUS_FINISHED, STATUS_READING, ko_datetime_to_unix,
 };
-pub(crate) use removals::{
-    ArrivedFold, add_notice as add_removal_notice, arrived_in as removals_arrived,
-    before_apply as removals_before_apply, folds_in as folds_arrived, keep_folds_shown,
-    newer_work_in, settle_in as settle_removals_in,
-};
 pub use removals::{
     GoneBook, LeftBookFile, REMOVAL_WAIT_SECS, RemovalNotice, RemovalNoticeKind, RemovedBook,
     present_sql, removed_sql,
+};
+pub(crate) use removals::{
+    add_notice as add_removal_notice, arrived_in as removals_arrived,
+    before_apply as removals_before_apply, keep_folds_shown, newer_work_in,
+    settle_in as settle_removals_in,
 };
 pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};

@@ -154,3 +154,134 @@ async fn a_dismissed_offer_stays_dismissed_through_a_join() {
     );
     assert!(a.item_suggestions(remains).await.unwrap().is_empty());
 }
+
+async fn is_removed(s: &Storage, id: i64) -> bool {
+    s.is_removed(id).await.unwrap()
+}
+
+/// A device removes a book before hearing that another folded a second book into it. The fold
+/// keeps the book in the library: the removal is undone once a pull has read the whole log, even
+/// where the sync that brought the fold stopped before then, and the undoing reaches the device
+/// that folded. A removal made knowing of the fold stands.
+#[tokio::test]
+async fn a_removal_not_knowing_of_a_fold_is_undone_and_one_knowing_of_it_stands() {
+    use super::{receive, settle_clashes};
+
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let k_on_b: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(b.pool())
+        .await
+        .unwrap();
+    let g = book(&b, "Middlemarch, notes", None).await;
+    b.merge_books(g, k_on_b).await.unwrap();
+    a.remove_book(k, a.removal_now()).await.unwrap();
+
+    let out = outbox((&rb, &b)).await;
+    receive(&a, &ra, &out.changes).await.unwrap();
+    let mut conn = b.pool().acquire().await.unwrap();
+    rb.acknowledge(&mut conn, out.through).await.unwrap();
+    drop(conn);
+    let on_a: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+    assert!(
+        is_removed(&a, on_a).await,
+        "the pull has not read the whole log yet"
+    );
+    settle_clashes(&a, &ra).await.unwrap();
+    assert!(!is_removed(&a, on_a).await, "undone once it has");
+    exchange((&ra, &a), (&rb, &b)).await;
+    let on_b: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(b.pool())
+        .await
+        .unwrap();
+    assert!(!is_removed(&b, on_b).await);
+
+    a.remove_book(on_a, a.removal_now()).await.unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for side in [(&ra, &a), (&rb, &b)] {
+        settle_clashes(side.1, side.0).await.unwrap();
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    assert!(is_removed(&a, on_a).await, "removed knowing of the fold");
+    assert!(is_removed(&b, on_b).await);
+}
+
+/// Covers a join made in a sync leaves no book naming are removed once the sync is done.
+#[tokio::test]
+async fn a_join_made_in_a_sync_removes_the_cover_it_leaves_unused() {
+    use super::removed_for_good_tests::{library, sync};
+
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let on_a = a
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let k_on_b: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    let other = b
+        .engine
+        .save_book(&Book {
+            title: Some("Middlemarch, preprint".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let images = b.root.join("database/images");
+    std::fs::create_dir_all(&images).unwrap();
+    let mut files = Vec::new();
+    for (id, name) in [(k_on_b, "kept.jpg"), (other, "left.jpg")] {
+        let path = images.join(name);
+        std::fs::write(&path, b"cover").unwrap();
+        let cover = crate::images::CoverFile {
+            path: path.clone(),
+            thumb_path: None,
+            metrics: None,
+        };
+        b.engine
+            .storage()
+            .set_cover(id, &cover, None)
+            .await
+            .unwrap();
+        files.push(path);
+    }
+    a.engine
+        .link_item_identifier(on_a, "doi", "10.5555/middlemarch")
+        .await
+        .unwrap();
+    sync(a, &server).await;
+    b.engine
+        .link_item_identifier(other, "doi", "10.5555/middlemarch")
+        .await
+        .unwrap();
+    sync(b, &server).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 1, "joined in the sync");
+    let kept: Option<String> = sqlx::query_scalar("SELECT cover_path FROM books")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    let kept = std::path::PathBuf::from(kept.unwrap());
+    for path in &files {
+        assert_eq!(path.exists(), *path == kept, "{path:?}");
+    }
+}

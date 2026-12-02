@@ -2612,8 +2612,33 @@ impl Engine {
 
     async fn after_merge(&self, report: &MergeReport) {
         self.follow_book_in_store(report.remains).await;
-        if let Some(cover) = &report.orphaned_cover {
+        self.remove_cover_files(report.orphaned_cover.as_slice())
+            .await;
+    }
+
+    /// Removes cover files a fold left no book naming, and their thumbnails. Read again here: a
+    /// fold in a sync whose transaction was rolled back and made again may have named a file
+    /// that a book still names.
+    async fn remove_cover_files(&self, covers: &[String]) {
+        if covers.is_empty() {
+            return;
+        }
+        let named = match self.storage.cover_file_names().await {
+            Ok(named) => named,
+            Err(e) => {
+                tracing::warn!(class = ?ErrorClass::from(&e), "cover files a fold left were kept");
+                return;
+            }
+        };
+        for cover in covers {
             let cover = PathBuf::from(cover);
+            if cover
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| named.contains(n))
+            {
+                continue;
+            }
             std::fs::remove_file(images::thumb_path_of(&cover)).ok();
             std::fs::remove_file(cover).ok();
         }
@@ -2638,11 +2663,7 @@ impl Engine {
         for &book in &joined.remains {
             self.follow_book_in_store(book).await;
         }
-        for cover in &joined.orphaned_covers {
-            let cover = PathBuf::from(cover);
-            std::fs::remove_file(images::thumb_path_of(&cover)).ok();
-            std::fs::remove_file(cover).ok();
-        }
+        self.remove_cover_files(&joined.orphaned_covers).await;
         let normal = identifiers::normalise(scheme, value).unwrap_or_default();
         let holders = self.storage.books_for_identifier(scheme, &normal).await?;
         Ok(if holders.contains(&book_id) || holders.is_empty() {

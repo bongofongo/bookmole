@@ -2148,3 +2148,93 @@ async fn known_folds_made_apart_on_two_devices_chain_books_with_different_isbns(
         assert_eq!(counts(d).await.highlights, 3);
     }
 }
+
+/// One device joins a book it made, with a note, into one both devices hold, by their DOI;
+/// the other, not yet told, removes the book they both held. The joined book stays in the
+/// library on both, with the note, whichever device syncs first; removed again by a reader who
+/// knows of the join, it stays removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_not_knowing_of_a_join_never_hides_the_book_joined_into_it() {
+    for remover_first in [true, false] {
+        let server = TestServer::default();
+        let http = server.serve().unwrap();
+        let (a, b) = (device().await, device().await);
+        let on_a = paper(&a, "Middlemarch", None, None).await;
+        join(&http, &a, &b).await;
+        converge(&[&a, &b]).await;
+
+        let g = paper(&b, "Middlemarch, notes", None, None).await;
+        b.api
+            .create_note(NewNoteDto {
+                book_id: Some(g),
+                body: "Dorothea's ardour.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        link(
+            &b,
+            titled(&b, "Middlemarch").await,
+            "doi",
+            "10.5555/middlemarch",
+        )
+        .await;
+        link(&b, g, "doi", "10.5555/middlemarch").await;
+        a.api.remove_book(on_a).await.unwrap();
+        let order: [&Device; 2] = if remover_first { [&a, &b] } else { [&b, &a] };
+        converge(&order).await;
+        for d in [&a, &b] {
+            let c = counts(d).await;
+            assert_eq!(
+                (c.books, c.notes),
+                (1, 1),
+                "remover first {remover_first}: {c:?}"
+            );
+        }
+
+        let joined = a.api.resolve_books("").await.unwrap()[0].id.unwrap();
+        a.api.remove_book(joined).await.unwrap();
+        converge(&order).await;
+        converge(&order).await;
+        for d in [&a, &b] {
+            assert_eq!(counts(d).await.books, 0, "removed knowing of the join");
+        }
+    }
+}
+
+/// The same with a fold a reader makes by hand on a third device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_not_knowing_of_a_fold_on_a_third_device_is_undone() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b, c) = (device().await, device().await, device().await);
+    let on_a = paper(&a, "Middlemarch", None, None).await;
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    for (d, name) in [(&b, "Reading chair"), (&c, "Garden")] {
+        d.api
+            .join_sync_library(&http.url(), &code, name)
+            .await
+            .unwrap();
+    }
+    converge(&[&a, &b, &c]).await;
+
+    let g = paper(&c, "Middlemarch, notes", None, None).await;
+    merge(&c, g, titled(&c, "Middlemarch").await).await;
+    a.api.remove_book(on_a).await.unwrap();
+    converge(&[&a, &b, &c]).await;
+    for d in [&a, &b, &c] {
+        let n = counts(d).await;
+        assert_eq!((n.books, n.highlights), (1, 2), "{n:?}");
+    }
+    let joined = b.api.resolve_books("").await.unwrap()[0].id.unwrap();
+    b.api.remove_book(joined).await.unwrap();
+    converge(&[&a, &b, &c]).await;
+    converge(&[&a, &b, &c]).await;
+    for d in [&a, &b, &c] {
+        assert_eq!(counts(d).await.books, 0);
+    }
+}
