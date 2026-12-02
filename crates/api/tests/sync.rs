@@ -1916,3 +1916,235 @@ async fn two_devices_joining_the_same_pair_agree_and_settle() {
         assert!(!d.api.sync_now().await.unwrap().sent);
     }
 }
+
+/// The book on `d` titled `title`.
+async fn titled(d: &Device, title: &str) -> i64 {
+    let found = d.api.resolve_books(title).await.unwrap();
+    found
+        .iter()
+        .find(|b| b.title.as_deref() == Some(title))
+        .and_then(|b| b.id)
+        .unwrap_or_else(|| panic!("{title}: {found:?}"))
+}
+
+/// Two books, each read, on one list with a note, written about and marked, are made one where
+/// the reader links their DOI, at once and with nothing held: what the reader gave either book
+/// wins over a provider's, the list keeps the earlier place and both notes, and both devices end
+/// alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_keeps_the_readers_values_and_everything_of_both_books() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    join(&http, &a, &b).await;
+    let list = a.api.create_list("Eliot", None).await.unwrap().id;
+    let x = paper(&a, "Middlemarch", None, None).await;
+    a.api
+        .set_book_fields(
+            x,
+            BookDto {
+                title: Some("Middlemarch".into()),
+                kind: Some("book".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.api.update_progress(x, Some(10), None).await.unwrap();
+    a.api.add_to_list(list, x, Some("first")).await.unwrap();
+    a.api
+        .create_note(NewNoteDto {
+            book_id: Some(x),
+            body: "Dorothea's ardour.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+
+    let y = paper(&b, "A Study of Provincial Life", None, None).await;
+    b.api
+        .engine()
+        .storage()
+        .enrich_book(
+            y,
+            &bookmole::Book {
+                kind: Some("paper".into()),
+                page_count: Some(12),
+                ..Default::default()
+            },
+            Some(bookmole::Source::OpenLibrary),
+        )
+        .await
+        .unwrap();
+    b.api.update_progress(y, Some(20), None).await.unwrap();
+    b.api.add_to_list(list, y, Some("second")).await.unwrap();
+    b.api
+        .create_note(NewNoteDto {
+            book_id: Some(y),
+            body: "Lydgate's ambition.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+
+    let x_on_b = titled(&b, "Middlemarch").await;
+    link(&b, y, "doi", "10.5555/middlemarch").await;
+    let remains = link(&b, x_on_b, "doi", "10.5555/middlemarch").await;
+    let c = counts(&b).await;
+    assert_eq!(
+        (
+            c.books,
+            c.copies,
+            c.readings,
+            c.highlights,
+            c.entries,
+            c.notes
+        ),
+        (1, 2, 2, 2, 1, 2),
+        "made one where it was linked: {c:?}"
+    );
+    let readings = b.api.list_readings(remains).await.unwrap();
+    let open = |r: &&bookmole_api::ReadingDto| r.status == bookmole_api::ReadingStateDto::Reading;
+    assert_eq!(readings.iter().filter(open).count(), 1, "one open reading");
+    assert!(b.api.sync_now().await.unwrap().held.is_empty());
+
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!(
+            (
+                c.books,
+                c.copies,
+                c.readings,
+                c.highlights,
+                c.entries,
+                c.notes
+            ),
+            (1, 2, 2, 2, 1, 2),
+            "{c:?}"
+        );
+        let book = &d.api.resolve_books("").await.unwrap()[0];
+        assert_eq!(book.title.as_deref(), Some("Middlemarch"));
+        assert_eq!(book.kind.as_deref(), Some("book"));
+        assert_eq!(book.page_count, Some(12));
+        let id = book.id.unwrap();
+        let sources = d.api.field_provenance(id).await.unwrap();
+        for field in ["title", "kind"] {
+            assert!(
+                sources
+                    .iter()
+                    .any(|f| f.field == field && f.source == "user"),
+                "{field}: {sources:?}"
+            );
+        }
+        let entries = d
+            .api
+            .list_entries(list, EntryShowDto::All, EntrySortDto::Yours)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].position, entries[0].note.as_deref()),
+            (0, Some("first\n\nsecond")),
+            "the earlier place, and both notes as a fold by hand keeps them"
+        );
+    }
+}
+
+/// One device removes a book while the other, not yet told, makes it one with another by their
+/// DOI: the book that remains stays in the library on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_crossing_a_join_leaves_the_joined_book_in_the_library() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", None, None).await;
+    let y = paper(&a, "Middlemarch, preprint", None, None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+
+    a.api.remove_book(y).await.unwrap();
+    for title in ["Middlemarch", "Middlemarch, preprint"] {
+        let id = titled(&b, title).await;
+        link(&b, id, "doi", "10.5555/middlemarch").await;
+    }
+    assert_eq!(counts(&b).await.books, 1);
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (1, 2, 2), "{c:?}");
+    }
+}
+
+/// Recorded behaviour, not wanted behaviour: one device sees two books share a DOI and the other
+/// sees one of them share an arXiv id with a third, each before hearing of the other. Each join
+/// is right on what its device saw, but the joins chain into one book, though the first and the
+/// third carry ISBNs of different books, and one of the ISBNs is lost. Folds a reader makes by
+/// hand on two devices meet the same way. A fix flips these counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_joins_made_apart_on_two_devices_chain_books_with_different_isbns() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", Some("9780141439549"), None).await;
+    paper(&a, "Middlemarch, a study", None, None).await;
+    paper(&a, "Romola", Some("9780140434705"), None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+
+    for title in ["Middlemarch", "Middlemarch, a study"] {
+        let id = titled(&a, title).await;
+        link(&a, id, "doi", "10.5555/middlemarch").await;
+    }
+    for title in ["Middlemarch, a study", "Romola"] {
+        let id = titled(&b, title).await;
+        link(&b, id, "arxiv", "2401.00001").await;
+    }
+    assert_eq!((counts(&a).await.books, counts(&b).await.books), (2, 2));
+    converge(&[&a, &b]).await;
+    let mut isbns = Vec::new();
+    for d in [&a, &b] {
+        let books = d.api.resolve_books("").await.unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        isbns.push(books[0].isbn_13.clone());
+        assert_eq!(counts(d).await.highlights, 3);
+    }
+    assert_eq!(isbns[0], isbns[1]);
+    assert!(isbns[0].is_some());
+}
+
+/// Recorded behaviour, not wanted behaviour: the same race as
+/// `known_joins_made_apart_on_two_devices_chain_books_with_different_isbns`, with folds the
+/// reader makes by hand. A fix flips these counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_folds_made_apart_on_two_devices_chain_books_with_different_isbns() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", Some("9780141439549"), None).await;
+    paper(&a, "Middlemarch, a study", None, None).await;
+    paper(&a, "Romola", Some("9780140434705"), None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+
+    merge(
+        &a,
+        titled(&a, "Middlemarch, a study").await,
+        titled(&a, "Middlemarch").await,
+    )
+    .await;
+    merge(
+        &b,
+        titled(&b, "Romola").await,
+        titled(&b, "Middlemarch, a study").await,
+    )
+    .await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let books = d.api.resolve_books("").await.unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        assert_eq!(counts(d).await.highlights, 3);
+    }
+}

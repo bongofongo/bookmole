@@ -28,6 +28,7 @@ mod ratings;
 mod reading_events;
 mod readings;
 mod removals;
+pub(crate) mod same_items;
 mod search_cache;
 mod settings;
 mod sidecar_seen;
@@ -91,13 +92,14 @@ pub use readings::{
     ReadCount, ReadNumbering, Reading, ReadingRow, ReadingSort, ReadingYears, STATUS_ABANDONED,
     STATUS_FINISHED, STATUS_READING, ko_datetime_to_unix,
 };
+pub(crate) use removals::{
+    ArrivedFold, add_notice as add_removal_notice, arrived_in as removals_arrived,
+    before_apply as removals_before_apply, folds_in as folds_arrived, keep_folds_shown,
+    newer_work_in, settle_in as settle_removals_in,
+};
 pub use removals::{
     GoneBook, LeftBookFile, REMOVAL_WAIT_SECS, RemovalNotice, RemovalNoticeKind, RemovedBook,
     present_sql, removed_sql,
-};
-pub(crate) use removals::{
-    add_notice as add_removal_notice, arrived_in as removals_arrived,
-    before_apply as removals_before_apply, newer_work_in, settle_in as settle_removals_in,
 };
 pub(crate) use search_cache::{KeptEntry, KeptRow};
 pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};
@@ -679,6 +681,27 @@ pub(crate) async fn fold_away(
         .execute(&mut *conn)
         .await?;
     Ok(false)
+}
+
+/// [`fold_away`] that never deletes a row sync refuses to fold: `Some(true)` where declared,
+/// `Some(false)` where `goes` was deleted because the library does not sync, and `None` where
+/// sync refused, having changed nothing, so the caller undoes the fold.
+pub(crate) async fn fold_away_unless_refused(
+    conn: &mut SqliteConnection,
+    table: &str,
+    stays: i64,
+    goes: i64,
+) -> Result<Option<bool>> {
+    if crate::sync::installed(&mut *conn).await? {
+        return Ok(declare_same(conn, table, stays, goes)
+            .await?
+            .then_some(true));
+    }
+    sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    Ok(Some(false))
 }
 
 /// [`fold_away`]'s declaration, inside a savepoint that is rolled back unless it leaves `stays`

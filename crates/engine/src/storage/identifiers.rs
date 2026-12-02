@@ -19,12 +19,27 @@ pub struct ItemIdentifier {
     pub created_at: i64,
 }
 
-/// A joining identifier held by more than one live book: the books, ascending.
+/// A joining identifier held by more than one live book: the books, ascending, with their
+/// ISBNs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shared {
     pub scheme: String,
     pub value: String,
     pub books: Vec<i64>,
+    /// `(isbn_10, isbn_13)` of each of `books`, in its order.
+    pub isbns: Vec<Isbns>,
+}
+
+pub(crate) type Isbns = (Option<String>, Option<String>);
+
+impl Shared {
+    /// Whether two of the books carry ISBNs of different books: then none of them is joined.
+    pub(crate) fn isbns_conflict(&self) -> bool {
+        self.isbns
+            .iter()
+            .enumerate()
+            .any(|(i, a)| self.isbns[i + 1..].iter().any(|b| isbns_differ(a, b)))
+    }
 }
 
 /// The JSON array of the schemes whose identifiers join, bound where a query names them.
@@ -108,56 +123,7 @@ impl Storage {
     }
 }
 
-impl Storage {
-    /// In a library that does not sync, folds together ([`Storage::merge_books`]) the books in
-    /// the library sharing a joining identifier with `book_id`, each into the one a fold keeps,
-    /// except books carrying ISBNs of different books. What each fold did.
-    pub(crate) async fn join_same_items_here(
-        &self,
-        book_id: i64,
-        most: usize,
-    ) -> Result<Vec<super::MergeReport>> {
-        let mut conn = self.pool().acquire().await?;
-        let groups = shared(&mut conn, Some(book_id), most).await?;
-        drop(conn);
-        let mut reports = Vec::new();
-        for group in groups {
-            let mut keep: Option<i64> = None;
-            for other in group.books {
-                // Released before each fold: an in-memory library has one connection.
-                let mut conn = self.pool().acquire().await?;
-                if !live_in(&mut conn, other).await? {
-                    continue;
-                }
-                let Some(dst) = keep else {
-                    keep = Some(other);
-                    continue;
-                };
-                let (dst, src) = super::survivor(&mut conn, "books", dst, other).await?;
-                if !live_in(&mut conn, dst).await? || isbns_differ(&mut conn, dst, src).await? {
-                    continue;
-                }
-                drop(conn);
-                let report = self.merge_books(src, dst).await?;
-                keep = Some(report.remains);
-                reports.push(report);
-            }
-        }
-        Ok(reports)
-    }
-}
-
-async fn live_in(conn: &mut SqliteConnection, id: i64) -> Result<bool> {
-    Ok(
-        sqlx::query_scalar::<_, i64>("SELECT 1 FROM books WHERE id = ? AND removed_at IS NULL")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .is_some(),
-    )
-}
-
-pub(super) async fn link_in(
+pub(crate) async fn link_in(
     conn: &mut SqliteConnection,
     book_id: i64,
     scheme: &str,
@@ -202,10 +168,11 @@ pub(super) async fn link_in(
 }
 
 /// Joining identifiers held by more than one live book, at most `limit` of them, in order of
-/// scheme and value. With `only`, just the identifiers that book holds.
+/// scheme and value, starting after `after`. With `only`, just the identifiers that book holds.
 pub(crate) async fn shared(
     conn: &mut SqliteConnection,
     only: Option<i64>,
+    after: Option<(&str, &str)>,
     limit: usize,
 ) -> Result<Vec<Shared>> {
     let mine = if only.is_some() {
@@ -214,28 +181,36 @@ pub(crate) async fn shared(
         "AND ?2 IS NULL"
     };
     let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
-        "SELECT scheme, value, json_group_array(book_id) FROM (
-            SELECT i.scheme, i.value, i.book_id FROM item_identifiers i
+        "SELECT scheme, value, json_group_array(json_array(book_id, isbn_10, isbn_13)) FROM (
+            SELECT i.scheme, i.value, i.book_id, b.isbn_10, b.isbn_13 FROM item_identifiers i
               JOIN books b ON b.id = i.book_id
              WHERE b.removed_at IS NULL
                AND i.scheme IN (SELECT value FROM json_each(?1)) {mine}
+               AND (?3 IS NULL OR (i.scheme, i.value) > (?3, ?4))
              ORDER BY i.scheme, i.value, i.book_id)
           GROUP BY scheme, value HAVING count(*) > 1
-          ORDER BY scheme, value LIMIT ?3"
+          ORDER BY scheme, value LIMIT ?5"
     ))
     .bind(joining_json())
     .bind(only)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
     rows.into_iter()
-        .map(|(scheme, value, books)| {
-            let mut books: Vec<i64> = serde_json::from_str(&books)?;
-            books.sort_unstable();
+        .map(|(scheme, value, members)| {
+            let mut members: Vec<(i64, Option<String>, Option<String>)> =
+                serde_json::from_str(&members)?;
+            members.sort_by_key(|m| m.0);
             Ok(Shared {
                 scheme,
                 value,
-                books,
+                books: members.iter().map(|m| m.0).collect(),
+                isbns: members
+                    .into_iter()
+                    .map(|(_, i10, i13)| (i10, i13))
+                    .collect(),
             })
         })
         .collect()
@@ -243,26 +218,14 @@ pub(crate) async fn shared(
 
 /// Whether two books each carry an ISBN and the ISBNs name different books: an ISBN-10 and the
 /// ISBN-13 of the same book are not different.
-pub(crate) async fn isbns_differ(conn: &mut SqliteConnection, a: i64, b: i64) -> Result<bool> {
-    let isbns = |id: i64| {
-        sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            "SELECT isbn_10, isbn_13 FROM books WHERE id = ?",
-        )
-        .bind(id)
-    };
-    let (Some(a), Some(b)) = (
-        isbns(a).fetch_optional(&mut *conn).await?,
-        isbns(b).fetch_optional(&mut *conn).await?,
-    ) else {
-        return Ok(false);
-    };
-    let canonical = |(i10, i13): &(Option<String>, Option<String>)| {
+pub(crate) fn isbns_differ(a: &Isbns, b: &Isbns) -> bool {
+    let canonical = |(i10, i13): &Isbns| {
         i13.clone()
             .or_else(|| i10.as_deref().and_then(crate::isbn10_to_13))
     };
     let differ_on =
         |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if x != y);
-    Ok(differ_on(&canonical(&a), &canonical(&b)) || differ_on(&a.0, &b.0) || differ_on(&a.1, &b.1))
+    differ_on(&canonical(a), &canonical(b)) || differ_on(&a.0, &b.0) || differ_on(&a.1, &b.1)
 }
 
 /// A fold of `goes` into `stays` gives `stays` the identifiers `goes` had; one both hold stays
@@ -387,7 +350,7 @@ mod tests {
                 .is_empty()
         );
         let mut conn = s.pool().acquire().await.unwrap();
-        assert!(shared(&mut conn, None, 10).await.unwrap().is_empty());
+        assert!(shared(&mut conn, None, None, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -407,77 +370,53 @@ mod tests {
             .await
             .unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
-        let found = shared(&mut conn, None, 10).await.unwrap();
+        let found = shared(&mut conn, None, None, 10).await.unwrap();
         assert_eq!(
             found,
             [Shared {
                 scheme: "doi".into(),
                 value: "10.5555/x".into(),
-                books: vec![a, b]
+                books: vec![a, b],
+                isbns: vec![(None, None), (None, None)],
             }]
         );
-        assert_eq!(shared(&mut conn, Some(a), 10).await.unwrap(), found);
-        assert!(shared(&mut conn, Some(c), 10).await.unwrap().is_empty());
-        assert!(shared(&mut conn, None, 0).await.unwrap().is_empty());
-    }
-
-    /// A library that does not sync folds the books together by `merge_books`, except books
-    /// carrying ISBNs of different books.
-    #[tokio::test]
-    async fn here_books_sharing_an_identifier_are_folded_unless_their_isbns_differ() {
-        let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let a = book(&s, "Middlemarch", Some("9780141439549")).await;
-        let b = book(&s, "Middlemarch, a study", None).await;
-        let c = book(&s, "Romola", Some("9780140434705")).await;
-        for id in [a, b, c] {
-            s.link_item_identifier(id, "doi", "10.5555/same", Source::User)
-                .await
-                .unwrap();
-        }
-        let folded = s.join_same_items_here(b, 64).await.unwrap();
-        assert_eq!(folded.len(), 1, "{folded:?}");
-        let remains = folded[0].remains;
-        let mut left: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
-            .fetch_all(s.pool())
-            .await
-            .unwrap();
-        left.sort_unstable();
-        let mut want = vec![remains, c];
-        want.sort_unstable();
-        assert_eq!(left, want);
-        assert_eq!(
-            s.get_book(remains)
+        assert_eq!(shared(&mut conn, Some(a), None, 10).await.unwrap(), found);
+        assert!(
+            shared(&mut conn, None, Some(("doi", "10.5555/x")), 10)
                 .await
                 .unwrap()
-                .unwrap()
-                .isbn_13
-                .as_deref(),
-            Some("9780141439549")
+                .is_empty(),
+            "a page starts after the cursor"
         );
-        assert!(s.join_same_items_here(c, 64).await.unwrap().is_empty());
+        assert!(
+            shared(&mut conn, Some(c), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(shared(&mut conn, None, None, 0).await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn isbns_differ_only_when_both_name_different_books() {
-        let s = Storage::connect("sqlite::memory:").await.unwrap();
-        let none = book(&s, "None", None).await;
-        let thirteen = book(&s, "Thirteen", Some("9780141439549")).await;
-        let other = book(&s, "Other", Some("9780140434705")).await;
-        let ten = s
-            .upsert_book(
-                &Book {
-                    title: Some("Ten".into()),
-                    isbn_10: Some("0141439548".into()),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        let mut conn = s.pool().acquire().await.unwrap();
-        assert!(!isbns_differ(&mut conn, none, thirteen).await.unwrap());
-        assert!(!isbns_differ(&mut conn, thirteen, ten).await.unwrap());
-        assert!(isbns_differ(&mut conn, thirteen, other).await.unwrap());
-        assert!(isbns_differ(&mut conn, ten, other).await.unwrap());
+    #[test]
+    fn isbns_differ_only_when_both_name_different_books() {
+        let isbns = |i10: Option<&str>, i13: Option<&str>| -> Isbns {
+            (i10.map(Into::into), i13.map(Into::into))
+        };
+        let none = isbns(None, None);
+        let thirteen = isbns(None, Some("9780141439549"));
+        let ten = isbns(Some("0141439548"), None);
+        let other = isbns(None, Some("9780140434705"));
+        assert!(!isbns_differ(&none, &thirteen));
+        assert!(!isbns_differ(&thirteen, &ten));
+        assert!(isbns_differ(&thirteen, &other));
+        assert!(isbns_differ(&ten, &other));
+        let group = |isbns: Vec<Isbns>| Shared {
+            scheme: "doi".into(),
+            value: "10.5555/x".into(),
+            books: (1..=isbns.len() as i64).collect(),
+            isbns,
+        };
+        assert!(!group(vec![none.clone(), thirteen.clone(), ten.clone()]).isbns_conflict());
+        assert!(group(vec![thirteen, none, other]).isbns_conflict());
     }
 }

@@ -586,9 +586,9 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
 }
 
 /// Whether any row in `arrived` is now in a group of possible duplicates it was not in before:
-/// it is new, or it changed the key of that kind of group. A row that stays in the group it was
-/// in does not count, whatever else changed. Reads only the books those rows belong to, and the
-/// books without an ISBN alike to them.
+/// it is new, or it changed the key of that kind of group; for books sharing an identifier, the
+/// book gained one. A row that stays in the group it was in does not count, whatever else
+/// changed. Reads only the books those rows belong to, and the books alike to them.
 pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) -> Result<bool> {
     // Of each table, by kind of key: the rows that may have joined a group of that kind.
     let mut joined: BTreeMap<(&'static str, usize), BTreeSet<i64>> = BTreeMap::new();
@@ -624,7 +624,38 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
             }
         }
     }
-    if joined.is_empty() {
+    // Identifiers given to books: each held by more than one book is a group of books sharing
+    // it that the book given it is new to.
+    let rowids: Vec<i64> = arrived
+        .of(super::synced::IDENTIFIED)
+        .map(|(id, _)| id)
+        .collect();
+    let mut sharing: Vec<Vec<i64>> = Vec::new();
+    if !rowids.is_empty() {
+        let given: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT scheme, value FROM item_identifiers
+              WHERE rowid IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&rowids)?)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (scheme, value) in given {
+            let holders: Vec<i64> = sqlx::query_scalar(&format!(
+                "SELECT book_id FROM item_identifiers
+                  WHERE scheme = ? AND value = ? AND {}",
+                super::present_sql("book_id")
+            ))
+            .bind(scheme)
+            .bind(value)
+            .fetch_all(&mut *conn)
+            .await?;
+            if holders.len() > 1 {
+                books.extend(&holders);
+                sharing.push(holders);
+            }
+        }
+    }
+    if joined.is_empty() && sharing.is_empty() {
         return Ok(false);
     }
     let found = find(conn, Some(&serde_json::to_string(&books)?)).await?;
@@ -649,7 +680,11 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
                     BooksAlike::TitleAndAuthor => 0,
                     BooksAlike::OpenLibraryId => 1,
                     BooksAlike::GoogleBooksId => 2,
-                    BooksAlike::SameIdentifier => return false,
+                    BooksAlike::SameIdentifier => {
+                        return sharing
+                            .iter()
+                            .any(|h| h.iter().all(|b| g.book_ids.contains(b)));
+                    }
                 };
                 any(&g.book_ids, joined_by("books", kind))
             })

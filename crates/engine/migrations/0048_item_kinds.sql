@@ -11,17 +11,16 @@
 -- `books.kind`: synced. What the item is (`book`, `paper`, `chapter`, ...),
 -- lowercase. NULL means not known: nothing has said what the item is.
 --
--- Back-filled `book` only where the row itself says so: it carries an ISBN,
--- or an EPUB file is held for it. A row with neither (a title alone, a PDF)
--- may be a paper, a report or a book, and stays NULL rather than guessed.
+-- Back-filled `book` only where the row carries an ISBN. Every other row (a
+-- title alone, a PDF, an EPUB) may be a paper, a report or a book, and stays
+-- NULL rather than guessed. Only synced columns decide it, so every device
+-- back-fills a book alike: which files a device holds is its own.
 -- ---------------------------------------------------------------------------
 ALTER TABLE books ADD COLUMN kind TEXT;
 
 UPDATE books SET kind = 'book'
  WHERE isbn_10 IS NOT NULL
-    OR isbn_13 IS NOT NULL
-    OR EXISTS (SELECT 1 FROM book_files f
-                WHERE f.book_id = books.id AND f.format = 'epub');
+    OR isbn_13 IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- `item_identifiers`: synced. An identifier of an item other than its ISBN,

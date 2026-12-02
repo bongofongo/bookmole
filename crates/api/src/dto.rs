@@ -8650,7 +8650,8 @@ pub struct PossibleDuplicatesDto {
     pub copies: Vec<CopyDuplicatesDto>,
     /// Readings of one book that may be one read. `MergeReadings` folds one into another.
     pub readings: Vec<ReadingDuplicatesDto>,
-    /// Books with neither ISBN that may be one book. `MergeBooks` folds one into another.
+    /// Books with neither ISBN that may be one book, and books of any kind sharing a DOI or arXiv
+    /// id that were not made one. `MergeBooks` folds one into another.
     pub books: Vec<BookDuplicatesDto>,
 }
 
@@ -8720,6 +8721,9 @@ pub enum BooksAlikeDto {
     /// The same DOI or arXiv id, on books that were not made one: they carry ISBNs of different
     /// books, or sync refused.
     SameIdentifier,
+    /// A way of being alike that a client's build is too old to name.
+    #[serde(other)]
+    Other,
 }
 
 /// A kind of row `MarkNotDuplicates` marks.
