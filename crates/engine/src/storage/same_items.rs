@@ -20,6 +20,9 @@ use crate::error::Result;
 pub(crate) const MOST_JOINS: usize = 64;
 /// Most pairs one pass tries, joined or refused.
 pub(crate) const MOST_TRIES: usize = 256;
+/// Most pairs one pass tries in one group, so a group of many books that keep failing cannot
+/// use up the pass; the books of such a group past this many are not reached.
+pub(crate) const MOST_TRIES_PER_GROUP: usize = 16;
 /// Shared identifiers read at once while a pass looks for pairs to join.
 const PAGE: usize = 256;
 
@@ -138,7 +141,7 @@ impl Pass {
         }
         ranked.sort();
         let mut keep = ranked[0].1;
-        for &(_, other) in &ranked[1..] {
+        for &(_, other) in ranked[1..].iter().take(MOST_TRIES_PER_GROUP) {
             if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
                 return Ok(false);
             }
@@ -515,6 +518,95 @@ mod tests {
             let listed = s.possible_duplicates().await.unwrap().books;
             assert_eq!(listed.is_empty(), joins, "{theirs}: {listed:?}");
         }
+    }
+
+    /// An ISBN-10 the reader gave one book and the ISBN-13 of the same book they gave the other
+    /// are one value, and no obstacle.
+    #[tokio::test]
+    async fn an_isbn_10_and_its_isbn_13_the_reader_gave_are_one_value() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let a = paper(&s, "One", None, "10.5555/x").await;
+        let b = paper(&s, "Two", None, "10.5555/x").await;
+        for (id, isbn_10, isbn_13) in [
+            (a, Some("0141439548"), None),
+            (b, None, Some("9780141439549")),
+        ] {
+            s.enrich_book(
+                id,
+                &Book {
+                    isbn_10: isbn_10.map(Into::into),
+                    isbn_13: isbn_13.map(Into::into),
+                    ..Default::default()
+                },
+                Some(Source::User),
+            )
+            .await
+            .unwrap();
+        }
+        let mut conn = s.pool().acquire().await.unwrap();
+        assert!(
+            !crate::storage::books::user_values_differ(&mut conn, &[a, b])
+                .await
+                .unwrap()
+        );
+        drop(conn);
+        assert_eq!(pass(&s).await.joined, 1);
+        let book = s.get_book(a).await.unwrap().unwrap();
+        assert_eq!(
+            (book.isbn_10.as_deref(), book.isbn_13.as_deref()),
+            (Some("0141439548"), Some("9780141439549"))
+        );
+    }
+
+    /// One group with more books that keep failing than a pass tries in a group does not keep
+    /// the pass from the group after it.
+    #[tokio::test]
+    async fn an_oversized_failing_group_does_not_use_up_a_pass() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let mut tx = s.pool().begin().await.unwrap();
+        for n in 0..MOST_TRIES + 5 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, created_at, last_modified)
+                 VALUES (?, 0, 0) RETURNING id",
+            )
+            .bind(format!("big{n:05}"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+                 VALUES (?, 'doi', '10.5555/big', 'user', 0)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO highlights (book_id, text, identity_hash, created_at)
+                 VALUES (?, 'refused', ?, 0)",
+            )
+            .bind(id)
+            .bind(format!("big{n}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        paper(&s, "Middlemarch", None, "10.5555/z").await;
+        paper(&s, "Middlemarch, again", None, "10.5555/z").await;
+        sqlx::query(
+            "CREATE TEMP TRIGGER bookmole_fail BEFORE UPDATE OF book_id ON main.highlights
+             WHEN old.text = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .execute(s.pool())
+        .await
+        .unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let joined = join(&mut tx, None, OnError::Skip).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(joined.joined, 1);
     }
 
     /// A series and its index are one value: the reader's index on one book and their series on

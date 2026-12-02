@@ -285,3 +285,141 @@ async fn a_join_made_in_a_sync_removes_the_cover_it_leaves_unused() {
         assert_eq!(path.exists(), *path == kept, "{path:?}");
     }
 }
+
+async fn highlight(s: &Storage, id: i64, text: &str) {
+    s.insert_highlight(
+        id,
+        &crate::storage::NewHighlight {
+            text: text.into(),
+            chapter: None,
+            page: None,
+            pos0: None,
+            pos1: None,
+            ko_datetime: None,
+            ko_datetime_updated: None,
+            color: None,
+            note: None,
+            source: "manual".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn by_title(s: &Storage, title: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM books WHERE title = ?")
+        .bind(title)
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+/// Exchanges until both sides are quiet, each catching up after it receives, as syncs do.
+async fn sync_both(a: Side<'_>, b: Side<'_>) {
+    use super::settle_clashes;
+    for _ in 0..3 {
+        exchange(a, b).await;
+        for side in [a, b] {
+            settle_clashes(side.1, side.0).await.unwrap();
+        }
+    }
+    exchange(a, b).await;
+}
+
+/// One device folds a book into another while both are in the library; the other, not yet
+/// told, removes the book and a third and folds the third into it. The book the first device
+/// kept, with what it holds, is in the library on both: a fold of removed books makes no mark
+/// that would pass for knowing of the first fold.
+#[tokio::test]
+async fn a_fold_of_removed_books_never_hides_a_fold_that_kept_the_book() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    let x = book(&a, "Middlemarch, kept", None).await;
+    book(&a, "Middlemarch, gone", None).await;
+    highlight(&a, x, "Kept with the fold.").await;
+    exchange((&ra, &a), (&rb, &b)).await;
+
+    a.merge_books(x, k).await.unwrap();
+    let (k_on_b, y_on_b) = (
+        by_title(&b, "Middlemarch").await,
+        by_title(&b, "Middlemarch, gone").await,
+    );
+    b.remove_book(k_on_b, b.removal_now()).await.unwrap();
+    b.remove_book(y_on_b, b.removal_now()).await.unwrap();
+    b.merge_books(y_on_b, k_on_b).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(!is_removed(s, ids[0]).await, "shown");
+        let texts: Vec<String> = s
+            .list_highlights(ids[0])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.text)
+            .collect();
+        assert_eq!(texts, ["Kept with the fold."]);
+    }
+}
+
+/// Two books in Recently deleted folded into one stay there, on the device that folds and the
+/// other, whichever is kept and whether or not earlier folds marked them, even where the later
+/// mark is one book's and the later removal the other's.
+#[tokio::test]
+async fn folding_two_removed_books_leaves_them_removed() {
+    for (marked, keep_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let ((ra, a), (rb, b)) = installed_pair().await;
+        let k = book(&a, "Middlemarch", None).await;
+        let y = book(&a, "Romola", None).await;
+        if marked {
+            let into_k = book(&a, "Middlemarch, notes", None).await;
+            a.merge_books(into_k, k).await.unwrap();
+            let into_y = book(&a, "Romola, notes", None).await;
+            a.merge_books(into_y, y).await.unwrap();
+            a.remove_book(y, a.removal_now()).await.unwrap();
+        } else {
+            a.remove_book(y, a.removal_now()).await.unwrap();
+        }
+        a.remove_book(k, a.removal_now()).await.unwrap();
+        let (src, dst) = if keep_first { (y, k) } else { (k, y) };
+        let remains = a.merge_books(src, dst).await.unwrap().remains;
+        assert!(is_removed(&a, remains).await);
+        sync_both((&ra, &a), (&rb, &b)).await;
+        for s in [&a, &b] {
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(ids.len(), 1, "marked {marked} keep first {keep_first}");
+            assert!(
+                is_removed(s, ids[0]).await,
+                "marked {marked} keep first {keep_first}"
+            );
+        }
+    }
+}
+
+/// Removed, brought back by hand, folded with a book in the library, then removed again: it
+/// stays removed.
+#[tokio::test]
+async fn a_book_removed_after_its_fold_stays_removed() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    let other = book(&a, "Middlemarch, notes", None).await;
+    a.remove_book(k, a.removal_now()).await.unwrap();
+    a.restore_book(k).await.unwrap();
+    let remains = a.merge_books(other, k).await.unwrap().remains;
+    a.remove_book(remains, a.removal_now()).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        let id: i64 = sqlx::query_scalar("SELECT id FROM books")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert!(is_removed(s, id).await);
+    }
+}

@@ -1798,10 +1798,19 @@ pub(crate) async fn user_values_differ(conn: &mut SqliteConnection, books: &[i64
                 if !(owns(a_owns) && owns(b_owns)) {
                     continue;
                 }
-                let values = |book: &Book| -> Vec<Option<String>> {
-                    unit(rule).map(|c| field_value(book, c)).collect()
+                // An ISBN-10 and the ISBN-13 of the same book are one value.
+                let differ = if rule.col.starts_with("isbn_") {
+                    super::identifiers::isbns_differ(
+                        &(a.isbn_10.clone(), a.isbn_13.clone()),
+                        &(b.isbn_10.clone(), b.isbn_13.clone()),
+                    )
+                } else {
+                    let values = |book: &Book| -> Vec<Option<String>> {
+                        unit(rule).map(|c| field_value(book, c)).collect()
+                    };
+                    values(a) != values(b)
                 };
-                if values(a) != values(b) {
+                if differ {
                     return Ok(true);
                 }
             }
