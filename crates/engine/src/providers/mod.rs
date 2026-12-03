@@ -225,6 +225,63 @@ impl ItemRecord {
         self.related = related;
         self
     }
+
+    /// The identifier the record's key names, normalised, where it is of a scheme kept beside
+    /// the book's ISBNs.
+    pub fn key_identifier(&self) -> Option<(String, String)> {
+        let (scheme, value) = self.key.split_once(':')?;
+        crate::identifiers::normalise(scheme, value).map(|v| (scheme.to_owned(), v))
+    }
+
+    /// Refuses a record whose own identifiers are not one record's: more than one of a scheme,
+    /// or not the one its key names. Its own identifiers join the books holding them, so a
+    /// record naming two would make two items one.
+    pub fn check_own_identifiers(&self) -> Result<()> {
+        let refuse = |why: String| Err(crate::error::EngineError::InvalidInput(why));
+        let mut seen = std::collections::BTreeSet::new();
+        for (scheme, _) in &self.identifiers {
+            if !seen.insert(scheme.as_str()) {
+                return refuse(format!(
+                    "a record names one identifier of each scheme as its own; it names more than one {scheme}"
+                ));
+            }
+        }
+        if let Some((scheme, value)) = self.key_identifier() {
+            let own = |(s, v): &(String, String)| {
+                *s == scheme && crate::identifiers::normalise(s, v).as_deref() == Some(&value)
+            };
+            if !self.identifiers.iter().any(own) {
+                return refuse(format!(
+                    "a record's own identifiers include its key's; {scheme} {value} is not among them"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps as the record's own at most one identifier of each scheme, the key's where the
+    /// key names one; the rest are kept as its relations, which join only where titles agree.
+    pub(crate) fn hold_own_identifiers_to_one(&mut self) {
+        let key = self.key_identifier();
+        let mut own: Vec<(String, String)> = Vec::new();
+        let mut rest = Vec::new();
+        for (scheme, value) in std::mem::take(&mut self.identifiers) {
+            let is_key = key.as_ref().is_some_and(|(ks, kv)| {
+                *ks == scheme
+                    && crate::identifiers::normalise(&scheme, &value).as_deref()
+                        == Some(kv.as_str())
+            });
+            let taken = key.as_ref().is_some_and(|(ks, _)| *ks == scheme) && !is_key
+                || own.iter().any(|(s, _)| *s == scheme);
+            if taken {
+                rest.push((scheme, value));
+            } else {
+                own.push((scheme, value));
+            }
+        }
+        self.identifiers = own;
+        self.related.extend(rest);
+    }
 }
 
 /// The source an identifier named only in a provider's relations is linked as.
@@ -710,6 +767,65 @@ pub fn year_of_date(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(s, v)| ((*s).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// A record's own identifiers are one record's: one of each scheme, the key's among them. A
+    /// client's record naming more is refused; a provider's keeps the rest as relations.
+    #[test]
+    fn a_record_owns_one_identifier_of_each_scheme_and_its_key_s() {
+        let record = |key: &str, own: &[(&str, &str)]| {
+            ItemRecord::of(
+                ProviderId::Crossref,
+                key.into(),
+                Book::default(),
+                Vec::new(),
+                ids(own),
+            )
+        };
+        let two = record(
+            "doi:10.5555/a",
+            &[("doi", "10.5555/a"), ("doi", "10.5555/b")],
+        );
+        assert!(two.check_own_identifiers().is_err());
+        let other = record("doi:10.5555/a", &[("doi", "10.5555/b")]);
+        assert!(other.check_own_identifiers().is_err());
+        let fine = record(
+            "doi:10.5555/A",
+            &[("doi", "10.5555/a"), ("arxiv", "2401.00001")],
+        );
+        assert!(fine.check_own_identifiers().is_ok());
+        assert!(
+            record("isbn:9780141439549", &[])
+                .check_own_identifiers()
+                .is_ok()
+        );
+
+        let mut held = record(
+            "doi:10.5555/a",
+            &[
+                ("doi", "10.5555/b"),
+                ("doi", "10.5555/a"),
+                ("arxiv", "2401.00001"),
+            ],
+        )
+        .with_related(ids(&[("doi", "10.5555/c")]));
+        held.hold_own_identifiers_to_one();
+        assert_eq!(
+            held.identifiers,
+            ids(&[("doi", "10.5555/a"), ("arxiv", "2401.00001")])
+        );
+        assert_eq!(
+            held.related,
+            ids(&[("doi", "10.5555/c"), ("doi", "10.5555/b")])
+        );
+        assert!(held.check_own_identifiers().is_ok());
+    }
 
     #[test]
     fn year_extraction() {

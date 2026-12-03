@@ -106,12 +106,17 @@ pub fn csl_type(csl_or_crossref: &str) -> Option<&'static str> {
     Some(csl)
 }
 
-/// A kind as stored: trimmed and lowercased. Refuses empty text and text longer than
-/// [`MAX_KIND_LEN`]; any other word is accepted, known or not.
+/// A kind as stored: trimmed and lowercased. Refuses empty text, control characters and text
+/// longer than [`MAX_KIND_LEN`]; any other word is accepted, known or not.
 pub fn normalise(kind: &str) -> Result<String> {
     let kind = kind.trim().to_lowercase();
     if kind.is_empty() {
         return Err(EngineError::InvalidInput("a kind cannot be empty".into()));
+    }
+    if kind.chars().any(char::is_control) {
+        return Err(EngineError::InvalidInput(
+            "a kind holds no control characters".into(),
+        ));
     }
     if kind.len() > MAX_KIND_LEN {
         return Err(EngineError::InvalidInput(format!(

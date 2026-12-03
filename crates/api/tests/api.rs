@@ -5003,6 +5003,200 @@ async fn a_lookup_of_no_identifier_is_refused_and_of_an_unknown_one_is_empty() {
     assert_eq!(err.code, ErrorCode::InvalidInput);
     let none = api.lookup_identifier("10.5555/unknown").await.unwrap();
     assert!(none.results.is_empty() && none.warnings.is_empty());
+    assert!(!none.none_asked, "asked, and no provider knows it");
+}
+
+/// With no provider that could answer turned on, a lookup says nothing was asked: not that no
+/// provider knows the identifier, nor that one failed.
+#[tokio::test]
+async fn a_lookup_no_provider_could_answer_says_nothing_was_asked() {
+    let (api, _tmp) = api().await;
+    api.engine().replace_providers(Vec::new());
+    for text in ["10.5555/middlemarch.1", "2401.00001", "978-0-14-143954-9"] {
+        let none = api.lookup_identifier(text).await.unwrap();
+        assert!(
+            none.results.is_empty() && none.warnings.is_empty(),
+            "{text}"
+        );
+        assert!(none.none_asked, "{text}");
+    }
+}
+
+/// A client's record naming two identifiers of one scheme as its own is refused: saving it
+/// would make the two books holding them one.
+#[tokio::test]
+async fn a_record_naming_two_dois_as_its_own_is_refused_and_joins_nothing() {
+    let (api, _tmp) = api_answering(provincial_life()).await;
+    let mut held = Vec::new();
+    for (title, doi) in [
+        ("Middlemarch", "10.5555/a"),
+        ("Bulstrode's Bank", "10.5555/b"),
+    ] {
+        let id = api
+            .save_book(BookDto {
+                title: Some(title.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        api.link_item_identifier(id, "doi", doi).await.unwrap();
+        held.push(id);
+    }
+    let mut record: bookmole_api::ItemRecordDto = provincial_life().into();
+    record.key = "doi:10.5555/a".into();
+    record.identifiers = vec![
+        bookmole_api::IdentifierDto {
+            scheme: "doi".into(),
+            value: "10.5555/a".into(),
+        },
+        bookmole_api::IdentifierDto {
+            scheme: "doi".into(),
+            value: "10.5555/b".into(),
+        },
+    ];
+    let err = api
+        .dispatch(Request::SaveIdentified {
+            record: record.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
+
+    record.identifiers.clear();
+    record.identifiers.push(bookmole_api::IdentifierDto {
+        scheme: "doi".into(),
+        value: "10.5555/b".into(),
+    });
+    let err = api
+        .dispatch(Request::SaveIdentified { record })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::InvalidInput,
+        "not the key's own: {err:?}"
+    );
+
+    for (id, doi) in held.into_iter().zip(["10.5555/a", "10.5555/b"]) {
+        assert!(api.get_book(id).await.unwrap().is_some(), "intact");
+        let ids = api.item_identifiers(id).await.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].value, doi);
+    }
+}
+
+/// A kind's count is the length of its unpaged list, for a kind and for no known kind, with
+/// books in Recently deleted and books not in the library beside them.
+#[tokio::test]
+async fn a_kind_s_count_is_its_list_s_length() {
+    let (api, _tmp) = api().await;
+    let mut made = Vec::new();
+    for (title, kind, owned, removed) in [
+        ("Middlemarch", Some("book"), true, false),
+        ("Provincial Life", Some("paper"), true, false),
+        ("Bulstrode's Bank", Some("paper"), true, false),
+        ("Lydgate's Practice", Some("paper"), true, true),
+        ("Dorothea's Plan", Some("paper"), false, false),
+        ("Notes on Casaubon", None, true, false),
+        ("Notes on Fred", None, true, true),
+    ] {
+        let id = api
+            .save_book(BookDto {
+                title: Some(title.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        if owned {
+            have(&api, id).await;
+        }
+        if let Some(kind) = kind {
+            api.set_item_kind(id, kind).await.unwrap();
+        }
+        made.push((id, removed));
+    }
+    for (id, removed) in made {
+        if removed {
+            api.remove_book(id).await.unwrap();
+        }
+    }
+    for kind in [Some("paper"), Some("Book"), None, Some("thesis")] {
+        let listed = match ok(api
+            .dispatch(Request::ListBooksOfKind {
+                kind: kind.map(Into::into),
+                limit: -1,
+                sort: Default::default(),
+                offset: 0,
+            })
+            .await)
+        {
+            Response::Books(b) => b.len(),
+            other => panic!("{other:?}"),
+        };
+        let counted = ok(api
+            .dispatch(Request::CountBooksOfKind {
+                kind: kind.map(Into::into),
+            })
+            .await);
+        assert_eq!(counted, Response::Count(listed as i64), "{kind:?}");
+    }
+    assert_eq!(api.count_books_of_kind(Some("paper")).await.unwrap(), 2);
+    assert_eq!(api.count_books_of_kind(None).await.unwrap(), 1);
+}
+
+/// A book in Recently deleted takes no kind, as it takes no detail; an offer that is not there
+/// cannot be set aside; a kind or a detail's name holds no control characters.
+#[tokio::test]
+async fn kinds_details_and_offers_refuse_what_they_cannot_hold() {
+    let (api, _tmp) = api().await;
+    let book = seed(&api).await;
+    for kind in ["pa\0per", "paper\nthesis", "\u{7}"] {
+        let err = api
+            .dispatch(Request::SetItemKind {
+                book_id: book,
+                kind: kind.into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{kind:?}");
+    }
+    for field in ["vol\0ume", "vol\nume", "page\rrange"] {
+        let err = api
+            .dispatch(Request::SetItemField {
+                book_id: book,
+                field: field.into(),
+                value: "12".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{field:?}");
+    }
+    let err = api
+        .dispatch(Request::DismissItemSuggestion { id: 99 })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    api.remove_book(book).await.unwrap();
+    for request in [
+        Request::SetItemKind {
+            book_id: book,
+            kind: "paper".into(),
+        },
+        Request::SetItemField {
+            book_id: book,
+            field: "volume".into(),
+            value: "12".into(),
+        },
+    ] {
+        let err = api.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InRecentlyDeleted, "{err:?}");
+    }
+    assert_eq!(api.get_book(book).await.unwrap().unwrap().kind, None);
 }
 
 /// The reader's kind, details and links: each is the reader's, kept against providers, and a

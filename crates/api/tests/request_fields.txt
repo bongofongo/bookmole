@@ -275,3 +275,4 @@ AcceptItemSuggestion id
 DismissItemSuggestion id
 IdentifyPending
 HighlightPositions book_id
+CountBooksOfKind kind

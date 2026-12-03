@@ -49,6 +49,11 @@ fn field_name(field: &str) -> Result<&str> {
             "a field name is 1 to {MAX_FIELD_NAME_LEN} bytes"
         )));
     }
+    if field.chars().any(char::is_control) {
+        return Err(EngineError::InvalidInput(
+            "a field name holds no control characters".into(),
+        ));
+    }
     Ok(field)
 }
 
