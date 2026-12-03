@@ -322,11 +322,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     let mut candidates = Vec::new();
     if matched.is_none() {
         let authors = info.as_ref().map(|i| i.authors.clone()).unwrap_or_default();
-        let scored = crate::koreader::scores_for(
-            storage,
-            &crate::matching::Query::new(title.as_deref(), &authors),
-        )
-        .await?;
+        let scored = scored_by_title(storage, title.as_deref(), &authors).await?;
         match scored.first() {
             Some(s) if s.can_auto => {
                 if let Some(id) = s.book.id {
@@ -350,6 +346,26 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         identifiers,
         title_evidence,
     })
+}
+
+/// The library's books scored against a file's title, a reply or an erratum not counting as a
+/// near miss of the work it answers.
+async fn scored_by_title(
+    storage: &Storage,
+    title: Option<&str>,
+    authors: &[String],
+) -> Result<Vec<crate::koreader::Scored>> {
+    let mut scored =
+        crate::koreader::scores_for(storage, &crate::matching::Query::new(title, authors)).await?;
+    if let Some(title) = title {
+        scored.retain(|s| {
+            s.book
+                .title
+                .as_deref()
+                .is_none_or(|t| !crate::identify::answers_differ(title, t))
+        });
+    }
+    Ok(scored)
 }
 
 /// Only fed to the fuzzy matcher, never stored as the title.
@@ -704,10 +720,20 @@ pub async fn import(
     let mut taken = None;
     let (book_id, created) = match answers.verified.first().cloned() {
         Some((found, record)) => {
-            let (onto, made) = match engine.home_of(&record).await? {
-                Some(home) => (Some(home), false),
-                None if id.format == "epub" => (Some(create_book_for(engine, &id).await?), true),
-                None => (None, true),
+            use crate::identify::Landing;
+            let landing = engine
+                .landing(&record, None, found.found_in.is_declared())
+                .await?;
+            let (onto, made) = match landing {
+                Landing::Apart(_) => {
+                    answers.hold_apart(&found);
+                    return finish(engine, &id, &answers, None).await;
+                }
+                Landing::On(home) => (Some(home), false),
+                Landing::Nowhere if id.format == "epub" => {
+                    (Some(create_book_for(engine, &id).await?), true)
+                }
+                Landing::Nowhere => (None, true),
             };
             // A record that cannot be written does not keep the file out: the item is made from
             // the file, and the identifier is asked about again later.
@@ -731,14 +757,37 @@ pub async fn import(
                 }
             }
         }
-        None => (create_book_for(engine, &id).await?, true),
+        None => return finish(engine, &id, &answers, None).await,
     };
+    settled(engine, &id, &answers, taken.as_deref(), book_id, created).await
+}
+
+/// Makes the item from the file's own evidence and settles what was asked about it.
+async fn finish(
+    engine: &crate::Engine,
+    id: &FileIdentity,
+    answers: &crate::identify::Answers,
+    taken: Option<&str>,
+) -> Result<FileImportReport> {
+    let book_id = create_book_for(engine, id).await?;
+    settled(engine, id, answers, taken, book_id, true).await
+}
+
+async fn settled(
+    engine: &crate::Engine,
+    id: &FileIdentity,
+    answers: &crate::identify::Answers,
+    taken: Option<&str>,
+    book_id: i64,
+    created: bool,
+) -> Result<FileImportReport> {
     if id.format == "epub" {
         engine.fill_epub_kind(book_id).await?;
     }
-    let report = attach_identified(storage, book_id, &id, created, Annotations::Read).await?;
+    let report =
+        attach_identified(&engine.storage, book_id, id, created, Annotations::Read).await?;
     engine
-        .settle(book_id, &answers, taken.as_deref(), &id.title_evidence)
+        .settle(book_id, answers, taken, &id.title_evidence)
         .await?;
     Ok(report)
 }

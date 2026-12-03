@@ -47,34 +47,38 @@ fn joining_json() -> String {
     serde_json::to_string(&identifiers::joining().collect::<Vec<_>>()).unwrap_or_default()
 }
 
-/// The sources of an identifier only a file declares and no provider has confirmed. Such a row
-/// joins nothing: two files can carry one placeholder DOI.
-const FILE_SOURCES: [&str; 2] = ["pdf", "epub"];
-
-/// Whether a row's source is one that only a file states.
-pub(crate) fn from_file_only(source: &str) -> bool {
-    FILE_SOURCES.contains(&source)
+/// The sources that confirm an item has an identifier: the reader, and a provider's record of
+/// the item itself. Any other source (a file's word, a relation another record names, a source
+/// this build does not know) is weak: it never takes over a confirmed row, and only a relation
+/// joins, where titles agree.
+fn confirming() -> impl Iterator<Item = &'static str> {
+    std::iter::once(Source::User)
+        .chain(crate::providers::ProviderId::ALL.map(Source::from))
+        .map(Source::as_str)
 }
 
-/// Whether a row's source is a provider's record of the item itself or the reader: not a file's
-/// word alone, and not a relation another record names.
+/// Whether a row's source confirms the item has the identifier.
 pub(crate) fn confirmed(source: &str) -> bool {
-    !from_file_only(source) && !source.ends_with(crate::providers::RELATION_SUFFIX)
+    confirming().any(|s| s == source)
 }
 
-/// SQL: the row whose source is `col` may join items.
-pub(crate) fn joins_sql(col: &str) -> String {
-    format!(
-        "{col} NOT IN ('{}', '{}')",
-        FILE_SOURCES[0], FILE_SOURCES[1]
-    )
+/// Whether a row of `source` may join items: a confirmed one, or a relation, where titles agree.
+#[cfg(test)]
+fn joins(source: &str) -> bool {
+    confirmed(source) || source.ends_with(crate::providers::RELATION_SUFFIX)
 }
 
 /// SQL: [`confirmed`] for the source `col`.
 pub(crate) fn confirmed_sql(col: &str) -> String {
+    let list: Vec<String> = confirming().map(|s| format!("'{s}'")).collect();
+    format!("{col} IN ({})", list.join(", "))
+}
+
+/// SQL: [`joins`] for the source `col`.
+pub(crate) fn joins_sql(col: &str) -> String {
     format!(
-        "({} AND {col} NOT LIKE '%{}')",
-        joins_sql(col),
+        "({} OR {col} LIKE '%{}')",
+        confirmed_sql(col),
         crate::providers::RELATION_SUFFIX
     )
 }
@@ -605,6 +609,42 @@ mod tests {
             .unwrap();
         assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
         assert!(s.unlink_item_identifier(id, "doi", &stored).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn which_sources_confirm_and_join_is_said_once_in_rust_and_sql() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let sql = format!(
+            "SELECT {}, {} FROM (SELECT ? AS src)",
+            confirmed_sql("src"),
+            joins_sql("src")
+        );
+        for (source, confirms, joining) in [
+            ("user", true, true),
+            ("crossref", true, true),
+            ("arxiv", true, true),
+            ("openlibrary", true, true),
+            ("googlebooks", true, true),
+            ("pdf", false, false),
+            ("epub", false, false),
+            ("calibre", false, false),
+            ("koreader", false, false),
+            ("goodreads", false, false),
+            ("a-source-from-a-newer-build", false, false),
+            ("crossref-relation", false, true),
+        ] {
+            let (c, j): (bool, bool) = sqlx::query_as(&sql)
+                .bind(source)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                (confirmed(source), joins(source)),
+                (confirms, joining),
+                "{source}"
+            );
+            assert_eq!((c, j), (confirms, joining), "{source} in SQL");
+        }
     }
 
     /// More candidates than one call asks about take their turns: those never asked come first.

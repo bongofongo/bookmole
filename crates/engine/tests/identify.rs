@@ -1057,10 +1057,11 @@ async fn a_relation_naming_an_unrelated_item_joins_nothing_until_the_reader_says
     assert!(holder == other || holder == preprint);
 }
 
-/// The record's own DOI joins whatever the titles: it is the identifier that was asked about
-/// and answered.
+/// A record found by a DOI the reader gave a book under another title does not overwrite that
+/// book: saving it makes a book of its own, holding the DOI as the record's word only, and the
+/// two are listed.
 #[tokio::test]
-async fn a_record_s_own_doi_joins_whatever_the_titles() {
+async fn a_saved_record_leaves_a_book_the_reader_linked_under_another_title_alone() {
     let (_tmp, engine) = engine().await;
     let held = common::seed_book(&engine, "My notes on a paper").await;
     engine
@@ -1069,13 +1070,179 @@ async fn a_record_s_own_doi_joins_whatever_the_titles() {
         .unwrap();
     install(&engine, vec![crossref("10.5555/own.33", TITLE)]);
     let found = engine.lookup_identifier("10.5555/own.33").await.unwrap();
-    assert_eq!(found.results[0].shelf_id, Some(held));
+    assert_eq!(found.results[0].shelf_id, None);
     let saved = engine
         .save_item_record(&found.results[0].record)
         .await
         .unwrap();
-    assert_eq!(saved.id, Some(held));
+    let saved = saved.id.unwrap();
+    assert_ne!(saved, held);
+    assert_eq!(live_books(&engine).await, 2);
+    let book = engine.get_book(held).await.unwrap().unwrap();
+    assert_eq!(book.title.as_deref(), Some("My notes on a paper"));
+    assert_eq!(book.authors, ["George Eliot"]);
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [held, saved]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+}
+
+/// A book a provider's record gave the DOI takes the file whatever the reader has since titled
+/// it, and keeps the reader's title.
+#[tokio::test]
+async fn a_book_a_record_gave_the_doi_takes_the_file_and_keeps_the_reader_s_title() {
+    let (tmp, engine) = engine().await;
+    install(&engine, vec![crossref("10.5555/own.34", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/own.34").await.unwrap();
+    let held = engine
+        .save_item_record(&found.results[0].record)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    engine
+        .set_book_fields(
+            held,
+            &Book {
+                title: Some("My Middlemarch".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let path = paper(tmp.path(), "mine.pdf", "10.5555/own.34", Some(TITLE));
+    assert_eq!(import(&engine, &path).await, held);
     assert_eq!(live_books(&engine).await, 1);
+    assert_eq!(
+        engine
+            .get_book(held)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("My Middlemarch")
+    );
+}
+
+/// The reader gave a book a DOI; a file of another work, whose record the DOI names, is its own
+/// item: the book is not touched, the record is offered, and the two are listed.
+#[tokio::test]
+async fn a_record_for_a_doi_the_reader_gave_another_title_lands_nowhere() {
+    for declared in [true, false] {
+        let (tmp, engine) = engine().await;
+        install(&engine, vec![crossref("10.5555/flag.1", TITLE)]);
+        let held = flagged(&engine).await;
+        let path = if declared {
+            paper(tmp.path(), "f.pdf", "10.5555/flag.1", Some(TITLE))
+        } else {
+            cited_on_first_page(tmp.path(), "f.pdf", "10.5555/flag.1", Some(TITLE))
+        };
+        let r = engine
+            .import_file(&path, FileImportOptions::default())
+            .await
+            .unwrap();
+        let mine = r.book_id.unwrap();
+        assert!(r.created_book, "declared: {declared}");
+        assert_apart(&engine, held, mine).await;
+    }
+}
+
+/// The same, when the provider answers only after the file was added.
+#[tokio::test]
+async fn a_record_found_later_for_a_doi_the_reader_gave_another_title_lands_nowhere() {
+    let (tmp, engine) = engine().await;
+    let owners = install(&engine, vec![crossref("10.5555/flag.1", TITLE)]);
+    let held = flagged(&engine).await;
+    owners.down.store(true, Ordering::SeqCst);
+    let mine = import(
+        &engine,
+        &paper(tmp.path(), "f.pdf", "10.5555/flag.1", Some(TITLE)),
+    )
+    .await;
+    assert_ne!(mine, held);
+    owners.down.store(false, Ordering::SeqCst);
+    let report = engine.identify_pending().await.unwrap();
+    assert!(report.identified.is_empty());
+    assert_eq!(report.suggested, [mine]);
+    assert_apart(&engine, held, mine).await;
+    assert!(
+        engine
+            .storage()
+            .item_candidates(mine)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A book the reader titled and gave the DOI `10.5555/flag.1` by hand.
+async fn flagged(engine: &Engine) -> i64 {
+    let held = common::seed_book(engine, "Bulstrode's Bank and Its Failure").await;
+    engine
+        .link_item_identifier(held, "doi", "10.5555/flag.1")
+        .await
+        .unwrap();
+    held
+}
+
+async fn assert_apart(engine: &Engine, held: i64, mine: i64) {
+    assert_ne!(mine, held);
+    assert_eq!(live_books(engine).await, 2);
+    let book = engine.get_book(held).await.unwrap().unwrap();
+    assert_eq!(
+        book.title.as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+    assert_eq!(book.authors, ["George Eliot"]);
+    assert!(engine.copies_for_book(held).await.unwrap().is_empty());
+    let offered = engine.item_suggestions(mine).await.unwrap();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].key, "doi:10.5555/flag.1");
+    assert_eq!(
+        ids(engine, mine).await,
+        [("doi".into(), "10.5555/flag.1".into(), "pdf".into())]
+    );
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [held, mine]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+}
+
+/// A reply names the DOI of the work it answers on its first page, and that work's title in its
+/// own: it is never that work, whether the library holds the work or not.
+#[tokio::test]
+async fn a_reply_is_its_own_item_whether_or_not_the_work_it_answers_is_here() {
+    let reply_title = "Provincial Life in Middlemarch: A Reply";
+    let (tmp, engine) = engine().await;
+    install(&engine, vec![crossref("10.5555/parent.2", TITLE)]);
+    let parent = common::seed_book(&engine, TITLE).await;
+    engine
+        .link_item_identifier(parent, "doi", "10.5555/parent.2")
+        .await
+        .unwrap();
+    let reply = cited_on_first_page(tmp.path(), "r.pdf", "10.5555/parent.2", Some(reply_title));
+    let mine = import(&engine, &reply).await;
+    assert_ne!(mine, parent);
+    assert!(engine.copies_for_book(parent).await.unwrap().is_empty());
+    assert_eq!(live_books(&engine).await, 2);
+
+    let (tmp, engine) = common::engine().await;
+    install(&engine, vec![crossref("10.5555/parent.3", TITLE)]);
+    let reply = cited_on_first_page(tmp.path(), "r.pdf", "10.5555/parent.3", Some(reply_title));
+    let mine = import(&engine, &reply).await;
+    let book = engine.get_book(mine).await.unwrap().unwrap();
+    assert_eq!(book.title.as_deref(), Some(reply_title));
+    assert!(ids(&engine, mine).await.is_empty(), "no DOI is the reply's");
+    let parents_own = paper(tmp.path(), "p.pdf", "10.5555/parent.3", Some(TITLE));
+    let theirs = import(&engine, &parents_own).await;
+    assert_ne!(theirs, mine);
+    assert_eq!(engine.copies_for_book(mine).await.unwrap().len(), 1);
+    assert_eq!(live_books(&engine).await, 2);
 }
 
 /// A provider whose turn is not free does not hold a file back: ten e-prints are added at once,
