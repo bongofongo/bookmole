@@ -305,11 +305,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     }
     if matched.is_none() {
         for f in identifiers.iter().filter(|f| f.scheme != "isbn") {
-            if let Some(&book) = storage
-                .books_for_identifier(f.scheme, &f.value)
-                .await?
-                .first()
-            {
+            if let Some(&book) = storage.books_holding_own(f.scheme, &f.value).await?.first() {
                 matched = Some((book, FileMatch::Identifier));
                 break;
             }
@@ -688,27 +684,51 @@ pub async fn import(
 
     // Nothing in the library is this file: ask the owners of the identifiers it names what it
     // is, and take a record only where its title is one the file states.
-    let answers = if id.identifiers.is_empty() {
+    // Adding the file waits on no provider's turn: one that is not free now is asked later.
+    let mut answers = if id.identifiers.is_empty() {
         crate::identify::Answers::default()
     } else {
-        engine.ask_about(&id.identifiers, &id.title_evidence).await
+        engine
+            .ask_about(
+                &id.identifiers,
+                &id.title_evidence,
+                crate::identify::Patience::NoWait,
+            )
+            .await
     };
     for d in &answers.warnings {
         tracing::debug!(diagnostic = %d, "a provider could not say what a file is");
     }
-    let taken = answers.verified.first().map(|(_, r)| r);
-    let (book_id, created) = match taken {
-        Some(record) => match engine.home_of(record).await? {
-            Some(home) => (
-                engine.write_record(record, Some(home), None).await?.0,
-                false,
-            ),
-            None if id.format == "epub" => {
-                let made = create_book_for(engine, &id).await?;
-                (engine.write_record(record, Some(made), None).await?.0, true)
+    let mut taken = None;
+    let (book_id, created) = match answers.verified.first().cloned() {
+        Some((found, record)) => {
+            let (onto, made) = match engine.home_of(&record).await? {
+                Some(home) => (Some(home), false),
+                None if id.format == "epub" => (Some(create_book_for(engine, &id).await?), true),
+                None => (None, true),
+            };
+            // A record that cannot be written does not keep the file out: the item is made from
+            // the file, and the identifier is asked about again later.
+            match engine.write_record(&record, onto, None, false).await {
+                Ok(written) => {
+                    taken = Some(record.key);
+                    let created = if onto.is_some() {
+                        made
+                    } else {
+                        written.created
+                    };
+                    (written.book_id, created)
+                }
+                Err(e) => {
+                    tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for a file could not be written; made from the file");
+                    answers.unwrite(&found);
+                    match onto {
+                        Some(book) => (book, made),
+                        None => (create_book_for(engine, &id).await?, true),
+                    }
+                }
             }
-            None => engine.write_record(record, None, None).await?,
-        },
+        }
         None => (create_book_for(engine, &id).await?, true),
     };
     if id.format == "epub" {
@@ -716,12 +736,7 @@ pub async fn import(
     }
     let mut report = attach_identified(storage, book_id, &id, created, Annotations::Read).await?;
     let settled = engine
-        .settle(
-            book_id,
-            &answers,
-            taken.map(|r| r.key.as_str()),
-            &id.title_evidence,
-        )
+        .settle(book_id, &answers, taken.as_deref(), &id.title_evidence)
         .await?;
     report.book_id = Some(settled);
     Ok(report)

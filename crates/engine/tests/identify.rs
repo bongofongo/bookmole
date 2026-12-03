@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bookmole::pdf::{SyntheticPdf, SyntheticText};
-use bookmole::providers::{ItemRecord, MetadataProvider, ProviderBook, ProviderId, SearchRequest};
+use bookmole::providers::{
+    ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest,
+};
 use bookmole::{Book, Engine, EngineError, FileImportOptions, FileMatch, Source};
 use common::engine;
 
@@ -20,10 +22,14 @@ struct Owner {
     records: HashMap<String, ItemRecord>,
     down: Arc<AtomicBool>,
     asked: Arc<AtomicUsize>,
+    manners: Option<Arc<Manners>>,
 }
 
 impl Owner {
-    fn answer(&self, key: &str) -> bookmole::Result<Option<ItemRecord>> {
+    async fn answer(&self, key: &str) -> bookmole::Result<Option<ItemRecord>> {
+        if let Some(m) = &self.manners {
+            m.wait_turn().await;
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
             return Err(EngineError::Provider {
@@ -47,10 +53,13 @@ impl MetadataProvider for Owner {
         panic!("a provider of identifiers was asked an ISBN")
     }
     async fn by_doi(&self, doi: &str) -> bookmole::Result<Option<ItemRecord>> {
-        self.answer(doi)
+        self.answer(doi).await
     }
     async fn by_arxiv(&self, id: &str) -> bookmole::Result<Option<ItemRecord>> {
-        self.answer(id)
+        self.answer(id).await
+    }
+    fn manners(&self) -> Option<&Manners> {
+        self.manners.as_deref()
     }
 }
 
@@ -62,6 +71,15 @@ struct Owners {
 }
 
 fn install(engine: &Engine, records: Vec<ItemRecord>) -> Owners {
+    install_with(engine, records, None)
+}
+
+/// [`install`] with the providers keeping `manners`, as the real ones keep their rates.
+fn install_with(
+    engine: &Engine,
+    records: Vec<ItemRecord>,
+    manners: Option<Arc<Manners>>,
+) -> Owners {
     let down = Arc::new(AtomicBool::new(false));
     let asked = Arc::new(AtomicUsize::new(0));
     let mut by: HashMap<ProviderId, HashMap<String, ItemRecord>> = HashMap::new();
@@ -79,6 +97,7 @@ fn install(engine: &Engine, records: Vec<ItemRecord>) -> Owners {
                 records: by.remove(&id).unwrap_or_default(),
                 down: down.clone(),
                 asked: asked.clone(),
+                manners: manners.clone(),
             }) as Box<dyn MetadataProvider>
         })
         .collect();
@@ -109,9 +128,13 @@ fn crossref(doi: &str, title: &str) -> ItemRecord {
     )
 }
 
+/// An arXiv record whose authors name the DOI it was published under, as arXiv's `arxiv:doi`.
 fn arxiv(id: &str, title: &str, doi: Option<&str>) -> ItemRecord {
-    let mut ids = vec![("arxiv".to_string(), id.to_string())];
-    ids.extend(doi.map(|d| ("doi".to_string(), d.to_string())));
+    let ids = vec![("arxiv".to_string(), id.to_string())];
+    let related: Vec<(String, String)> = doi
+        .map(|d| ("doi".to_string(), d.to_string()))
+        .into_iter()
+        .collect();
     ItemRecord::of(
         ProviderId::Arxiv,
         format!("arxiv:{id}"),
@@ -123,9 +146,10 @@ fn arxiv(id: &str, title: &str, doi: Option<&str>) -> ItemRecord {
             kind: Some("paper".into()),
             ..Default::default()
         },
-        vec![("type".into(), "preprint".into())],
+        vec![("type".into(), "article".into())],
         ids,
     )
+    .with_related(related)
 }
 
 const TITLE: &str = "Provincial Life in Middlemarch";
@@ -438,9 +462,13 @@ async fn a_looked_up_record_saved_twice_is_one_item_with_a_copy() {
         ids(&engine, id).await,
         [
             ("arxiv".into(), "2401.00001".into(), "arxiv".into()),
-            ("doi".into(), "10.5555/published.1".into(), "arxiv".into()),
+            (
+                "doi".into(),
+                "10.5555/published.1".into(),
+                "arxiv-relation".into()
+            ),
         ],
-        "an e-print and its published DOI are one item"
+        "the DOI its authors name is kept, as theirs"
     );
     assert_eq!(engine.copies_for_book(id).await.unwrap().len(), 1);
     let again = engine
@@ -673,4 +701,280 @@ async fn an_annotated_e_print_is_identified_and_its_marks_read() {
         .unwrap();
     assert_eq!(marks.len(), 1);
     assert_eq!(marks[0].text, "Dorothea f");
+}
+
+/// A record carrying a detail too long to keep, an identifier that is none and a kind too long
+/// to be one is written without them; the file is added.
+#[tokio::test]
+async fn what_the_library_cannot_hold_of_a_record_is_left_out_and_the_rest_kept() {
+    let (tmp, engine) = engine().await;
+    let mut r = crossref("10.5555/own.20", TITLE);
+    r.fields.push(("note".into(), "x".repeat(64 * 1024)));
+    r.fields.push((
+        "a-name-far-longer-than-any-csl-variable-is-allowed-to-be-at-all-ever".into(),
+        "1".into(),
+    ));
+    r.identifiers.push(("doi".into(), "not a doi".into()));
+    r.book.kind = Some("k".repeat(200));
+    install(&engine, vec![r]);
+    let book_id = import(
+        &engine,
+        &paper(tmp.path(), "big.pdf", "10.5555/own.20", Some(TITLE)),
+    )
+    .await;
+    let book = engine.get_book(book_id).await.unwrap().unwrap();
+    assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+    assert_eq!(book.kind, None, "a kind no kind can be is left out");
+    let fields: Vec<String> = engine
+        .item_fields(book_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.field)
+        .collect();
+    assert_eq!(fields, ["container-title", "volume"]);
+    assert_eq!(ids(&engine, book_id).await.len(), 1);
+}
+
+/// A record that cannot be written at all does not keep the file out: the item is made from
+/// the file, and its identifier waits to be asked about again.
+#[tokio::test]
+async fn a_record_that_cannot_be_written_leaves_the_file_added_and_the_identifier_waiting() {
+    let (tmp, engine) = engine().await;
+    let mut r = crossref("10.5555/own.21", TITLE);
+    r.claims.push(bookmole::FieldClaim {
+        field: "no such column".into(),
+        provider: ProviderId::Crossref,
+    });
+    install(&engine, vec![r]);
+    let book_id = import(
+        &engine,
+        &paper(tmp.path(), "broken.pdf", "10.5555/own.21", Some(TITLE)),
+    )
+    .await;
+    let book = engine.get_book(book_id).await.unwrap().unwrap();
+    assert_eq!(book.title.as_deref(), Some(TITLE));
+    assert_eq!(book.publisher, None, "nothing of the record");
+    assert!(ids(&engine, book_id).await.is_empty());
+    assert!(engine.item_suggestions(book_id).await.unwrap().is_empty());
+    assert_eq!(
+        engine
+            .storage()
+            .item_candidates(book_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let report = engine.identify_pending().await.unwrap();
+    assert!(report.identified.is_empty());
+    assert_eq!(
+        engine
+            .storage()
+            .item_candidates(book_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "kept until its record is written"
+    );
+}
+
+/// A preprint's record names the DOI it was published under; the published record is the same
+/// work by title, so the two are one item with both identifiers.
+#[tokio::test]
+async fn a_preprint_and_its_published_record_with_one_title_are_one_item() {
+    let (_tmp, engine) = engine().await;
+    install(
+        &engine,
+        vec![
+            arxiv("2401.00031", TITLE, Some("10.5555/published.31")),
+            crossref("10.5555/published.31", TITLE),
+        ],
+    );
+    for text in ["arXiv:2401.00031", "10.5555/published.31"] {
+        let found = engine.lookup_identifier(text).await.unwrap();
+        engine
+            .save_item_record(&found.results[0].record)
+            .await
+            .unwrap();
+    }
+    assert_eq!(live_books(&engine).await, 1);
+    let held = engine
+        .storage()
+        .books_for_identifier("arxiv", "2401.00031")
+        .await
+        .unwrap();
+    let held: Vec<(String, String)> = ids(&engine, held[0])
+        .await
+        .into_iter()
+        .map(|(scheme, _, source)| (scheme, source))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("arxiv".to_string(), "arxiv".to_string()),
+            ("doi".into(), "crossref".into())
+        ],
+        "the DOI is the published record's own now, no longer only a relation's"
+    );
+}
+
+/// A relation naming another item's DOI joins nothing when the titles differ: the two stay
+/// apart and are listed. The reader linking it by hand confirms it, and then they are one.
+#[tokio::test]
+async fn a_relation_naming_an_unrelated_item_joins_nothing_until_the_reader_says_so() {
+    let (_tmp, engine) = engine().await;
+    let other = common::seed_book(&engine, "Bulstrode's Bank and Its Failure").await;
+    engine
+        .link_item_identifier(other, "doi", "10.5555/elsewhere.1")
+        .await
+        .unwrap();
+    install(
+        &engine,
+        vec![arxiv("2401.00032", TITLE, Some("10.5555/elsewhere.1"))],
+    );
+    let found = engine.lookup_identifier("2401.00032").await.unwrap();
+    let saved = engine
+        .save_item_record(&found.results[0].record)
+        .await
+        .unwrap();
+    let preprint = saved.id.unwrap();
+    assert_ne!(preprint, other);
+    assert_eq!(live_books(&engine).await, 2);
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [other, preprint]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+
+    let holder = engine
+        .link_item_identifier(preprint, "doi", "10.5555/elsewhere.1")
+        .await
+        .unwrap();
+    assert_eq!(live_books(&engine).await, 1);
+    assert!(holder == other || holder == preprint);
+}
+
+/// The record's own DOI joins whatever the titles: it is the identifier that was asked about
+/// and answered.
+#[tokio::test]
+async fn a_record_s_own_doi_joins_whatever_the_titles() {
+    let (_tmp, engine) = engine().await;
+    let held = common::seed_book(&engine, "My notes on a paper").await;
+    engine
+        .link_item_identifier(held, "doi", "10.5555/own.33")
+        .await
+        .unwrap();
+    install(&engine, vec![crossref("10.5555/own.33", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/own.33").await.unwrap();
+    assert_eq!(found.results[0].shelf_id, Some(held));
+    let saved = engine
+        .save_item_record(&found.results[0].record)
+        .await
+        .unwrap();
+    assert_eq!(saved.id, Some(held));
+    assert_eq!(live_books(&engine).await, 1);
+}
+
+/// A provider whose turn is not free does not hold a file back: ten e-prints are added at once,
+/// and what was not asked is asked by a later call.
+#[tokio::test]
+async fn adding_waits_on_no_provider_s_turn() {
+    let (tmp, engine) = engine().await;
+    let records: Vec<ItemRecord> = (0..10)
+        .map(|i| {
+            arxiv(
+                &format!("2401.{:05}", 100 + i),
+                &format!("{TITLE} part {i}"),
+                None,
+            )
+        })
+        .collect();
+    let owners = install_with(&engine, records.clone(), Some(Arc::new(Manners::arxiv())));
+    let start = std::time::Instant::now();
+    let mut books = Vec::new();
+    for i in 0..10 {
+        let bytes = SyntheticPdf {
+            pages: 2,
+            info: vec![("Title".into(), format!("{TITLE} part {i}").into_bytes())],
+            text: vec![vec![SyntheticText::at(
+                20.0,
+                400.0,
+                10.0,
+                &format!("arXiv:2401.{:05}v1  [cs.CL]  1 Jan 2024", 100 + i),
+            )]],
+            ..Default::default()
+        }
+        .build();
+        let p = tmp.path().join(format!("e{i}.pdf"));
+        std::fs::write(&p, bytes).unwrap();
+        books.push(import(&engine, &p).await);
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "nine waits of three seconds were taken: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(owners.asked.load(Ordering::SeqCst), 1, "one turn was free");
+    assert_eq!(live_books(&engine).await, 10);
+
+    // A later call waits for each turn: a provider allowing one request each half second.
+    let owners = install_with(&engine, records, Some(Arc::new(Manners::new(2.0, 1))));
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified.len(), 9);
+    assert_eq!(owners.asked.load(Ordering::SeqCst), 9);
+    for book in books {
+        assert_eq!(
+            engine
+                .get_book(book)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind
+                .as_deref(),
+            Some("paper")
+        );
+    }
+}
+
+/// A record no provider bounded (an abstract of a megabyte, ten thousand authors, hundreds of
+/// related identifiers, control characters in a detail) does not keep the file out, and what of
+/// it the library can hold is kept.
+#[tokio::test]
+async fn an_unbounded_record_does_not_keep_the_file_out() {
+    let (tmp, engine) = engine().await;
+    let mut r = crossref("10.5555/own.40", TITLE);
+    r.book.description = Some("word ".repeat(200_000));
+    r.book.authors = (0..10_000).map(|i| format!("Author {i}")).collect();
+    r.fields.push(("page".into(), "45\u{0}-\u{7}67".into()));
+    r = r.with_related(
+        (0..300)
+            .map(|i| ("arxiv".to_string(), format!("2401.{:05}", 1000 + i)))
+            .collect(),
+    );
+    install(&engine, vec![r]);
+    let book_id = import(
+        &engine,
+        &paper(tmp.path(), "unbounded.pdf", "10.5555/own.40", Some(TITLE)),
+    )
+    .await;
+    let book = engine.get_book(book_id).await.unwrap().unwrap();
+    assert_eq!(book.title.as_deref(), Some(TITLE));
+    assert!(
+        ids(&engine, book_id)
+            .await
+            .iter()
+            .any(|(s, v, _)| s == "doi" && v == "10.5555/own.40"),
+        "the file's own DOI is kept"
+    );
+    assert_eq!(live_books(&engine).await, 1);
+    assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+    assert_eq!(
+        ids(&engine, book_id).await.len(),
+        16,
+        "its own DOI and as many related as one record links"
+    );
 }

@@ -82,6 +82,13 @@ pub enum DiagnosticKind {
     KeptRecordUnreadable {
         provider: ProviderId,
     },
+    /// A detail or identifier of a provider's record the library cannot hold was left out; the
+    /// rest of the record was written.
+    ProviderRecordTrimmed {
+        provider: ProviderId,
+        /// The detail's CSL variable name, or `scheme:value` of an identifier.
+        field: String,
+    },
     OfflineIndexUnavailable {
         class: Option<ErrorClass>,
     },
@@ -310,6 +317,14 @@ impl Diagnostic {
             kind: DiagnosticKind::KeptRecordUnreadable { provider },
             severity: Severity::Warning,
             detail: "a kept record no longer reads; dropped and asked again".to_string(),
+        }
+    }
+
+    pub fn provider_record_trimmed(provider: ProviderId, field: String) -> Self {
+        Diagnostic {
+            kind: DiagnosticKind::ProviderRecordTrimmed { provider, field },
+            severity: Severity::Warning,
+            detail: "left out of the record; the rest was kept".to_string(),
         }
     }
 
@@ -690,6 +705,9 @@ impl fmt::Display for Diagnostic {
             }
             DiagnosticKind::OfflineIndexUnavailable { .. } => {
                 write!(f, "offline index: {}", self.detail)
+            }
+            DiagnosticKind::ProviderRecordTrimmed { provider, field } => {
+                write!(f, "{provider}: {field} {}", self.detail)
             }
             DiagnosticKind::SidecarUnreadable { path, .. }
             | DiagnosticKind::SidecarUnparsable { path }

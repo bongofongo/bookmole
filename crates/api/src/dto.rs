@@ -2608,6 +2608,11 @@ pub enum DiagnosticKindDto {
     KeptRecordUnreadable {
         provider: ProviderIdDto,
     },
+    /// A detail or identifier of a provider's record the library cannot hold was left out.
+    ProviderRecordTrimmed {
+        provider: ProviderIdDto,
+        field: String,
+    },
     /// The offline index of well-known works could not be used; `class` is null when this build
     /// has none.
     OfflineIndexUnavailable {
@@ -2798,6 +2803,12 @@ impl From<DiagnosticKind> for DiagnosticKindDto {
             K::KeptRecordUnreadable { provider } => DiagnosticKindDto::KeptRecordUnreadable {
                 provider: provider.into(),
             },
+            K::ProviderRecordTrimmed { provider, field } => {
+                DiagnosticKindDto::ProviderRecordTrimmed {
+                    provider: provider.into(),
+                    field,
+                }
+            }
             K::OfflineIndexUnavailable { class } => DiagnosticKindDto::OfflineIndexUnavailable {
                 class: class.map(Into::into),
             },

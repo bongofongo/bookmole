@@ -7,7 +7,7 @@ use super::same_items::{Joined, OnError, join};
 use super::{Source, Storage, books, copies, identifiers, item_fields};
 use crate::book::Book;
 use crate::copies::NewCopy;
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 
 /// What a record writes.
 pub(crate) struct RecordWrite<'a> {
@@ -17,8 +17,14 @@ pub(crate) struct RecordWrite<'a> {
     pub fields: &'a [(String, String)],
     /// Identifiers as `(scheme, value)`, linked as `source`'s.
     pub identifiers: &'a [(String, String)],
+    /// Identifiers the record names for another form of the work, linked as `related_source`'s.
+    pub related: &'a [(String, String)],
     pub source: Source,
+    pub related_source: &'a str,
 }
+
+/// Most identifiers one record links.
+const MOST_IDENTIFIERS: usize = 16;
 
 /// Where a record went.
 #[derive(Debug)]
@@ -28,10 +34,34 @@ pub(crate) struct RecordWritten {
     /// Whether the record made a new book.
     pub created: bool,
     pub joined: Joined,
+    /// Details and identifiers left out because they are not ones the library can hold, as
+    /// `field` or `scheme:value`.
+    pub skipped: Vec<String>,
 }
 
-/// A live book holding one of `ids`, the lowest first.
+/// A live book holding one of `ids` as its own, not only by a relation, the lowest first.
 async fn holder_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> Result<Option<i64>> {
+    for (scheme, value) in ids {
+        let held: Option<i64> = sqlx::query_scalar(
+            "SELECT i.book_id FROM item_identifiers i JOIN books b ON b.id = i.book_id
+              WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
+                AND i.source NOT LIKE '%' || ?
+              ORDER BY i.book_id LIMIT 1",
+        )
+        .bind(scheme)
+        .bind(value)
+        .bind(crate::providers::RELATION_SUFFIX)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+    }
+    Ok(None)
+}
+
+/// The live book a join left holding one of `ids`, by whatever source.
+async fn survivor_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> Result<Option<i64>> {
     for (scheme, value) in ids {
         let held: Option<i64> = sqlx::query_scalar(
             "SELECT i.book_id FROM item_identifiers i JOIN books b ON b.id = i.book_id
@@ -117,23 +147,46 @@ impl Storage {
                 (id, !existed)
             }
         };
+        // A detail or an identifier the library cannot hold is left out, not the record: each
+        // is refused before anything of it is written.
+        let mut skipped = Vec::new();
         for (field, value) in record.fields {
-            item_fields::set_field_in(&mut tx, id, field, value, record.source).await?;
+            match item_fields::set_field_in(&mut tx, id, field, value, record.source).await {
+                Ok(_) => {}
+                Err(EngineError::InvalidInput(_)) => skipped.push(field.clone()),
+                Err(e) => return Err(e),
+            }
         }
-        for (scheme, value) in record.identifiers {
-            identifiers::link_in(&mut tx, id, scheme, value, record.source).await?;
+        let links = record
+            .identifiers
+            .iter()
+            .map(|i| (i, record.source.as_str()))
+            .chain(record.related.iter().map(|i| (i, record.related_source)));
+        for (n, ((scheme, value), source)) in links.enumerate() {
+            if n >= MOST_IDENTIFIERS {
+                skipped.push(format!("{scheme}:{value}"));
+                continue;
+            }
+            match identifiers::link_in_as(&mut tx, id, scheme, value, source).await {
+                Ok(_) => {}
+                Err(EngineError::InvalidInput(_)) => skipped.push(format!("{scheme}:{value}")),
+                Err(e) => return Err(e),
+            }
         }
         let joined = join(&mut tx, Some(id), OnError::Stop).await?;
         let book_id = if joined.remains.contains(&id) || joined.remains.is_empty() {
             id
         } else {
-            holder_of(&mut tx, record.identifiers).await?.unwrap_or(id)
+            survivor_of(&mut tx, record.identifiers)
+                .await?
+                .unwrap_or(id)
         };
         tx.commit().await?;
         Ok(RecordWritten {
             book_id,
             created,
             joined,
+            skipped,
         })
     }
 }

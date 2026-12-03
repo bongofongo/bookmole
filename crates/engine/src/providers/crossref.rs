@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use super::{
     ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest, body_capped,
-    normalize_language, retry_after,
+    bounded, normalize_language, retry_after,
 };
 use crate::book::{Book, normalize_isbn};
 use crate::error::{EngineError, Result};
@@ -21,8 +21,30 @@ const DEFAULT_BASE: &str = "https://api.crossref.org";
 const MAX_WORK_BYTES: usize = 8 * 1024 * 1024;
 /// Longest abstract kept, in bytes; a longer one is cut at a character boundary.
 const MAX_ABSTRACT_BYTES: usize = 16 * 1024;
-/// Most authors, editors, ISBNs and relations read from one record.
-const MAX_LISTED: usize = 200;
+/// Most authors read from one record; a consortium paper's thousands are cut here.
+const MAX_AUTHORS: usize = 200;
+/// Most editors kept; they are written as one detail, which has a size limit.
+const MAX_EDITORS: usize = 40;
+/// Longest list of editors kept, in bytes of its JSON.
+const MAX_EDITORS_BYTES: usize = 8 * 1024;
+/// Most ISBNs read from one record.
+const MAX_ISBNS: usize = 16;
+/// Most targets of one relation read.
+const MAX_RELATIONS: usize = 64;
+/// Most identifiers taken from a record's relations.
+const MAX_RELATED: usize = 4;
+/// Most alternative titles looked through for one that reads.
+const MAX_ALTERNATIVES: usize = 16;
+/// Longest title kept, in bytes.
+const MAX_TITLE_BYTES: usize = 1024;
+/// Longest name of one person kept, in bytes.
+const MAX_NAME_BYTES: usize = 256;
+/// Longest publisher or container title kept, in bytes.
+const MAX_DETAIL_BYTES: usize = 512;
+/// Longest volume, issue or page range kept, in bytes.
+const MAX_NUMBER_BYTES: usize = 64;
+/// Longest type or language code kept, in bytes.
+const MAX_TYPE_BYTES: usize = 64;
 
 pub struct CrossrefProvider {
     client: Client,
@@ -149,34 +171,30 @@ struct Person {
 
 impl Person {
     fn display(&self) -> Option<String> {
-        let joined = match (&self.given, &self.family) {
-            (Some(g), Some(f)) => format!("{} {}", g.trim(), f.trim()),
-            (None, Some(f)) => f.trim().to_string(),
-            (Some(g), None) => g.trim().to_string(),
-            (None, None) => self.name.as_deref().unwrap_or("").trim().to_string(),
+        let part = |p: &Option<String>| p.as_deref().and_then(|v| bounded(v, MAX_NAME_BYTES));
+        let joined = match (part(&self.given), part(&self.family)) {
+            (Some(g), Some(f)) => format!("{g} {f}"),
+            (None, Some(f)) => f,
+            (Some(g), None) => g,
+            (None, None) => part(&self.name)?,
         };
-        let joined = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!joined.is_empty()).then_some(joined)
+        Some(joined)
     }
 
     fn csl(&self) -> Option<serde_json::Value> {
         let mut name = serde_json::Map::new();
-        let put = |name: &mut serde_json::Map<String, serde_json::Value>, k: &str, v: &str| {
-            let v = v.trim();
-            if !v.is_empty() {
-                name.insert(k.to_string(), v.into());
+        for (key, value) in [("family", &self.family), ("given", &self.given)] {
+            if let Some(v) = value.as_deref().and_then(|v| bounded(v, MAX_NAME_BYTES)) {
+                name.insert(key.to_string(), v.into());
             }
-        };
-        if let Some(f) = &self.family {
-            put(&mut name, "family", f);
-        }
-        if let Some(g) = &self.given {
-            put(&mut name, "given", g);
         }
         if name.is_empty()
-            && let Some(n) = &self.name
+            && let Some(n) = self
+                .name
+                .as_deref()
+                .and_then(|v| bounded(v, MAX_NAME_BYTES))
         {
-            put(&mut name, "literal", n);
+            name.insert("literal".to_string(), n.into());
         }
         (!name.is_empty()).then_some(serde_json::Value::Object(name))
     }
@@ -218,15 +236,14 @@ const BOOK_TYPES: [&str; 5] = [
     "book-set",
 ];
 
-fn first(v: &[String]) -> Option<String> {
+fn first(v: &[String], max: usize) -> Option<String> {
     v.iter()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .find(|s| !s.is_empty())
+        .take(MAX_ALTERNATIVES)
+        .find_map(|s| bounded(s, max))
 }
 
-fn plain(s: Option<&str>) -> Option<String> {
-    let s = s?.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!s.is_empty()).then_some(s)
+fn plain(s: Option<&str>, max: usize) -> Option<String> {
+    bounded(s?, max)
 }
 
 /// An abstract in JATS markup as plain text: tags dropped, entities read, at most
@@ -248,21 +265,46 @@ pub(crate) fn plain_abstract(raw: &str) -> Option<String> {
             break;
         }
     }
-    let words: Vec<String> = crate::xmlscan::unescape(&out)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let text = bounded(&crate::xmlscan::unescape(&out), 2 * MAX_ABSTRACT_BYTES)?;
     // JATS often heads the text with a title that is only the word itself.
-    let skip = usize::from(words.len() > 1 && words[0].eq_ignore_ascii_case("abstract"));
-    let mut text = words[skip..].join(" ");
-    if text.len() > MAX_ABSTRACT_BYTES {
-        let mut end = MAX_ABSTRACT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
+    let text = match text.split_once(' ') {
+        Some((head, rest)) if head.eq_ignore_ascii_case("abstract") => rest.to_string(),
+        _ => text,
+    };
+    let text = bounded(&text, MAX_ABSTRACT_BYTES).unwrap_or_default();
     (!text.is_empty()).then_some(text)
+}
+
+/// The identifiers a record's relations name for another form of the same work, at most
+/// [`MAX_RELATED`], none of them the record's own.
+fn related_of(work: &Work, own: &[(String, String)]) -> Vec<(String, String)> {
+    let mut related: Vec<(String, String)> = Vec::new();
+    for name in SAME_WORK {
+        let named: Vec<&Related> = match work.relation.get(name) {
+            Some(Relations::Many(v)) => v.iter().take(MAX_RELATIONS).collect(),
+            Some(Relations::One(r)) => vec![r],
+            None => Vec::new(),
+        };
+        for r in named {
+            if related.len() >= MAX_RELATED {
+                break;
+            }
+            let Some(id) = r.id.as_deref() else { continue };
+            let found = match r.id_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("arxiv") => identifiers::normalise_arxiv(id).map(|a| ("arxiv", a)),
+                Some("doi") => identifiers::normalise_doi(id)
+                    .and_then(|d| identifiers::implied("doi", &d).into_iter().next()),
+                _ => None,
+            };
+            if let Some((scheme, value)) = found {
+                let pair = (scheme.to_string(), value);
+                if !own.contains(&pair) && !related.contains(&pair) {
+                    related.push(pair);
+                }
+            }
+        }
+    }
+    related
 }
 
 fn record_of(work: Work, asked: &str) -> ItemRecord {
@@ -271,14 +313,17 @@ fn record_of(work: Work, asked: &str) -> ItemRecord {
         .as_deref()
         .and_then(identifiers::normalise_doi)
         .unwrap_or_else(|| asked.to_string());
-    let raw_type = plain(work.kind.as_deref());
+    let raw_type = plain(work.kind.as_deref(), MAX_TYPE_BYTES);
     let is_book = raw_type
         .as_deref()
         .is_some_and(|t| BOOK_TYPES.contains(&t.to_ascii_lowercase().as_str()));
-    let title = first(&work.title).map(|t| match first(&work.subtitle) {
-        Some(sub) if !t.to_lowercase().contains(&sub.to_lowercase()) => format!("{t}: {sub}"),
-        _ => t,
-    });
+    let title =
+        first(&work.title, MAX_TITLE_BYTES).map(|t| match first(&work.subtitle, MAX_TITLE_BYTES) {
+            Some(sub) if !t.to_lowercase().contains(&sub.to_lowercase()) => {
+                bounded(&format!("{t}: {sub}"), MAX_TITLE_BYTES).unwrap_or(t)
+            }
+            _ => t,
+        });
     let year = work
         .issued
         .as_ref()
@@ -288,7 +333,7 @@ fn record_of(work: Work, asked: &str) -> ItemRecord {
     let isbns: Vec<String> = work
         .isbn
         .iter()
-        .take(MAX_LISTED)
+        .take(MAX_ISBNS)
         .filter_map(|i| normalize_isbn(i))
         .collect();
     let mut book = Book {
@@ -296,12 +341,12 @@ fn record_of(work: Work, asked: &str) -> ItemRecord {
         authors: work
             .author
             .iter()
-            .take(MAX_LISTED)
+            .take(MAX_AUTHORS)
             .filter_map(Person::display)
             .collect(),
-        publisher: plain(work.publisher.as_deref()),
+        publisher: plain(work.publisher.as_deref(), MAX_DETAIL_BYTES),
         publish_year: year,
-        language: plain(work.language.as_deref()).map(|l| normalize_language(&l)),
+        language: plain(work.language.as_deref(), MAX_TYPE_BYTES).map(|l| normalize_language(&l)),
         description: work.summary.as_deref().and_then(plain_abstract),
         kind: raw_type
             .as_deref()
@@ -314,61 +359,58 @@ fn record_of(work: Work, asked: &str) -> ItemRecord {
         book.isbn_13 = isbns.iter().find(|i| i.len() == 13).cloned();
         book.isbn_10 = isbns.iter().find(|i| i.len() == 10).cloned();
     } else if let Some(isbn) = isbns.first() {
+        // CSL's `ISBN` of a chapter is its book's: the number a citation of the chapter gives.
         fields.push(("ISBN".into(), isbn.clone()));
     }
     for (name, value) in [
-        ("container-title", first(&work.container_title)),
-        ("volume", plain(work.volume.as_deref())),
-        ("issue", plain(work.issue.as_deref())),
-        ("page", plain(work.page.as_deref())),
-        ("type", raw_type.clone()),
+        (
+            "container-title",
+            first(&work.container_title, MAX_DETAIL_BYTES),
+        ),
+        ("volume", plain(work.volume.as_deref(), MAX_NUMBER_BYTES)),
+        ("issue", plain(work.issue.as_deref(), MAX_NUMBER_BYTES)),
+        ("page", plain(work.page.as_deref(), MAX_NUMBER_BYTES)),
+        (
+            "type",
+            raw_type
+                .as_deref()
+                .and_then(crate::kinds::csl_type)
+                .map(str::to_string),
+        ),
+        ("crossref-type", raw_type.clone()),
     ] {
         if let Some(value) = value {
             fields.push((name.into(), value));
         }
     }
-    let editors: Vec<serde_json::Value> = work
-        .editor
-        .iter()
-        .take(MAX_LISTED)
-        .filter_map(Person::csl)
-        .collect();
+    let mut editors: Vec<serde_json::Value> = Vec::new();
+    let mut editors_bytes = 0;
+    for editor in work.editor.iter().take(MAX_EDITORS).filter_map(Person::csl) {
+        editors_bytes += editor.to_string().len() + 1;
+        if editors_bytes > MAX_EDITORS_BYTES {
+            break;
+        }
+        editors.push(editor);
+    }
     if !editors.is_empty()
         && let Ok(text) = serde_json::to_string(&editors)
     {
         fields.push(("editor".into(), text));
     }
 
-    let mut ids: Vec<(String, String)> = vec![("doi".into(), doi.clone())];
-    for name in SAME_WORK {
-        let related: Vec<&Related> = match work.relation.get(name) {
-            Some(Relations::Many(v)) => v.iter().take(MAX_LISTED).collect(),
-            Some(Relations::One(r)) => vec![r],
-            None => Vec::new(),
-        };
-        for r in related {
-            let Some(id) = r.id.as_deref() else { continue };
-            let found = match r.id_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                Some("arxiv") => identifiers::normalise_arxiv(id).map(|a| ("arxiv", a)),
-                Some("doi") => identifiers::normalise_doi(id)
-                    .and_then(|d| identifiers::implied("doi", &d).into_iter().next()),
-                _ => None,
-            };
-            if let Some((scheme, value)) = found {
-                let pair = (scheme.to_string(), value);
-                if !ids.contains(&pair) {
-                    ids.push(pair);
-                }
-            }
-        }
+    let mut own: Vec<(String, String)> = vec![("doi".into(), doi.clone())];
+    if asked != doi {
+        own.push(("doi".into(), asked.to_string()));
     }
+    let related = related_of(&work, &own);
     ItemRecord::of(
         ProviderId::Crossref,
         format!("doi:{doi}"),
         book,
         fields,
-        ids,
+        own,
     )
+    .with_related(related)
 }
 
 #[async_trait]
@@ -480,15 +522,18 @@ mod tests {
                 ("volume".into(), "12".into()),
                 ("issue".into(), "3".into()),
                 ("page".into(), "45-67".into()),
-                ("type".into(), "journal-article".into()),
+                ("type".into(), "article-journal".into()),
+                ("crossref-type".into(), "journal-article".into()),
             ]
         );
         assert_eq!(
             r.identifiers,
-            [
-                ("doi".to_string(), "10.5555/middlemarch.1871".to_string()),
-                ("arxiv".into(), "2401.00001".into()),
-            ]
+            [("doi".to_string(), "10.5555/middlemarch.1871".to_string())]
+        );
+        assert_eq!(
+            r.related,
+            [("arxiv".to_string(), "2401.00001".to_string())],
+            "named only by a relation"
         );
         assert!(r.claims.iter().all(|c| c.provider == ProviderId::Crossref));
         assert!(r.claims.iter().any(|c| c.field == "kind"));
@@ -554,14 +599,55 @@ mod tests {
         .unwrap();
         let r = record_of(work, "10.5555/preprint.2");
         assert_eq!(r.book.kind.as_deref(), Some("paper"));
-        assert!(r.fields.contains(&("type".into(), "posted-content".into())));
+        assert!(r.fields.contains(&("type".into(), "article".into())));
+        assert!(
+            r.fields
+                .contains(&("crossref-type".into(), "posted-content".into()))
+        );
         assert_eq!(
             r.identifiers,
-            [
-                ("doi".to_string(), "10.5555/preprint.2".to_string()),
-                ("arxiv".into(), "2401.00002".into()),
-            ]
+            [("doi".to_string(), "10.5555/preprint.2".to_string())]
         );
+        assert_eq!(r.related, [("arxiv".to_string(), "2401.00002".to_string())]);
+    }
+
+    /// A record is cut to what the library holds at the edge: a long abstract, thousands of
+    /// authors, hundreds of relations, control characters.
+    #[test]
+    fn a_record_is_bounded_where_it_is_read() {
+        let authors: Vec<serde_json::Value> = (0..10_000)
+            .map(|i| serde_json::json!({"given": format!("Author\u{0}{i}"), "family": "Vincy"}))
+            .collect();
+        let relations: Vec<serde_json::Value> = (0..500)
+            .map(|i| serde_json::json!({"id-type": "arxiv", "id": format!("2401.{:05}", i + 1)}))
+            .collect();
+        let work: Work = serde_json::from_value(serde_json::json!({
+            "DOI": "10.5555/big.1", "type": "journal-article",
+            "title": [format!("Middle\u{7}march {}", "t".repeat(50_000))],
+            "abstract": format!("<jats:p>{}</jats:p>", "word ".repeat(100_000)),
+            "author": authors,
+            "editor": (0..1000)
+                .map(|_| serde_json::json!({"family": "e".repeat(5000), "given": "g".repeat(5000)}))
+                .collect::<Vec<_>>(),
+            "page": "1".repeat(10_000),
+            "relation": {"has-preprint": relations},
+        }))
+        .unwrap();
+        let r = record_of(work, "10.5555/big.1");
+        assert!(r.book.title.as_ref().unwrap().len() <= MAX_TITLE_BYTES);
+        assert!(r.book.title.as_ref().unwrap().starts_with("Middle march"));
+        assert!(r.book.description.as_ref().unwrap().len() <= MAX_ABSTRACT_BYTES);
+        assert_eq!(r.book.authors.len(), MAX_AUTHORS);
+        assert_eq!(r.book.authors[0], "Author 0 Vincy");
+        assert_eq!(r.related.len(), MAX_RELATED);
+        assert_eq!(r.identifiers.len(), 1);
+        for (field, value) in &r.fields {
+            assert!(value.len() <= 16 * 1024, "{field}: {}", value.len());
+        }
+        let page = r.fields.iter().find(|(f, _)| f == "page").unwrap();
+        assert_eq!(page.1.len(), MAX_NUMBER_BYTES);
+        let editors = r.fields.iter().find(|(f, _)| f == "editor").unwrap();
+        assert!(editors.1.len() <= MAX_EDITORS_BYTES, "{}", editors.1.len());
     }
 
     #[tokio::test]

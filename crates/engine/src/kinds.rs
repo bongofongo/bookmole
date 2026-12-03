@@ -84,6 +84,28 @@ pub fn from_type(csl_or_crossref: &str) -> Option<&'static str> {
     Some(name)
 }
 
+/// The CSL item type a Crossref or CSL type names, where this build knows it. A preprint (posted
+/// content) is CSL's `article`, the type for an article not published in a periodical.
+pub fn csl_type(csl_or_crossref: &str) -> Option<&'static str> {
+    let csl = match csl_or_crossref.trim().to_ascii_lowercase().as_str() {
+        "journal-article" | "article-journal" => "article-journal",
+        "proceedings-article" | "paper-conference" => "paper-conference",
+        "posted-content" | "preprint" | "article" => "article",
+        "book" | "monograph" | "edited-book" | "reference-book" => "book",
+        "book-chapter" | "book-section" | "book-part" | "chapter" => "chapter",
+        "dissertation" | "thesis" => "thesis",
+        "report" => "report",
+        "standard" => "standard",
+        "reference-entry" | "entry" => "entry",
+        "peer-review" | "review" => "review",
+        "article-magazine" => "article-magazine",
+        "article-newspaper" => "article-newspaper",
+        "dataset" | "database" => "dataset",
+        _ => return None,
+    };
+    Some(csl)
+}
+
 /// A kind as stored: trimmed and lowercased. Refuses empty text and text longer than
 /// [`MAX_KIND_LEN`]; any other word is accepted, known or not.
 pub fn normalise(kind: &str) -> Result<String> {
@@ -116,6 +138,25 @@ pub(crate) fn normalise_in(book: &mut crate::book::Book) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crossref_type_maps_to_a_csl_type() {
+        for (crossref, csl) in [
+            ("journal-article", "article-journal"),
+            ("posted-content", "article"),
+            ("proceedings-article", "paper-conference"),
+            ("book-chapter", "chapter"),
+            ("dissertation", "thesis"),
+            ("reference-entry", "entry"),
+            ("standard", "standard"),
+        ] {
+            assert_eq!(csl_type(crossref), Some(csl), "{crossref}");
+        }
+        assert_eq!(csl_type("journal-issue"), None);
+        for k in KINDS {
+            assert_eq!(csl_type(k.csl_type), Some(k.csl_type), "{}", k.name);
+        }
+    }
 
     #[test]
     fn every_built_in_kind_has_one_profile_named_as_stored() {

@@ -125,6 +125,7 @@ impl Pass {
         let group = holders(conn, &listed.scheme, &listed.value).await?;
         if group.books.len() < 2
             || group.isbns_conflict()
+            || related_titles_differ(conn, &group).await?
             || super::books::user_values_differ(conn, &group.books).await?
         {
             return Ok(true);
@@ -157,6 +158,28 @@ impl Pass {
         }
         Ok(true)
     }
+}
+
+/// Whether a book holds the shared identifier only because a provider's relation names it (a
+/// preprint's record naming its published DOI) and the books' titles do not all agree. A
+/// relation is one record's say-so, and a join cannot be undone, so it joins only books whose
+/// titles also agree; the others stay apart and are listed as possible duplicates.
+async fn related_titles_differ(conn: &mut SqliteConnection, group: &Shared) -> Result<bool> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
+          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
+          ORDER BY b.id",
+    )
+    .bind(&group.scheme)
+    .bind(&group.value)
+    .fetch_all(&mut *conn)
+    .await?;
+    let by_relation = |source: &str| source.ends_with(crate::providers::RELATION_SUFFIX);
+    Ok(rows.iter().enumerate().any(|(i, (sa, a))| {
+        rows[i + 1..].iter().any(|(sb, b)| {
+            (by_relation(sa) || by_relation(sb)) && !crate::identify::titles_agree(a, b)
+        })
+    }))
 }
 
 /// Where the last whole-library pass stopped.
