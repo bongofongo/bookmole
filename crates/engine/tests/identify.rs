@@ -1571,3 +1571,46 @@ async fn accepting_a_suggestion_joins_nothing_by_its_relations_across_titles() {
         "{listed:?}"
     );
 }
+
+/// A file's item identified later joins the book a provider's record already gave its DOI,
+/// though the reader's differently titled book holds the DOI too; that book stays apart.
+#[tokio::test]
+async fn a_file_s_item_joins_the_record_s_book_beside_the_reader_s_differently_titled_one() {
+    let (tmp, engine) = engine().await;
+    let owners = install(&engine, vec![crossref("10.5555/flag.1", TITLE)]);
+    let held = flagged(&engine).await;
+    owners.down.store(true, Ordering::SeqCst);
+    let mine = import(
+        &engine,
+        &paper(tmp.path(), "f.pdf", "10.5555/flag.1", Some(TITLE)),
+    )
+    .await;
+    owners.down.store(false, Ordering::SeqCst);
+    let found = engine.lookup_identifier("10.5555/flag.1").await.unwrap();
+    let saved = engine
+        .save_item_record(&found.results[0].record)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    assert_eq!(live_books(&engine).await, 3);
+
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified.len(), 1, "{report:?}");
+    assert_eq!(live_books(&engine).await, 2);
+    let remains = report.identified[0];
+    assert!([mine, saved].contains(&remains));
+    assert_eq!(engine.copies_for_book(remains).await.unwrap().len(), 2);
+    let book = engine.get_book(held).await.unwrap().unwrap();
+    assert_eq!(
+        book.title.as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids.contains(&held)
+            && g.book_ids.contains(&remains)
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+}

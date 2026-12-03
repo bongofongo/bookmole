@@ -296,16 +296,157 @@ const PART_WORDS: &[&str] = &[
 
 /// Whether every word of `words` names a part, volume, edition or number.
 fn only_part_words(words: &[&str]) -> bool {
-    let numeral = |w: &str| {
-        let digits = w.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
-            || w.chars().all(|c| "ivxlcdm".contains(c))
-    };
-    words.iter().all(|w| PART_WORDS.contains(w) || numeral(w))
+    words
+        .iter()
+        .all(|w| PART_WORDS.contains(w) || number_of(w).is_some())
+}
+
+/// Most a roman numeral may count to and still be read as a part's number, so that ordinary
+/// words spelt in its letters ("mix", "dim") are not.
+const MOST_ROMAN: u32 = 100;
+
+/// The number a word names: digits (with an ordinal's ending, "2nd"), a roman numeral written
+/// as one is, or a number or ordinal word up to ten.
+fn number_of(word: &str) -> Option<u32> {
+    const WORDS: &[&[&str]] = &[
+        &["one", "first"],
+        &["two", "second"],
+        &["three", "third"],
+        &["four", "fourth"],
+        &["five", "fifth"],
+        &["six", "sixth"],
+        &["seven", "seventh"],
+        &["eight", "eighth"],
+        &["nine", "ninth"],
+        &["ten", "tenth"],
+    ];
+    if let Some(n) = WORDS.iter().position(|forms| forms.contains(&word)) {
+        return u32::try_from(n + 1).ok();
+    }
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let ending = &word[digits.len()..];
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return ["", "st", "nd", "rd", "th"]
+            .contains(&ending)
+            .then(|| digits.parse().ok())
+            .flatten();
+    }
+    roman(word).filter(|n| (1..=MOST_ROMAN).contains(n))
+}
+
+/// The value of a roman numeral written in its one canonical form.
+fn roman(word: &str) -> Option<u32> {
+    const DIGITS: &[(u32, &str)] = &[
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    if word.is_empty() || word.len() > 15 {
+        return None;
+    }
+    let mut rest = word;
+    let mut value = 0;
+    for &(n, s) in DIGITS {
+        let mut seen = 0;
+        while let Some(after) = rest.strip_prefix(s) {
+            rest = after;
+            value += n;
+            seen += 1;
+            if seen > 3 {
+                return None;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut canonical = String::new();
+    let mut left = value;
+    for &(n, s) in DIGITS {
+        while left >= n {
+            canonical.push_str(s);
+            left -= n;
+        }
+    }
+    (canonical == word).then_some(value)
+}
+
+/// Words that say what kind of part a number names, each with the one form its variants count
+/// as.
+const MARKER_WORDS: &[(&str, &str)] = &[
+    ("part", "part"),
+    ("pt", "part"),
+    ("volume", "volume"),
+    ("vol", "volume"),
+    ("book", "book"),
+    ("edition", "edition"),
+    ("ed", "edition"),
+    ("edn", "edition"),
+    ("number", "number"),
+    ("no", "number"),
+    ("issue", "number"),
+    ("chapter", "chapter"),
+];
+
+/// The parts, volumes, editions and numbers a normalised title names, each as its kind and
+/// number: "part ii" and "2nd edition" alike.
+fn part_markers(normalized: &str) -> std::collections::BTreeSet<(&'static str, u32)> {
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let kind = |w: &str| MARKER_WORDS.iter().find(|(m, _)| *m == w).map(|(_, k)| *k);
+    let mut out = std::collections::BTreeSet::new();
+    for (i, pair) in words.windows(2).enumerate() {
+        if let (Some(k), Some(n)) = (kind(pair[0]), number_of(pair[1])) {
+            out.insert((k, n));
+        } else if let (Some(n), Some(k)) = (number_of(pair[0]), kind(pair[1])) {
+            let after_marker = i > 0 && kind(words[i - 1]).is_some();
+            if !after_marker {
+                out.insert((k, n));
+            }
+        }
+    }
+    out
+}
+
+/// The title without the words that name its parts, volumes, editions and numbers.
+fn without_part_words(normalized: &str) -> String {
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let marker = |w: &str| MARKER_WORDS.iter().any(|(m, _)| *m == w);
+    let mut keep = vec![true; words.len()];
+    for i in 0..words.len().saturating_sub(1) {
+        let (x, y) = (words[i], words[i + 1]);
+        if (marker(x) && number_of(y).is_some()) || (number_of(x).is_some() && marker(y)) {
+            keep[i] = false;
+            keep[i + 1] = false;
+        }
+    }
+    words
+        .iter()
+        .zip(keep)
+        .filter_map(|(w, k)| k.then_some(*w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether both titles name a part, volume, edition or number, and not the same ones: two parts
+/// of one work, however alike the rest.
+fn parts_differ(normalized_a: &str, normalized_b: &str) -> bool {
+    let (a, b) = (part_markers(normalized_a), part_markers(normalized_b));
+    !a.is_empty() && !b.is_empty() && a != b
 }
 
 /// Whether two titles name one work. Titles answering differently ([`answers_differ`]) never
-/// do. A title that is the other with words after it (`X, Part II`, `X Revisited`) is another
+/// do, nor two naming different parts of a work ([`parts_differ`]); two naming the same parts
+/// agree if the rest of them is the same. A title that is the other with words after it (`X, Part II`, `X Revisited`) is another
 /// work, unless those words are a subtitle after a colon, `drop_subtitle` is set, and they name
 /// more than a part, volume or edition. Where exactly one has a subtitle and the words are not
 /// the same, the part before its colon must be like the other title, with `drop_subtitle`;
@@ -313,11 +454,21 @@ fn only_part_words(words: &[&str]) -> bool {
 pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
     let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
-    if whole_a.is_empty() || whole_b.is_empty() || answers_differ(a, b) {
+    if whole_a.is_empty()
+        || whole_b.is_empty()
+        || answers_differ(a, b)
+        || parts_differ(&whole_a, &whole_b)
+    {
         return false;
     }
     if whole_a == whole_b {
         return true;
+    }
+    if !part_markers(&whole_a).is_empty() && !part_markers(&whole_b).is_empty() {
+        let (rest_a, rest_b) = (without_part_words(&whole_a), without_part_words(&whole_b));
+        if !rest_a.is_empty() && rest_a == rest_b {
+            return true;
+        }
     }
     let (words_a, words_b): (Vec<&str>, Vec<&str>) = (
         whole_a.split_whitespace().collect(),
@@ -1367,6 +1518,66 @@ mod tests {
                 assert!(titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
             }
         }
+    }
+
+    /// Two parts, volumes or editions of one work are two works, however alike the rest of their
+    /// titles; the same part named in other words is one.
+    #[test]
+    fn sibling_parts_of_a_work_are_two_works() {
+        for (a, b) in [
+            ("Middlemarch, Part II", "Middlemarch, Part III"),
+            ("Middlemarch, Volume 1", "Middlemarch, Volume 2"),
+            ("Middlemarch: Part I", "Middlemarch: Part II"),
+            ("Middlemarch, 2nd edition", "Middlemarch, 3rd edition"),
+            ("Middlemarch, Book One", "Middlemarch, Book Two"),
+            ("Middlemarch, Vol. 3", "Middlemarch, Volume 4"),
+            ("Middlemarch No. 5", "Middlemarch No. 6"),
+            (
+                "Middlemarch: Book One: Miss Brooke",
+                "Middlemarch: Book Two: Old and Young",
+            ),
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(!titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
+                assert!(!titles_agree_as(b, a, drop_subtitle), "{b} / {a}");
+            }
+        }
+        for (a, b) in [
+            ("Middlemarch, Part II", "Middlemarch, Part 2"),
+            ("Middlemarch, Volume One", "Middlemarch, Vol. 1"),
+            ("Middlemarch, Second Edition", "Middlemarch, 2nd ed."),
+            ("Middlemarch, Part II", "Middlemarch Part II"),
+        ] {
+            assert!(titles_agree(a, b), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn only_numerals_and_part_words_count_as_part_words() {
+        for words in [
+            &["part", "ii"][..],
+            &["vol", "3"],
+            &["2nd", "edition"],
+            &["xiv"],
+            &["book", "one"],
+        ] {
+            assert!(only_part_words(words), "{words:?}");
+        }
+        for words in [
+            &["mid"][..],
+            &["civil"],
+            &["dim"],
+            &["mix"],
+            &["iiii"],
+            &["part", "mild"],
+        ] {
+            assert!(!only_part_words(words), "{words:?}");
+        }
+        assert!(titles_agree("Middlemarch", "Middlemarch: Mid"));
+        assert!(!titles_agree("Middlemarch", "Middlemarch: XIV"));
+        assert_eq!(roman("xiv"), Some(14));
+        assert_eq!(roman("ic"), None);
+        assert_eq!(number_of("mix"), None, "1009 is past any part's number");
     }
 
     #[test]

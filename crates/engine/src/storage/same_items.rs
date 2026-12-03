@@ -125,7 +125,6 @@ impl Pass {
         let group = holders(conn, &listed.scheme, &listed.value).await?;
         if group.books.len() < 2
             || group.isbns_conflict()
-            || titles_differ_unconfirmed(conn, &group).await?
             || super::books::user_values_differ(conn, &group.books).await?
         {
             return Ok(true);
@@ -133,54 +132,103 @@ impl Pass {
         if self.survivors.is_none() {
             self.survivors = Some(Survivors::of(&mut *conn).await?);
         }
-        let Some(survivors) = &self.survivors else {
-            return Ok(true);
-        };
-        let mut ranked = Vec::with_capacity(group.books.len());
-        for &id in &group.books {
-            ranked.push((survivors.rank(conn, "books", id).await?, id));
-        }
-        ranked.sort();
-        let mut keep = ranked[0].1;
-        for &(_, other) in ranked[1..].iter().take(MOST_TRIES_PER_GROUP) {
+        let mut refused = BTreeSet::new();
+        let mut tried = 0;
+        loop {
+            let Some(survivors) = &self.survivors else {
+                return Ok(true);
+            };
+            let members = members(conn, survivors, &listed.scheme, &listed.value).await?;
+            let Some((keep, other)) = next_pair(&members, &refused) else {
+                return Ok(true);
+            };
+            if tried >= MOST_TRIES_PER_GROUP {
+                return Ok(true);
+            }
             if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
                 return Ok(false);
             }
+            tried += 1;
             self.tries += 1;
-            if let Some(report) = join_pair(conn, keep, other, self.on_error).await? {
-                self.done.joined += 1;
-                self.done.remains.remove(&keep);
-                self.done.remains.remove(&other);
-                self.done.remains.insert(report.remains);
-                self.done.orphaned_covers.extend(report.orphaned_cover);
-                keep = report.remains;
+            match join_pair(conn, keep, other, self.on_error).await? {
+                Some(report) => {
+                    self.done.joined += 1;
+                    self.done.remains.remove(&keep);
+                    self.done.remains.remove(&other);
+                    self.done.remains.insert(report.remains);
+                    self.done.orphaned_covers.extend(report.orphaned_cover);
+                }
+                None => {
+                    refused.insert((keep, other));
+                }
             }
         }
-        Ok(true)
     }
 }
 
-/// Whether two of the books' titles disagree where it matters: a join cannot be undone, so only
-/// two books holding the identifier by providers' records of them join whatever their titles (a
-/// retitled book is still the item). A reader's link or a relation joins only books whose titles
-/// agree; the others stay apart and are listed as possible duplicates, for the reader to merge.
-async fn titles_differ_unconfirmed(conn: &mut SqliteConnection, group: &Shared) -> Result<bool> {
-    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
-        "SELECT i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
+/// A live book holding a shared identifier, as the pass weighs it.
+struct Member {
+    id: i64,
+    by_record: bool,
+    title: Option<String>,
+}
+
+/// The live books holding the identifier by a source that joins, in the order survivors are
+/// chosen: the first of any two remains.
+async fn members(
+    conn: &mut SqliteConnection,
+    survivors: &Survivors,
+    scheme: &str,
+    value: &str,
+) -> Result<Vec<Member>> {
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT b.id, i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
           WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
           ORDER BY b.id",
         identifiers::joins_sql("i.source")
     ))
-    .bind(&group.scheme)
-    .bind(&group.value)
+    .bind(scheme)
+    .bind(value)
     .fetch_all(&mut *conn)
     .await?;
-    let by_record = |source: &str| identifiers::by_provider_record(source);
-    Ok(rows.iter().enumerate().any(|(i, (sa, a))| {
-        rows[i + 1..].iter().any(|(sb, b)| {
-            !(by_record(sa) && by_record(sb)) && !crate::identify::titles_agree(a, b)
+    let mut ranked = Vec::with_capacity(rows.len());
+    for (id, source, title) in rows {
+        let rank = survivors.rank(conn, "books", id).await?;
+        ranked.push((
+            rank,
+            Member {
+                id,
+                by_record: identifiers::by_provider_record(&source),
+                title,
+            },
+        ));
+    }
+    ranked.sort_by_key(|r| r.0);
+    Ok(ranked.into_iter().map(|(_, m)| m).collect())
+}
+
+/// The next two books to join, as `(keep, other)`, or none when no two left may be joined. A
+/// join cannot be undone, so only two books holding the identifier by providers' records of them
+/// join whatever their titles (a retitled book is still the item), and those are joined first. A
+/// reader's link or a relation joins a book only where their titles agree; the others stay apart
+/// and are listed as possible duplicates, for the reader to merge.
+fn next_pair(members: &[Member], refused: &BTreeSet<(i64, i64)>) -> Option<(i64, i64)> {
+    let pairs = || {
+        members.iter().enumerate().flat_map(move |(i, a)| {
+            members[i + 1..]
+                .iter()
+                .map(move |b| (a, b))
+                .filter(|(a, b)| !refused.contains(&(a.id, b.id)))
         })
-    }))
+    };
+    let agree = |a: &Member, b: &Member| match (&a.title, &b.title) {
+        (Some(x), Some(y)) => crate::identify::titles_agree(x, y),
+        _ => false,
+    };
+    pairs()
+        .find(|(a, b)| a.by_record && b.by_record)
+        .or_else(|| pairs().find(|(a, b)| agree(a, b)))
+        .map(|(a, b)| (a.id, b.id))
 }
 
 /// Where the last whole-library pass stopped.
@@ -485,6 +533,147 @@ mod tests {
                 assert_eq!(at_link.joined, 0, "{case}, at the link");
             }
         }
+    }
+
+    /// A book the reader linked under another title keeps only itself apart: the books holding
+    /// the identifier by providers' records join each other, in whatever order they arrived, and
+    /// a second pass changes nothing.
+    #[tokio::test]
+    async fn a_reader_s_differently_titled_link_leaves_the_records_to_join() {
+        let bank = "Bulstrode's Bank and Its Failure";
+        let life = "Provincial Life in Middlemarch";
+        let orders: [[(Source, &str); 3]; 3] = [
+            [
+                (Source::User, bank),
+                (Source::Crossref, life),
+                (Source::Arxiv, life),
+            ],
+            [
+                (Source::Crossref, life),
+                (Source::User, bank),
+                (Source::Arxiv, life),
+            ],
+            [
+                (Source::Crossref, life),
+                (Source::Arxiv, life),
+                (Source::User, bank),
+            ],
+        ];
+        for order in orders {
+            let s = synced().await;
+            let mut reader_s = 0;
+            for (source, title) in order {
+                let book = Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                };
+                let id = s.upsert_book(&book, None).await.unwrap();
+                s.link_item_identifier(id, "doi", "10.5555/flag", source)
+                    .await
+                    .unwrap();
+                if source == Source::User {
+                    reader_s = id;
+                }
+            }
+            let case = format!("{order:?}");
+            assert_eq!(pass(&s).await.joined, 1, "{case}");
+            assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 2, "{case}");
+            assert_eq!(pass(&s).await.joined, 0, "{case}: idempotent");
+            assert!(s.get_book(reader_s).await.unwrap().is_some(), "{case}");
+            let found = s.possible_duplicates().await.unwrap().books;
+            assert!(
+                found.iter().any(|g| g.book_ids.contains(&reader_s)
+                    && g.book_ids.len() == 2
+                    && g.alike.contains(&crate::BooksAlike::SameIdentifier)),
+                "{case}: {found:?}"
+            );
+        }
+    }
+
+    /// A book the reader linked, once joined with a provider's record of the item, holds the
+    /// identifier by that record, and joins a later record whatever its title.
+    #[tokio::test]
+    async fn a_reader_s_joined_link_holds_by_the_record_it_joined() {
+        let life = "Provincial Life in Middlemarch";
+        let bank = "Bulstrode's Bank and Its Failure";
+        for order in [
+            [
+                (Source::User, life),
+                (Source::Crossref, life),
+                (Source::Arxiv, bank),
+            ],
+            [
+                (Source::Crossref, life),
+                (Source::User, life),
+                (Source::Arxiv, bank),
+            ],
+        ] {
+            let s = synced().await;
+            let mut ids = Vec::new();
+            for (source, title) in order.iter().take(2) {
+                let book = Book {
+                    title: Some((*title).into()),
+                    ..Default::default()
+                };
+                let id = s.upsert_book(&book, None).await.unwrap();
+                s.link_item_identifier(id, "doi", "10.5555/flag", *source)
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            pass(&s).await;
+            let (source, title) = order[2];
+            let book = Book {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            let id = s.upsert_book(&book, None).await.unwrap();
+            s.link_item_identifier(id, "doi", "10.5555/flag", source)
+                .await
+                .unwrap();
+            pass(&s).await;
+            assert_eq!(
+                scalar(&s, "SELECT count(*) FROM books").await,
+                1,
+                "{order:?}"
+            );
+        }
+    }
+
+    /// Known gap: once two records of different titles are one book, a reader's link agreeing only
+    /// with the title that did not survive stays apart. It would join had it come first.
+    #[tokio::test]
+    async fn known_a_reader_s_link_to_the_folded_title_stays_apart() {
+        let life = "Provincial Life in Middlemarch";
+        let bank = "Bulstrode's Bank and Its Failure";
+        let s = synced().await;
+        for (source, title) in [(Source::Crossref, life), (Source::Arxiv, bank)] {
+            let book = Book {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            let id = s.upsert_book(&book, None).await.unwrap();
+            s.link_item_identifier(id, "doi", "10.5555/flag", source)
+                .await
+                .unwrap();
+        }
+        pass(&s).await;
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 1);
+        let kept: String = sqlx::query_scalar("SELECT title FROM books")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        let folded = if kept == life { bank } else { life };
+        let book = Book {
+            title: Some(folded.into()),
+            ..Default::default()
+        };
+        let id = s.upsert_book(&book, None).await.unwrap();
+        s.link_item_identifier(id, "doi", "10.5555/flag", Source::User)
+            .await
+            .unwrap();
+        pass(&s).await;
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 2);
     }
 
     /// A fold sync refuses is undone whole, the moves before it included, and nothing deleted.
