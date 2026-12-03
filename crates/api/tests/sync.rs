@@ -1882,6 +1882,48 @@ async fn one_record_saved_on_two_devices_is_one_book_beside_the_reader_s_other_t
     }
 }
 
+/// The reader links one DOI on a book under one title and on a third book with the main title
+/// alone on one device, and under another title on the other. Once they sync, the two titles
+/// the reader gave stay apart on both devices: no book joins another through the third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_linked_books_seen_on_two_devices_do_not_join_through_a_third() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", None, None).await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+
+    for (d, title) in [
+        (&a, "Middlemarch: A Study of Provincial Life"),
+        (&b, "Middlemarch: Bulstrode's Bank"),
+    ] {
+        let own = paper(d, title, None, None).await;
+        link(d, own, "doi", "10.5555/chain").await;
+        link(d, titled(d, "Middlemarch").await, "doi", "10.5555/chain").await;
+        assert_eq!(counts(d).await.books, 2, "{title}");
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(
+            titles(d).await,
+            [
+                "Middlemarch",
+                "Middlemarch: A Study of Provincial Life",
+                "Middlemarch: Bulstrode's Bank"
+            ]
+        );
+        let found = duplicates(d).await;
+        assert!(
+            found
+                .books
+                .iter()
+                .any(|g| g.book_ids.len() == 3 && g.alike.contains(&BooksAlikeDto::SameIdentifier)),
+            "{found:?}"
+        );
+    }
+}
+
 /// Two books carrying ISBNs of different books stay two whatever DOI they share, and are listed
 /// as possible duplicates on both devices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2069,7 +2111,7 @@ async fn a_join_keeps_the_readers_values_and_everything_of_both_books() {
         .unwrap();
     converge(&[&a, &b]).await;
 
-    let y = paper(&b, "Middlemarch: A Study of Provincial Life", None, None).await;
+    let y = paper(&b, "MIDDLEMARCH", None, None).await;
     b.api
         .engine()
         .storage()
@@ -2168,12 +2210,12 @@ async fn a_removal_crossing_a_join_leaves_the_joined_book_in_the_library() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     paper(&a, "Middlemarch", None, None).await;
-    let y = paper(&a, "Middlemarch: A Study of Provincial Life", None, None).await;
+    let y = paper(&a, "MIDDLEMARCH", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
 
     a.api.remove_book(y).await.unwrap();
-    for title in ["Middlemarch", "Middlemarch: A Study of Provincial Life"] {
+    for title in ["Middlemarch", "MIDDLEMARCH"] {
         let id = titled(&b, title).await;
         link(&b, id, "doi", "10.5555/middlemarch").await;
     }
@@ -2270,7 +2312,7 @@ async fn a_removal_not_knowing_of_a_join_never_hides_the_book_joined_into_it() {
         join(&http, &a, &b).await;
         converge(&[&a, &b]).await;
 
-        let g = paper(&b, "Middlemarch: A Study of Provincial Life", None, None).await;
+        let g = paper(&b, "MIDDLEMARCH", None, None).await;
         b.api
             .create_note(NewNoteDto {
                 book_id: Some(g),
@@ -2355,13 +2397,13 @@ async fn known_a_join_of_books_both_removed_elsewhere_brings_them_back_once() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     let one = paper(&a, "Middlemarch", None, None).await;
-    let other = paper(&a, "Middlemarch: A Study of Provincial Life", None, None).await;
+    let other = paper(&a, "MIDDLEMARCH", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
 
     a.api.remove_book(one).await.unwrap();
     a.api.remove_book(other).await.unwrap();
-    for title in ["Middlemarch", "Middlemarch: A Study of Provincial Life"] {
+    for title in ["Middlemarch", "MIDDLEMARCH"] {
         let id = titled(&b, title).await;
         link(&b, id, "doi", "10.5555/middlemarch").await;
     }
