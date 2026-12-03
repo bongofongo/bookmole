@@ -107,7 +107,7 @@ async fn an_unjoined_pair_sharing_an_identifier_is_told_of_as_arriving() {
     let study = book(&a, "Felix Holt, a study", None).await;
     assert!(!arrive((&ra, &a), (&rb, &b)).await);
     for id in [felix, study] {
-        a.link_item_identifier(id, "doi", "10.5555/felix", Source::User)
+        a.link_item_identifier(id, "doi", "10.5555/felix", Source::Crossref)
             .await
             .unwrap();
     }
@@ -134,10 +134,10 @@ async fn a_dismissed_offer_stays_dismissed_through_a_join() {
         .await
         .unwrap();
     assert!(a.dismiss_item_suggestion(offer).await.unwrap());
-    a.link_item_identifier(first, "doi", "10.5555/same", Source::User)
+    a.link_item_identifier(first, "doi", "10.5555/same", Source::Crossref)
         .await
         .unwrap();
-    a.link_and_join(second, "doi", "10.5555/same", Source::User)
+    a.link_and_join(second, "doi", "10.5555/same", Source::Crossref)
         .await
         .unwrap();
     let remains: i64 = sqlx::query_scalar("SELECT id FROM books")
@@ -236,7 +236,7 @@ async fn a_join_made_in_a_sync_removes_the_cover_it_leaves_unused() {
     let other = b
         .engine
         .save_book(&Book {
-            title: Some("Middlemarch, preprint".into()),
+            title: Some("Middlemarch".into()),
             ..Default::default()
         })
         .await
