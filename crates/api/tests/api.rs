@@ -4896,7 +4896,13 @@ impl bookmole::providers::MetadataProvider for ByDoi {
         Ok(None)
     }
     async fn by_doi(&self, doi: &str) -> bookmole::Result<Option<bookmole::ItemRecord>> {
-        Ok((self.record.key == format!("doi:{doi}")).then(|| self.record.clone()))
+        let answers = self.record.key == format!("doi:{doi}")
+            || self
+                .record
+                .identifiers
+                .iter()
+                .any(|(s, v)| s == "doi" && v == doi);
+        Ok(answers.then(|| self.record.clone()))
     }
 }
 
@@ -5004,6 +5010,59 @@ async fn a_lookup_of_no_identifier_is_refused_and_of_an_unknown_one_is_empty() {
     let none = api.lookup_identifier("10.5555/unknown").await.unwrap();
     assert!(none.results.is_empty() && none.warnings.is_empty());
     assert!(!none.none_asked, "asked, and no provider knows it");
+}
+
+/// A record found by an alias DOI names it beside the DOI it is registered under, as Crossref's
+/// does. Saved, the alias is held as a relation, which joins only where titles agree; looked up
+/// again, the alias finds the same book.
+#[tokio::test]
+async fn an_alias_doi_is_held_as_a_relation_and_finds_its_book_again() {
+    let mut record = provincial_life();
+    record
+        .identifiers
+        .push(("doi".into(), "10.5555/alias.1".into()));
+    let (api, _tmp) = api_answering(record).await;
+    let found = api.lookup_identifier("10.5555/alias.1").await.unwrap();
+    assert_eq!(found.results.len(), 1);
+    assert_eq!(found.results[0].shelf_id, None);
+    let own: Vec<_> = found.results[0]
+        .record
+        .identifiers
+        .iter()
+        .map(|i| i.value.as_str())
+        .collect();
+    assert_eq!(own, ["10.5555/middlemarch.1"]);
+
+    let saved = match ok(api
+        .dispatch(Request::SaveIdentified {
+            record: found.results[0].record.clone(),
+        })
+        .await)
+    {
+        Response::Book(Some(b)) => b.id.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let mut held: Vec<_> = api
+        .item_identifiers(saved)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.value, i.source))
+        .collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            (
+                "10.5555/alias.1".to_string(),
+                "crossref-relation".to_string()
+            ),
+            ("10.5555/middlemarch.1".to_string(), "crossref".to_string()),
+        ]
+    );
+
+    let again = api.lookup_identifier("10.5555/alias.1").await.unwrap();
+    assert_eq!(again.results[0].shelf_id, Some(saved));
 }
 
 /// With no provider that could answer turned on, a lookup says nothing was asked: not that no

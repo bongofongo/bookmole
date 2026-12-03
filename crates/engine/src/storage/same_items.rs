@@ -136,13 +136,21 @@ impl Pass {
             return Ok(true);
         };
         let members = members(conn, survivors, &listed.scheme, &listed.value).await?;
-        let joins = plan(&members, reader_titles_agree);
-        for (keep, other) in joins.into_iter().take(MOST_TRIES_PER_GROUP) {
-            if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
-                return Ok(false);
-            }
-            self.tries += 1;
-            if let Some(report) = join_pair(conn, keep, other, self.on_error).await? {
+        let mut tried = 0;
+        for item in plan(&members, reader_titles_agree) {
+            for (keep, other) in item {
+                if tried >= MOST_TRIES_PER_GROUP {
+                    return Ok(true);
+                }
+                if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
+                    return Ok(false);
+                }
+                tried += 1;
+                self.tries += 1;
+                let Some(report) = join_pair(conn, keep, other, self.on_error).await? else {
+                    // The item's later joins assumed this one; they wait for a later pass.
+                    break;
+                };
                 self.done.joined += 1;
                 self.done.remains.remove(&keep);
                 self.done.remains.remove(&other);
@@ -211,7 +219,11 @@ fn reader_titles_agree(a: &Member, b: &Member) -> bool {
 /// joined to; but where that would make one item of two reader-linked books whose titles do not
 /// agree, none of that item's reader-linked books joins. A join cannot be undone; what stays
 /// apart is listed as possible duplicates, for the reader to merge.
-fn plan(members: &[Member], agree: impl Fn(&Member, &Member) -> bool) -> Vec<(i64, i64)> {
+///
+/// Each item's joins come as `(keep, other)` in the order to make them: its records into the
+/// first of them, then each other member into what the item is by then. The first of any two
+/// in survivor order remains.
+fn plan(members: &[Member], agree: impl Fn(&Member, &Member) -> bool) -> Vec<Vec<(i64, i64)>> {
     let n = members.len();
     let linked = |i: usize, j: usize, readers: bool| {
         let (a, b) = (&members[i], &members[j]);
@@ -264,17 +276,33 @@ fn plan(members: &[Member], agree: impl Fn(&Member, &Member) -> bool) -> Vec<(i6
             first[i]
         };
     }
-    // Members come in survivor order, so the first of each item is the one that remains.
-    let mut joins = Vec::new();
-    for i in 0..n {
-        if root[i] != i {
-            let keep = (0..n).find(|&k| root[k] == root[i]).unwrap_or(i);
-            if keep != i {
-                joins.push((members[keep].id, members[i].id));
-            }
+    let mut items = Vec::new();
+    for r in 0..n {
+        let of_item: Vec<usize> = (0..n).filter(|&i| root[i] == r).collect();
+        if of_item.len() < 2 {
+            continue;
         }
+        let (records, others): (Vec<usize>, Vec<usize>) =
+            of_item.into_iter().partition(|&i| members[i].by_record);
+        let mut joins = Vec::new();
+        let mut now: Option<usize> = None;
+        for i in records.into_iter().chain(others) {
+            now = Some(match now {
+                None => i,
+                // Members come in survivor order: the earlier of the two remains.
+                Some(at) if i < at => {
+                    joins.push((members[i].id, members[at].id));
+                    i
+                }
+                Some(at) => {
+                    joins.push((members[at].id, members[i].id));
+                    at
+                }
+            });
+        }
+        items.push(joins);
     }
-    joins
+    items
 }
 
 /// Where the last whole-library pass stopped.
@@ -762,7 +790,7 @@ mod tests {
         assert!(plan(&readers, like(&[(1, 3), (2, 3)])).is_empty());
         assert_eq!(
             plan(&readers, like(&[(1, 3), (2, 3), (1, 2)])),
-            vec![(1, 2), (1, 3)]
+            vec![vec![(1, 2), (1, 3)]]
         );
 
         let mixed = [
@@ -771,13 +799,112 @@ mod tests {
             member(3, false),
             member(4, true),
         ];
-        assert_eq!(plan(&mixed, like(&[(1, 2), (3, 4)])), vec![(2, 4)]);
+        assert_eq!(plan(&mixed, like(&[(1, 2), (3, 4)])), vec![vec![(2, 4)]]);
         assert_eq!(
             plan(&mixed, like(&[(1, 2), (3, 4), (1, 3)])),
-            vec![(1, 2), (1, 3), (1, 4)]
+            vec![vec![(2, 4), (1, 2), (1, 3)]],
+            "the records first, then the reader's into what they made"
         );
         let apart = [member(1, false), member(2, true), member(3, false)];
-        assert_eq!(plan(&apart, like(&[(1, 2)])), vec![(1, 2)]);
+        assert_eq!(plan(&apart, like(&[(1, 2)])), vec![vec![(1, 2)]]);
+    }
+
+    /// An item's records join first; where one of its joins fails, the rest of that item waits,
+    /// so the reader's book never holds a record whose title is not its own while the record of
+    /// its own title stays apart.
+    #[tokio::test]
+    async fn an_item_whose_record_join_fails_joins_nothing_more_this_pass() {
+        for fail in [true, false] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let mut ids = Vec::new();
+            for (title, source) in [
+                ("Provincial Life in Middlemarch", Source::User),
+                ("Provincial Life in Middlemarch", Source::Crossref),
+                ("Bulstrode's Bank and Its Failure", Source::Arxiv),
+            ] {
+                let book = Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                };
+                let id = s.upsert_book(&book, None).await.unwrap();
+                s.link_item_identifier(id, "doi", "10.5555/held", source)
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            s.insert_highlight(ids[2], &passage("Marked in the bank."))
+                .await
+                .unwrap();
+            if fail {
+                sqlx::query(&format!(
+                    "CREATE TEMP TRIGGER bookmole_fail BEFORE UPDATE OF book_id ON main.highlights
+                     WHEN old.book_id = {} BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    ids[2]
+                ))
+                .execute(s.pool())
+                .await
+                .unwrap();
+            }
+            let mut conn = s.pool().acquire().await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let joined = join(&mut tx, None, OnError::Skip).await.unwrap();
+            tx.commit().await.unwrap();
+            drop(conn);
+            if fail {
+                assert_eq!(
+                    joined.joined, 0,
+                    "the record join failed; the reader's waits"
+                );
+                assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 3);
+                assert_eq!(s.list_highlights(ids[2]).await.unwrap().len(), 1);
+            } else {
+                assert_eq!(joined.joined, 2);
+                assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 1);
+            }
+        }
+    }
+
+    /// Known gap: joins made in steps can make one item of two reader-linked books whose titles
+    /// differ, which made at once stay apart. The two orders should agree.
+    #[tokio::test]
+    async fn known_joins_made_in_steps_can_join_reader_links_of_different_titles() {
+        let life = "Provincial Life in Middlemarch";
+        let bank = "Bulstrode's Bank and Its Failure";
+        let add = |s: &Storage, title: &'static str, source: Source| {
+            let s = s.clone();
+            async move {
+                let book = Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                };
+                let id = s.upsert_book(&book, None).await.unwrap();
+                s.link_item_identifier(id, "doi", "10.5555/probe", source)
+                    .await
+                    .unwrap();
+            }
+        };
+        let s = synced().await;
+        add(&s, life, Source::Crossref).await;
+        add(&s, life, Source::User).await;
+        add(&s, bank, Source::User).await;
+        add(&s, bank, Source::Arxiv).await;
+        pass(&s).await;
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 3, "at once");
+
+        let s = synced().await;
+        add(&s, life, Source::Crossref).await;
+        add(&s, life, Source::User).await;
+        pass(&s).await;
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 1);
+        add(&s, bank, Source::Arxiv).await;
+        add(&s, bank, Source::User).await;
+        pass(&s).await;
+        pass(&s).await;
+        assert_eq!(
+            scalar(&s, "SELECT count(*) FROM books").await,
+            1,
+            "in steps"
+        );
     }
 
     /// Known gap: once two records of different titles are one book, a reader's link agreeing only
