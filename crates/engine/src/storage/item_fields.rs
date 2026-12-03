@@ -213,7 +213,7 @@ impl Storage {
 }
 
 /// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two), moves the
-/// identifiers, details and offers of `goes`, before `goes` is deleted.
+/// identifiers, details, offers and folds of `goes`, before `goes` is deleted.
 pub(super) async fn repoint_items(
     conn: &mut SqliteConnection,
     goes: i64,
@@ -221,6 +221,7 @@ pub(super) async fn repoint_items(
     keep: i64,
 ) -> Result<()> {
     super::identifiers::repoint(&mut *conn, goes, stays).await?;
+    super::removals::repoint_folds(&mut *conn, goes, stays).await?;
     repoint_fields(&mut *conn, goes, stays, keep).await?;
     repoint_suggestions(conn, goes, stays).await
 }

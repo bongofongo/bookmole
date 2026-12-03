@@ -299,11 +299,7 @@ impl Storage {
             Some(Some(_)) => return Ok(false),
             Some(None) => {}
         }
-        sqlx::query("UPDATE books SET removed_at = ?, removed_knowing = fold_mark WHERE id = ?")
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        knowing_folds(&mut tx, id, now).await?;
         settle_in(&mut tx, now).await?;
         tx.commit().await?;
         Ok(true)
@@ -318,18 +314,7 @@ impl Storage {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        // A rescued book's ISBN is its own again, where no other book has it.
-        for (column, length) in [("isbn_13", 13), ("isbn_10", 10)] {
-            sqlx::query(&format!(
-                "UPDATE books SET {column} = held_isbn, held_isbn = NULL
-                  WHERE id = ?1 AND removed_at IS NULL AND {column} IS NULL
-                    AND length(held_isbn) = {length}
-                    AND NOT EXISTS (SELECT 1 FROM books o WHERE o.{column} = books.held_isbn)"
-            ))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        held_isbn_back(&mut tx, id).await?;
         tx.commit().await?;
         if done.rows_affected() == 0 && self.get_book(id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {id}")));
@@ -803,17 +788,68 @@ fn first_key(key: &str) -> Option<i64> {
         .as_i64()
 }
 
-/// Brings back each book in Recently deleted whose removal was made without knowing of its
-/// latest fold (`removed_knowing` is not `fold_mark`): a fold keeps the book in the library
-/// ([`show_folded`]), and a device that had not heard of the fold could not have meant to remove
-/// what it joined. A removal made since the fold, here or elsewhere,
-/// knows of it and stands. The write is an ordinary edit, so it reaches every device. Read from
-/// the rows alone, so a sync that failed before getting here loses nothing.
+/// A rescued book's ISBN is its own again once it is out of Recently deleted, where no other
+/// book has it.
+async fn held_isbn_back(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<()> {
+    for (column, length) in [("isbn_13", 13), ("isbn_10", 10)] {
+        sqlx::query(&format!(
+            "UPDATE books SET {column} = held_isbn, held_isbn = NULL
+              WHERE id = ?1 AND removed_at IS NULL AND {column} IS NULL
+                AND length(held_isbn) = {length}
+                AND NOT EXISTS (SELECT 1 FROM books o WHERE o.{column} = books.held_isbn)"
+        ))
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Removes book `id` as of `now` as a removal of its own (`removal_token`) that knows of every
+/// fold the book holds here (`book_removal_knew`). What earlier removals knew goes: only the
+/// current removal's knowledge is read.
+async fn knowing_folds(conn: &mut sqlx::SqliteConnection, id: i64, now: i64) -> Result<()> {
+    let token: String = sqlx::query_scalar("SELECT lower(hex(randomblob(8)))")
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE books SET removed_at = ?, removal_token = ? WHERE id = ?")
+        .bind(now)
+        .bind(&token)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM book_removal_knew WHERE book_id = ? AND removal_token != ?")
+        .bind(id)
+        .bind(&token)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO book_removal_knew (book_id, removal_token, mark)
+         SELECT book_id, ?, mark FROM book_folds WHERE book_id = ?",
+    )
+    .bind(&token)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Brings back each book in Recently deleted that holds a fold its removal did not know of: a
+/// fold leaves the book in the library ([`show_folded`]), and a removal made without knowing of
+/// it could not have meant to remove what it joined. With two removals crossing, the one whose
+/// `removal_token` stands decides, and must have known every fold. The write is an ordinary
+/// edit, so it reaches every device. Read from the rows alone, so a sync that failed before
+/// getting here loses nothing.
 pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Result<usize> {
     let done = sqlx::query(
         "UPDATE books SET removed_at = NULL
-          WHERE removed_at IS NOT NULL AND fold_mark IS NOT NULL
-            AND removed_knowing IS NOT fold_mark",
+          WHERE removed_at IS NOT NULL
+            AND EXISTS (SELECT 1 FROM book_folds f
+                         WHERE f.book_id = books.id
+                           AND NOT EXISTS (SELECT 1 FROM book_removal_knew k
+                                            WHERE k.book_id = books.id
+                                              AND k.removal_token IS books.removal_token
+                                              AND k.mark = f.mark))",
     )
     .execute(conn)
     .await?;
@@ -821,17 +857,44 @@ pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Resul
 }
 
 /// Ends a fold of two books into `book`: it is in the library, whether either book was or
-/// neither, and carries a fresh `fold_mark`, so a removal not knowing of this fold is undone
-/// ([`keep_folds_shown`]). Only a removal writes `removed_knowing`. Two books in Recently
-/// deleted folded into one come back too: the rule would bring the book back at the next sync
-/// that read the whole log, and a library that does not sync shows it the same.
+/// neither, with a rescued book's ISBN its own again, and holds a fold of its own
+/// (`book_folds`), so a removal not knowing of this fold is undone ([`keep_folds_shown`]). Only
+/// a removal writes what a removal knew. Two books in Recently deleted folded into one come back
+/// too: the rule would bring the book back at the next sync that read the whole log, and a
+/// library that does not sync shows it the same.
 pub(crate) async fn show_folded(conn: &mut sqlx::SqliteConnection, book: i64) -> Result<()> {
-    sqlx::query(
-        "UPDATE books SET removed_at = NULL, fold_mark = lower(hex(randomblob(8))) WHERE id = ?",
-    )
-    .bind(book)
-    .execute(conn)
-    .await?;
+    sqlx::query("UPDATE books SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL")
+        .bind(book)
+        .execute(&mut *conn)
+        .await?;
+    held_isbn_back(conn, book).await?;
+    sqlx::query("INSERT INTO book_folds (book_id, mark) VALUES (?, lower(hex(randomblob(8))))")
+        .bind(book)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A fold of `goes` into `stays` gives `stays` the folds `goes` holds and what its removals
+/// knew, as sync does when the two become one record.
+pub(crate) async fn repoint_folds(
+    conn: &mut sqlx::SqliteConnection,
+    goes: i64,
+    stays: i64,
+) -> Result<()> {
+    for table in ["book_folds", "book_removal_knew"] {
+        sqlx::query(&format!(
+            "UPDATE OR IGNORE {table} SET book_id = ? WHERE book_id = ?"
+        ))
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(&format!("DELETE FROM {table} WHERE book_id = ?"))
+            .bind(goes)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

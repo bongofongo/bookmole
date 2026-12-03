@@ -421,3 +421,170 @@ async fn a_book_removed_after_its_fold_stays_removed() {
         assert!(is_removed(s, id).await);
     }
 }
+
+async fn marks_of_the_one_book(s: &Storage) -> Vec<String> {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM book_folds")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    let mut marks: Vec<String> =
+        sqlx::query_scalar("SELECT mark FROM book_folds WHERE book_id = ?")
+            .bind(id)
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        usize::try_from(total).unwrap(),
+        marks.len(),
+        "every mark on the one book"
+    );
+    marks.sort();
+    marks
+}
+
+/// The folds of two books, made on two devices, are the one book's once the two are folded:
+/// on the device that folds them, by moving its rows, and on the other, as sync makes the two
+/// records one.
+#[tokio::test]
+async fn the_folds_of_two_books_made_one_are_the_one_books() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    book(&a, "Romola", None).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    let into_k = book(&a, "Middlemarch, notes", None).await;
+    a.merge_books(into_k, k).await.unwrap();
+    let romola_on_b = by_title(&b, "Romola").await;
+    let into_romola = book(&b, "Romola, notes", None).await;
+    b.merge_books(into_romola, romola_on_b).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+
+    let romola = by_title(&a, "Romola").await;
+    a.merge_books(romola, k).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    let on_a = marks_of_the_one_book(&a).await;
+    assert_eq!(
+        on_a.len(),
+        3,
+        "two folds made apart and the fold of the two"
+    );
+    assert_eq!(marks_of_the_one_book(&b).await, on_a);
+}
+
+/// A rescued book in Recently deleted, folded with a book in the library either way round, comes
+/// back with its own ISBN again.
+#[tokio::test]
+async fn a_rescued_book_brought_back_by_a_fold_has_its_isbn_again() {
+    for rescued_kept in [true, false] {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let rescued = book(&s, "Middlemarch", None).await;
+        let live = book(&s, "Middlemarch, notes", None).await;
+        sqlx::query(
+            "UPDATE books SET held_isbn = '9780141439549', removed_at = 1, rescued_from = title
+              WHERE id = ?",
+        )
+        .bind(rescued)
+        .execute(s.pool())
+        .await
+        .unwrap();
+        let (src, dst) = if rescued_kept {
+            (live, rescued)
+        } else {
+            (rescued, live)
+        };
+        let remains = s.merge_books(src, dst).await.unwrap().remains;
+        let got = s.get_book(remains).await.unwrap().unwrap();
+        assert_eq!(
+            got.isbn_13.as_deref(),
+            Some("9780141439549"),
+            "{rescued_kept}"
+        );
+        assert!(!s.is_removed(remains).await.unwrap());
+        let held: Option<String> = sqlx::query_scalar("SELECT held_isbn FROM books WHERE id = ?")
+            .bind(remains)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(held, None);
+    }
+}
+
+/// A book removed knowing every fold into it stays removed on both devices, through further
+/// syncs and a fold of other books; syncs with nothing new send nothing.
+#[tokio::test]
+async fn a_removal_knowing_every_fold_stands_and_idle_syncs_send_nothing() {
+    use super::settle_clashes;
+
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    for title in ["Middlemarch, notes", "Middlemarch, more notes"] {
+        let other = book(&a, title, None).await;
+        a.merge_books(other, k).await.unwrap();
+    }
+    let romola = book(&a, "Romola", None).await;
+    let felix = book(&a, "Felix Holt", None).await;
+    sync_both((&ra, &a), (&rb, &b)).await;
+    a.remove_book(k, a.removal_now()).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    let k_on_b = by_title(&b, "Middlemarch").await;
+    assert!(is_removed(&a, k).await && is_removed(&b, k_on_b).await);
+
+    a.merge_books(felix, romola).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    assert!(is_removed(&a, k).await && is_removed(&b, k_on_b).await);
+    for side in [(&ra, &a), (&rb, &b)] {
+        settle_clashes(side.1, side.0).await.unwrap();
+        assert!(outbox(side).await.changes.is_empty(), "nothing to send");
+    }
+}
+
+/// A book removed knowing its folds is removed for good after its thirty days, as any book.
+#[tokio::test]
+async fn a_folded_book_removed_knowing_its_folds_is_removed_for_good() {
+    use super::removed_for_good_tests::{library, pass, sync};
+
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let save = async |title: &str| {
+        a.engine
+            .save_book(&Book {
+                title: Some(title.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap()
+    };
+    let k = save("Middlemarch").await;
+    let notes = save("Middlemarch, notes").await;
+    a.engine.merge_books(notes, k).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    let remains: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(a.engine.storage().pool())
+        .await
+        .unwrap();
+    a.engine.remove_book(remains).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    pass(a, 30);
+    pass(b, 30);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    sync(b, &server).await;
+    for d in [a, b] {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+            .fetch_one(d.engine.storage().pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        let marks: i64 = sqlx::query_scalar("SELECT count(*) FROM book_folds")
+            .fetch_one(d.engine.storage().pool())
+            .await
+            .unwrap();
+        assert_eq!(marks, 0, "its folds went with it");
+    }
+}
