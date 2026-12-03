@@ -1,24 +1,30 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use bookmole::{Engine, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion};
+use bookmole::{Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion};
 
 use super::resolve_one;
 use crate::render;
 
 /// `add`: an ISBN as it always was; a DOI or an arXiv id looked up with its owner and saved.
 pub async fn add(engine: &Engine, text: &str, no_cover: bool) -> Result<()> {
-    if bookmole::normalize_isbn(text).is_some() {
+    if written_as_isbn(text) {
         return super::book::add_isbn(engine, text, no_cover).await;
     }
     let Some((scheme, value)) = bookmole::identifiers::classify(text) else {
         bail!("'{text}' is not an ISBN, a DOI or an arXiv id");
     };
+    if scheme == "isbn" {
+        return super::book::add_isbn(engine, text, no_cover).await;
+    }
     let lookup = engine.lookup_identifier(text).await?;
     for w in &lookup.warnings {
         eprintln!("warning: {w}");
     }
     let Some(found) = lookup.results.into_iter().next() else {
+        if lookup.none_asked {
+            bail!("no provider that knows {scheme} {value} is turned on, so nothing was asked");
+        }
         if lookup.warnings.is_empty() {
             bail!("no record found for {scheme} {value}");
         }
@@ -108,18 +114,25 @@ pub async fn identify(
     accept: Option<i64>,
     dismiss: Option<i64>,
 ) -> Result<()> {
+    let no_such = |offer: i64| {
+        anyhow::anyhow!("no record offered as {offer} — `bookmole identify <book>` lists them")
+    };
     if let Some(offer) = accept {
-        let id = engine.accept_item_suggestion(offer).await?;
+        let id = match engine.accept_item_suggestion(offer).await {
+            Err(EngineError::NotFound(_)) => return Err(no_such(offer)),
+            other => other?,
+        };
         let book = engine.get_book(id).await?;
         let line = book.map_or_else(|| format!("#{id}"), |b| render::book_line(&b));
         println!("took the record for {line}");
         return Ok(());
     }
     if let Some(offer) = dismiss {
-        if engine.dismiss_item_suggestion(offer).await? {
-            println!("set aside; it is not offered again");
-        } else {
-            println!("no record offered as {offer} — `bookmole identify <book>` lists them");
+        match engine.dismiss_item_suggestion(offer).await {
+            Err(EngineError::NotFound(_)) => return Err(no_such(offer)),
+            Ok(true) => println!("set aside; it is not offered again"),
+            Ok(false) => println!("already set aside"),
+            Err(e) => return Err(e.into()),
         }
         return Ok(());
     }
@@ -183,6 +196,25 @@ pub async fn identify(
         println!("nothing newly identified — `bookmole identify <book>` shows one book's offers");
     }
     Ok(())
+}
+
+/// Text that can only be meant as an ISBN: digits, hyphens and spaces, with an `X` at the end,
+/// ten or thirteen characters once those are dropped. It goes to the ISBN path whether or not
+/// its check digit is right.
+fn written_as_isbn(text: &str) -> bool {
+    let text = text.trim();
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | 'x' | 'X'))
+    {
+        return false;
+    }
+    let kept: Vec<char> = text.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    let x_only_last = kept
+        .iter()
+        .take(kept.len().saturating_sub(1))
+        .all(char::is_ascii_digit);
+    matches!(kept.len(), 10 | 13) && x_only_last
 }
 
 fn offer_line(s: &ItemSuggestion) -> String {

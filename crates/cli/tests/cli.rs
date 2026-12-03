@@ -1066,8 +1066,11 @@ fn a_file_whose_lookup_cannot_be_made_waits_and_identify_says_so() {
     cli.run(&["identify"]).has("nothing newly identified");
     cli.run(&["identify", &id])
         .has("not looked up yet: doi 10.5555/middlemarch.1");
-    cli.run(&["identify", "--dismiss", "99"])
-        .has("no record offered as 99");
+    for flag in ["--dismiss", "--accept"] {
+        let missing = cli.try_run(&["identify", flag, "99"]);
+        assert!(!missing.ok, "{flag}");
+        missing.has("no record offered as 99");
+    }
 
     let shown = cli.run(&["show", &id]);
     shown.has("Provincial Life in Middlemarch").lacks("10.5555");
@@ -1082,7 +1085,17 @@ fn add_names_what_it_cannot_read_and_show_prints_an_items_identifiers() {
 
     let pending = cli.try_run(&["add", "doi:10.5555/middlemarch.1"]);
     assert!(!pending.ok, "no provider can answer");
-    pending.has("no record found for doi 10.5555/middlemarch.1");
+    pending
+        .has("no provider that knows doi 10.5555/middlemarch.1 is turned on")
+        .lacks("no record found");
+
+    let doi = cli.try_run(&["add", "10.5555/x:0306406152"]);
+    assert!(!doi.ok);
+    doi.has("doi 10.5555/x:0306406152").lacks("ISBN");
+
+    let bad = cli.try_run(&["add", "9780306406158"]);
+    assert!(!bad.ok);
+    bad.has("invalid ISBN").lacks("is not an ISBN");
 
     let isbn = cli.try_run(&["add", "978-0-14-143954-9"]);
     assert!(!isbn.ok, "no provider can answer");
