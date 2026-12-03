@@ -2,7 +2,7 @@
 
 Copy one or more `.pdf` files here and
 `bookmole::pdf::tests::a_real_pdf_reports_a_plausible_length` reads every
-one of them. `bookmole::pdf::tests::real_pdfs_say_what_they_are` reads them too
+one of them. `crates/engine/tests/real_pdfs.rs` reads them too
 and prints, for each, the identifiers it names and where, whether it states a
 title, and how many of its annotations were read and how many of those have no
 text; it is a measurement, offline, and asserts only that nothing panics.
