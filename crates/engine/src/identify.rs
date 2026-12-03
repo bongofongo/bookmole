@@ -240,25 +240,58 @@ fn main_title(title: &str) -> Option<String> {
     (!main.is_empty() && !search::normalize(subtitle).is_empty()).then_some(main)
 }
 
-/// Whether two titles name one work, compared whole. With `drop_subtitle`, a title with a
-/// subtitle also agrees with one without where the part before its colon does; two titles that
-/// both have a subtitle are always compared whole.
+/// Words that make a title another work about the one it names: a reply to it, a correction of
+/// it, a review of it.
+const ANSWERING_WORDS: &[&str] = &[
+    "reply",
+    "replies",
+    "rejoinder",
+    "response",
+    "responses",
+    "comment",
+    "comments",
+    "commentary",
+    "erratum",
+    "errata",
+    "corrigendum",
+    "corrigenda",
+    "correction",
+    "corrections",
+    "retraction",
+    "addendum",
+    "addenda",
+    "review",
+    "reviews",
+];
+
+/// The words of [`ANSWERING_WORDS`] a title carries.
+fn answering_words(normalized: &str) -> std::collections::BTreeSet<&'static str> {
+    normalized
+        .split_whitespace()
+        .filter_map(|w| ANSWERING_WORDS.iter().find(|a| **a == w).copied())
+        .collect()
+}
+
+/// Whether one title carries a word that makes it an answer to a work, a reply or an erratum,
+/// that the other does not: then they are two works, however alike the rest.
+pub(crate) fn answers_differ(a: &str, b: &str) -> bool {
+    answering_words(&search::normalize(a)) != answering_words(&search::normalize(b))
+}
+
+/// Whether two titles name one work. Titles answering differently ([`answers_differ`]) never
+/// do. Where exactly one has a subtitle, they agree only if they are the same words, or, with
+/// `drop_subtitle`, the part before its colon is like the other title; otherwise they are
+/// compared whole.
 pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
     let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
-    if whole_a.is_empty() || whole_b.is_empty() {
-        return false;
-    }
-    if similar(&whole_a, &whole_b) {
-        return true;
-    }
-    if !drop_subtitle {
+    if whole_a.is_empty() || whole_b.is_empty() || answers_differ(a, b) {
         return false;
     }
     match (main_title(a), main_title(b)) {
-        (Some(main), None) => similar(&main, &whole_b),
-        (None, Some(main)) => similar(&whole_a, &main),
-        _ => false,
+        (Some(main), None) => whole_a == whole_b || (drop_subtitle && similar(&main, &whole_b)),
+        (None, Some(main)) => whole_a == whole_b || (drop_subtitle && similar(&whole_a, &main)),
+        _ => similar(&whole_a, &whole_b),
     }
 }
 
@@ -415,6 +448,9 @@ pub(crate) struct Answers {
     pub unanswered: Vec<FoundIdentifier>,
     /// Not asked about: a record the file bears out names it already.
     pub covered: Vec<FoundIdentifier>,
+    /// Their records are the file's by title, but a book the reader gave the identifier, under
+    /// another title, holds it: the record is offered, not taken.
+    pub apart: Vec<FoundIdentifier>,
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -430,6 +466,17 @@ impl Answers {
     pub(crate) fn unwrite(&mut self, f: &FoundIdentifier) {
         self.verified.retain(|(g, _)| g != f);
         self.unanswered.push(f.clone());
+    }
+
+    /// Offers the record of `f` that was to be the item's rather than taking it: a book the
+    /// reader gave `f` under another title holds it ([`Landing::Apart`]).
+    pub(crate) fn hold_apart(&mut self, f: &FoundIdentifier) {
+        let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.verified)
+            .into_iter()
+            .partition(|(g, _)| g == f);
+        self.verified = rest;
+        self.unverified.extend(taken);
+        self.apart.push(f.clone());
     }
 }
 
@@ -476,6 +523,15 @@ fn file_source(f: &FoundIdentifier) -> Source {
         FoundIn::Epub => Source::Epub,
         _ => Source::Pdf,
     }
+}
+
+/// Where a record lands among the books in the library ([`Engine::landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Landing {
+    On(i64),
+    Nowhere,
+    /// The reader gave this book the record's identifier, and its title is not the record's.
+    Apart(i64),
 }
 
 /// What writing a record did.
@@ -627,13 +683,37 @@ impl Engine {
         answers
     }
 
-    /// The book a record would land on: one in the library holding one of its identifiers, else
-    /// the one holding one of its ISBNs.
-    pub(crate) async fn home_of(&self, record: &ItemRecord) -> Result<Option<i64>> {
+    /// The book a record would land on, among the books in the library holding one of its
+    /// identifiers, else the one holding one of its ISBNs; `except` is passed over. A book the
+    /// reader gave the identifier, under a title that is not the record's, keeps it, and the
+    /// record lands on none ([`Landing::Apart`]): the reader's link stands, and nothing of theirs
+    /// is overwritten. A book a provider's record gave it takes the record whatever its title,
+    /// since the reader may have retitled it.
+    pub(crate) async fn landing(
+        &self,
+        record: &ItemRecord,
+        except: Option<i64>,
+        drop_subtitle: bool,
+    ) -> Result<Landing> {
+        let theirs = record.book.title.as_deref();
+        let mut on = None;
         for (scheme, value) in &record.identifiers {
-            if let Some(&id) = self.storage.books_holding_own(scheme, value).await?.first() {
-                return Ok(Some(id));
+            for (book, source, held) in self.storage.identifier_holders(scheme, value).await? {
+                if Some(book) == except || !crate::storage::identifiers::confirmed(&source) {
+                    continue;
+                }
+                let agrees = matches!(
+                    (held.as_deref(), theirs),
+                    (Some(h), Some(t)) if titles_agree_as(h, t, drop_subtitle)
+                );
+                if source == Source::User.as_str() && !agrees {
+                    return Ok(Landing::Apart(book));
+                }
+                on.get_or_insert(book);
             }
+        }
+        if let Some(book) = on {
+            return Ok(Landing::On(book));
         }
         for isbn in [&record.book.isbn_13, &record.book.isbn_10]
             .into_iter()
@@ -641,12 +721,13 @@ impl Engine {
         {
             if let Some(book) = self.storage.find_book_by_isbn(isbn).await?
                 && let Some(id) = book.id
+                && Some(id) != except
                 && !self.storage.is_removed(id).await?
             {
-                return Ok(Some(id));
+                return Ok(Landing::On(id));
             }
         }
-        Ok(None)
+        Ok(Landing::Nowhere)
     }
 
     /// Writes a record onto `onto`, or where [`Storage::write_item_record`] puts it, with its
@@ -737,8 +818,13 @@ impl Engine {
             }
         }
         // Kept as the file's word, which joins nothing: two files can declare one placeholder DOI.
-        for f in answers.unknown.iter().chain(&answers.covered) {
-            if f.scheme == "isbn" || !f.found_in.is_declared() {
+        let declared = answers
+            .unknown
+            .iter()
+            .chain(&answers.covered)
+            .filter(|f| f.found_in.is_declared());
+        for f in declared.chain(&answers.apart) {
+            if f.scheme == "isbn" {
                 continue;
             }
             self.storage
@@ -785,16 +871,25 @@ impl Engine {
             let mut book_id = pending.book_id;
             let mut taken = None;
             if let Some((f, record)) = answers.verified.first().cloned() {
-                match self.write_record(&record, Some(book_id), None).await {
-                    Ok(written) => {
-                        book_id = written.book_id;
-                        report.warnings.extend(written.warnings);
-                        report.identified.push(book_id);
-                        taken = Some(record.key);
-                    }
-                    Err(e) => {
-                        tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item could not be written; asked again later");
-                        answers.unwrite(&f);
+                let apart = matches!(
+                    self.landing(&record, Some(book_id), f.found_in.is_declared())
+                        .await?,
+                    Landing::Apart(_)
+                );
+                if apart {
+                    answers.hold_apart(&f);
+                } else {
+                    match self.write_record(&record, Some(book_id), None).await {
+                        Ok(written) => {
+                            book_id = written.book_id;
+                            report.warnings.extend(written.warnings);
+                            report.identified.push(book_id);
+                            taken = Some(record.key);
+                        }
+                        Err(e) => {
+                            tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item could not be written; asked again later");
+                            answers.unwrite(&f);
+                        }
                     }
                 }
             }
@@ -883,12 +978,11 @@ impl Engine {
     /// The library's book for a record: one holding one of its identifiers, else [`Engine::shelf_of`]
     /// by its ISBNs.
     pub async fn shelf_of_item(&self, record: &ItemRecord) -> Result<Option<i64>> {
-        for (scheme, value) in &record.identifiers {
-            if let Some(&id) = self.storage.books_holding_own(scheme, value).await?.first() {
-                return Ok(Some(id));
-            }
+        match self.landing(record, None, true).await? {
+            Landing::On(id) => Ok(Some(id)),
+            Landing::Apart(_) => Ok(None),
+            Landing::Nowhere => self.shelf_of(&record.book).await,
         }
-        self.shelf_of(&record.book).await
     }
 
     /// Saves a record [`Engine::lookup_identifier`] found: onto the book in the library holding
@@ -899,10 +993,18 @@ impl Engine {
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
-        let id = self
-            .write_record(record, None, Some(first_copy))
-            .await?
-            .book_id;
+        let written = match self.landing(record, None, true).await? {
+            Landing::On(home) => self.write_record(record, Some(home), None).await?,
+            Landing::Nowhere => self.write_record(record, None, Some(first_copy)).await?,
+            Landing::Apart(_) => {
+                let mut apart = record.clone();
+                apart
+                    .related
+                    .splice(0..0, std::mem::take(&mut apart.identifiers));
+                self.write_record(&apart, None, Some(first_copy)).await?
+            }
+        };
+        let id = written.book_id;
         self.storage
             .get_book(id)
             .await?
@@ -1106,13 +1208,21 @@ mod tests {
 
     #[test]
     fn a_subtitle_is_dropped_only_from_one_side_and_only_for_a_declared_identifier() {
-        let review = record("Middlemarch: A Review of the Novel and Its Critics");
+        let study = record("Middlemarch: A Study of Provincial Life");
         let file = ["Middlemarch".to_string()];
         assert!(
-            !verified(&review, &file, FoundIn::FirstPage),
+            !verified(&study, &file, FoundIn::FirstPage),
             "a DOI read off a page may be a cited work's"
         );
-        assert!(verified(&review, &file, FoundIn::Info));
+        assert!(verified(&study, &file, FoundIn::Info));
+        assert!(
+            !verified(
+                &record("Middlemarch: A Review of the Novel and Its Critics"),
+                &file,
+                FoundIn::Info
+            ),
+            "a review is another work"
+        );
         assert!(
             !verified(
                 &record("Introduction: Provincial Life"),
@@ -1128,6 +1238,47 @@ mod tests {
         assert!(titles_agree(
             "Middlemarch",
             "Middlemarch: A Study of Provincial Life"
+        ));
+    }
+
+    /// A reply, an erratum or a comment names the work it answers in its title; it is never that
+    /// work, by any measure.
+    #[test]
+    fn an_answer_to_a_work_is_not_that_work() {
+        let parent = "Provincial Life in Middlemarch";
+        for answer in [
+            "Provincial Life in Middlemarch: A Reply",
+            "Provincial Life in Middlemarch: Reply",
+            "Provincial Life in Middlemarch: A Rejoinder",
+            "Provincial Life in Middlemarch: A Reply to Critics",
+            "Erratum: Provincial Life in Middlemarch",
+            "Correction to: Provincial Life in Middlemarch",
+            "Reply to Provincial Life in Middlemarch",
+            "Comment on \"Provincial Life in Middlemarch\"",
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(
+                    !titles_agree_as(answer, parent, drop_subtitle),
+                    "{answer} / {drop_subtitle}"
+                );
+                assert!(!titles_agree_as(parent, answer, drop_subtitle), "{answer}");
+            }
+            assert!(!titles_agree(answer, parent), "{answer}");
+        }
+        assert!(titles_agree_as(
+            "Middlemarch",
+            "Middlemarch: A Study of Provincial Life",
+            true
+        ));
+        assert!(!titles_agree_as(
+            "Middlemarch",
+            "Middlemarch: A Study of Provincial Life",
+            false
+        ));
+        assert!(titles_agree_as(
+            "Provincial Life in Middlemarch: A Reply",
+            "Provincial life in Middlemarch: a reply",
+            false
         ));
     }
 
