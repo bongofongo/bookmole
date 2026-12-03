@@ -62,6 +62,11 @@ pub(crate) fn confirmed(source: &str) -> bool {
     confirming().any(|s| s == source)
 }
 
+/// Whether a row's source is a provider's record of the item itself.
+pub(crate) fn by_provider_record(source: &str) -> bool {
+    source != Source::User.as_str() && confirmed(source)
+}
+
 /// Whether a row of `source` may join items: a confirmed one, or a relation, where titles agree.
 #[cfg(test)]
 fn joins(source: &str) -> bool {
@@ -72,6 +77,15 @@ fn joins(source: &str) -> bool {
 pub(crate) fn confirmed_sql(col: &str) -> String {
     let list: Vec<String> = confirming().map(|s| format!("'{s}'")).collect();
     format!("{col} IN ({})", list.join(", "))
+}
+
+/// SQL: [`by_provider_record`] for the source `col`.
+pub(crate) fn by_provider_record_sql(col: &str) -> String {
+    format!(
+        "({} AND {col} != '{}')",
+        confirmed_sql(col),
+        Source::User.as_str()
+    )
 }
 
 /// SQL: [`joins`] for the source `col`.
@@ -615,9 +629,10 @@ mod tests {
     async fn which_sources_confirm_and_join_is_said_once_in_rust_and_sql() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
         let sql = format!(
-            "SELECT {}, {} FROM (SELECT ? AS src)",
+            "SELECT {}, {}, {} FROM (SELECT ? AS src)",
             confirmed_sql("src"),
-            joins_sql("src")
+            joins_sql("src"),
+            by_provider_record_sql("src")
         );
         for (source, confirms, joining) in [
             ("user", true, true),
@@ -633,7 +648,7 @@ mod tests {
             ("a-source-from-a-newer-build", false, false),
             ("crossref-relation", false, true),
         ] {
-            let (c, j): (bool, bool) = sqlx::query_as(&sql)
+            let (c, j, r): (bool, bool, bool) = sqlx::query_as(&sql)
                 .bind(source)
                 .fetch_one(s.pool())
                 .await
@@ -644,6 +659,12 @@ mod tests {
                 "{source}"
             );
             assert_eq!((c, j), (confirms, joining), "{source} in SQL");
+            let record = confirms && source != "user";
+            assert_eq!(
+                (by_provider_record(source), r),
+                (record, record),
+                "{source}"
+            );
         }
     }
 

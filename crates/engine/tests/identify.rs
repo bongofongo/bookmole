@@ -1021,9 +1021,10 @@ async fn a_preprint_and_its_published_record_with_one_title_are_one_item() {
 }
 
 /// A relation naming another item's DOI joins nothing when the titles differ: the two stay
-/// apart and are listed. The reader linking it by hand confirms it, and then they are one.
+/// apart and are listed. The reader linking it by hand does not join them either: under two
+/// titles, merging is the reader's to do.
 #[tokio::test]
-async fn a_relation_naming_an_unrelated_item_joins_nothing_until_the_reader_says_so() {
+async fn a_relation_naming_an_unrelated_item_joins_nothing_across_titles_even_linked_by_hand() {
     let (_tmp, engine) = engine().await;
     let other = common::seed_book(&engine, "Bulstrode's Bank and Its Failure").await;
     engine
@@ -1049,17 +1050,16 @@ async fn a_relation_naming_an_unrelated_item_joins_nothing_until_the_reader_says
         "{listed:?}"
     );
 
-    let holder = engine
+    engine
         .link_item_identifier(preprint, "doi", "10.5555/elsewhere.1")
         .await
         .unwrap();
-    assert_eq!(live_books(&engine).await, 1);
-    assert!(holder == other || holder == preprint);
+    assert_eq!(live_books(&engine).await, 2);
 }
 
-/// A record found by a DOI the reader gave a book under another title does not overwrite that
-/// book: saving it makes a book of its own, holding the DOI as the record's word only, and the
-/// two are listed.
+/// A record found by a DOI the reader gave a book under another title does not overwrite or
+/// join that book: saving it makes a book of its own, which saving it again finds, and the two
+/// are listed.
 #[tokio::test]
 async fn a_saved_record_leaves_a_book_the_reader_linked_under_another_title_alone() {
     let (_tmp, engine) = engine().await;
@@ -1074,9 +1074,21 @@ async fn a_saved_record_leaves_a_book_the_reader_linked_under_another_title_alon
     let saved = engine
         .save_item_record(&found.results[0].record)
         .await
+        .unwrap()
+        .id
         .unwrap();
-    let saved = saved.id.unwrap();
     assert_ne!(saved, held);
+    assert_eq!(
+        ids(&engine, saved).await,
+        [("doi".into(), "10.5555/own.33".into(), "crossref".into())]
+    );
+    let again = engine.lookup_identifier("10.5555/own.33").await.unwrap();
+    assert_eq!(again.results[0].shelf_id, Some(saved));
+    let resaved = engine
+        .save_item_record(&again.results[0].record)
+        .await
+        .unwrap();
+    assert_eq!(resaved.id, Some(saved));
     assert_eq!(live_books(&engine).await, 2);
     let book = engine.get_book(held).await.unwrap().unwrap();
     assert_eq!(book.title.as_deref(), Some("My notes on a paper"));
@@ -1086,6 +1098,77 @@ async fn a_saved_record_leaves_a_book_the_reader_linked_under_another_title_alon
         listed.iter().any(|g| g.book_ids == [held, saved]
             && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
         "{listed:?}"
+    );
+}
+
+/// Accepting the record offered where the reader's differently titled book holds its DOI
+/// applies it to the file's own item and joins nothing.
+#[tokio::test]
+async fn accepting_a_record_held_apart_applies_it_to_its_own_item_only() {
+    let (tmp, engine) = engine().await;
+    install(&engine, vec![crossref("10.5555/flag.1", TITLE)]);
+    let held = flagged(&engine).await;
+    let mine = import(
+        &engine,
+        &paper(tmp.path(), "f.pdf", "10.5555/flag.1", Some(TITLE)),
+    )
+    .await;
+    let offered = engine.item_suggestions(mine).await.unwrap();
+    assert_eq!(
+        engine.accept_item_suggestion(offered[0].id).await.unwrap(),
+        mine
+    );
+    assert_eq!(live_books(&engine).await, 2);
+    let book = engine.get_book(mine).await.unwrap().unwrap();
+    assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+    assert_eq!(
+        engine
+            .get_book(held)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [held, mine]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+}
+
+/// Whichever comes first, the file's record or the reader's link under another title, the two
+/// stay apart.
+#[tokio::test]
+async fn a_reader_s_link_after_the_record_joins_nothing_across_titles() {
+    let (tmp, engine) = engine().await;
+    install(&engine, vec![crossref("10.5555/flag.2", TITLE)]);
+    let mine = import(
+        &engine,
+        &paper(tmp.path(), "f.pdf", "10.5555/flag.2", Some(TITLE)),
+    )
+    .await;
+    assert_eq!(
+        ids(&engine, mine).await,
+        [("doi".into(), "10.5555/flag.2".into(), "crossref".into())]
+    );
+    let held = common::seed_book(&engine, "Bulstrode's Bank and Its Failure").await;
+    engine
+        .link_item_identifier(held, "doi", "10.5555/flag.2")
+        .await
+        .unwrap();
+    assert_eq!(live_books(&engine).await, 2);
+    assert_eq!(
+        engine
+            .get_book(held)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
     );
 }
 
