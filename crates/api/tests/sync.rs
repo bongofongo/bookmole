@@ -1751,7 +1751,7 @@ async fn one_doi_on_two_devices_is_one_book_once_they_sync() {
     paper(&a, "Middlemarch", None, Some("10.5555/Middlemarch.1871")).await;
     paper(
         &b,
-        "Middlemarch, a study",
+        "MIDDLEMARCH.",
         None,
         Some("https://doi.org/10.5555/middlemarch.1871"),
     )
@@ -1782,6 +1782,50 @@ async fn one_doi_on_two_devices_is_one_book_once_they_sync() {
     for d in [&a, &b] {
         assert!(!d.api.sync_now().await.unwrap().sent);
         assert_eq!(counts(d).await.books, 1);
+    }
+}
+
+/// The same DOI given by the reader on two devices to books whose titles differ is not enough
+/// to make them one: both stay, with everything they hold, listed as possible duplicates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_doi_linked_on_two_devices_to_differently_titled_books_leaves_two_listed() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    paper(&a, "Middlemarch", None, Some("10.5555/middlemarch.1871")).await;
+    paper(
+        &b,
+        "Middlemarch, a study",
+        None,
+        Some("10.5555/middlemarch.1871"),
+    )
+    .await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        let c = counts(d).await;
+        assert_eq!((c.books, c.copies, c.highlights), (2, 2, 2), "{c:?}");
+        assert_eq!(
+            identifiers_on(d).await,
+            [
+                "doi 10.5555/middlemarch.1871",
+                "doi 10.5555/middlemarch.1871"
+            ]
+        );
+        let found = duplicates(d).await;
+        assert_eq!(found.books.len(), 1, "{found:?}");
+        assert!(
+            found.books[0]
+                .alike
+                .contains(&BooksAlikeDto::SameIdentifier),
+            "{found:?}"
+        );
+        assert_eq!(found.books[0].book_ids.len(), 2);
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(!d.api.sync_now().await.unwrap().sent);
+        assert_eq!(counts(d).await.books, 2);
     }
 }
 
@@ -1839,7 +1883,7 @@ async fn a_doi_given_later_makes_the_book_one_with_the_book_that_had_it() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     paper(&a, "Middlemarch", None, Some("10.5555/middlemarch")).await;
-    let on_b = paper(&b, "Middlemarch, unread", None, None).await;
+    let on_b = paper(&b, "Middlemarch.", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
     for d in [&a, &b] {
@@ -1889,16 +1933,11 @@ async fn two_devices_joining_the_same_pair_agree_and_settle() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     let on_a = paper(&a, "Middlemarch", None, None).await;
-    let on_b = paper(&b, "Felix Holt", None, None).await;
+    let on_b = paper(&b, "MIDDLEMARCH", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
-    let felix_on_a = a.api.resolve_books("Felix Holt").await.unwrap()[0]
-        .id
-        .unwrap();
-    let middlemarch_on_b = b.api.resolve_books("Middlemarch").await.unwrap()[0]
-        .id
-        .unwrap();
-    for (d, x, y) in [(&a, on_a, felix_on_a), (&b, middlemarch_on_b, on_b)] {
+    let (b_on_a, a_on_b) = (other_than(&a, on_a).await, other_than(&b, on_b).await);
+    for (d, x, y) in [(&a, on_a, b_on_a), (&b, a_on_b, on_b)] {
         link(d, x, "doi", "10.5555/same").await;
         link(d, y, "doi", "10.5555/same").await;
         assert_eq!(counts(d).await.books, 1);
@@ -1915,6 +1954,21 @@ async fn two_devices_joining_the_same_pair_agree_and_settle() {
     for d in [&a, &b] {
         assert!(!d.api.sync_now().await.unwrap().sent);
     }
+}
+
+/// The one book on `d` that is not `id`.
+async fn other_than(d: &Device, id: i64) -> i64 {
+    let ids: Vec<i64> = d
+        .api
+        .resolve_books("")
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|b| b.id)
+        .filter(|&other| other != id)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    ids[0]
 }
 
 /// The book on `d` titled `title`.
@@ -1962,7 +2016,7 @@ async fn a_join_keeps_the_readers_values_and_everything_of_both_books() {
         .unwrap();
     converge(&[&a, &b]).await;
 
-    let y = paper(&b, "A Study of Provincial Life", None, None).await;
+    let y = paper(&b, "Middlemarch: A Study of Provincial Life", None, None).await;
     b.api
         .engine()
         .storage()
@@ -2061,12 +2115,12 @@ async fn a_removal_crossing_a_join_leaves_the_joined_book_in_the_library() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     paper(&a, "Middlemarch", None, None).await;
-    let y = paper(&a, "Middlemarch, preprint", None, None).await;
+    let y = paper(&a, "Middlemarch: A Study of Provincial Life", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
 
     a.api.remove_book(y).await.unwrap();
-    for title in ["Middlemarch", "Middlemarch, preprint"] {
+    for title in ["Middlemarch", "Middlemarch: A Study of Provincial Life"] {
         let id = titled(&b, title).await;
         link(&b, id, "doi", "10.5555/middlemarch").await;
     }
@@ -2081,24 +2135,24 @@ async fn a_removal_crossing_a_join_leaves_the_joined_book_in_the_library() {
 /// Recorded behaviour, not wanted behaviour: one device sees two books share a DOI and the other
 /// sees one of them share an arXiv id with a third, each before hearing of the other. Each join
 /// is right on what its device saw, but the joins chain into one book, though the first and the
-/// third carry ISBNs of different books, and one of the ISBNs is lost. Folds a reader makes by
-/// hand on two devices meet the same way. A fix flips these counts.
+/// third carry different ISBNs, and one of the ISBNs is lost. Folds a reader makes by hand on
+/// two devices meet the same way. A fix flips these counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn known_joins_made_apart_on_two_devices_chain_books_with_different_isbns() {
     let server = TestServer::default();
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     paper(&a, "Middlemarch", Some("9780141439549"), None).await;
-    paper(&a, "Middlemarch, a study", None, None).await;
-    paper(&a, "Romola", Some("9780140434705"), None).await;
+    paper(&a, "Middlemarch.", None, None).await;
+    paper(&a, "MIDDLEMARCH", Some("9780140434705"), None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
 
-    for title in ["Middlemarch", "Middlemarch, a study"] {
+    for title in ["Middlemarch", "Middlemarch."] {
         let id = titled(&a, title).await;
         link(&a, id, "doi", "10.5555/middlemarch").await;
     }
-    for title in ["Middlemarch, a study", "Romola"] {
+    for title in ["Middlemarch.", "MIDDLEMARCH"] {
         let id = titled(&b, title).await;
         link(&b, id, "arxiv", "2401.00001").await;
     }
@@ -2163,7 +2217,7 @@ async fn a_removal_not_knowing_of_a_join_never_hides_the_book_joined_into_it() {
         join(&http, &a, &b).await;
         converge(&[&a, &b]).await;
 
-        let g = paper(&b, "Middlemarch, notes", None, None).await;
+        let g = paper(&b, "Middlemarch: A Study of Provincial Life", None, None).await;
         b.api
             .create_note(NewNoteDto {
                 book_id: Some(g),
@@ -2186,8 +2240,8 @@ async fn a_removal_not_knowing_of_a_join_never_hides_the_book_joined_into_it() {
         for d in [&a, &b] {
             let c = counts(d).await;
             assert_eq!(
-                (c.books, c.notes),
-                (1, 1),
+                (c.books, c.notes, c.highlights),
+                (1, 1, 2),
                 "remover first {remover_first}: {c:?}"
             );
         }
@@ -2248,13 +2302,13 @@ async fn known_a_join_of_books_both_removed_elsewhere_brings_them_back_once() {
     let http = server.serve().unwrap();
     let (a, b) = (device().await, device().await);
     let one = paper(&a, "Middlemarch", None, None).await;
-    let other = paper(&a, "Middlemarch, notes", None, None).await;
+    let other = paper(&a, "Middlemarch: A Study of Provincial Life", None, None).await;
     join(&http, &a, &b).await;
     converge(&[&a, &b]).await;
 
     a.api.remove_book(one).await.unwrap();
     a.api.remove_book(other).await.unwrap();
-    for title in ["Middlemarch", "Middlemarch, notes"] {
+    for title in ["Middlemarch", "Middlemarch: A Study of Provincial Life"] {
         let id = titled(&b, title).await;
         link(&b, id, "doi", "10.5555/middlemarch").await;
     }
