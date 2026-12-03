@@ -789,7 +789,7 @@ fn first_key(key: &str) -> Option<i64> {
 }
 
 /// A rescued book's ISBN is its own again once it is out of Recently deleted, where no other
-/// book has it.
+/// book has it. One already holding an ISBN of that kind keeps its own, and the held one goes.
 async fn held_isbn_back(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<()> {
     for (column, length) in [("isbn_13", 13), ("isbn_10", 10)] {
         sqlx::query(&format!(
@@ -797,6 +797,14 @@ async fn held_isbn_back(conn: &mut sqlx::SqliteConnection, id: i64) -> Result<()
               WHERE id = ?1 AND removed_at IS NULL AND {column} IS NULL
                 AND length(held_isbn) = {length}
                 AND NOT EXISTS (SELECT 1 FROM books o WHERE o.{column} = books.held_isbn)"
+        ))
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(&format!(
+            "UPDATE books SET held_isbn = NULL
+              WHERE id = ?1 AND removed_at IS NULL AND {column} IS NOT NULL
+                AND length(held_isbn) = {length}"
         ))
         .bind(id)
         .execute(&mut *conn)
@@ -812,6 +820,18 @@ async fn knowing_folds(conn: &mut sqlx::SqliteConnection, id: i64, now: i64) -> 
     let token: String = sqlx::query_scalar("SELECT lower(hex(randomblob(8)))")
         .fetch_one(&mut *conn)
         .await?;
+    // Sync sends rows in the order of their last writes and may cut between any two, and a
+    // device judges a removed book by the token it holds when it catches up. So what this
+    // removal knew goes before its token, and the knowledge of the removal it replaces, and any
+    // fold not yet sent, after.
+    sqlx::query(
+        "INSERT OR IGNORE INTO book_removal_knew (book_id, removal_token, mark)
+         SELECT book_id, ?, mark FROM book_folds WHERE book_id = ?",
+    )
+    .bind(&token)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("UPDATE books SET removed_at = ?, removal_token = ? WHERE id = ?")
         .bind(now)
         .bind(&token)
@@ -823,14 +843,10 @@ async fn knowing_folds(conn: &mut sqlx::SqliteConnection, id: i64, now: i64) -> 
         .bind(&token)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO book_removal_knew (book_id, removal_token, mark)
-         SELECT book_id, ?, mark FROM book_folds WHERE book_id = ?",
-    )
-    .bind(&token)
-    .bind(id)
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("UPDATE book_folds SET mark = mark WHERE book_id = ?")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
