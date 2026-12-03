@@ -54,15 +54,36 @@ struct Cli {
 enum Cmd {
     /// Search OpenLibrary + Google Books (fielded, merged, ranked)
     Search(commands::search::SearchArgs),
-    /// Add a book directly by ISBN
+    /// Add a book by ISBN, or a paper by DOI or arXiv id
     Add {
-        isbn: String,
+        /// An ISBN, a DOI (bare, `doi:` or a doi.org link) or an arXiv id
+        identifier: String,
         /// Skip downloading the cover image
         #[arg(long)]
         no_cover: bool,
     },
     /// Import a local .epub (ISBN lookup + embedded cover)
     Epub { path: PathBuf },
+    /// Add a file (PDF, EPUB, ...) as an item: identified from the DOI, arXiv id or ISBN it
+    /// names where a provider's record bears out its title; a PDF's marks are read too
+    Import {
+        path: PathBuf,
+        /// Add it as its own item even when it looks like a book you already have
+        #[arg(long)]
+        new: bool,
+    },
+    /// Look up again what files named and no provider could answer yet, and list the records
+    /// offered for an item
+    Identify {
+        /// One book's offers (id, ISBN, or title fragment)
+        book: Option<String>,
+        /// Take an offered record as its item's
+        #[arg(long, conflicts_with_all = ["dismiss", "book"])]
+        accept: Option<i64>,
+        /// Set an offered record aside; it is not offered again
+        #[arg(long, conflicts_with = "book")]
+        dismiss: Option<i64>,
+    },
     /// List the library
     List {
         #[arg(long, default_value_t = 20)]
@@ -605,8 +626,17 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Search(args) => commands::search::run(&engine, args).await?,
-        Cmd::Add { isbn, no_cover } => commands::book::add_isbn(&engine, &isbn, no_cover).await?,
+        Cmd::Add {
+            identifier,
+            no_cover,
+        } => commands::items::add(&engine, &identifier, no_cover).await?,
         Cmd::Epub { path } => commands::book::import_epub(&engine, &path).await?,
+        Cmd::Import { path, new } => commands::items::import(&engine, &path, new).await?,
+        Cmd::Identify {
+            book,
+            accept,
+            dismiss,
+        } => commands::items::identify(&engine, book.as_deref(), accept, dismiss).await?,
         Cmd::List { limit, sort } => commands::book::list(&engine, limit, &sort).await?,
         Cmd::Show { book } => commands::book::show(&engine, &book).await?,
         Cmd::Toc { book } => commands::book::toc(&engine, &book).await?,

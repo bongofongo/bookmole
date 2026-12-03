@@ -205,6 +205,8 @@ fn the_subcommand_set_is_what_we_decided() {
         "goodreads",
         "help",
         "highlights",
+        "identify",
+        "import",
         "ko",
         "links",
         "list",
@@ -988,4 +990,123 @@ fi
     cli.run(&["reflect", &id, "--show"])
         .has("Typed here, and kept what came.")
         .lacks("Written elsewhere meanwhile.");
+}
+
+impl Cli {
+    /// The library with every provider off, so nothing the binary does here can reach one: what
+    /// a file names stays waiting to be looked up.
+    fn offline(self) -> Cli {
+        let data = self.data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+                .await
+                .unwrap();
+            for p in bookmole::ProviderId::ALL {
+                engine.set_search_provider_enabled(p, false).await.unwrap();
+            }
+        });
+        self
+    }
+
+    /// A small PDF stating `title`, naming `doi` in its `/Info` when given.
+    fn pdf(&self, name: &str, title: &str, doi: Option<&str>) -> PathBuf {
+        let mut info = vec![("Title".to_string(), title.as_bytes().to_vec())];
+        if let Some(doi) = doi {
+            info.push(("doi".into(), doi.as_bytes().to_vec()));
+        }
+        let bytes = bookmole::pdf::SyntheticPdf {
+            pages: 3,
+            info,
+            ..Default::default()
+        }
+        .build();
+        let path = self.root.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+#[test]
+fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
+    let cli = Cli::new().offline();
+    let path = cli.pdf("notes.pdf", "Notes on Middlemarch", None);
+    let added = cli.run(&["import", path.to_str().unwrap()]);
+    added
+        .has("added #")
+        .has("Notes on Middlemarch")
+        .has("not identified")
+        .lacks("not looked up yet");
+    let id = added.book_id();
+
+    cli.run(&["set", &id, "--kind", "Essay"])
+        .has("kind")
+        .has("essay");
+    cli.run(&["show", &id]).has("kind").has("essay");
+
+    cli.run(&["import", path.to_str().unwrap()])
+        .has("already in the library");
+}
+
+#[test]
+fn a_file_whose_lookup_cannot_be_made_waits_and_identify_says_so() {
+    let cli = Cli::new().offline();
+    let path = cli.pdf(
+        "paper.pdf",
+        "Provincial Life in Middlemarch",
+        Some("10.5555/middlemarch.1"),
+    );
+    let added = cli.run(&["import", path.to_str().unwrap()]);
+    added
+        .has("added #")
+        .has("not looked up yet: doi 10.5555/middlemarch.1")
+        .lacks("not identified");
+    let id = added.book_id();
+
+    cli.run(&["identify"]).has("nothing newly identified");
+    cli.run(&["identify", &id])
+        .has("not looked up yet: doi 10.5555/middlemarch.1");
+    cli.run(&["identify", "--dismiss", "99"])
+        .has("no record offered as 99");
+
+    let shown = cli.run(&["show", &id]);
+    shown.has("Provincial Life in Middlemarch").lacks("10.5555");
+}
+
+#[test]
+fn add_names_what_it_cannot_read_and_show_prints_an_items_identifiers() {
+    let cli = Cli::new().offline();
+    let refused = cli.try_run(&["add", "Middlemarch"]);
+    assert!(!refused.ok);
+    refused.has("is not an ISBN, a DOI or an arXiv id");
+
+    let pending = cli.try_run(&["add", "doi:10.5555/middlemarch.1"]);
+    assert!(!pending.ok, "no provider can answer");
+    pending.has("no record found for doi 10.5555/middlemarch.1");
+
+    let isbn = cli.try_run(&["add", "978-0-14-143954-9"]);
+    assert!(!isbn.ok, "no provider can answer");
+    isbn.has("no edition found for ISBN 978-0-14-143954-9");
+
+    let path = cli.pdf("notes.pdf", "Notes on Middlemarch", None);
+    let id = cli.run(&["import", path.to_str().unwrap()]).book_id();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(cli.data_dir()))
+            .await
+            .unwrap();
+        let id: i64 = id.parse().unwrap();
+        engine
+            .link_item_identifier(id, "arxiv", "2401.00001")
+            .await
+            .unwrap();
+        engine
+            .set_item_field(id, "container-title", "Journal of Provincial Studies")
+            .await
+            .unwrap();
+    });
+    cli.run(&["show", &id])
+        .has("arxiv")
+        .has("2401.00001")
+        .has("container-title")
+        .has("Journal of Provincial Studies");
 }

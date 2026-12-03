@@ -77,6 +77,9 @@ pub async fn list(engine: &Engine, limit: i64, sort: &str) -> Result<()> {
 pub async fn show(engine: &Engine, selector: &str) -> Result<()> {
     let book = resolve_one(engine, selector).await?;
     print!("{}", render::book_details(&book));
+    if let Some(id) = book.id {
+        super::items::show_item(engine, id).await?;
+    }
     let notes = engine.list_notes(NoteScope::of_book(book.id), None).await?;
     if !notes.is_empty() {
         println!("  {:<14} {}", "notes", notes.len());
