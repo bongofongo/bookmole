@@ -262,3 +262,16 @@ NoteBodyBased note_id
 UpdateNoteBodyFrom note_id base body
 UpdateNotePartFrom note_id n base body
 SetAnnotationFrom highlight_id was annotation
+LookupIdentifier text
+SaveIdentified record
+ItemIdentifiers book_id
+LinkItemIdentifier book_id scheme value
+ItemFields book_id
+SetItemField book_id field value
+SetItemKind book_id kind
+ListBooksOfKind kind limit sort offset
+ItemSuggestions book_id
+AcceptItemSuggestion id
+DismissItemSuggestion id
+IdentifyPending
+HighlightPositions book_id

@@ -1461,6 +1461,89 @@ pub enum Request {
         #[serde(default)]
         annotation: Option<String>,
     },
+    /// Reads `text` as an ISBN, a DOI (bare, `doi:` or a `doi.org` link) or an arXiv id and asks
+    /// its owner: the book providers an ISBN, Crossref a DOI, arXiv an arXiv id (and a DOI arXiv
+    /// registered). Text that is none of these is `invalid_input`. An identifier no provider
+    /// knows is an empty `results`; nothing is searched for by title. A result the library holds
+    /// already names its book in `shelf_id`. Answered with `ItemLookup`.
+    LookupIdentifier {
+        text: String,
+    },
+    /// Saves a record `LookupIdentifier` found, sent back unchanged: onto the library's book for
+    /// it, else as a new book with a first copy. Its identifiers are linked and join the books
+    /// holding them where a join may be made; its details are written, each stamped with its
+    /// provider; a value the reader gave stays. Saving it twice makes one book. Answered with
+    /// `Book`.
+    SaveIdentified {
+        record: ItemRecordDto,
+    },
+    /// The identifiers a book holds beyond its ISBNs, each with who said it has it. Answered
+    /// with `ItemIdentifiers`.
+    ItemIdentifiers {
+        book_id: i64,
+    },
+    /// The reader gives a book an identifier (`doi` or `arxiv`, in any form the scheme reads),
+    /// and it joins the books holding it whose titles agree. Answered with `Id`: the book that
+    /// holds it now, which may not be `book_id`.
+    LinkItemIdentifier {
+        book_id: i64,
+        scheme: String,
+        value: String,
+    },
+    /// A book's details beyond its own fields, by CSL variable name. Answered with `ItemFields`.
+    ItemFields {
+        book_id: i64,
+    },
+    /// The reader sets one detail of a book, by CSL variable name; no provider's value replaces
+    /// it. A detail cannot be cleared: an empty value is `invalid_input`. Answered with `Unit`.
+    SetItemField {
+        book_id: i64,
+        field: String,
+        value: String,
+    },
+    /// The reader says what kind of item a book is (`book`, `paper`, `chapter`, or any word up
+    /// to 64 bytes, kept trimmed and lowercased); no provider's kind replaces it. A kind cannot
+    /// be cleared. Answered with `Book`.
+    SetItemKind {
+        book_id: i64,
+        kind: String,
+    },
+    /// A page of the library's books of one kind, as `ListBooks` pages them; `kind` `null` is
+    /// the books whose kind nobody has said. Answered with `Books`.
+    ListBooksOfKind {
+        #[serde(default)]
+        kind: Option<String>,
+        /// Negative is no limit.
+        limit: i64,
+        #[serde(default)]
+        sort: BookSortDto,
+        #[serde(default)]
+        offset: i64,
+    },
+    /// The records providers offered for a book whose file did not bear them out, not
+    /// dismissed. Answered with `ItemSuggestions`.
+    ItemSuggestions {
+        book_id: i64,
+    },
+    /// Takes an offered record as the book's, written as a provider's record is, so a value the
+    /// reader gave stays. Answered with `Id`: the book that holds the item now.
+    AcceptItemSuggestion {
+        id: i64,
+    },
+    /// Sets an offered record aside for good; offered again, it stays dismissed. Answered with
+    /// `Bool`: whether it stood.
+    DismissItemSuggestion {
+        id: i64,
+    },
+    /// Asks again, once, about identifiers files named that no provider could answer when they
+    /// were added, a bounded number of items per call, and gives items with an EPUB here and no
+    /// kind the kind `book`. Answered with `IdentifyReport`.
+    IdentifyPending,
+    /// Where each of a book's highlights sits in its file: page, the unit of its position, and
+    /// the position as stored. In `ListHighlights` order. Answered with `HighlightPositions`.
+    HighlightPositions {
+        book_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1660,6 +1743,12 @@ pub enum Response {
     SyncNotices(Vec<SyncNoticeDto>),
     BasedBody(BasedBodyDto),
     BasedNoteParts(BasedNotePartsDto),
+    ItemLookup(ItemLookupDto),
+    ItemIdentifiers(Vec<ItemIdentifierDto>),
+    ItemFields(Vec<ItemFieldDto>),
+    ItemSuggestions(Vec<ItemSuggestionDto>),
+    IdentifyReport(IdentifyReportDto),
+    HighlightPositions(Vec<HighlightPositionDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

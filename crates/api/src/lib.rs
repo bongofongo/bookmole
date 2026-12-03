@@ -1605,7 +1605,8 @@ impl Api {
             5 => Box::pin(self.dispatch_part_6(request)).await,
             6 => Box::pin(self.dispatch_part_7(request)).await,
             7 => Box::pin(self.dispatch_part_8(request)).await,
-            _ => unreachable!("dispatch_part answers 0 to 7"),
+            8 => Box::pin(self.dispatch_part_9(request)).await,
+            _ => unreachable!("dispatch_part answers 0 to 8"),
         }
     }
 
@@ -2595,6 +2596,146 @@ impl Api {
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
+
+    /// Part 9 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    async fn dispatch_part_9(&self, request: Request) -> ApiResult<Response> {
+        use Request as R;
+        Ok(match request {
+            R::LookupIdentifier { text } => {
+                Response::ItemLookup(self.lookup_identifier(&text).await?)
+            }
+            R::SaveIdentified { record } => {
+                Response::Book(Some(self.save_identified(record).await?))
+            }
+            R::ItemIdentifiers { book_id } => {
+                Response::ItemIdentifiers(self.item_identifiers(book_id).await?)
+            }
+            R::LinkItemIdentifier {
+                book_id,
+                scheme,
+                value,
+            } => Response::Id(self.link_item_identifier(book_id, &scheme, &value).await?),
+            R::ItemFields { book_id } => Response::ItemFields(self.item_fields(book_id).await?),
+            R::SetItemField {
+                book_id,
+                field,
+                value,
+            } => {
+                self.set_item_field(book_id, &field, &value).await?;
+                Response::Unit
+            }
+            R::SetItemKind { book_id, kind } => {
+                Response::Book(Some(self.set_item_kind(book_id, &kind).await?))
+            }
+            R::ListBooksOfKind {
+                kind,
+                limit,
+                sort,
+                offset,
+            } => Response::Books(
+                self.list_books_of_kind(kind.as_deref(), limit, sort, offset)
+                    .await?,
+            ),
+            R::ItemSuggestions { book_id } => {
+                Response::ItemSuggestions(self.item_suggestions(book_id).await?)
+            }
+            R::AcceptItemSuggestion { id } => Response::Id(self.accept_item_suggestion(id).await?),
+            R::DismissItemSuggestion { id } => {
+                Response::Bool(self.dismiss_item_suggestion(id).await?)
+            }
+            R::IdentifyPending => Response::IdentifyReport(self.identify_pending().await?),
+            R::HighlightPositions { book_id } => {
+                Response::HighlightPositions(self.highlight_positions(book_id).await?)
+            }
+            _ => unreachable!("dispatch_part sends each request to the part that answers it"),
+        })
+    }
+}
+
+impl Api {
+    pub async fn lookup_identifier(&self, text: &str) -> ApiResult<ItemLookupDto> {
+        Ok(self.engine.lookup_identifier(text).await?.into())
+    }
+
+    pub async fn save_identified(&self, record: ItemRecordDto) -> ApiResult<BookDto> {
+        let record = bookmole::ItemRecord::try_from(record)?;
+        Ok(self.engine.save_item_record(&record).await?.into())
+    }
+
+    pub async fn item_identifiers(&self, book_id: i64) -> ApiResult<Vec<ItemIdentifierDto>> {
+        Ok(map(self.engine.item_identifiers(book_id).await?))
+    }
+
+    pub async fn link_item_identifier(
+        &self,
+        book_id: i64,
+        scheme: &str,
+        value: &str,
+    ) -> ApiResult<i64> {
+        Ok(self
+            .engine
+            .link_item_identifier(book_id, scheme, value)
+            .await?)
+    }
+
+    pub async fn item_fields(&self, book_id: i64) -> ApiResult<Vec<ItemFieldDto>> {
+        Ok(map(self.engine.item_fields(book_id).await?))
+    }
+
+    pub async fn set_item_field(&self, book_id: i64, field: &str, value: &str) -> ApiResult<()> {
+        Ok(self.engine.set_item_field(book_id, field, value).await?)
+    }
+
+    pub async fn set_item_kind(&self, book_id: i64, kind: &str) -> ApiResult<BookDto> {
+        let fields = Book {
+            kind: Some(kind.to_owned()),
+            ..Default::default()
+        };
+        Ok(self.engine.set_book_fields(book_id, &fields).await?.into())
+    }
+
+    pub async fn list_books_of_kind(
+        &self,
+        kind: Option<&str>,
+        limit: i64,
+        sort: BookSortDto,
+        offset: i64,
+    ) -> ApiResult<Vec<BookDto>> {
+        let filter = BookFilter {
+            kind: Some(match kind {
+                Some(kind) => bookmole::KindFilter::Is(kind.to_owned()),
+                None => bookmole::KindFilter::NotKnown,
+            }),
+            ..BookFilterDto::default().into()
+        };
+        let query = BookQuery {
+            sort: sort.into(),
+            filter,
+            limit,
+            offset,
+        };
+        Ok(map(self.engine.list_books(&query).await?))
+    }
+
+    pub async fn item_suggestions(&self, book_id: i64) -> ApiResult<Vec<ItemSuggestionDto>> {
+        Ok(map(self.engine.item_suggestions(book_id).await?))
+    }
+
+    pub async fn accept_item_suggestion(&self, id: i64) -> ApiResult<i64> {
+        Ok(self.engine.accept_item_suggestion(id).await?)
+    }
+
+    pub async fn dismiss_item_suggestion(&self, id: i64) -> ApiResult<bool> {
+        Ok(self.engine.dismiss_item_suggestion(id).await?)
+    }
+
+    pub async fn identify_pending(&self) -> ApiResult<IdentifyReportDto> {
+        Ok(self.engine.identify_pending().await?.into())
+    }
+
+    pub async fn highlight_positions(&self, book_id: i64) -> ApiResult<Vec<HighlightPositionDto>> {
+        Ok(map(self.engine.highlight_positions(book_id).await?))
+    }
 }
 
 fn map<T, U: From<T>>(items: Vec<T>) -> Vec<U> {
@@ -3368,6 +3509,19 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::TidyStoredFiles { .. }
         | R::AllStoredFiles { .. }
         | R::CheckStoreLocation { .. } => 7,
+        R::LookupIdentifier { .. }
+        | R::SaveIdentified { .. }
+        | R::ItemIdentifiers { .. }
+        | R::LinkItemIdentifier { .. }
+        | R::ItemFields { .. }
+        | R::SetItemField { .. }
+        | R::SetItemKind { .. }
+        | R::ListBooksOfKind { .. }
+        | R::ItemSuggestions { .. }
+        | R::AcceptItemSuggestion { .. }
+        | R::DismissItemSuggestion { .. }
+        | R::IdentifyPending
+        | R::HighlightPositions { .. } => 8,
     }
 }
 
@@ -3423,7 +3577,7 @@ mod dispatch_parts {
         );
 
         let mut armed: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for part in 0..8 {
+        for part in 0..9 {
             let head = format!("async fn dispatch_part_{}(", part + 1);
             for name in heads(body(src, &head, "\n    }\n")) {
                 armed.entry(name).or_default().push(part);

@@ -263,7 +263,16 @@ async fn a_record_whose_title_the_file_states_becomes_the_item() {
     let (tmp, engine) = engine().await;
     install(&engine, vec![crossref("10.5555/own.1", TITLE)]);
     let path = paper(tmp.path(), "a.pdf", "10.5555/own.1", Some(TITLE));
-    let book_id = import(&engine, &path).await;
+    let report = engine
+        .import_file(&path, FileImportOptions::default())
+        .await
+        .unwrap();
+    let book_id = report.book_id.unwrap();
+    let by = report.identified_by.expect("the record was taken");
+    assert_eq!(
+        (by.scheme, by.value.as_str(), by.found_in),
+        ("doi", "10.5555/own.1", bookmole::FoundIn::Info)
+    );
 
     let book = engine.get_book(book_id).await.unwrap().unwrap();
     assert_eq!(book.title.as_deref(), Some(TITLE));
@@ -384,7 +393,17 @@ async fn offline_the_file_is_added_and_a_later_call_identifies_it() {
     let owners = install(&engine, vec![crossref("10.5555/own.3", TITLE)]);
     owners.down.store(true, Ordering::SeqCst);
     let path = paper(tmp.path(), "d.pdf", "10.5555/own.3", Some(TITLE));
-    let book_id = import(&engine, &path).await;
+    let report = engine
+        .import_file(&path, FileImportOptions::default())
+        .await
+        .unwrap();
+    assert!(report.identified_by.is_none(), "nothing was taken");
+    let book_id = report.book_id.unwrap();
+    assert_eq!(
+        engine.pending_identifiers(book_id).await.unwrap().len(),
+        1,
+        "the DOI waits"
+    );
     assert_eq!(engine.get_book(book_id).await.unwrap().unwrap().kind, None);
     assert!(ids(&engine, book_id).await.is_empty());
     let waiting = engine.storage().item_candidates(book_id).await.unwrap();

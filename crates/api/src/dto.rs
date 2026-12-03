@@ -512,6 +512,7 @@ impl From<BookFilterDto> for BookFilter {
             // library.
             library: bookmole::LibraryScope::InLibrary,
             has_cover: f.has_cover,
+            kind: None,
         }
     }
 }
@@ -2156,6 +2157,11 @@ pub struct FileImportReportDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub restored_from_recently_deleted: Option<bool>,
+    /// The identifier the file names whose provider's record was taken as the item's, and where
+    /// in the file it was read. `null` when no record was taken, and from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub identified_by: Option<FoundIdentifierDto>,
 }
 
 impl From<FileImportReport> for FileImportReportDto {
@@ -2171,8 +2177,10 @@ impl From<FileImportReport> for FileImportReportDto {
             store_file,
             store_error,
             restored,
+            identified_by,
         } = r;
         FileImportReportDto {
+            identified_by: identified_by.map(Into::into),
             store_file: store_file.map(Into::into),
             store_error,
             restored_from_recently_deleted: Some(restored),
@@ -9706,4 +9714,344 @@ impl From<bookmole::BasedBody> for BasedBodyDto {
 pub struct BasedNotePartsDto {
     pub parts: Vec<NotePartDto>,
     pub base: String,
+}
+
+/// An identifier as `(scheme, value)`: `doi`, `arxiv` or another scheme the engine names, the
+/// value as the scheme normalises it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifierDto {
+    pub scheme: String,
+    pub value: String,
+}
+
+/// One detail of an item beyond its book's fields, by CSL variable name (`container-title`,
+/// `volume`, `page`, ...). The value is plain text, or CSL-JSON text for a list of names.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemDetailDto {
+    pub field: String,
+    pub value: String,
+}
+
+/// A provider's record of an item, as `LookupIdentifier` found it. Sent back unchanged with
+/// `SaveIdentified`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemRecordDto {
+    pub provider: ProviderIdDto,
+    /// The record's identity at its provider: `doi:…`, `arxiv:…` or `isbn:…`.
+    pub key: String,
+    pub book: BookDto,
+    /// Which provider supplied each field of `book`.
+    pub claims: Vec<FieldClaimDto>,
+    pub fields: Vec<ItemDetailDto>,
+    /// The record's own identifiers.
+    pub identifiers: Vec<IdentifierDto>,
+    /// Identifiers the record names for another form of the same work (a preprint's published
+    /// DOI).
+    pub related: Vec<IdentifierDto>,
+}
+
+fn pairs(ids: Vec<(String, String)>) -> Vec<IdentifierDto> {
+    ids.into_iter()
+        .map(|(scheme, value)| IdentifierDto { scheme, value })
+        .collect()
+}
+
+fn unpairs(ids: Vec<IdentifierDto>) -> Vec<(String, String)> {
+    ids.into_iter().map(|i| (i.scheme, i.value)).collect()
+}
+
+impl From<bookmole::ItemRecord> for ItemRecordDto {
+    fn from(r: bookmole::ItemRecord) -> Self {
+        let bookmole::ItemRecord {
+            provider,
+            key,
+            book,
+            claims,
+            fields,
+            identifiers,
+            related,
+        } = r;
+        ItemRecordDto {
+            provider: provider.into(),
+            key,
+            book: book.into(),
+            claims: claims.into_iter().map(Into::into).collect(),
+            fields: fields
+                .into_iter()
+                .map(|(field, value)| ItemDetailDto { field, value })
+                .collect(),
+            identifiers: pairs(identifiers),
+            related: pairs(related),
+        }
+    }
+}
+
+impl TryFrom<ItemRecordDto> for bookmole::ItemRecord {
+    type Error = bookmole::EngineError;
+
+    fn try_from(r: ItemRecordDto) -> Result<Self, Self::Error> {
+        let ItemRecordDto {
+            provider,
+            key,
+            book,
+            claims,
+            fields,
+            identifiers,
+            related,
+        } = r;
+        Ok(bookmole::ItemRecord {
+            provider: provider.try_into()?,
+            key,
+            book: book.into(),
+            claims: claims
+                .into_iter()
+                .map(FieldClaim::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+            fields: fields.into_iter().map(|d| (d.field, d.value)).collect(),
+            identifiers: unpairs(identifiers),
+            related: unpairs(related),
+        })
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemResultDto {
+    pub record: ItemRecordDto,
+    /// The library's book for this item, where it holds one: choosing it opens rather than adds.
+    #[serde(default)]
+    pub shelf_id: Option<i64>,
+}
+
+/// What looking an identifier up found: at most one result. An identifier no provider knows is
+/// an empty `results`, not an error; a provider that failed is in `warnings`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemLookupDto {
+    pub results: Vec<ItemResultDto>,
+    pub warnings: Vec<DiagnosticDto>,
+}
+
+impl From<bookmole::ItemLookup> for ItemLookupDto {
+    fn from(l: bookmole::ItemLookup) -> Self {
+        let bookmole::ItemLookup { results, warnings } = l;
+        ItemLookupDto {
+            results: results
+                .into_iter()
+                .map(|r| {
+                    let bookmole::ItemResult { record, shelf_id } = r;
+                    ItemResultDto {
+                        record: record.into(),
+                        shelf_id,
+                    }
+                })
+                .collect(),
+            warnings: warnings.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// An identifier an item holds, and who said it has it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemIdentifierDto {
+    pub scheme: String,
+    pub value: String,
+    /// `user`, a provider (`crossref`, `arxiv`, ...), a provider's relation (`crossref-relation`)
+    /// or a file (`pdf`, `epub`); text, so a source a newer engine writes still parses.
+    pub source: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+impl From<bookmole::ItemIdentifier> for ItemIdentifierDto {
+    fn from(i: bookmole::ItemIdentifier) -> Self {
+        let bookmole::ItemIdentifier {
+            scheme,
+            value,
+            source,
+            created_at,
+        } = i;
+        ItemIdentifierDto {
+            scheme,
+            value,
+            source,
+            created_at,
+        }
+    }
+}
+
+/// One detail of an item as stored, and who supplied it.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemFieldDto {
+    /// A CSL variable name.
+    pub field: String,
+    pub value: String,
+    /// `user` or a provider; text, so a source a newer engine writes still parses.
+    pub source: String,
+    /// Unix seconds.
+    pub fetched_at: i64,
+}
+
+impl From<bookmole::ItemField> for ItemFieldDto {
+    fn from(f: bookmole::ItemField) -> Self {
+        let bookmole::ItemField {
+            field,
+            value,
+            source,
+            fetched_at,
+        } = f;
+        ItemFieldDto {
+            field,
+            value,
+            source,
+            fetched_at,
+        }
+    }
+}
+
+/// A record a provider offered for an item whose file did not bear it out, not dismissed.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemSuggestionDto {
+    pub id: i64,
+    pub book_id: i64,
+    /// Text, so a provider a newer engine names still parses.
+    pub provider: String,
+    pub key: String,
+    /// Unix seconds.
+    pub found_at: i64,
+    /// The record offered; `null` where a newer build kept it in a form this one cannot read.
+    #[serde(default)]
+    pub record: Option<ItemRecordDto>,
+}
+
+impl From<bookmole::ItemSuggestion> for ItemSuggestionDto {
+    fn from(s: bookmole::ItemSuggestion) -> Self {
+        let record = s.record().ok().map(Into::into);
+        let bookmole::ItemSuggestion {
+            id,
+            book_id,
+            provider,
+            key,
+            record: _,
+            found_at,
+        } = s;
+        ItemSuggestionDto {
+            id,
+            book_id,
+            provider,
+            key,
+            found_at,
+            record,
+        }
+    }
+}
+
+/// What one pass of `IdentifyPending` did.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IdentifyReportDto {
+    /// Items that took a provider's record as theirs.
+    pub identified: i64,
+    /// Items offered a record whose title is not one their file states.
+    pub suggested: i64,
+    /// Items given the kind `book` for their EPUB.
+    pub kinds: i64,
+    /// Providers that failed; what they were asked about is asked again by a later pass.
+    pub warnings: Vec<DiagnosticDto>,
+}
+
+impl From<bookmole::IdentifyReport> for IdentifyReportDto {
+    fn from(r: bookmole::IdentifyReport) -> Self {
+        let bookmole::IdentifyReport {
+            identified,
+            suggested,
+            kinds,
+            warnings,
+        } = r;
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        IdentifyReportDto {
+            identified: count(identified.len()),
+            suggested: count(suggested.len()),
+            kinds: count(kinds),
+            warnings: warnings.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Where a highlight sits in its file, in the unit its source stores, never converted.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightPositionDto {
+    pub highlight_id: i64,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub pos_kind: Option<PosKindDto>,
+    /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,
+    /// the marked quads or rectangle in PDF points.
+    #[serde(default)]
+    pub pos0: Option<String>,
+}
+
+impl From<bookmole::HighlightPosition> for HighlightPositionDto {
+    fn from(p: bookmole::HighlightPosition) -> Self {
+        let bookmole::HighlightPosition {
+            highlight_id,
+            page,
+            pos_kind,
+            pos0,
+        } = p;
+        HighlightPositionDto {
+            highlight_id,
+            page,
+            pos_kind: pos_kind.map(Into::into),
+            pos0,
+        }
+    }
 }

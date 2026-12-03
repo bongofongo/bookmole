@@ -4872,3 +4872,394 @@ async fn an_annotation_saved_over_one_it_was_not_given_is_refused_with_the_one_s
         Response::Unit
     ));
 }
+
+/// Crossref, answering one DOI from a script.
+struct ByDoi {
+    record: bookmole::ItemRecord,
+}
+
+#[async_trait::async_trait]
+impl bookmole::providers::MetadataProvider for ByDoi {
+    fn id(&self) -> bookmole::providers::ProviderId {
+        bookmole::providers::ProviderId::Crossref
+    }
+    async fn search(
+        &self,
+        _: &bookmole::providers::SearchRequest,
+    ) -> bookmole::Result<Vec<bookmole::providers::ProviderBook>> {
+        Ok(Vec::new())
+    }
+    async fn by_isbn(
+        &self,
+        _: &str,
+    ) -> bookmole::Result<Option<bookmole::providers::ProviderBook>> {
+        Ok(None)
+    }
+    async fn by_doi(&self, doi: &str) -> bookmole::Result<Option<bookmole::ItemRecord>> {
+        Ok((self.record.key == format!("doi:{doi}")).then(|| self.record.clone()))
+    }
+}
+
+async fn api_answering(record: bookmole::ItemRecord) -> (Api, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(EngineConfig::in_memory(tmp.path()))
+        .await
+        .expect("engine");
+    engine.replace_providers(vec![Box::new(ByDoi { record })]);
+    (Api::new(Arc::new(engine)), tmp)
+}
+
+fn provincial_life() -> bookmole::ItemRecord {
+    bookmole::ItemRecord::of(
+        bookmole::providers::ProviderId::Crossref,
+        "doi:10.5555/middlemarch.1".into(),
+        bookmole::Book {
+            title: Some("Provincial Life in Middlemarch".into()),
+            authors: vec!["Dorothea Brooke".into()],
+            kind: Some("paper".into()),
+            ..Default::default()
+        },
+        vec![(
+            "container-title".into(),
+            "Journal of Provincial Studies".into(),
+        )],
+        vec![("doi".into(), "10.5555/middlemarch.1".into())],
+    )
+}
+
+/// A DOI looked up, saved as it came back, and looked up again: the second answer names the
+/// saved book, the item holds the DOI by Crossref's record, and its details are Crossref's.
+#[tokio::test]
+async fn an_identifier_looked_up_and_saved_crosses_the_seam_both_ways() {
+    let (api, _tmp) = api_answering(provincial_life()).await;
+    let text = "https://doi.org/10.5555/Middlemarch.1";
+    let typed = api.lookup_identifier(text).await.unwrap();
+    let dispatched = match ok(api
+        .dispatch(Request::LookupIdentifier { text: text.into() })
+        .await)
+    {
+        Response::ItemLookup(l) => l,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(typed, dispatched);
+    assert_eq!(typed.results.len(), 1);
+    assert_eq!(typed.results[0].shelf_id, None);
+    let record = typed.results[0].record.clone();
+    assert_eq!(record.provider, bookmole_api::ProviderIdDto::Crossref);
+    assert_eq!(record.identifiers[0].value, "10.5555/middlemarch.1");
+
+    let saved = match ok(api
+        .dispatch(Request::SaveIdentified {
+            record: record.clone(),
+        })
+        .await)
+    {
+        Response::Book(Some(b)) => b,
+        other => panic!("{other:?}"),
+    };
+    let id = saved.id.unwrap();
+    assert_eq!(saved.kind.as_deref(), Some("paper"));
+    assert_eq!(
+        api.save_identified(record).await.unwrap().id,
+        Some(id),
+        "saving it twice is one book"
+    );
+    let again = api
+        .lookup_identifier("10.5555/middlemarch.1")
+        .await
+        .unwrap();
+    assert_eq!(again.results[0].shelf_id, Some(id));
+
+    let held = match ok(api.dispatch(Request::ItemIdentifiers { book_id: id }).await) {
+        Response::ItemIdentifiers(i) => i,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        held.iter()
+            .map(|i| (i.scheme.as_str(), i.value.as_str(), i.source.as_str()))
+            .collect::<Vec<_>>(),
+        [("doi", "10.5555/middlemarch.1", "crossref")]
+    );
+    let fields = match ok(api.dispatch(Request::ItemFields { book_id: id }).await) {
+        Response::ItemFields(f) => f,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field, "container-title");
+    assert_eq!(fields[0].source, "crossref");
+}
+
+/// Text that is no identifier is refused as input; an identifier no provider knows is an empty
+/// answer, not an error.
+#[tokio::test]
+async fn a_lookup_of_no_identifier_is_refused_and_of_an_unknown_one_is_empty() {
+    let (api, _tmp) = api_answering(provincial_life()).await;
+    let err = api
+        .dispatch(Request::LookupIdentifier {
+            text: "Middlemarch".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    let none = api.lookup_identifier("10.5555/unknown").await.unwrap();
+    assert!(none.results.is_empty() && none.warnings.is_empty());
+}
+
+/// The reader's kind, details and links: each is the reader's, kept against providers, and a
+/// kind filters the library's books.
+#[tokio::test]
+async fn the_reader_s_kind_details_and_identifiers_cross_the_seam() {
+    let (api, _tmp) = api_answering(provincial_life()).await;
+    let book = seed(&api).await;
+    let other = api
+        .save_book(BookDto {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    have(&api, other).await;
+
+    let set = match ok(api
+        .dispatch(Request::SetItemKind {
+            book_id: book,
+            kind: " Paper ".into(),
+        })
+        .await)
+    {
+        Response::Book(Some(b)) => b,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(set.kind.as_deref(), Some("paper"));
+    let err = api
+        .dispatch(Request::SetItemKind {
+            book_id: book,
+            kind: "  ".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+
+    let of_kind = |kind: Option<&str>| Request::ListBooksOfKind {
+        kind: kind.map(Into::into),
+        limit: -1,
+        sort: Default::default(),
+        offset: 0,
+    };
+    let ids = |r: Response| match r {
+        Response::Books(b) => b.into_iter().filter_map(|b| b.id).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ids(ok(api.dispatch(of_kind(Some("PAPER"))).await)), [book]);
+    assert_eq!(ids(ok(api.dispatch(of_kind(None)).await)), [other]);
+    assert!(ids(ok(api.dispatch(of_kind(Some("thesis"))).await)).is_empty());
+
+    assert_eq!(
+        ok(api
+            .dispatch(Request::SetItemField {
+                book_id: book,
+                field: "volume".into(),
+                value: "12".into(),
+            })
+            .await),
+        Response::Unit
+    );
+    let fields = api.item_fields(book).await.unwrap();
+    assert_eq!(
+        (
+            fields[0].field.as_str(),
+            fields[0].value.as_str(),
+            fields[0].source.as_str()
+        ),
+        ("volume", "12", "user")
+    );
+    let err = api
+        .dispatch(Request::SetItemField {
+            book_id: book,
+            field: "volume".into(),
+            value: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput, "a detail is not cleared");
+
+    let remains = match ok(api
+        .dispatch(Request::LinkItemIdentifier {
+            book_id: book,
+            scheme: "arxiv".into(),
+            value: "arXiv:2401.00001v2".into(),
+        })
+        .await)
+    {
+        Response::Id(id) => id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(remains, book);
+    let held = api.item_identifiers(book).await.unwrap();
+    assert_eq!(
+        (held[0].value.as_str(), held[0].source.as_str()),
+        ("2401.00001", "user")
+    );
+    let err = api
+        .dispatch(Request::LinkItemIdentifier {
+            book_id: book,
+            scheme: "doi".into(),
+            value: "not a doi".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    let err = api
+        .dispatch(Request::ItemIdentifiers { book_id: 9999 })
+        .await;
+    assert!(
+        matches!(err, Ok(Response::ItemIdentifiers(ref i)) if i.is_empty()),
+        "{err:?}"
+    );
+}
+
+/// A file whose record its title does not bear out is offered the record; the offer is read,
+/// dismissed or accepted across the seam, and a retry pass reports what it did.
+#[tokio::test]
+async fn suggestions_and_the_retry_pass_cross_the_seam() {
+    use bookmole::pdf::SyntheticPdf;
+    let (api, tmp) = api_answering(provincial_life()).await;
+    let pdf = |name: &str, title: &str| {
+        let bytes = SyntheticPdf {
+            pages: 2,
+            info: vec![
+                ("doi".into(), b"10.5555/middlemarch.1".to_vec()),
+                ("Title".into(), title.as_bytes().to_vec()),
+            ],
+            text: vec![vec![bookmole::pdf::SyntheticText::at(
+                72.0, 700.0, 10.0, name,
+            )]],
+            ..Default::default()
+        }
+        .build();
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let mut books = Vec::new();
+    for (name, title) in [
+        ("a.pdf", "Notes on Lydgate"),
+        ("b.pdf", "Notes on Dorothea"),
+    ] {
+        let report = match ok(api
+            .dispatch(Request::ImportFile {
+                path: pdf(name, title).display().to_string(),
+                new: true,
+            })
+            .await)
+        {
+            Response::FileImport(r) => r,
+            other => panic!("{other:?}"),
+        };
+        books.push(report.book_id.unwrap());
+    }
+    assert_ne!(books[0], books[1]);
+    let api = &api;
+    let offered = |book_id| async move {
+        match ok(api.dispatch(Request::ItemSuggestions { book_id }).await) {
+            Response::ItemSuggestions(s) => s,
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = offered(books[0]).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].key, "doi:10.5555/middlemarch.1");
+    let record = first[0].record.clone().expect("a record this build reads");
+    assert_eq!(
+        record.book.title.as_deref(),
+        Some("Provincial Life in Middlemarch")
+    );
+    assert_eq!(
+        ok(api
+            .dispatch(Request::DismissItemSuggestion { id: first[0].id })
+            .await),
+        Response::Bool(true)
+    );
+    assert!(offered(books[0]).await.is_empty());
+
+    let second = offered(books[1]).await;
+    let taken = match ok(api
+        .dispatch(Request::AcceptItemSuggestion { id: second[0].id })
+        .await)
+    {
+        Response::Id(id) => id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(taken, books[1]);
+    let book = api.get_book(taken).await.unwrap().unwrap();
+    assert_eq!(book.kind.as_deref(), Some("paper"));
+
+    let report = match ok(api.dispatch(Request::IdentifyPending).await) {
+        Response::IdentifyReport(r) => r,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((report.identified, report.suggested), (0, 0));
+    assert!(report.warnings.is_empty());
+}
+
+/// A PDF's marks give their page and rectangle as stored; a highlight typed in has neither.
+#[tokio::test]
+async fn highlight_positions_say_where_each_mark_sits() {
+    let (api, tmp) = api().await;
+    use bookmole::preview::{SyntheticPage, synthetic_annotated_pdf_with};
+    let bytes = synthetic_annotated_pdf_with(
+        &[SyntheticPage {
+            lines: vec![(
+                72.0,
+                700.0,
+                1,
+                "Dorothea found the town provincial and kind".to_string(),
+            )],
+            annots: vec![
+                "/Subtype /Highlight /Rect [72 697 144 712] \
+                 /QuadPoints [72 712 144 712 72 697 144 697] /NM (nm-1)"
+                    .to_string(),
+            ],
+        }],
+        &[("Title", "Middlemarch")],
+        None,
+    );
+    let path = tmp.path().join("marked.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let report = api.import_file(&path, true).await.unwrap();
+    let book = report.book_id.unwrap();
+    let typed = api
+        .create_highlight(book, "a line I wrote down myself", None, None)
+        .await
+        .unwrap();
+    let positions = match ok(api
+        .dispatch(Request::HighlightPositions { book_id: book })
+        .await)
+    {
+        Response::HighlightPositions(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let marks: Vec<_> = positions
+        .iter()
+        .filter(|p| p.pos_kind == Some(bookmole_api::PosKindDto::PdfRect))
+        .collect();
+    assert!(!marks.is_empty(), "{positions:?}");
+    assert!(
+        marks
+            .iter()
+            .all(|p| p.page.is_some() && p.pos0.as_deref().is_some_and(|s| s.starts_with('p')))
+    );
+    let mine = positions
+        .iter()
+        .find(|p| p.highlight_id == typed.id)
+        .unwrap();
+    assert_eq!((mine.pos_kind, mine.pos0.as_deref()), (None, None));
+    let err = api
+        .dispatch(Request::HighlightPositions { book_id: 9999 })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}

@@ -275,3 +275,62 @@ fn a_files_identifiers_and_names_a_client_does_not_know_read_safely() {
         "a request naming a provider this build does not know is refused"
     );
 }
+
+/// An offered record this build cannot read arrives as `null`, the offer itself still read; a
+/// record naming a provider this build does not know is refused where it is sent back to save.
+#[test]
+fn an_item_record_a_client_cannot_read_degrades_and_is_not_saved() {
+    use bookmole_api::{ItemRecordDto, ItemSuggestionDto, ProviderIdDto};
+    let wire = serde_json::json!({
+        "id": 3,
+        "book_id": 7,
+        "provider": "somewhere-new",
+        "key": "doi:10.5555/middlemarch.1",
+        "found_at": 1,
+    });
+    let offer: ItemSuggestionDto = serde_json::from_value(wire).unwrap();
+    assert_eq!((offer.id, offer.record), (3, None));
+
+    let record: ItemRecordDto = serde_json::from_value(serde_json::json!({
+        "provider": "somewhere_new",
+        "key": "doi:10.5555/middlemarch.1",
+        "book": { "title": "Middlemarch" },
+        "claims": [],
+        "fields": [],
+        "identifiers": [{ "scheme": "doi", "value": "10.5555/middlemarch.1" }],
+        "related": [],
+    }))
+    .unwrap();
+    assert_eq!(record.provider, ProviderIdDto::Other);
+    assert!(bookmole::ItemRecord::try_from(record).is_err());
+}
+
+#[test]
+fn what_identified_an_imported_file_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    #[derive(Deserialize)]
+    struct Before {
+        created_book: bool,
+        book_id: Option<i64>,
+    }
+    let newer: bookmole_api::FileImportReportDto = serde_json::from_value(serde_json::json!({
+        "outcome": "stored",
+        "book_id": 7,
+        "created_book": true,
+        "sha256": "00",
+        "identified_by": {"scheme": "doi", "value": "10.5555/middlemarch.1", "found_in": "xmp"},
+    }))
+    .unwrap();
+    assert_eq!(
+        newer.identified_by.as_ref().map(|f| f.found_in.as_str()),
+        Some("xmp")
+    );
+    let read: Before = older(&newer);
+    assert!(read.created_book);
+    assert_eq!(read.book_id, Some(7));
+
+    let from_older: bookmole_api::FileImportReportDto = serde_json::from_str(
+        r#"{"outcome":"stored","book_id":7,"created_book":true,"sha256":"00"}"#,
+    )
+    .unwrap();
+    assert!(from_older.identified_by.is_none());
+}

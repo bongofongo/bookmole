@@ -96,6 +96,8 @@ pub struct FileImportReport {
     pub store_error: Option<String>,
     /// The file brought its book back from Recently deleted.
     pub restored: bool,
+    /// The identifier the file names whose provider's record was taken as the item's.
+    pub identified_by: Option<FoundIdentifier>,
 }
 
 /// `<files_dir>/<first two hex>/<sha>.<ext>`.
@@ -459,6 +461,7 @@ fn report_for(
         store_file: None,
         store_error: None,
         restored: false,
+        identified_by: None,
     }
 }
 
@@ -697,6 +700,7 @@ pub async fn import(
             store_file: None,
             store_error: None,
             restored: false,
+            identified_by: None,
         });
     }
 
@@ -718,6 +722,7 @@ pub async fn import(
         tracing::debug!(diagnostic = %d, "a provider could not say what a file is");
     }
     let mut taken = None;
+    let mut identified_by = None;
     let (book_id, created) = match answers.verified.first().cloned() {
         Some((found, record)) => {
             use crate::identify::Landing;
@@ -740,6 +745,7 @@ pub async fn import(
             match engine.write_record(&record, onto, None).await {
                 Ok(written) => {
                     taken = Some(record.key);
+                    identified_by = Some(found);
                     let created = if onto.is_some() {
                         made
                     } else {
@@ -759,7 +765,9 @@ pub async fn import(
         }
         None => return finish(engine, &id, &answers, None).await,
     };
-    settled(engine, &id, &answers, taken.as_deref(), book_id, created).await
+    let mut report = settled(engine, &id, &answers, taken.as_deref(), book_id, created).await?;
+    report.identified_by = identified_by;
+    Ok(report)
 }
 
 /// Makes the item from the file's own evidence and settles what was asked about it.

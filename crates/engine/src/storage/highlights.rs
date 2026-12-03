@@ -263,6 +263,17 @@ pub struct Highlight {
     pub created_at: i64,
 }
 
+/// Where a highlight sits in its file, in the unit its source stores, never converted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightPosition {
+    pub highlight_id: i64,
+    pub page: Option<i64>,
+    pub pos_kind: Option<PosKind>,
+    /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,
+    /// the marked quads or rectangle in PDF points.
+    pub pos0: Option<String>,
+}
+
 /// Shared with `citations_for`, so every query builds a highlight from one projection.
 pub(super) const HIGHLIGHT_COLUMNS: &str = "id, book_id, text, chapter, page, origin_note, annotation, ko_datetime, reading_id, \
      source, origin, copy_id, origin_id, pos_kind, text_unavailable, created_at";
@@ -518,6 +529,29 @@ impl Storage {
             .fetch_all(self.pool())
             .await?;
         rows.iter().map(row_to_highlight).collect()
+    }
+
+    /// Where each of a book's highlights sits, in [`Storage::list_highlights`] order.
+    pub async fn highlight_positions(&self, book_id: i64) -> Result<Vec<HighlightPosition>> {
+        let rows = sqlx::query(
+            "SELECT id, page, pos_kind, pos0 FROM highlights WHERE book_id = ?
+             ORDER BY page ASC, ko_datetime ASC",
+        )
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(HighlightPosition {
+                    highlight_id: r.try_get("id")?,
+                    page: r.try_get("page")?,
+                    pos_kind: r
+                        .try_get::<Option<String>, _>("pos_kind")?
+                        .and_then(|k| k.parse().ok()),
+                    pos0: r.try_get("pos0")?,
+                })
+            })
+            .collect()
     }
 
     /// Cannot ask for unattributed highlights (`reading_id IS NULL`); filter `list_highlights`.
