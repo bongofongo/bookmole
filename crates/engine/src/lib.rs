@@ -165,14 +165,15 @@ pub use storage::imported_identity_hash;
 pub use storage::{
     ActivitySummary, AnnotationAlternative, BookDuplicates, BookFile, BookFilter, BookMatch,
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
-    DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, ItemField,
-    ItemIdentifier, ItemSuggestion, LibraryScope, MergeReport, Moment, MomentKind, MonthActivity,
-    NewHighlight, NewReadingEvent, NoteCitations, NoteRecord, NoteScope, OutgoingLink,
-    PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS, RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating,
-    RatingScale, ReadCount, ReadNumbering, Reading, ReadingDuplicates, ReadingEvent, ReadingFilter,
-    ReadingQuery, ReadingRow, ReadingSort, ReadingYears, ReadingsAlike, RefillReport, RemovedBook,
-    ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit, SearchSource, Setting, Source,
-    StatusFilter, Storage, parse_local_date,
+    DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, HighlightPosition,
+    ItemCandidate, ItemField, ItemIdentifier, ItemSuggestion, KindFilter, LibraryScope,
+    MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
+    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS,
+    RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
+    ReadingDuplicates, ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort,
+    ReadingYears, ReadingsAlike, RefillReport, RemovedBook, ResurfaceReason, Resurfaced,
+    ResurfacedPassage, SearchHit, SearchSource, Setting, Source, StatusFilter, Storage,
+    parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 pub use storage::{GoneBook, LeftBookFile, RemovalNotice, RemovalNoticeKind};
@@ -3816,6 +3817,15 @@ impl Engine {
             can_keep_here,
             reader_devices,
         })
+    }
+
+    /// Where each of a book's highlights sits in its file, in [`Engine::list_highlights`] order.
+    /// An unknown book is `NotFound`.
+    pub async fn highlight_positions(&self, book_id: i64) -> Result<Vec<HighlightPosition>> {
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        self.storage.highlight_positions(book_id).await
     }
 
     pub async fn highlight_origins(&self, book_id: i64) -> Result<Vec<HighlightOriginFact>> {

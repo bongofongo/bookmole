@@ -60,7 +60,7 @@ pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};
 pub(crate) use highlights::DeviceDigest;
-pub use highlights::{Highlight, NewHighlight};
+pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
 pub use identifiers::{ItemCandidate, ItemIdentifier, PendingItem};
 pub use imported_highlights::imported_identity_hash;
@@ -80,7 +80,8 @@ pub(crate) use notes::{file_owners, path_key};
 pub use paired_devices::PairedDevice;
 pub use provenance::BookTag;
 pub use query::{
-    BookFilter, BookQuery, BookSummary, LibraryScope, ReadingFilter, ReadingQuery, StatusFilter,
+    BookFilter, BookQuery, BookSummary, KindFilter, LibraryScope, ReadingFilter, ReadingQuery,
+    StatusFilter,
 };
 pub use ratings::{GOODREADS_STEP, Rating, RatingScale, goodreads_point};
 pub use reading_events::{

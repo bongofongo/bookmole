@@ -1251,6 +1251,34 @@ impl Engine {
     pub async fn dismiss_item_suggestion(&self, suggestion_id: i64) -> Result<bool> {
         self.storage.dismiss_item_suggestion(suggestion_id).await
     }
+
+    /// Sets one detail of an item as the reader's: no provider's value replaces it. A detail
+    /// cannot be cleared: an empty value is refused.
+    pub async fn set_item_field(&self, book_id: i64, field: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return Err(EngineError::InvalidInput(
+                "a detail cannot be set to nothing".into(),
+            ));
+        }
+        self.refuse_removed(book_id).await?;
+        self.storage
+            .set_item_field(book_id, field, value, Source::User)
+            .await?;
+        Ok(())
+    }
+
+    /// The identifiers a file of the item named that no provider has answered about yet, those
+    /// asked about least recently first: [`Engine::identify_pending`] asks again.
+    pub async fn pending_identifiers(&self, book_id: i64) -> Result<Vec<ItemCandidate>> {
+        self.storage.item_candidates(book_id).await
+    }
+}
+
+impl ItemSuggestion {
+    /// The record offered. Refused where it names a provider this build does not know.
+    pub fn record(&self) -> Result<ItemRecord> {
+        decode(self)
+    }
 }
 
 /// An ISBN lookup's merged result as a record: its claims as the merge made them, and the kind

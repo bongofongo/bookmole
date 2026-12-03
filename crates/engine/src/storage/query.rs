@@ -29,6 +29,15 @@ pub enum StatusFilter {
     NoReading,
 }
 
+/// Which kind of item a filter keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KindFilter {
+    /// Matched as stored: trimmed and lowercased ([`crate::kinds::normalise`]).
+    Is(String),
+    /// Items whose kind nobody has said.
+    NotKnown,
+}
+
 /// `Default` is every book but those in Recently deleted, so filtered and unfiltered calls share
 /// one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +56,7 @@ pub struct BookFilter {
     /// `None` means no constraint, not a third answer.
     pub has_cover: Option<bool>,
     pub library: LibraryScope,
+    pub kind: Option<KindFilter>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -131,6 +141,14 @@ impl BookFilter {
         match self.has_cover {
             Some(true) => parts.push("books.cover_path IS NOT NULL".into()),
             Some(false) => parts.push("books.cover_path IS NULL".into()),
+            None => {}
+        }
+        match &self.kind {
+            Some(KindFilter::Is(kind)) => {
+                parts.push("books.kind = ?".into());
+                binds.push(Bind::Text(kind.trim().to_lowercase()));
+            }
+            Some(KindFilter::NotKnown) => parts.push("books.kind IS NULL".into()),
             None => {}
         }
         if let Some(clause) = self.library.clause("books.id") {
@@ -349,6 +367,7 @@ mod tests {
             tag: Some("sf".into()),
             has_cover: Some(true),
             library: LibraryScope::All,
+            kind: Some(KindFilter::Is(" Paper ".into())),
         }
         .predicate();
         assert_eq!(
@@ -360,8 +379,9 @@ mod tests {
                 Bind::Int(1974),
                 Bind::Text("en".into()),
                 Bind::Text("sf".into()),
+                Bind::Text("paper".into()),
             ],
-            "the clause names six values and `has_cover` names none"
+            "the clause names seven values and `has_cover` names none"
         );
         // Not counted by splitting on " AND ": the tag clause contains one.
         for named in [
@@ -372,6 +392,7 @@ mod tests {
             "books.language",
             "book_tags",
             "books.cover_path IS NOT NULL",
+            "books.kind = ?",
         ] {
             assert!(p.sql.contains(named), "{named} missing from {}", p.sql);
         }
