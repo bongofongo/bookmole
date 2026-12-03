@@ -366,11 +366,11 @@ async fn a_fold_of_removed_books_never_hides_a_fold_that_kept_the_book() {
     }
 }
 
-/// Two books in Recently deleted folded into one stay there, on the device that folds and the
-/// other, whichever is kept and whether or not earlier folds marked them, even where the later
-/// mark is one book's and the later removal the other's.
+/// Two books in Recently deleted folded into one come back to the library, at once on the device
+/// that folds and on the other once synced, whichever is kept and whether or not earlier folds
+/// marked them: a fold always leaves its book shown.
 #[tokio::test]
-async fn folding_two_removed_books_leaves_them_removed() {
+async fn folding_two_removed_books_brings_the_book_back() {
     for (marked, keep_first) in [(false, true), (false, false), (true, true), (true, false)] {
         let ((ra, a), (rb, b)) = installed_pair().await;
         let k = book(&a, "Middlemarch", None).await;
@@ -380,14 +380,12 @@ async fn folding_two_removed_books_leaves_them_removed() {
             a.merge_books(into_k, k).await.unwrap();
             let into_y = book(&a, "Romola, notes", None).await;
             a.merge_books(into_y, y).await.unwrap();
-            a.remove_book(y, a.removal_now()).await.unwrap();
-        } else {
-            a.remove_book(y, a.removal_now()).await.unwrap();
         }
+        a.remove_book(y, a.removal_now()).await.unwrap();
         a.remove_book(k, a.removal_now()).await.unwrap();
         let (src, dst) = if keep_first { (y, k) } else { (k, y) };
         let remains = a.merge_books(src, dst).await.unwrap().remains;
-        assert!(is_removed(&a, remains).await);
+        assert!(!is_removed(&a, remains).await, "shown where it was folded");
         sync_both((&ra, &a), (&rb, &b)).await;
         for s in [&a, &b] {
             let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
@@ -396,7 +394,7 @@ async fn folding_two_removed_books_leaves_them_removed() {
                 .unwrap();
             assert_eq!(ids.len(), 1, "marked {marked} keep first {keep_first}");
             assert!(
-                is_removed(s, ids[0]).await,
+                !is_removed(s, ids[0]).await,
                 "marked {marked} keep first {keep_first}"
             );
         }

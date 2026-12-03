@@ -126,7 +126,8 @@ pub enum Request {
     /// notes, readings, copies and everything else of the two move to one. The report's `remains`
     /// is the book that remains, which may be either: every device folding the same two removes
     /// the same row. A field the fold changes beats an edit to it that another device made before
-    /// hearing of the fold, which must be made again; an edit made after it stands.
+    /// hearing of the fold, which must be made again; an edit made after it stands. The book that
+    /// remains is in the library, even when both were in Recently deleted.
     MergeBooks {
         src: i64,
         dst: i64,

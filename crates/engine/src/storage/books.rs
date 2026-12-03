@@ -1062,9 +1062,10 @@ impl Storage {
     /// anything added under the removed book on a device that has not synced yet goes with it.
     /// Either way each field the fold changes is written as new: it beats an edit to that field
     /// that another device made before hearing of the fold, which must be made again, while an
-    /// edit made after it stands. The exception is a removal: one another device made before
-    /// hearing of a fold that kept the book in the library is undone by the first sync that
-    /// reads the whole log with both ([`super::keep_folds_shown`]).
+    /// edit made after it stands. The exception is a removal: the book that remains is in the
+    /// library, even of two books in Recently deleted, and a removal another device made before
+    /// hearing of the fold is undone by the first sync that reads the whole log with both
+    /// ([`super::keep_folds_shown`]).
     pub async fn merge_books(&self, src: i64, dst: i64) -> Result<MergeReport> {
         if src == dst {
             // Not an error: merging a book into itself is already true, and proceeding would delete it.
@@ -1602,7 +1603,7 @@ pub(crate) async fn fold_books(
     let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
     report.remains = stays;
     let covers = merged_covers(conn, dst, src).await?;
-    let shown = move_dependents(conn, goes, stays, dst, &mut report).await?;
+    move_dependents(conn, goes, stays, dst, &mut report).await?;
 
     move_field_claims(conn, (goes, stays, dst), &keep, &other, &user_wins).await?;
 
@@ -1681,8 +1682,7 @@ pub(crate) async fn fold_books(
     }
 
     write_covers(conn, stays, &covers).await?;
-    super::removals::shown_if(conn, stays, shown).await?;
-    super::removals::mark_fold(conn, stays, shown).await?;
+    super::removals::show_folded(conn, stays).await?;
 
     // Filing keys are re-derived from the merged row: it may have taken the other's title or authors.
     refresh_sort_keys(conn, stays).await?;
@@ -1798,7 +1798,7 @@ pub(crate) async fn user_values_differ(conn: &mut SqliteConnection, books: &[i64
                 if !(owns(a_owns) && owns(b_owns)) {
                     continue;
                 }
-                // An ISBN-10 and the ISBN-13 of the same book are one value.
+                // ISBNs that name one book are one value, whatever their form.
                 let differ = if rule.col.starts_with("isbn_") {
                     super::identifiers::isbns_differ(
                         &(a.isbn_10.clone(), a.isbn_13.clone()),
@@ -1845,18 +1845,15 @@ async fn only_user_owned(
 }
 
 /// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
-/// `goes` is deleted, because deleting first would cascade. Returns whether either book was out
-/// of Recently deleted before anything moved; the fold restores the remaining row only after its
-/// declaration and field writes, since a declared row shows each field's latest write.
-/// `keep` is the book of the two whose details the fold keeps.
+/// `goes` is deleted, because deleting first would cascade. `keep` is the book of the two whose
+/// details the fold keeps.
 async fn move_dependents(
     conn: &mut SqliteConnection,
     goes: i64,
     stays: i64,
     keep: i64,
     report: &mut MergeReport,
-) -> Result<bool> {
-    let shown = super::removals::either_shown(&mut *conn, goes, stays).await?;
+) -> Result<()> {
     // A highlight's hash does not name its book, so the same highlight on both books collides.
     let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
         .bind(goes)
@@ -1983,8 +1980,7 @@ async fn move_dependents(
 
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
-    super::item_fields::repoint_items(conn, goes, stays, keep).await?;
-    Ok(shown)
+    super::item_fields::repoint_items(conn, goes, stays, keep).await
 }
 
 #[cfg(test)]

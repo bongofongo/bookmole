@@ -803,27 +803,10 @@ fn first_key(key: &str) -> Option<i64> {
         .as_i64()
 }
 
-/// Whether either of two books folded into one is out of Recently deleted. A fold keeps the
-/// book in the library if either of the two was: the reader folds books to keep what they hold,
-/// and nothing of a book they see is hidden by it.
-pub(super) async fn either_shown(
-    conn: &mut sqlx::SqliteConnection,
-    a: i64,
-    b: i64,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM books WHERE id IN (?, ?) AND removed_at IS NULL)",
-    )
-    .bind(a)
-    .bind(b)
-    .fetch_one(conn)
-    .await?)
-}
-
 /// Brings back each book in Recently deleted whose removal was made without knowing of its
-/// latest fold (`removed_knowing` is not `fold_mark`): a fold keeps the book in the library if
-/// either book was there ([`either_shown`]), and a device that had not heard of the fold could
-/// not have meant to remove what it joined. A removal made since the fold, here or elsewhere,
+/// latest fold (`removed_knowing` is not `fold_mark`): a fold keeps the book in the library
+/// ([`show_folded`]), and a device that had not heard of the fold could not have meant to remove
+/// what it joined. A removal made since the fold, here or elsewhere,
 /// knows of it and stands. The write is an ordinary edit, so it reaches every device. Read from
 /// the rows alone, so a sync that failed before getting here loses nothing.
 pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Result<usize> {
@@ -837,49 +820,18 @@ pub(crate) async fn keep_folds_shown(conn: &mut sqlx::SqliteConnection) -> Resul
     Ok(done.rows_affected() as usize)
 }
 
-/// Marks a fold of two books into `book`, `shown` as [`either_shown`] said: a removal not
-/// knowing of this mark is undone ([`keep_folds_shown`]). A fold that leaves the book in
-/// Recently deleted makes no mark, since a mark says a fold kept the book; its removal comes to
-/// know the mark the book already carries, as a removal made here now would, so a removal of
-/// either book that knew an older mark is not undone by it.
-pub(crate) async fn mark_fold(
-    conn: &mut sqlx::SqliteConnection,
-    book: i64,
-    shown: bool,
-) -> Result<()> {
-    if !shown {
-        sqlx::query(
-            "UPDATE books SET removed_knowing = fold_mark
-              WHERE id = ? AND removed_knowing IS NOT fold_mark",
-        )
-        .bind(book)
-        .execute(conn)
-        .await?;
-        return Ok(());
-    }
-    let mark: String = sqlx::query_scalar("SELECT lower(hex(randomblob(8)))")
-        .fetch_one(&mut *conn)
-        .await?;
-    sqlx::query("UPDATE books SET fold_mark = ? WHERE id = ?")
-        .bind(mark)
-        .bind(book)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-/// Brings the book that remains of a fold out of Recently deleted when [`either_shown`] said so.
-pub(crate) async fn shown_if(
-    conn: &mut sqlx::SqliteConnection,
-    book: i64,
-    shown: bool,
-) -> Result<()> {
-    if shown {
-        sqlx::query("UPDATE books SET removed_at = NULL WHERE id = ?")
-            .bind(book)
-            .execute(conn)
-            .await?;
-    }
+/// Ends a fold of two books into `book`: it is in the library, whether either book was or
+/// neither, and carries a fresh `fold_mark`, so a removal not knowing of this fold is undone
+/// ([`keep_folds_shown`]). Only a removal writes `removed_knowing`. Two books in Recently
+/// deleted folded into one come back too: the rule would bring the book back at the next sync
+/// that read the whole log, and a library that does not sync shows it the same.
+pub(crate) async fn show_folded(conn: &mut sqlx::SqliteConnection, book: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE books SET removed_at = NULL, fold_mark = lower(hex(randomblob(8))) WHERE id = ?",
+    )
+    .bind(book)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

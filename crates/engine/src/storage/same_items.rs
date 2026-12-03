@@ -558,6 +558,46 @@ mod tests {
         );
     }
 
+    /// ISBNs are held against each other as the engine reads them: written in any form, two that
+    /// name one book are no obstacle, and two that name different books, or one that is not an
+    /// ISBN at all, keep the books apart, whoever gave them.
+    #[tokio::test]
+    async fn isbns_written_in_any_form_join_only_books_they_name_alike() {
+        for source in [Some(Source::User), None] {
+            for (isbn_10, isbn_13, joins) in [
+                ("0-14-143954-8", "978-0-14-043470-5", false),
+                ("0141439549", "9780141439549", false),
+                ("0141439548", "9780141439549", true),
+                ("0-14-143954-8", "978-0-14-143954-9", true),
+                ("0141439548", "9780140434705", false),
+            ] {
+                let s = Storage::connect("sqlite::memory:").await.unwrap();
+                let a = paper(&s, "One", None, "10.5555/x").await;
+                let b = paper(&s, "Two", None, "10.5555/x").await;
+                for (id, ten, thirteen) in [(a, Some(isbn_10), None), (b, None, Some(isbn_13))] {
+                    s.enrich_book(
+                        id,
+                        &Book {
+                            isbn_10: ten.map(Into::into),
+                            isbn_13: thirteen.map(Into::into),
+                            ..Default::default()
+                        },
+                        source,
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(
+                    pass(&s).await.joined,
+                    usize::from(joins),
+                    "{isbn_10} {isbn_13} {source:?}"
+                );
+                let listed = s.possible_duplicates().await.unwrap().books;
+                assert_eq!(listed.is_empty(), joins, "{isbn_10} {isbn_13}: {listed:?}");
+            }
+        }
+    }
+
     /// One group with more books that keep failing than a pass tries in a group does not keep
     /// the pass from the group after it.
     #[tokio::test]

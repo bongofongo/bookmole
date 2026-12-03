@@ -482,10 +482,10 @@ async fn a_library_that_synced_before_this_version_hides_the_book_once_updated()
     assert_eq!(b.removed_books(2_000).await.unwrap().len(), 1);
 }
 
-/// Folding a removed book with one in the library leaves the book in the library, on the
-/// device that folds and on the one the fold arrives at; folding two removed books leaves the
-/// one in Recently deleted. In a library that syncs, the two become one record, whose every
-/// field shows its latest write, so the fold must write the removal last.
+/// A fold leaves the book in the library, on the device that folds and on the one the fold
+/// arrives at, whether one of the two was in Recently deleted or both: a fold of two removed
+/// books comes back too. In a library that syncs, the two become one record, whose every field
+/// shows its latest write, so the fold writes the removal last.
 #[tokio::test]
 async fn a_fold_with_a_removed_book_keeps_the_book_in_the_library() {
     use super::tests::{installed_pair, send};
@@ -514,7 +514,7 @@ async fn a_fold_with_a_removed_book_keeps_the_book_in_the_library() {
         send((&ra, &a), (&rb, &b)).await;
         let report = a.merge_books(src, dst).await.unwrap();
         send((&ra, &a), (&rb, &b)).await;
-        let removed = removed_src && removed_dst;
+        let removed = false;
         assert_eq!(
             a.is_removed(report.remains).await.unwrap(),
             removed,
