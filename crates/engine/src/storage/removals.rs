@@ -823,7 +823,8 @@ async fn knowing_folds(conn: &mut sqlx::SqliteConnection, id: i64, now: i64) -> 
     // Sync sends rows in the order of their last writes and may cut between any two, and a
     // device judges a removed book by the token it holds when it catches up. So what this
     // removal knew goes before its token, and the knowledge of the removal it replaces, and any
-    // fold not yet sent, after.
+    // fold not yet collected, after. A fold collected or sent before a knowing removal, while
+    // another device holds a removal that did not know it, can still bring the book back there.
     sqlx::query(
         "INSERT OR IGNORE INTO book_removal_knew (book_id, removal_token, mark)
          SELECT book_id, ?, mark FROM book_folds WHERE book_id = ?",
@@ -838,6 +839,8 @@ async fn knowing_folds(conn: &mut sqlx::SqliteConnection, id: i64, now: i64) -> 
         .bind(id)
         .execute(&mut *conn)
         .await?;
+    // Also drops what another device's removal knew whose token has not arrived; should that
+    // token then win, it stands knowing nothing and the book is shown.
     sqlx::query("DELETE FROM book_removal_knew WHERE book_id = ? AND removal_token != ?")
         .bind(id)
         .bind(&token)

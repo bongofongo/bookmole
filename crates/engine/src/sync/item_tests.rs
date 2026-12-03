@@ -590,6 +590,15 @@ enum Removal {
     /// After folding into it a book both devices have, while the other device, not yet told,
     /// removed it.
     AfterFoldingWhileRemovedThere,
+    /// Again, after it was brought back and folded with a book both devices have in Recently
+    /// deleted.
+    AfterFoldingRemoved,
+    /// As [`Removal::AfterFoldingWhileRemovedThere`], the book folded in holding a fold of its
+    /// own.
+    AfterFoldingMarkedWhileRemovedThere,
+    /// As [`Removal::AfterFoldingWhileRemovedThere`], the fold collected for sending before the
+    /// removal, as any pull would.
+    AfterFoldingCollectedWhileRemovedThere,
 }
 
 /// Makes book `id` the older of two, so a fold keeps its row.
@@ -601,32 +610,86 @@ async fn older(s: &Storage, id: i64) {
         .unwrap();
 }
 
+/// Two devices after [`deliver_removal`], and Middlemarch's id on each.
+struct Delivered {
+    a: (super::Replica, Storage),
+    b: (super::Replica, Storage),
+    on_a: i64,
+    on_b: i64,
+}
+
 /// Removes Middlemarch on one device as `how` says, with nothing synced since the fold before,
 /// the fold keeping Middlemarch's own row or the other book's as `kept_own` asks, and delivers
-/// the removal to the other device in two parts, cut at the `nth` place it can be cut, the other
-/// catching up after each. Whether Middlemarch is removed on both once they have synced, and
-/// how many places there were. A cut inside a row other than a book's is left out: the row
-/// arrives whole.
-async fn removal_cut(how: Removal, kept_own: bool, nth: usize) -> (bool, usize) {
+/// the removal to the other device in two parts, cut at the place `pick` chooses among the
+/// places it can be cut, the other catching up after each; then syncs the two. A cut inside a
+/// row other than a book's is left out: the row arrives whole. With `holdings`, each book holds
+/// a passage of its own, and Middlemarch a copy and a DOI.
+async fn deliver_removal(
+    how: Removal,
+    kept_own: bool,
+    holdings: bool,
+    pick: impl FnOnce(&[fongo_sync_sqlite::core::Change], &[usize]) -> usize,
+) -> (Delivered, usize) {
     use super::{receive, settle_clashes};
 
     let ((ra, a), (rb, b)) = installed_pair().await;
     let mut k = book(&a, "Middlemarch", None).await;
     let notes = book(&a, "Middlemarch, notes", None).await;
+    if holdings {
+        highlight(&a, k, "Marked in Middlemarch.").await;
+        a.create_copy(&crate::copies::NewCopy::new(
+            k,
+            None,
+            crate::copies::Tenure::Unrecorded,
+            crate::copies::LearnedFrom::User,
+        ))
+        .await
+        .unwrap();
+        a.link_item_identifier(k, "doi", "10.5555/middlemarch", Source::User)
+            .await
+            .unwrap();
+        highlight(&a, notes, "Marked in the notes.").await;
+    }
     a.merge_books(notes, k).await.unwrap();
     let mut other = match how {
         Removal::First | Removal::AfterFoldingNew => None,
         _ => Some(book(&a, "Middlemarch, more notes", None).await),
     };
     if let Some(other) = other {
+        if holdings {
+            highlight(&a, other, "Marked in the more notes.").await;
+        }
         older(&a, if kept_own { k } else { other }).await;
     }
-    let again = matches!(how, Removal::AfterFoldingNew | Removal::AfterFoldingShared);
+    if let (Removal::AfterFoldingMarkedWhileRemovedThere, Some(other)) = (how, other) {
+        let last = book(&a, "Middlemarch, last notes", None).await;
+        if holdings {
+            highlight(&a, last, "Marked in the last notes.").await;
+        }
+        sqlx::query("UPDATE books SET created_at = created_at + 100 WHERE id = ?")
+            .bind(last)
+            .execute(a.pool())
+            .await
+            .unwrap();
+        a.merge_books(last, other).await.unwrap();
+    }
+    let again = matches!(
+        how,
+        Removal::AfterFoldingNew | Removal::AfterFoldingShared | Removal::AfterFoldingRemoved
+    );
     if again {
         a.remove_book(k, a.removal_now()).await.unwrap();
     }
+    if let (Removal::AfterFoldingRemoved, Some(other)) = (how, other) {
+        a.remove_book(other, a.removal_now()).await.unwrap();
+    }
     sync_both((&ra, &a), (&rb, &b)).await;
-    if how == Removal::AfterFoldingWhileRemovedThere {
+    if matches!(
+        how,
+        Removal::AfterFoldingWhileRemovedThere
+            | Removal::AfterFoldingMarkedWhileRemovedThere
+            | Removal::AfterFoldingCollectedWhileRemovedThere
+    ) {
         let k_on_b = by_title(&b, "Middlemarch").await;
         b.remove_book(k_on_b, b.removal_now()).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -648,20 +711,28 @@ async fn removal_cut(how: Removal, kept_own: bool, nth: usize) -> (bool, usize) 
         );
         k = remains;
     }
+    if how == Removal::AfterFoldingCollectedWhileRemovedThere {
+        let mut conn = a.pool().acquire().await.unwrap();
+        ra.collect(&mut conn).await.unwrap();
+    }
     a.remove_book(k, a.removal_now()).await.unwrap();
 
     let out = outbox((&ra, &a)).await;
     let changes = &out.changes;
+    // Inside a book's row only the removal's own fields are places: whether `last_modified`
+    // travels depends on the second the fold was made in.
     let cuts: Vec<usize> = (0..=changes.len())
         .filter(|&c| {
             c == 0
                 || c == changes.len()
-                || changes[c].collection == "books"
+                || (changes[c].collection == "books"
+                    && matches!(changes[c].field.as_str(), "removal_token" | "removed_at"))
                 || (&changes[c - 1].collection, changes[c - 1].gid)
                     != (&changes[c].collection, changes[c].gid)
         })
         .collect();
-    let (first, rest) = changes.split_at(cuts[nth.min(cuts.len() - 1)]);
+    let places = cuts.len();
+    let (first, rest) = changes.split_at(pick(changes, &cuts));
     receive(&b, &rb, first).await.unwrap();
     settle_clashes(&b, &rb).await.unwrap();
     receive(&b, &rb, rest).await.unwrap();
@@ -670,26 +741,50 @@ async fn removal_cut(how: Removal, kept_own: bool, nth: usize) -> (bool, usize) 
     drop(conn);
     settle_clashes(&b, &rb).await.unwrap();
     sync_both((&ra, &a), (&rb, &b)).await;
-    let k_on_b = by_title(&b, "Middlemarch").await;
-    let removed = is_removed(&a, k).await && is_removed(&b, k_on_b).await;
-    (removed, cuts.len())
+    let on_b = by_title(&b, "Middlemarch").await;
+    let delivered = Delivered {
+        a: (ra, a),
+        b: (rb, b),
+        on_a: k,
+        on_b,
+    };
+    (delivered, places)
 }
 
-/// A book removed knowing every fold into it, its removal cut anywhere between two pulls: the
-/// other device, catching up after the first part, keeps it removed, and so does every device
-/// once the rest arrives.
+/// [`deliver_removal`] cut at the `nth` place: whether Middlemarch is removed on both, and how
+/// many places there were.
+async fn removal_cut(how: Removal, kept_own: bool, nth: usize) -> (bool, usize) {
+    let (d, places) = deliver_removal(how, kept_own, false, |_, cuts| {
+        cuts[nth.min(cuts.len() - 1)]
+    })
+    .await;
+    let removed = is_removed(&d.a.1, d.on_a).await && is_removed(&d.b.1, d.on_b).await;
+    (removed, places)
+}
+
+/// A book removed knowing every fold into it, its removal cut at every place between two pulls,
+/// the other device catching up after the first part: once the rest arrives, it is removed on
+/// every device. How many places a removal has can differ by one between runs, with the second
+/// its writes fall in; every place of the most any run had is visited.
 async fn stays_removed_at_every_cut(how: Removal, kept_own: bool) {
     let mut shown = Vec::new();
+    let mut most = 1;
     let mut nth = 0;
-    loop {
-        let (removed, places) = removal_cut(how, kept_own, nth).await;
+    while nth < most {
+        let mut tries = 0;
+        let (removed, places) = loop {
+            let (removed, places) = removal_cut(how, kept_own, nth).await;
+            tries += 1;
+            if nth < places || tries == 8 {
+                break (removed, places);
+            }
+        };
+        assert!(nth < places, "{how:?}: no run reached place {nth}");
+        most = most.max(places);
         if !removed {
             shown.push(format!("place {nth} of {places}"));
         }
         nth += 1;
-        if nth >= places {
-            break;
-        }
     }
     assert!(
         shown.is_empty(),
@@ -730,6 +825,91 @@ async fn a_removal_crossing_one_elsewhere_cut_between_two_pulls_stays_removed() 
 #[tokio::test]
 async fn a_removal_into_a_book_crossing_one_elsewhere_cut_between_two_pulls_stays_removed() {
     stays_removed_at_every_cut(Removal::AfterFoldingWhileRemovedThere, false).await;
+}
+
+/// [`deliver_removal`] cut just after the first fold that travels, before the token of the
+/// removal that knew it: a fold collected or sent before a knowing removal, while the other
+/// device holds a removal that did not know it. Middlemarch ends, on both devices, as one book
+/// in the library holding everything the books folded into it held.
+async fn shown_whole_when_cut_after_a_fold(how: Removal, kept_own: bool) {
+    let (d, _) = deliver_removal(how, kept_own, true, |changes, _| {
+        changes
+            .iter()
+            .position(|c| c.collection == "book_folds" && c.field == "mark")
+            .expect("a fold travels")
+            + 1
+    })
+    .await;
+    let mut texts = vec![
+        "Marked in Middlemarch.",
+        "Marked in the more notes.",
+        "Marked in the notes.",
+    ];
+    if how == Removal::AfterFoldingMarkedWhileRemovedThere {
+        texts.push("Marked in the last notes.");
+        texts.sort();
+    }
+    for (s, id) in [(&d.a.1, d.on_a), (&d.b.1, d.on_b)] {
+        let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(books, 1, "{how:?}: one book");
+        assert!(!is_removed(s, id).await, "{how:?}: shown");
+        let mut got: Vec<String> = s
+            .list_highlights(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.text)
+            .collect();
+        got.sort();
+        assert_eq!(got, texts, "{how:?}");
+        assert_eq!(s.copies_for_book(id).await.unwrap().len(), 1, "{how:?}");
+        let ids: Vec<String> = s
+            .item_identifiers(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.value)
+            .collect();
+        assert!(
+            ids.iter().any(|v| v.contains("10.5555/middlemarch")),
+            "{how:?}: {ids:?}"
+        );
+    }
+    for side in [(&d.a.0, &d.a.1), (&d.b.0, &d.b.1)] {
+        assert!(outbox(side).await.changes.is_empty(), "{how:?}: converged");
+    }
+}
+
+/// Recorded behaviour, not wanted behaviour: both devices hold Middlemarch and another book in
+/// Recently deleted; one brings Middlemarch back, folds the other into it (keeping the other's
+/// row), and removes it again knowing every fold, with nothing synced between. The other device,
+/// catching up after a fold the first moved and before the removal's token, brings the book back
+/// with a write that wins. Wanted: removed on both.
+#[tokio::test]
+async fn known_a_removal_after_folding_in_a_removed_book_cut_after_a_fold_shows_it() {
+    shown_whole_when_cut_after_a_fold(Removal::AfterFoldingRemoved, false).await;
+}
+
+/// Recorded behaviour, not wanted behaviour: one device folds into Middlemarch a book holding a
+/// fold of its own and removes it knowing every fold, while the other, not yet told, removed
+/// it. The other device, catching up after a fold the first moved and before the removal's
+/// token, brings the book back with a write that wins. Wanted: removed on both.
+#[tokio::test]
+async fn known_a_removal_after_folding_in_a_folded_book_crossing_one_elsewhere_shows_it() {
+    shown_whole_when_cut_after_a_fold(Removal::AfterFoldingMarkedWhileRemovedThere, true).await;
+}
+
+/// Recorded behaviour, not wanted behaviour: one device folds a book into Middlemarch, collects
+/// the fold for sending, as any pull does first, and removes Middlemarch knowing every fold,
+/// while the other, not yet told, removed it. The other device, catching up after the fold and
+/// before the removal's token, brings the book back with a write that wins. Wanted: removed on
+/// both.
+#[tokio::test]
+async fn known_a_removal_after_a_collected_fold_crossing_one_elsewhere_shows_it() {
+    shown_whole_when_cut_after_a_fold(Removal::AfterFoldingCollectedWhileRemovedThere, true).await;
 }
 
 /// A book removed knowing its folds is removed for good after its thirty days, as any book.
