@@ -10,6 +10,7 @@ use epubkit::Package;
 
 use crate::book::normalize_isbn;
 use crate::error::{EngineError, Result};
+use crate::identify::{FoundIdentifier, FoundIn};
 
 /// Survivable `epubkit` warnings are logged at `debug!` as kinds and a count only: titles, text
 /// and paths are private reading.
@@ -33,6 +34,23 @@ impl EpubFile {
             title: md.values("title").next().map(str::to_string),
             authors: md.values("creator").map(str::to_string).collect(),
             language: md.values("language").next().map(str::to_string),
+            identifiers: md
+                .identifiers
+                .iter()
+                .filter_map(|i| identifier_of(i.scheme.as_deref(), &i.value))
+                .fold(Vec::new(), |mut out, (scheme, value)| {
+                    if !out
+                        .iter()
+                        .any(|f: &FoundIdentifier| f.scheme == scheme && f.value == value)
+                    {
+                        out.push(FoundIdentifier {
+                            scheme,
+                            value,
+                            found_in: FoundIn::Epub,
+                        });
+                    }
+                    out
+                }),
         }
     }
 
@@ -102,6 +120,18 @@ pub struct EpubInfo {
     pub title: Option<String>,
     pub authors: Vec<String>,
     pub language: Option<String>,
+    /// Every `dc:identifier` that is a DOI or an arXiv id, each once; ISBNs are `isbn`'s.
+    pub identifiers: Vec<FoundIdentifier>,
+}
+
+/// A `dc:identifier` that is a DOI or an arXiv id: by its declared scheme, or by a prefix that
+/// says so. A bare number under no scheme is not taken for an arXiv id.
+fn identifier_of(scheme: Option<&str>, value: &str) -> Option<(&'static str, String)> {
+    match scheme.map(str::to_ascii_lowercase).as_deref() {
+        Some("doi") => crate::identifiers::normalise_doi(value).map(|v| ("doi", v)),
+        Some("arxiv") => crate::identifiers::normalise_arxiv(value).map(|v| ("arxiv", v)),
+        _ => crate::identify::labelled(value),
+    }
 }
 
 pub fn epub_info(path: &Path) -> Result<EpubInfo> {
@@ -309,6 +339,41 @@ mod tests {
         toc.iter()
             .map(|e| (e.label.as_str(), e.depth, e.target.as_str(), e.spine_index))
             .collect()
+    }
+
+    #[test]
+    fn every_dc_identifier_that_is_a_doi_or_an_arxiv_id_is_kept_and_the_isbn_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = built_book(
+            tmp.path(),
+            "ids.epub",
+            r##"<dc:title>Middlemarch</dc:title>
+               <dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000000</dc:identifier>
+               <dc:identifier>urn:isbn:9781900000178</dc:identifier>
+               <dc:identifier>doi:10.5555/Middlemarch.1871</dc:identifier>
+               <dc:identifier>https://doi.org/10.5555/middlemarch.1871</dc:identifier>
+               <dc:identifier id="ax">2401.00001</dc:identifier>
+               <meta refines="#ax" property="identifier-type">arxiv</meta>
+               <dc:identifier>2401.00002</dc:identifier>"##,
+            "",
+            "",
+            &[],
+        );
+        let info = epub_info(&p).unwrap();
+        assert_eq!(info.isbn.as_deref(), Some("9781900000178"));
+        let ids: Vec<(&str, &str, FoundIn)> = info
+            .identifiers
+            .iter()
+            .map(|f| (f.scheme, f.value.as_str(), f.found_in))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("doi", "10.5555/middlemarch.1871", FoundIn::Epub),
+                ("arxiv", "2401.00001", FoundIn::Epub),
+            ],
+            "a bare number under no scheme is not an arXiv id"
+        );
     }
 
     #[test]

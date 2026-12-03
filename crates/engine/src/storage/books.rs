@@ -800,7 +800,30 @@ impl Storage {
     }
 }
 
-async fn upsert_book_in(
+/// [`Storage::enrich_book_attributed`] inside the caller's transaction.
+pub(super) async fn enrich_in(
+    conn: &mut sqlx::SqliteConnection,
+    book_id: i64,
+    book: &Book,
+    claims: &[(&'static str, Source)],
+) -> Result<()> {
+    let guard_user = guards_all(claims);
+    let (modified, id) = tail_params();
+    let sql = format!(
+        "UPDATE books SET {}, last_modified = {modified} WHERE id = {id}",
+        merge_set(Winner::Incoming, guard_user, |i, _| format!("?{}", i + 1))
+    );
+    bind_merge_columns(sqlx::query(&sql), book)?
+        .bind(now_unix())
+        .bind(book_id)
+        .execute(&mut *conn)
+        .await?;
+    stamp_claims(&mut *conn, book_id, book, claims, guard_user).await?;
+    refresh_sort_keys(&mut *conn, book_id).await?;
+    Ok(())
+}
+
+pub(super) async fn upsert_book_in(
     conn: &mut sqlx::SqliteConnection,
     book: &Book,
     claims: &[(&'static str, Source)],
@@ -872,20 +895,8 @@ impl Storage {
         book: &Book,
         claims: &[(&'static str, Source)],
     ) -> Result<()> {
-        let guard_user = guards_all(claims);
-        let (modified, id) = tail_params();
-        let sql = format!(
-            "UPDATE books SET {}, last_modified = {modified} WHERE id = {id}",
-            merge_set(Winner::Incoming, guard_user, |i, _| format!("?{}", i + 1))
-        );
         let mut tx = self.pool().begin().await?;
-        bind_merge_columns(sqlx::query(&sql), book)?
-            .bind(now_unix())
-            .bind(book_id)
-            .execute(&mut *tx)
-            .await?;
-        stamp_claims(&mut tx, book_id, book, claims, guard_user).await?;
-        refresh_sort_keys(&mut tx, book_id).await?;
+        enrich_in(&mut tx, book_id, book, claims).await?;
         tx.commit().await?;
         Ok(())
     }

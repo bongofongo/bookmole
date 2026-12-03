@@ -71,36 +71,8 @@ impl Storage {
         value: &str,
         source: Source,
     ) -> Result<bool> {
-        let field = field_name(field)?;
-        if value.len() > MAX_FIELD_VALUE_LEN {
-            return Err(EngineError::InvalidInput(format!(
-                "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
-            )));
-        }
-        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
-            .bind(book_id)
-            .fetch_optional(self.pool())
-            .await?;
-        if exists.is_none() {
-            return Err(EngineError::NotFound(format!("book id {book_id}")));
-        }
-        let done = sqlx::query(
-            "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (book_id, field) DO UPDATE
-                SET value = excluded.value, source = excluded.source,
-                    fetched_at = excluded.fetched_at
-              WHERE item_fields.source != ?6 OR excluded.source = ?6",
-        )
-        .bind(book_id)
-        .bind(field)
-        .bind(value)
-        .bind(source.as_str())
-        .bind(now_unix())
-        .bind(USER)
-        .execute(self.pool())
-        .await?;
-        Ok(done.rows_affected() > 0)
+        let mut conn = self.pool().acquire().await?;
+        set_field_in(&mut conn, book_id, field, value, source).await
     }
 
     pub async fn item_field(&self, book_id: i64, field: &str) -> Result<Option<ItemField>> {
@@ -189,6 +161,28 @@ impl Storage {
             .collect()
     }
 
+    /// One offer by its id, dismissed or not; `None` when there is none.
+    pub async fn item_suggestion(&self, id: i64) -> Result<Option<ItemSuggestion>> {
+        let row = sqlx::query(
+            "SELECT id, book_id, provider, key, record, found_at FROM item_suggestions
+              WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|r| {
+            Ok(ItemSuggestion {
+                id: r.try_get("id")?,
+                book_id: r.try_get("book_id")?,
+                provider: r.try_get("provider")?,
+                key: r.try_get("key")?,
+                record: r.try_get("record")?,
+                found_at: r.try_get("found_at")?,
+            })
+        })
+        .transpose()
+    }
+
     /// Whether the offer stood and is now dismissed; it stays recorded, so the same offer made
     /// again stays dismissed.
     pub async fn dismiss_item_suggestion(&self, id: i64) -> Result<bool> {
@@ -212,6 +206,46 @@ impl Storage {
     }
 }
 
+/// [`Storage::set_item_field`] on the caller's connection, so a transaction can hold it.
+pub(super) async fn set_field_in(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    field: &str,
+    value: &str,
+    source: Source,
+) -> Result<bool> {
+    let field = field_name(field)?;
+    if value.len() > MAX_FIELD_VALUE_LEN {
+        return Err(EngineError::InvalidInput(format!(
+            "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
+        )));
+    }
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
+        .bind(book_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if exists.is_none() {
+        return Err(EngineError::NotFound(format!("book id {book_id}")));
+    }
+    let done = sqlx::query(
+        "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (book_id, field) DO UPDATE
+            SET value = excluded.value, source = excluded.source,
+                fetched_at = excluded.fetched_at
+          WHERE item_fields.source != ?6 OR excluded.source = ?6",
+    )
+    .bind(book_id)
+    .bind(field)
+    .bind(value)
+    .bind(source.as_str())
+    .bind(now_unix())
+    .bind(USER)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two), moves the
 /// identifiers, details, offers and folds of `goes`, before `goes` is deleted.
 pub(super) async fn repoint_items(
@@ -223,7 +257,8 @@ pub(super) async fn repoint_items(
     super::identifiers::repoint(&mut *conn, goes, stays).await?;
     super::removals::repoint_folds(&mut *conn, goes, stays).await?;
     repoint_fields(&mut *conn, goes, stays, keep).await?;
-    repoint_suggestions(conn, goes, stays).await
+    repoint_suggestions(&mut *conn, goes, stays).await?;
+    super::identifiers::repoint_candidates(conn, goes, stays).await
 }
 
 /// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two): each field

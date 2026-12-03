@@ -88,8 +88,9 @@ impl Library {
             }
         }
         for (source, id, book) in ids.external {
-            // Only an id a provider carries is an identity; a Goodreads or calibre id matches no search result.
-            if ProviderId::parse(&source).is_some() {
+            // Only an id a searched provider carries is an identity; a Goodreads or calibre id, or one of a
+            // provider no search asks, matches no search result.
+            if ProviderId::parse(&source).is_some_and(ProviderId::searches_books) {
                 first(&mut by_provider_id, (source, id), book);
             }
         }

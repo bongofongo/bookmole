@@ -192,6 +192,9 @@ pub(crate) fn decode(
                 openlibrary::decode_doc(&work.body, edition.map(|e| e.body.as_str()), position)
             }
             ProviderId::GoogleBooks => Err(unreadable("is from a provider that is never kept")),
+            ProviderId::Crossref | ProviderId::Arxiv => {
+                Err(unreadable("is from a provider no search asks"))
+            }
         },
     }
 }

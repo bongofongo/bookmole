@@ -211,3 +211,67 @@ fn a_way_books_are_alike_that_a_client_does_not_know_reads_as_other() {
     let same = serde_json::to_value(BooksAlikeDto::SameIdentifier).unwrap();
     assert_eq!(same, "same_identifier");
 }
+
+/// A file's identifiers are ignored by an older reader and `null` from an older build; a rung,
+/// a provider or a source a client does not know reads as `other`.
+#[test]
+fn a_files_identifiers_and_names_a_client_does_not_know_read_safely() {
+    use bookmole_api::{
+        FieldClaimDto, FileIdentityDto, FileMatchDto, FoundIdentifierDto, ProviderIdDto, SourceDto,
+    };
+    #[derive(Deserialize)]
+    struct Before {
+        sha256: String,
+        matched_by: Option<serde_json::Value>,
+    }
+    let newer = FileIdentityDto {
+        path: "/tmp/middlemarch.pdf".into(),
+        sha256: "ab".into(),
+        partial_md5: "cd".into(),
+        format: "pdf".into(),
+        size: 4,
+        title: Some("Middlemarch".into()),
+        page_count: Some(3),
+        matched_book_id: Some(7),
+        matched_by: Some(FileMatchDto::Identifier),
+        candidates: Vec::new(),
+        identifiers: Some(vec![FoundIdentifierDto {
+            scheme: "doi".into(),
+            value: "10.5555/middlemarch.1871".into(),
+            found_in: "xmp".into(),
+        }]),
+    };
+    let read: Before = older(&newer);
+    assert_eq!(read.sha256, "ab");
+    assert_eq!(read.matched_by, Some(serde_json::json!("identifier")));
+
+    let mut wire = serde_json::to_value(&newer).unwrap();
+    wire.as_object_mut().unwrap().remove("identifiers");
+    wire["matched_by"] = serde_json::json!("a_rung_from_a_newer_build");
+    let from_older: FileIdentityDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(from_older.identifiers, None);
+    assert_eq!(from_older.matched_by, Some(FileMatchDto::Other));
+
+    let names: Vec<ProviderIdDto> =
+        serde_json::from_value(serde_json::json!(["crossref", "arxiv", "somewhere_new"])).unwrap();
+    assert_eq!(
+        names,
+        [
+            ProviderIdDto::Crossref,
+            ProviderIdDto::Arxiv,
+            ProviderIdDto::Other
+        ]
+    );
+    let sources: Vec<SourceDto> =
+        serde_json::from_value(serde_json::json!(["crossref", "somewhere_new"])).unwrap();
+    assert_eq!(sources, [SourceDto::Crossref, SourceDto::Other]);
+
+    let claim = FieldClaimDto {
+        field: "title".into(),
+        provider: ProviderIdDto::Other,
+    };
+    assert!(
+        bookmole::FieldClaim::try_from(claim).is_err(),
+        "a request naming a provider this build does not know is refused"
+    );
+}

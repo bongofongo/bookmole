@@ -1,0 +1,990 @@
+//! Working out what an item is from what its file says, without being told.
+//!
+//! A file names identifiers (a DOI, an arXiv id, an ISBN) and titles. Each identifier is asked of
+//! its owner (Crossref, arXiv, the book providers), and a record is taken as the item's only when
+//! its title is one the file states. A record that fails that check is offered as a suggestion,
+//! and its identifiers wait with it: a paper's pages name the DOIs of the works it cites, and an
+//! identifier taken for the item would make it one with any other item holding it. Adding a file
+//! never waits on, or fails because of, a provider.
+
+use serde::{Deserialize, Serialize};
+
+use crate::book::{Book, normalize_isbn};
+use crate::copies::{LearnedFrom, NewCopy, Tenure};
+use crate::diagnostic::Diagnostic;
+use crate::error::{EngineError, Result};
+use crate::identifiers;
+use crate::providers::{ItemRecord, MetadataProvider, ProviderId};
+use crate::search::{self, FieldClaim};
+use crate::storage::item_records::RecordWrite;
+use crate::storage::{ItemCandidate, ItemSuggestion, Source};
+use crate::{Engine, matching};
+
+/// Most identifiers of one file asked about.
+const MOST_ASKED: usize = 4;
+/// Most items one [`Engine::identify_pending`] asks about.
+const MOST_PENDING_PER_CALL: usize = 16;
+/// Most items one [`Engine::identify_pending`] gives the kind `book` for their EPUB.
+const MOST_KINDS_PER_CALL: usize = 256;
+/// How far before a DOI, in bytes, the word that labels it may stand on its line.
+const DOI_LABEL_REACH: usize = 48;
+/// Longest run read as one identifier in text.
+const MAX_TOKEN: usize = 300;
+
+/// Where in a file an identifier was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FoundIn {
+    /// A PDF's XMP metadata packet.
+    Xmp,
+    /// A PDF's document information dictionary.
+    Info,
+    /// The stamp arXiv prints in the margin of an e-print's first page.
+    ArxivStamp,
+    /// A labelled DOI on a PDF's first page, the only one there.
+    FirstPage,
+    /// A labelled ISBN on the first pages of a PDF long enough to be a book.
+    CopyrightPage,
+    /// An EPUB package's `dc:identifier`.
+    Epub,
+}
+
+impl FoundIn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FoundIn::Xmp => "xmp",
+            FoundIn::Info => "info",
+            FoundIn::ArxivStamp => "arxiv-stamp",
+            FoundIn::FirstPage => "first-page",
+            FoundIn::CopyrightPage => "copyright-page",
+            FoundIn::Epub => "epub",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<FoundIn> {
+        [
+            FoundIn::Xmp,
+            FoundIn::Info,
+            FoundIn::ArxivStamp,
+            FoundIn::FirstPage,
+            FoundIn::CopyrightPage,
+            FoundIn::Epub,
+        ]
+        .into_iter()
+        .find(|f| f.as_str() == word)
+    }
+
+    /// Whether the file states it as its own identifier, in its metadata or arXiv's stamp,
+    /// rather than it being read out of its text.
+    pub fn is_declared(self) -> bool {
+        matches!(
+            self,
+            FoundIn::Xmp | FoundIn::Info | FoundIn::ArxivStamp | FoundIn::Epub
+        )
+    }
+}
+
+/// An identifier a file names, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundIdentifier {
+    /// `doi`, `arxiv` or `isbn`.
+    pub scheme: &'static str,
+    /// Normalised by its scheme.
+    pub value: String,
+    pub found_in: FoundIn,
+}
+
+/// The values in order of first appearance, each once.
+pub(crate) fn distinct(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in values {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// An identifier written in a metadata field: a DOI in any form `identifiers` reads, or an
+/// arXiv id that says it is one. A bare number is not taken for an arXiv id.
+pub(crate) fn labelled(value: &str) -> Option<(&'static str, String)> {
+    let value = value.trim();
+    let value = strip_ci(value, "urn:").unwrap_or(value);
+    if let Some(doi) = identifiers::normalise_doi(value) {
+        return Some(("doi", doi));
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("arxiv:") || lower.contains("arxiv.org/abs/") {
+        return identifiers::normalise_arxiv(value).map(|a| ("arxiv", a));
+    }
+    None
+}
+
+fn strip_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// The run of non-space text starting at byte `at`, at most [`MAX_TOKEN`] bytes.
+fn token_at(text: &str, at: usize) -> &str {
+    let rest = &text[at..];
+    let end = rest
+        .char_indices()
+        .find(|(i, c)| c.is_whitespace() || *i >= MAX_TOKEN)
+        .map_or(rest.len(), |(i, _)| i);
+    &rest[..end]
+}
+
+/// DOIs in a line of text that a label names as one (`doi:`, `DOI`, `https://doi.org/`, `Digital
+/// Object Identifier`) within a few words before it. A bare DOI in running text is passed over.
+pub(crate) fn dois_labelled_in(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|s| s.find("10.")) {
+        let start = from + at;
+        from = start + 3;
+        let before = lower[..start].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '.') {
+            continue;
+        }
+        let mut reach = start.saturating_sub(DOI_LABEL_REACH);
+        while !lower.is_char_boundary(reach) {
+            reach -= 1;
+        }
+        let window = &lower[reach..start];
+        if !(window.contains("doi") || window.contains("digital object identifier")) {
+            continue;
+        }
+        if let Some(doi) = identifiers::normalise_doi(token_at(text, start)) {
+            out.push(doi);
+        }
+    }
+    out
+}
+
+/// arXiv ids a line of text names with `arXiv:`, as a citation or a subject line would.
+pub(crate) fn arxiv_labelled_in(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|s| s.find("arxiv:")) {
+        let start = from + at + "arxiv:".len();
+        from = start;
+        let token = token_at(text, start).trim_end_matches([',', ';', '.', ')']);
+        if let Some(id) = identifiers::normalise_arxiv(token) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The id in arXiv's own stamp on an e-print's first page: `arXiv:2401.00001v2 [cs.CL] 1 Jan
+/// 2024`, or `arXiv:hep-th/9901001v1 6 Jan 1999`. A citation of another e-print is not written
+/// with a version and a bracketed category, so it is passed over.
+pub(crate) fn arxiv_stamps_in(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|s| s.find("arxiv:")) {
+        let start = from + at + "arxiv:".len();
+        from = start;
+        let token = token_at(text, start);
+        let versioned = token.rfind(['v', 'V']).is_some_and(|v| {
+            v > 0 && token[v + 1..].chars().all(|c| c.is_ascii_digit()) && v + 1 < token.len()
+        });
+        let after = text[start + token.len()..].trim_start();
+        let old_style = token.contains('/');
+        if versioned
+            && (after.starts_with('[') || old_style)
+            && let Some(id) = identifiers::normalise_arxiv(token)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// ISBNs a line of text labels as such (`ISBN 978-…`, `ISBN-13: …`).
+pub(crate) fn isbns_labelled_in(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower.get(from..).and_then(|s| s.find("isbn")) {
+        let mut rest = &text[from + at + 4..];
+        from += at + 4;
+        for label in ["-13", "-10", "13", "10"] {
+            if let Some(r) = rest.strip_prefix(label) {
+                rest = r;
+                break;
+            }
+        }
+        let rest = rest.trim_start_matches([':', ' ', '\u{a0}']);
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, 'X' | 'x' | '-' | ' ' | '\u{2010}'))
+            .take(24)
+            .filter(|c| !matches!(c, ' ' | '\u{2010}'))
+            .collect();
+        if let Some(isbn) = normalize_isbn(&digits) {
+            out.push(isbn);
+        }
+    }
+    out
+}
+
+/// A title in the forms it may be written: whole, and before a subtitle's colon.
+fn title_forms(title: &str) -> Vec<String> {
+    let mut forms = vec![search::normalize(title)];
+    if let Some((main, _)) = title.split_once(':') {
+        forms.push(search::normalize(main));
+    }
+    forms.retain(|f| !f.is_empty());
+    forms
+}
+
+/// Whether `record` is the file's: its title is one of the titles the file states, by the same
+/// measure that decides two books are one. A file stating no title verifies nothing.
+pub(crate) fn verified(record: &ItemRecord, titles: &[String]) -> bool {
+    let Some(theirs) = record.book.title.as_deref() else {
+        return false;
+    };
+    let theirs = title_forms(theirs);
+    titles.iter().any(|t| {
+        title_forms(t).iter().any(|ours| {
+            theirs
+                .iter()
+                .any(|th| matching::title_similarity(th, ours) >= matching::AUTO_MATCH)
+        })
+    })
+}
+
+/// A record as `item_suggestions` keeps it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Kept {
+    title: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    publisher: Option<String>,
+    publish_year: Option<i64>,
+    first_published: Option<i64>,
+    language: Option<String>,
+    description: Option<String>,
+    kind: Option<String>,
+    isbn_10: Option<String>,
+    isbn_13: Option<String>,
+    #[serde(default)]
+    fields: Vec<(String, String)>,
+    #[serde(default)]
+    identifiers: Vec<(String, String)>,
+}
+
+pub(crate) fn encode(record: &ItemRecord) -> Result<String> {
+    let b = &record.book;
+    Ok(serde_json::to_string(&Kept {
+        title: b.title.clone(),
+        authors: b.authors.clone(),
+        publisher: b.publisher.clone(),
+        publish_year: b.publish_year,
+        first_published: b.first_published,
+        language: b.language.clone(),
+        description: b.description.clone(),
+        kind: b.kind.clone(),
+        isbn_10: b.isbn_10.clone(),
+        isbn_13: b.isbn_13.clone(),
+        fields: record.fields.clone(),
+        identifiers: record.identifiers.clone(),
+    })?)
+}
+
+/// The record a suggestion keeps; refused when a provider this build does not know made it.
+pub(crate) fn decode(s: &ItemSuggestion) -> Result<ItemRecord> {
+    let provider = ProviderId::parse(&s.provider).ok_or_else(|| {
+        EngineError::InvalidInput(format!(
+            "a suggestion from {:?}, a provider this build does not know",
+            s.provider
+        ))
+    })?;
+    let k: Kept = serde_json::from_str(&s.record)?;
+    let book = Book {
+        title: k.title,
+        authors: k.authors,
+        publisher: k.publisher,
+        publish_year: k.publish_year,
+        first_published: k.first_published,
+        language: k.language,
+        description: k.description,
+        kind: k.kind,
+        isbn_10: k.isbn_10.as_deref().and_then(normalize_isbn),
+        isbn_13: k.isbn_13.as_deref().and_then(normalize_isbn),
+        ..Default::default()
+    };
+    let identifiers = k
+        .identifiers
+        .into_iter()
+        .filter_map(|(scheme, value)| identifiers::normalise(&scheme, &value).map(|v| (scheme, v)))
+        .collect();
+    Ok(ItemRecord::of(
+        provider,
+        s.key.clone(),
+        book,
+        k.fields,
+        identifiers,
+    ))
+}
+
+/// What asking about one identifier came to.
+#[derive(Debug)]
+pub(crate) enum Asked {
+    Found(Box<ItemRecord>),
+    /// Every provider asked answered, and none knows it: an answer, not a failure.
+    Unknown,
+    /// No provider could be asked, or every one asked failed.
+    Unanswered,
+}
+
+/// What asking about a file's identifiers came to.
+#[derive(Debug, Default)]
+pub(crate) struct Answers {
+    /// Records whose title is one the file states, strongest identifier first.
+    pub verified: Vec<(FoundIdentifier, ItemRecord)>,
+    pub unverified: Vec<(FoundIdentifier, ItemRecord)>,
+    pub unknown: Vec<FoundIdentifier>,
+    pub unanswered: Vec<FoundIdentifier>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+impl Answers {
+    fn covers(&self, f: &FoundIdentifier) -> bool {
+        self.verified
+            .iter()
+            .chain(&self.unverified)
+            .any(|(_, r)| holds(r, f.scheme, &f.value))
+    }
+}
+
+/// Whether a record names an identifier, an ISBN among its book's columns included.
+fn holds(record: &ItemRecord, scheme: &str, value: &str) -> bool {
+    match scheme {
+        "isbn" => {
+            record.book.isbn_13.as_deref() == Some(value)
+                || record.book.isbn_10.as_deref() == Some(value)
+        }
+        _ => record
+            .identifiers
+            .iter()
+            .any(|(s, v)| s == scheme && v == value),
+    }
+}
+
+impl FoundIdentifier {
+    fn candidate(&self) -> ItemCandidate {
+        ItemCandidate {
+            scheme: self.scheme.to_string(),
+            value: self.value.clone(),
+            found_in: self.found_in.as_str().to_string(),
+        }
+    }
+
+    fn of_candidate(c: &ItemCandidate) -> Option<FoundIdentifier> {
+        let scheme = match c.scheme.as_str() {
+            "isbn" => "isbn",
+            other => identifiers::scheme(other)?.name,
+        };
+        Some(FoundIdentifier {
+            scheme,
+            value: c.value.clone(),
+            found_in: FoundIn::parse(&c.found_in)?,
+        })
+    }
+}
+
+/// The source an identifier the file declares is linked as.
+fn file_source(f: &FoundIdentifier) -> Source {
+    match f.found_in {
+        FoundIn::Epub => Source::Epub,
+        _ => Source::Pdf,
+    }
+}
+
+/// What the work of identifying items did.
+#[derive(Debug, Default)]
+pub struct IdentifyReport {
+    /// Items that took a provider's record as theirs.
+    pub identified: Vec<i64>,
+    /// Items offered a record whose title is not one their file states.
+    pub suggested: Vec<i64>,
+    /// Items given the kind `book` for their EPUB.
+    pub kinds: usize,
+    /// Providers that failed; what they were asked about is asked again later.
+    pub warnings: Vec<Diagnostic>,
+}
+
+impl Engine {
+    /// Asks one identifier's owner about it: Crossref a DOI, arXiv an arXiv id (and a DOI arXiv
+    /// registered), the book providers an ISBN.
+    pub(crate) async fn ask_identifier(
+        &self,
+        scheme: &str,
+        value: &str,
+    ) -> (Asked, Vec<Diagnostic>) {
+        if scheme == "isbn" {
+            let providers = self.providers();
+            if providers.is_empty() {
+                return (Asked::Unanswered, Vec::new());
+            }
+            let outcome = search::lookup_isbn_result(&providers, value).await;
+            let failed = outcome.warnings.len() >= providers.len();
+            return match outcome.results.into_iter().next() {
+                Some(r) => (
+                    Asked::Found(Box::new(isbn_record(r, value))),
+                    outcome.warnings,
+                ),
+                None if failed => (Asked::Unanswered, outcome.warnings),
+                None => (Asked::Unknown, outcome.warnings),
+            };
+        }
+        let arxiv = match scheme {
+            "arxiv" => Some(value.to_string()),
+            "doi" => identifiers::implied("doi", value)
+                .into_iter()
+                .find(|(s, _)| *s == "arxiv")
+                .map(|(_, v)| v),
+            _ => return (Asked::Unknown, Vec::new()),
+        };
+        let owner = if arxiv.is_some() {
+            ProviderId::Arxiv
+        } else {
+            ProviderId::Crossref
+        };
+        let providers = self.item_providers();
+        let asked: Vec<&Box<dyn MetadataProvider>> =
+            providers.iter().filter(|p| p.id() == owner).collect();
+        if asked.is_empty() {
+            return (Asked::Unanswered, Vec::new());
+        }
+        let mut warnings = Vec::new();
+        let mut answered = false;
+        for p in asked {
+            let call = async {
+                match &arxiv {
+                    Some(id) => p.by_arxiv(id).await,
+                    None => p.by_doi(value).await,
+                }
+            };
+            match search::ask_provider(p.as_ref(), search::provider_deadline(), call).await {
+                Ok(Some(record)) => return (Asked::Found(Box::new(record)), warnings),
+                Ok(None) => answered = true,
+                Err(d) => warnings.push(d),
+            }
+        }
+        (
+            if answered {
+                Asked::Unknown
+            } else {
+                Asked::Unanswered
+            },
+            warnings,
+        )
+    }
+
+    /// Asks about a file's identifiers, strongest first, and checks each record found against
+    /// the titles the file states. An identifier a record already found names is not asked
+    /// about again.
+    pub(crate) async fn ask_about(&self, found: &[FoundIdentifier], titles: &[String]) -> Answers {
+        let mut answers = Answers::default();
+        for f in found.iter().take(MOST_ASKED) {
+            if answers.covers(f) {
+                continue;
+            }
+            let (asked, warnings) = self.ask_identifier(f.scheme, &f.value).await;
+            answers.warnings.extend(warnings);
+            match asked {
+                Asked::Found(record) if verified(&record, titles) => {
+                    answers.verified.push((f.clone(), *record));
+                }
+                Asked::Found(record) => answers.unverified.push((f.clone(), *record)),
+                Asked::Unknown => answers.unknown.push(f.clone()),
+                Asked::Unanswered => answers.unanswered.push(f.clone()),
+            }
+        }
+        answers
+    }
+
+    /// The book a record would land on: one in the library holding one of its identifiers, else
+    /// the one holding one of its ISBNs.
+    pub(crate) async fn home_of(&self, record: &ItemRecord) -> Result<Option<i64>> {
+        for (scheme, value) in &record.identifiers {
+            if let Some(&id) = self
+                .storage
+                .books_for_identifier(scheme, value)
+                .await?
+                .first()
+            {
+                return Ok(Some(id));
+            }
+        }
+        for isbn in [&record.book.isbn_13, &record.book.isbn_10]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(book) = self.storage.find_book_by_isbn(isbn).await?
+                && let Some(id) = book.id
+                && !self.storage.is_removed(id).await?
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Writes a record onto `onto`, or where [`Storage::write_item_record`] puts it, with its
+    /// provider's provenance; a value the user gave stays. Returns the book that holds it.
+    pub(crate) async fn write_record(
+        &self,
+        record: &ItemRecord,
+        onto: Option<i64>,
+        first_copy: Option<fn(i64) -> NewCopy>,
+    ) -> Result<(i64, bool)> {
+        let claims = crate::claimed_columns(&record.claims)?;
+        let mut book = record.book.clone();
+        crate::kinds::normalise_in(&mut book)?;
+        let written = self
+            .storage
+            .write_item_record(
+                RecordWrite {
+                    book: &book,
+                    claims: &claims,
+                    fields: &record.fields,
+                    identifiers: &record.identifiers,
+                    source: record.provider.into(),
+                },
+                onto,
+                first_copy,
+            )
+            .await?;
+        for &book in &written.joined.remains {
+            self.follow_book_in_store(book).await;
+        }
+        self.remove_cover_files(&written.joined.orphaned_covers)
+            .await;
+        Ok((written.book_id, written.created))
+    }
+
+    /// What follows asking about a file's identifiers, once the item it went to is `book_id`:
+    /// the records not taken offered as suggestions, with their identifiers; an identifier no
+    /// provider knows linked where the file declares it its own; an unanswered one kept to ask
+    /// about again. Returns the book that holds the item now, which a join may have changed.
+    pub(crate) async fn settle(
+        &self,
+        book_id: i64,
+        answers: &Answers,
+        taken: Option<&str>,
+        titles: &[String],
+    ) -> Result<i64> {
+        let mut book_id = book_id;
+        let offered = answers
+            .verified
+            .iter()
+            .chain(&answers.unverified)
+            .filter(|(_, r)| Some(r.key.as_str()) != taken);
+        for (_, record) in offered {
+            let suggested = async {
+                let json = encode(record)?;
+                self.storage
+                    .suggest_for_item(book_id, record.provider.as_str(), &record.key, &json)
+                    .await
+            };
+            if let Err(e) = suggested.await {
+                tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item was not kept as a suggestion");
+            }
+        }
+        for f in &answers.unknown {
+            if f.scheme == "isbn" || !f.found_in.is_declared() {
+                continue;
+            }
+            let joined = self
+                .storage
+                .link_and_join(book_id, f.scheme, &f.value, file_source(f))
+                .await?;
+            for &book in &joined.remains {
+                self.follow_book_in_store(book).await;
+            }
+            self.remove_cover_files(&joined.orphaned_covers).await;
+            if !joined.remains.is_empty()
+                && let Some(&holder) = self
+                    .storage
+                    .books_for_identifier(f.scheme, &f.value)
+                    .await?
+                    .first()
+            {
+                book_id = holder;
+            }
+        }
+        let waiting: Vec<ItemCandidate> = answers
+            .unanswered
+            .iter()
+            .map(FoundIdentifier::candidate)
+            .collect();
+        if !waiting.is_empty() {
+            self.storage
+                .keep_item_candidates(book_id, &waiting, titles)
+                .await?;
+        }
+        Ok(book_id)
+    }
+
+    /// Asks again about the identifiers files named that no provider could answer when they were
+    /// added, and gives the kind `book` to items with an EPUB here that have none. At most
+    /// [`MOST_PENDING_PER_CALL`] items are asked about, and at most [`MOST_KINDS_PER_CALL`]
+    /// given a kind, per call.
+    pub async fn identify_pending(&self) -> Result<IdentifyReport> {
+        let mut report = IdentifyReport::default();
+        for pending in self.storage.pending_items(MOST_PENDING_PER_CALL).await? {
+            let found: Vec<FoundIdentifier> = pending
+                .candidates
+                .iter()
+                .filter_map(FoundIdentifier::of_candidate)
+                .take(MOST_ASKED)
+                .collect();
+            for c in &pending.candidates {
+                if FoundIdentifier::of_candidate(c).is_none() {
+                    self.storage
+                        .drop_item_candidate(pending.book_id, &c.scheme, &c.value)
+                        .await?;
+                }
+            }
+            let answers = self.ask_about(&found, &pending.titles).await;
+            report.warnings.extend(answers.warnings.iter().cloned());
+            for f in &found {
+                if answers.unanswered.contains(f) {
+                    self.storage
+                        .tried_item_candidate(pending.book_id, f.scheme, &f.value)
+                        .await?;
+                } else {
+                    self.storage
+                        .drop_item_candidate(pending.book_id, f.scheme, &f.value)
+                        .await?;
+                }
+            }
+            let mut book_id = pending.book_id;
+            let taken = answers.verified.first().map(|(_, r)| r.key.clone());
+            if let Some((_, record)) = answers.verified.first() {
+                book_id = self.write_record(record, Some(book_id), None).await?.0;
+                report.identified.push(book_id);
+            }
+            // Its unanswered candidates are kept already, with the time they were tried.
+            let rest = Answers {
+                unanswered: Vec::new(),
+                ..answers
+            };
+            book_id = self
+                .settle(book_id, &rest, taken.as_deref(), &pending.titles)
+                .await?;
+            if !rest.unverified.is_empty() || rest.verified.len() > usize::from(taken.is_some()) {
+                report.suggested.push(book_id);
+            }
+        }
+        for book_id in self
+            .storage
+            .epub_books_without_kind(MOST_KINDS_PER_CALL)
+            .await?
+        {
+            self.fill_epub_kind(book_id).await?;
+            report.kinds += 1;
+        }
+        Ok(report)
+    }
+
+    /// Gives a book with an EPUB the kind `book`, where nothing has given it one.
+    pub(crate) async fn fill_epub_kind(&self, book_id: i64) -> Result<()> {
+        self.storage
+            .fill_book(
+                book_id,
+                &Book {
+                    kind: Some("book".into()),
+                    ..Default::default()
+                },
+                Some(Source::Epub),
+            )
+            .await
+    }
+
+    /// Looks an identifier up with its owner: an ISBN as [`Engine::lookup_isbn_result`] does, a
+    /// DOI with Crossref (or arXiv, for a DOI arXiv registered), an arXiv id with arXiv. An
+    /// identifier no provider knows is an empty answer: nothing is searched for by title. A
+    /// result for an item the library holds says so in `shelf_id`.
+    #[tracing::instrument(skip_all)]
+    pub async fn lookup_identifier(&self, text: &str) -> Result<ItemLookup> {
+        let (scheme, value) = identifiers::classify(text)
+            .ok_or_else(|| EngineError::InvalidInput("not an ISBN, a DOI or an arXiv id".into()))?;
+        let mut out = ItemLookup::default();
+        if scheme == "isbn" {
+            let outcome = self.lookup_isbn_result(&value).await?;
+            out.warnings = outcome.warnings;
+            for r in outcome.results {
+                let shelf_id = r.shelf_id;
+                out.results.push(ItemResult {
+                    record: isbn_record(r, &value),
+                    shelf_id,
+                });
+            }
+            return Ok(out);
+        }
+        let (asked, warnings) = self.ask_identifier(scheme, &value).await;
+        out.warnings = warnings;
+        if let Asked::Found(record) = asked {
+            let shelf_id = self.shelf_of_item(&record).await?;
+            out.results.push(ItemResult {
+                record: *record,
+                shelf_id,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The library's book for a record: one holding one of its identifiers, else [`Engine::shelf_of`]
+    /// by its ISBNs.
+    pub async fn shelf_of_item(&self, record: &ItemRecord) -> Result<Option<i64>> {
+        for (scheme, value) in &record.identifiers {
+            if let Some(&id) = self
+                .storage
+                .books_for_identifier(scheme, value)
+                .await?
+                .first()
+            {
+                return Ok(Some(id));
+            }
+        }
+        self.shelf_of(&record.book).await
+    }
+
+    /// Saves a record [`Engine::lookup_identifier`] found: onto the book in the library holding
+    /// one of its identifiers or ISBNs, else as a new book with a first copy, as
+    /// [`Engine::save_book_unrecorded`] makes one. Its identifiers are linked and join the books
+    /// holding them, its details written, each field stamped with its provider. Saving it twice
+    /// makes one book.
+    pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
+        let first_copy: fn(i64) -> NewCopy =
+            |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
+        let (id, _) = self.write_record(record, None, Some(first_copy)).await?;
+        self.storage
+            .get_book(id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))
+    }
+
+    /// The records providers offered for an item and the reader has not dismissed.
+    pub async fn item_suggestions(&self, book_id: i64) -> Result<Vec<ItemSuggestion>> {
+        self.storage.item_suggestions(book_id).await
+    }
+
+    /// The item's details beyond its book's columns.
+    pub async fn item_fields(&self, book_id: i64) -> Result<Vec<crate::storage::ItemField>> {
+        self.storage.item_fields(book_id).await
+    }
+
+    /// Takes a suggested record as the item's: written as a provider's record is, so a value the
+    /// user gave stays; its identifiers are linked and join the books holding them. Returns the
+    /// book that holds the item.
+    pub async fn accept_item_suggestion(&self, suggestion_id: i64) -> Result<i64> {
+        let suggestion = self
+            .storage
+            .item_suggestion(suggestion_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("suggestion {suggestion_id}")))?;
+        self.refuse_removed(suggestion.book_id).await?;
+        let record = decode(&suggestion)?;
+        let (book_id, _) = self
+            .write_record(&record, Some(suggestion.book_id), None)
+            .await?;
+        self.storage.delete_item_suggestion(suggestion_id).await?;
+        for (scheme, value) in &record.identifiers {
+            self.storage
+                .drop_item_candidate(book_id, scheme, value)
+                .await?;
+        }
+        Ok(book_id)
+    }
+
+    /// Sets a suggestion aside for good; the same record offered again stays dismissed. Whether
+    /// it stood.
+    pub async fn dismiss_item_suggestion(&self, suggestion_id: i64) -> Result<bool> {
+        self.storage.dismiss_item_suggestion(suggestion_id).await
+    }
+}
+
+/// An ISBN lookup's merged result as a record: its claims as the merge made them, and the kind
+/// `book` where no provider said otherwise, since an ISBN is a book's.
+fn isbn_record(r: search::RankedResult, isbn: &str) -> ItemRecord {
+    let provider = r
+        .sources
+        .first()
+        .copied()
+        .unwrap_or(ProviderId::OpenLibrary);
+    let mut book = r.book;
+    let mut claims = r.claims;
+    if book.kind.is_none() {
+        book.kind = Some("book".into());
+        claims.push(FieldClaim {
+            field: "kind".into(),
+            provider,
+        });
+    }
+    ItemRecord {
+        provider,
+        key: format!("isbn:{isbn}"),
+        book,
+        claims,
+        fields: Vec::new(),
+        identifiers: Vec::new(),
+    }
+}
+
+/// What looking an identifier up found.
+#[derive(Debug, Default)]
+pub struct ItemLookup {
+    /// At most one: the identifier's record.
+    pub results: Vec<ItemResult>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemResult {
+    pub record: ItemRecord,
+    /// The library's book for it, where it holds one.
+    pub shelf_id: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_doi_counts_only_where_a_label_names_it() {
+        assert_eq!(
+            dois_labelled_in("Journal 12 (1871). doi:10.5555/Own.1 Received 1 May"),
+            ["10.5555/own.1"]
+        );
+        assert_eq!(
+            dois_labelled_in("https://doi.org/10.5555/own.2."),
+            ["10.5555/own.2"]
+        );
+        assert_eq!(
+            dois_labelled_in("Digital Object Identifier 10.5555/own.3"),
+            ["10.5555/own.3"]
+        );
+        assert!(dois_labelled_in("as shown in 10.5555/cited.4 and elsewhere").is_empty());
+        assert!(dois_labelled_in("doi: x210.5555/cited.5").is_empty());
+    }
+
+    #[test]
+    fn arxiv_s_stamp_is_told_from_a_citation() {
+        assert_eq!(
+            arxiv_stamps_in("arXiv:2401.00001v2 [cs.CL] 1 Jan 2024"),
+            ["2401.00001"]
+        );
+        assert_eq!(
+            arxiv_stamps_in("arXiv:hep-th/9901001v1 6 Jan 1999"),
+            ["hep-th/9901001"]
+        );
+        assert!(arxiv_stamps_in("see arXiv:2401.00002 for the proof").is_empty());
+        assert!(arxiv_stamps_in("see arXiv:2401.00002v1, which").is_empty());
+        assert_eq!(
+            arxiv_labelled_in("Preprint arXiv:2401.00002."),
+            ["2401.00002"]
+        );
+    }
+
+    #[test]
+    fn an_isbn_counts_where_it_is_labelled() {
+        assert_eq!(
+            isbns_labelled_in("ISBN 978-1-900000-17-8 (hardback)  ISBN-10: 1-900000-17-2"),
+            ["9781900000178", "1900000172"]
+        );
+        assert!(isbns_labelled_in("ISBN pending").is_empty());
+        assert!(isbns_labelled_in("978-1-900000-17-8").is_empty());
+    }
+
+    #[test]
+    fn a_metadata_value_is_a_doi_or_an_arxiv_id_that_says_so() {
+        assert_eq!(
+            labelled("doi:10.5555/Own.1"),
+            Some(("doi", "10.5555/own.1".into()))
+        );
+        assert_eq!(
+            labelled("urn:doi:10.5555/own.1"),
+            Some(("doi", "10.5555/own.1".into()))
+        );
+        assert_eq!(
+            labelled("arXiv:2401.00001v1"),
+            Some(("arxiv", "2401.00001".into()))
+        );
+        assert_eq!(labelled("2401.00001"), None);
+        assert_eq!(labelled("uuid:1234"), None);
+    }
+
+    fn record(title: &str) -> ItemRecord {
+        ItemRecord::of(
+            ProviderId::Crossref,
+            "doi:10.5555/x".into(),
+            Book {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_record_is_the_file_s_when_its_title_is_one_the_file_states() {
+        let r = record("Provincial Life in Middlemarch: A Study");
+        assert!(verified(&r, &["Provincial life in Middlemarch".into()]));
+        assert!(verified(
+            &r,
+            &["PROVINCIAL LIFE IN MIDDLEMARCH: A STUDY".into()]
+        ));
+        assert!(!verified(&r, &["Bulstrode's Bank and Its Failure".into()]));
+        assert!(
+            !verified(&r, &[]),
+            "a file stating no title verifies nothing"
+        );
+        assert!(!verified(&record("Middlesex"), &["Middlemarch".into()]));
+    }
+
+    #[test]
+    fn a_suggestion_keeps_the_whole_record() {
+        let r = ItemRecord::of(
+            ProviderId::Crossref,
+            "doi:10.5555/x".into(),
+            Book {
+                title: Some("Middlemarch".into()),
+                authors: vec!["George Eliot".into()],
+                kind: Some("paper".into()),
+                ..Default::default()
+            },
+            vec![("volume".into(), "12".into())],
+            vec![("doi".into(), "10.5555/x".into())],
+        );
+        let kept = ItemSuggestion {
+            id: 1,
+            book_id: 1,
+            provider: "crossref".into(),
+            key: r.key.clone(),
+            record: encode(&r).unwrap(),
+            found_at: 0,
+        };
+        let back = decode(&kept).unwrap();
+        assert_eq!(back.book.title, r.book.title);
+        assert_eq!(back.book.authors, r.book.authors);
+        assert_eq!(back.fields, r.fields);
+        assert_eq!(back.identifiers, r.identifiers);
+        assert_eq!(back.claims, r.claims);
+        let newer = ItemSuggestion {
+            provider: "somewhere-new".into(),
+            ..kept
+        };
+        assert!(matches!(decode(&newer), Err(EngineError::InvalidInput(_))));
+    }
+}

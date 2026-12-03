@@ -26,6 +26,7 @@ pub mod goodreads;
 pub mod highlight_origin;
 pub mod history;
 pub mod identifiers;
+pub mod identify;
 pub mod images;
 pub mod kindle_clippings;
 pub mod kindle_notebook;
@@ -58,6 +59,7 @@ pub(crate) mod sync;
 pub(crate) mod volumes;
 pub mod watch;
 pub mod wireless;
+mod xmlscan;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +121,7 @@ pub use history::{
     HistoryRecord, HistoryRecords, HistorySeries, HistorySpan, HistorySplit, KeptRow, SavedCsv,
     SeriesBucket, SeriesPart, SeriesQuery, SourceName,
 };
+pub use identify::{FoundIdentifier, FoundIn, IdentifyReport, ItemLookup, ItemResult};
 pub use ko_statistics::{StatsImportReport, statistics_db};
 pub use koreader::{
     BookImportStats, ImportReport, KoStats, KoStatus, KoSummary, MatchCandidate, MatchMethod,
@@ -146,6 +149,7 @@ pub use plugin::{
     PluginStatus, UninstallReport,
 };
 pub use progress::{Fraction, FractionSource, Progress};
+pub use providers::ItemRecord;
 pub use providers::googlebooks::verify_key as verify_google_key;
 pub use providers::{ProviderId, SearchRequest};
 pub use removal::{FileKept, RemovedFile, RemovedNow};
@@ -194,6 +198,8 @@ pub use watch::{
 };
 pub use wireless::{ListenerMode, ListenerStatus, WirelessRefusal};
 
+use providers::arxiv::ArxivProvider;
+use providers::crossref::CrossrefProvider;
 use providers::googlebooks::GoogleBooksProvider;
 use providers::openlibrary::OpenLibraryProvider;
 use providers::{Manners, MetadataProvider};
@@ -201,6 +207,8 @@ use providers::{Manners, MetadataProvider};
 struct ProviderManners {
     open_library: Arc<Manners>,
     google_books: Arc<Manners>,
+    crossref: Arc<Manners>,
+    arxiv: Arc<Manners>,
 }
 
 fn roster_of(
@@ -211,7 +219,7 @@ fn roster_of(
         .into_iter()
         .map(|id| {
             let has_key = match id {
-                ProviderId::OpenLibrary => false,
+                ProviderId::OpenLibrary | ProviderId::Crossref | ProviderId::Arxiv => false,
                 ProviderId::GoogleBooks => google_key,
             };
             (
@@ -243,9 +251,25 @@ fn build_providers(
                 GoogleBooksProvider::new(client.clone(), key.clone())
                     .with_manners(manners.google_books.clone()),
             )),
+            ProviderId::Crossref => list.push(Box::new(
+                CrossrefProvider::new(client.clone()).with_manners(manners.crossref.clone()),
+            )),
+            ProviderId::Arxiv => list.push(Box::new(
+                ArxivProvider::new(client.clone()).with_manners(manners.arxiv.clone()),
+            )),
         }
     }
     list
+}
+
+/// The providers a search asks, and those that answer only an identifier of their own.
+type ProviderLists = (
+    Vec<Box<dyn MetadataProvider>>,
+    Vec<Box<dyn MetadataProvider>>,
+);
+
+fn split_providers(all: Vec<Box<dyn MetadataProvider>>) -> ProviderLists {
+    all.into_iter().partition(|p| p.id().searches_books())
 }
 
 struct WellKnownCell {
@@ -379,6 +403,8 @@ pub struct Engine {
     /// Behind a lock so a key change can rebuild it through `&self`.
     /// The `Arc` is cloned out so no guard is held across a slow search.
     providers: RwLock<Arc<Vec<Box<dyn MetadataProvider>>>>,
+    /// Built beside `providers` and kept apart from them, so no search or ISBN lookup asks one.
+    item_providers: RwLock<Arc<Vec<Box<dyn MetadataProvider>>>>,
     /// The live key; `EngineConfig::google_api_key` is only the seed and goes stale after a change.
     google_api_key: RwLock<Option<String>>,
     /// User-Agent is `bookmole/<version>` and nothing that identifies the user to a provider.
@@ -603,9 +629,16 @@ impl Engine {
         let manners = ProviderManners {
             open_library: Arc::new(Manners::open_library()),
             google_books: Arc::new(Manners::google_books()),
+            crossref: Arc::new(Manners::crossref()),
+            arxiv: Arc::new(Manners::arxiv()),
         };
         let provider_choices = storage.provider_settings().await?;
-        let providers = build_providers(&client, key.clone(), &provider_choices, &manners);
+        let (providers, item_providers) = split_providers(build_providers(
+            &client,
+            key.clone(),
+            &provider_choices,
+            &manners,
+        ));
         let calibre = Calibre::detect(config.calibre_bin_dir.as_deref());
         let wellknown = wellknown_loader(&config.db_url);
         let keychain: Option<Arc<dyn sync::keychain::Keychain>> = config
@@ -615,6 +648,7 @@ impl Engine {
             storage,
             config,
             providers: RwLock::new(Arc::new(providers)),
+            item_providers: RwLock::new(Arc::new(item_providers)),
             google_api_key: RwLock::new(key),
             client,
             manners,
@@ -684,19 +718,29 @@ impl Engine {
     fn rebuild_providers(&self) {
         let key = read(&self.google_api_key).clone();
         let chosen = read(&self.provider_choices).clone();
-        *write(&self.providers) =
-            Arc::new(build_providers(&self.client, key, &chosen, &self.manners));
+        let (books, items) =
+            split_providers(build_providers(&self.client, key, &chosen, &self.manners));
+        *write(&self.providers) = Arc::new(books);
+        *write(&self.item_providers) = Arc::new(items);
     }
 
     /// Replaces the provider list for tests; a later `set_google_api_key` rebuilds it and undoes this.
     #[cfg(feature = "internals")]
     #[doc(hidden)]
     pub fn replace_providers(&self, providers: Vec<Box<dyn MetadataProvider>>) {
-        *write(&self.providers) = Arc::new(providers);
+        let (books, items) = split_providers(providers);
+        *write(&self.providers) = Arc::new(books);
+        *write(&self.item_providers) = Arc::new(items);
     }
 
+    /// The providers a search, an ISBN lookup or an enrichment asks.
     fn providers(&self) -> Arc<Vec<Box<dyn MetadataProvider>>> {
         read(&self.providers).clone()
+    }
+
+    /// The providers that answer only an identifier of their own (a DOI, an arXiv id).
+    fn item_providers(&self) -> Arc<Vec<Box<dyn MetadataProvider>>> {
+        read(&self.item_providers).clone()
     }
 
     /// Federated search. Free text alone is parsed (title, author, ISBN) and ranked against every
@@ -764,6 +808,7 @@ impl Engine {
             read(&self.google_api_key).is_some(),
         )
         .into_iter()
+        .filter(|(id, _)| id.searches_books())
         .map(|(id, a)| {
             let built = providers.iter().any(|p| p.id() == id);
             let a = match (built, a) {
@@ -4734,8 +4779,19 @@ mod tests {
             engine.search_providers(),
             vec![
                 (ProviderId::OpenLibrary, A::Ready),
-                (ProviderId::GoogleBooks, A::NoKey)
+                (ProviderId::GoogleBooks, A::NoKey),
+                (ProviderId::Crossref, A::Ready),
+                (ProviderId::Arxiv, A::Ready),
             ]
+        );
+        assert_eq!(
+            engine
+                .item_providers()
+                .iter()
+                .map(|p| p.id())
+                .collect::<Vec<_>>(),
+            vec![ProviderId::Crossref, ProviderId::Arxiv],
+            "built, and kept apart from what a search asks"
         );
         engine.set_google_api_key(Some("k".into()));
         assert_eq!(
@@ -4756,7 +4812,9 @@ mod tests {
             engine.search_providers(),
             vec![
                 (ProviderId::OpenLibrary, A::Off),
-                (ProviderId::GoogleBooks, A::Off)
+                (ProviderId::GoogleBooks, A::Off),
+                (ProviderId::Crossref, A::Ready),
+                (ProviderId::Arxiv, A::Ready),
             ]
         );
         drop(engine);
