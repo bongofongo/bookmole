@@ -1829,6 +1829,59 @@ async fn one_doi_linked_on_two_devices_to_differently_titled_books_leaves_two_li
     }
 }
 
+/// Two devices each save a provider's record of a paper whose DOI the reader gave a book under
+/// another title. Each saved book is the record's, so once they sync they are one; the reader's
+/// book stays apart and is listed beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_record_saved_on_two_devices_is_one_book_beside_the_reader_s_other_title() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    let held = paper(
+        &a,
+        "Bulstrode's Bank and Its Failure",
+        None,
+        Some("10.5555/flag"),
+    )
+    .await;
+    join(&http, &a, &b).await;
+    converge(&[&a, &b]).await;
+    let record = bookmole::ItemRecord::of(
+        bookmole::ProviderId::Crossref,
+        "doi:10.5555/flag".into(),
+        bookmole::Book {
+            title: Some("Provincial Life in Middlemarch".into()),
+            kind: Some("paper".into()),
+            ..Default::default()
+        },
+        Vec::new(),
+        vec![("doi".into(), "10.5555/flag".into())],
+    );
+    for d in [&a, &b] {
+        d.api.engine().save_item_record(&record).await.unwrap();
+        assert_eq!(counts(d).await.books, 2);
+    }
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(
+            titles(d).await,
+            [
+                "Bulstrode's Bank and Its Failure",
+                "Provincial Life in Middlemarch"
+            ]
+        );
+        assert_eq!(counts(d).await.books, 2);
+        let found = duplicates(d).await;
+        assert_eq!(found.books.len(), 1, "{found:?}");
+        assert_eq!(found.books[0].alike, [BooksAlikeDto::SameIdentifier]);
+    }
+    assert!(a.api.get_book(held).await.unwrap().is_some());
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert!(!d.api.sync_now().await.unwrap().sent);
+    }
+}
+
 /// Two books carrying ISBNs of different books stay two whatever DOI they share, and are listed
 /// as possible duplicates on both devices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

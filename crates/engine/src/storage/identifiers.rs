@@ -523,17 +523,19 @@ pub(crate) fn isbns_differ(a: &Isbns, b: &Isbns) -> bool {
 /// once.
 pub(super) async fn repoint(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
     // One both hold keeps the stronger word for it: a relation's or a file's gives way to a
-    // confirmed one.
+    // confirmed one, and the reader's to a provider's record, which joins whatever the titles.
     sqlx::query(&format!(
         "UPDATE item_identifiers AS s
             SET source = (SELECT g.source FROM item_identifiers g
                            WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value)
-          WHERE s.book_id = ?1 AND NOT {}
+          WHERE s.book_id = ?1
             AND EXISTS (SELECT 1 FROM item_identifiers g
                          WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value
-                           AND {})",
+                           AND ((NOT {} AND {}) OR (NOT {} AND {})))",
         confirmed_sql("s.source"),
-        confirmed_sql("g.source")
+        confirmed_sql("g.source"),
+        by_provider_record_sql("s.source"),
+        by_provider_record_sql("g.source"),
     ))
     .bind(stays)
     .bind(goes)
