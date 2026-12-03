@@ -39,15 +39,16 @@ pub(crate) struct RecordWritten {
     pub skipped: Vec<String>,
 }
 
-/// A live book holding one of `ids` as its own, not only by a relation or a file's word, the
-/// lowest first.
+/// A live book holding one of `ids` by a provider's record of it, the lowest first. A book the
+/// reader gave one is not taken here: [`crate::Engine::landing`] decides whether a record lands
+/// on it.
 async fn holder_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> Result<Option<i64>> {
     for (scheme, value) in ids {
         let held: Option<i64> = sqlx::query_scalar(&format!(
             "SELECT i.book_id FROM item_identifiers i JOIN books b ON b.id = i.book_id
               WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
               ORDER BY i.book_id LIMIT 1",
-            identifiers::confirmed_sql("i.source")
+            identifiers::by_provider_record_sql("i.source")
         ))
         .bind(scheme)
         .bind(value)

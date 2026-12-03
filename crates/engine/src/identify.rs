@@ -240,35 +240,43 @@ fn main_title(title: &str) -> Option<String> {
     (!main.is_empty() && !search::normalize(subtitle).is_empty()).then_some(main)
 }
 
-/// Words that make a title another work about the one it names: a reply to it, a correction of
-/// it, a review of it.
-const ANSWERING_WORDS: &[&str] = &[
-    "reply",
-    "replies",
-    "rejoinder",
-    "response",
-    "responses",
-    "comment",
-    "comments",
-    "commentary",
-    "erratum",
-    "errata",
-    "corrigendum",
-    "corrigenda",
-    "correction",
-    "corrections",
-    "retraction",
-    "addendum",
-    "addenda",
-    "review",
-    "reviews",
+/// Words that make a title another work about the one it names (a reply to it, a correction of
+/// it, a review of it), each with the one form its variants count as.
+const ANSWERING_WORDS: &[(&str, &str)] = &[
+    ("reply", "reply"),
+    ("replies", "reply"),
+    ("rejoinder", "rejoinder"),
+    ("rejoinders", "rejoinder"),
+    ("response", "response"),
+    ("responses", "response"),
+    ("comment", "comment"),
+    ("comments", "comment"),
+    ("commentary", "commentary"),
+    ("commentaries", "commentary"),
+    ("erratum", "erratum"),
+    ("errata", "erratum"),
+    ("corrigendum", "corrigendum"),
+    ("corrigenda", "corrigendum"),
+    ("correction", "correction"),
+    ("corrections", "correction"),
+    ("retraction", "retraction"),
+    ("retractions", "retraction"),
+    ("addendum", "addendum"),
+    ("addenda", "addendum"),
+    ("review", "review"),
+    ("reviews", "review"),
 ];
 
-/// The words of [`ANSWERING_WORDS`] a title carries.
+/// The words of [`ANSWERING_WORDS`] a title carries, each in its one form.
 fn answering_words(normalized: &str) -> std::collections::BTreeSet<&'static str> {
     normalized
         .split_whitespace()
-        .filter_map(|w| ANSWERING_WORDS.iter().find(|a| **a == w).copied())
+        .filter_map(|w| {
+            ANSWERING_WORDS
+                .iter()
+                .find(|(a, _)| *a == w)
+                .map(|(_, one)| *one)
+        })
         .collect()
 }
 
@@ -278,19 +286,58 @@ pub(crate) fn answers_differ(a: &str, b: &str) -> bool {
     answering_words(&search::normalize(a)) != answering_words(&search::normalize(b))
 }
 
+/// Words that name one part, volume or edition of a work rather than what it is about.
+const PART_WORDS: &[&str] = &[
+    "part", "pt", "parts", "volume", "volumes", "vol", "vols", "book", "edition", "ed", "edn",
+    "number", "no", "issue", "series", "chapter", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "first", "second", "third", "fourth", "fifth", "sixth",
+    "seventh", "eighth", "ninth", "tenth", "revised", "expanded",
+];
+
+/// Whether every word of `words` names a part, volume, edition or number.
+fn only_part_words(words: &[&str]) -> bool {
+    let numeral = |w: &str| {
+        let digits = w.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+            || w.chars().all(|c| "ivxlcdm".contains(c))
+    };
+    words.iter().all(|w| PART_WORDS.contains(w) || numeral(w))
+}
+
 /// Whether two titles name one work. Titles answering differently ([`answers_differ`]) never
-/// do. Where exactly one has a subtitle, they agree only if they are the same words, or, with
-/// `drop_subtitle`, the part before its colon is like the other title; otherwise they are
-/// compared whole.
+/// do. A title that is the other with words after it (`X, Part II`, `X Revisited`) is another
+/// work, unless those words are a subtitle after a colon, `drop_subtitle` is set, and they name
+/// more than a part, volume or edition. Where exactly one has a subtitle and the words are not
+/// the same, the part before its colon must be like the other title, with `drop_subtitle`;
+/// otherwise the titles are compared whole.
 pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
     let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
     if whole_a.is_empty() || whole_b.is_empty() || answers_differ(a, b) {
         return false;
     }
+    if whole_a == whole_b {
+        return true;
+    }
+    let (words_a, words_b): (Vec<&str>, Vec<&str>) = (
+        whole_a.split_whitespace().collect(),
+        whole_b.split_whitespace().collect(),
+    );
+    let longer = if words_b.starts_with(&words_a) {
+        Some((b, &words_b, words_a.len()))
+    } else if words_a.starts_with(&words_b) {
+        Some((a, &words_a, words_b.len()))
+    } else {
+        None
+    };
+    if let Some((long, words, shared)) = longer {
+        return drop_subtitle
+            && main_title(long).is_some_and(|main| main.split_whitespace().count() == shared)
+            && !only_part_words(&words[shared..]);
+    }
     match (main_title(a), main_title(b)) {
-        (Some(main), None) => whole_a == whole_b || (drop_subtitle && similar(&main, &whole_b)),
-        (None, Some(main)) => whole_a == whole_b || (drop_subtitle && similar(&whole_a, &main)),
+        (Some(main), None) => drop_subtitle && similar(&main, &whole_b),
+        (None, Some(main)) => drop_subtitle && similar(&whole_a, &main),
         _ => similar(&whole_a, &whole_b),
     }
 }
@@ -684,36 +731,43 @@ impl Engine {
     }
 
     /// The book a record would land on, among the books in the library holding one of its
-    /// identifiers, else the one holding one of its ISBNs; `except` is passed over. A book the
-    /// reader gave the identifier, under a title that is not the record's, keeps it, and the
-    /// record lands on none ([`Landing::Apart`]): the reader's link stands, and nothing of theirs
-    /// is overwritten. A book a provider's record gave it takes the record whatever its title,
-    /// since the reader may have retitled it.
+    /// identifiers, else the one holding one of its ISBNs; `except` is passed over. A book a
+    /// provider's record gave the identifier takes the record whatever the reader has since
+    /// titled it; any other holder takes it only where its title agrees with the record's. A
+    /// book the reader gave the identifier under another title keeps it, and the record lands on
+    /// none ([`Landing::Apart`]): nothing of the reader's is overwritten.
     pub(crate) async fn landing(
         &self,
         record: &ItemRecord,
         except: Option<i64>,
         drop_subtitle: bool,
     ) -> Result<Landing> {
+        use crate::storage::identifiers::by_provider_record;
         let theirs = record.book.title.as_deref();
-        let mut on = None;
+        let (mut by_record, mut agreeing, mut apart) = (None, None, None);
         for (scheme, value) in &record.identifiers {
             for (book, source, held) in self.storage.identifier_holders(scheme, value).await? {
-                if Some(book) == except || !crate::storage::identifiers::confirmed(&source) {
+                if Some(book) == except {
                     continue;
                 }
                 let agrees = matches!(
                     (held.as_deref(), theirs),
                     (Some(h), Some(t)) if titles_agree_as(h, t, drop_subtitle)
                 );
-                if source == Source::User.as_str() && !agrees {
-                    return Ok(Landing::Apart(book));
+                if by_provider_record(&source) {
+                    by_record.get_or_insert(book);
+                } else if agrees {
+                    agreeing.get_or_insert(book);
+                } else if source == Source::User.as_str() {
+                    apart.get_or_insert(book);
                 }
-                on.get_or_insert(book);
             }
         }
-        if let Some(book) = on {
+        if let Some(book) = by_record.or(agreeing) {
             return Ok(Landing::On(book));
+        }
+        if let Some(book) = apart {
+            return Ok(Landing::Apart(book));
         }
         for isbn in [&record.book.isbn_13, &record.book.isbn_10]
             .into_iter()
@@ -985,23 +1039,18 @@ impl Engine {
         }
     }
 
-    /// Saves a record [`Engine::lookup_identifier`] found: onto the book in the library holding
-    /// one of its identifiers or ISBNs, else as a new book with a first copy, as
+    /// Saves a record [`Engine::lookup_identifier`] found: onto the book it lands on
+    /// ([`Engine::landing`]), else as a new book with a first copy, as
     /// [`Engine::save_book_unrecorded`] makes one. Its identifiers are linked and join the books
-    /// holding them, its details written, each field stamped with its provider. Saving it twice
-    /// makes one book.
+    /// holding them where a join may be made, its details written, each field stamped with its
+    /// provider. Saving it twice makes one book.
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
         let written = match self.landing(record, None, true).await? {
             Landing::On(home) => self.write_record(record, Some(home), None).await?,
-            Landing::Nowhere => self.write_record(record, None, Some(first_copy)).await?,
-            Landing::Apart(_) => {
-                let mut apart = record.clone();
-                apart
-                    .related
-                    .splice(0..0, std::mem::take(&mut apart.identifiers));
-                self.write_record(&apart, None, Some(first_copy)).await?
+            Landing::Nowhere | Landing::Apart(_) => {
+                self.write_record(record, None, Some(first_copy)).await?
             }
         };
         let id = written.book_id;
@@ -1022,8 +1071,9 @@ impl Engine {
     }
 
     /// Takes a suggested record as the item's: written as a provider's record is, so a value the
-    /// user gave stays; its identifiers are linked and join the books holding them. Returns the
-    /// book that holds the item.
+    /// user gave stays; its identifiers are linked, and join the books holding them where a join
+    /// may be made: never a book the reader gave one under another title. Returns the book that
+    /// holds the item.
     pub async fn accept_item_suggestion(&self, suggestion_id: i64) -> Result<i64> {
         let suggestion = self
             .storage
@@ -1255,6 +1305,12 @@ mod tests {
             "Correction to: Provincial Life in Middlemarch",
             "Reply to Provincial Life in Middlemarch",
             "Comment on \"Provincial Life in Middlemarch\"",
+            "Provincial Life in Middlemarch, Part II",
+            "Provincial Life in Middlemarch (2nd edition)",
+            "Provincial Life in Middlemarch Revisited",
+            "Provincial Life in Middlemarch, Volume 2",
+            "Provincial Life in Middlemarch: Part II",
+            "Provincial Life in Middlemarch: Volume Two",
         ] {
             for drop_subtitle in [false, true] {
                 assert!(
@@ -1280,6 +1336,37 @@ mod tests {
             "Provincial life in Middlemarch: a reply",
             false
         ));
+        assert!(titles_agree(
+            "Comments on Provincial Life in Middlemarch",
+            "Comment on Provincial Life in Middlemarch"
+        ));
+        assert!(!answers_differ(
+            "Errata: Middlemarch",
+            "Erratum: Middlemarch"
+        ));
+        assert!(!answers_differ(
+            "Corrigenda to Middlemarch",
+            "Corrigendum to Middlemarch"
+        ));
+        for (a, b) in [
+            (
+                "Provincial Life in Middlemarch.",
+                "provincial life in middlemarch",
+            ),
+            ("Peer Review in Middlemarch", "Peer-Review in Middlemarch"),
+            (
+                "Middlemarch \u{2013} A Study of Provincial Life",
+                "Middlemarch: A Study of Provincial Life",
+            ),
+            (
+                "Middlemarch: Book One: Miss Brooke",
+                "Middlemarch: Book One: Miss Brooke",
+            ),
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
+            }
+        }
     }
 
     #[test]

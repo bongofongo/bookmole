@@ -125,7 +125,7 @@ impl Pass {
         let group = holders(conn, &listed.scheme, &listed.value).await?;
         if group.books.len() < 2
             || group.isbns_conflict()
-            || related_titles_differ(conn, &group).await?
+            || titles_differ_unconfirmed(conn, &group).await?
             || super::books::user_values_differ(conn, &group.books).await?
         {
             return Ok(true);
@@ -160,11 +160,11 @@ impl Pass {
     }
 }
 
-/// Whether a book holds the shared identifier only because a provider's relation names it (a
-/// preprint's record naming its published DOI) and the books' titles do not all agree. A
-/// relation is one record's say-so, and a join cannot be undone, so it joins only books whose
-/// titles also agree; the others stay apart and are listed as possible duplicates.
-async fn related_titles_differ(conn: &mut SqliteConnection, group: &Shared) -> Result<bool> {
+/// Whether two of the books' titles disagree where it matters: a join cannot be undone, so only
+/// two books holding the identifier by providers' records of them join whatever their titles (a
+/// retitled book is still the item). A reader's link or a relation joins only books whose titles
+/// agree; the others stay apart and are listed as possible duplicates, for the reader to merge.
+async fn titles_differ_unconfirmed(conn: &mut SqliteConnection, group: &Shared) -> Result<bool> {
     let rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
           WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
@@ -175,10 +175,10 @@ async fn related_titles_differ(conn: &mut SqliteConnection, group: &Shared) -> R
     .bind(&group.value)
     .fetch_all(&mut *conn)
     .await?;
-    let by_relation = |source: &str| source.ends_with(crate::providers::RELATION_SUFFIX);
+    let by_record = |source: &str| identifiers::by_provider_record(source);
     Ok(rows.iter().enumerate().any(|(i, (sa, a))| {
         rows[i + 1..].iter().any(|(sb, b)| {
-            (by_relation(sa) || by_relation(sb)) && !crate::identify::titles_agree(a, b)
+            !(by_record(sa) && by_record(sb)) && !crate::identify::titles_agree(a, b)
         })
     }))
 }
@@ -331,7 +331,7 @@ mod tests {
             )
             .await
             .unwrap();
-        s.link_item_identifier(id, "doi", doi, Source::User)
+        s.link_item_identifier(id, "doi", doi, Source::Crossref)
             .await
             .unwrap();
         s.insert_highlight(id, &passage(&format!("Marked in {title}.")))
@@ -408,8 +408,8 @@ mod tests {
         assert_eq!(found.books[0].book_ids.len(), 3);
     }
 
-    /// An identifier only a file declares joins nothing; once a provider's record or the reader
-    /// confirms it on both books, they are one.
+    /// An identifier only a file declares joins nothing; once providers' records of both books
+    /// confirm it, they are one.
     #[tokio::test]
     async fn an_identifier_only_files_declare_joins_nothing_until_confirmed() {
         let s = synced().await;
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(pass(&s).await.joined, 0);
         let found = s.possible_duplicates().await.unwrap();
         assert!(found.books.iter().any(|g| g.book_ids == books), "{found:?}");
-        s.link_item_identifier(books[0], "doi", "10.5555/template", Source::User)
+        s.link_item_identifier(books[0], "doi", "10.5555/template", Source::Arxiv)
             .await
             .unwrap();
         assert_eq!(
@@ -443,6 +443,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pass(&s).await.joined, 1);
+    }
+
+    /// A reader's link joins a book a provider's record gave the identifier, or another the reader
+    /// linked, only where their titles agree; two books from providers' records join whatever
+    /// their titles. The whole-library pass, which runs after a sync, holds to the same, in
+    /// either order the rows arrived.
+    #[tokio::test]
+    async fn a_reader_s_link_joins_only_where_the_titles_agree() {
+        let bank = "Bulstrode's Bank and Its Failure";
+        let life = "Provincial Life in Middlemarch";
+        for (first, second, title, joined) in [
+            (Source::User, Source::Crossref, bank, 0),
+            (Source::Crossref, Source::User, bank, 0),
+            (Source::User, Source::User, bank, 0),
+            (Source::User, Source::Crossref, life, 1),
+            (Source::Crossref, Source::Crossref, bank, 1),
+        ] {
+            let s = synced().await;
+            let mut books = Vec::new();
+            for (source, title) in [(first, life), (second, title)] {
+                let book = Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                };
+                let id = s.upsert_book(&book, None).await.unwrap();
+                s.link_item_identifier(id, "doi", "10.5555/flag", source)
+                    .await
+                    .unwrap();
+                books.push(id);
+            }
+            let case = format!("{first:?} then {second:?} under {title}");
+            assert_eq!(pass(&s).await.joined, joined, "{case}");
+            if joined == 0 {
+                let found = s.possible_duplicates().await.unwrap();
+                assert!(found.books.iter().any(|g| g.book_ids == books), "{case}");
+                let at_link = s
+                    .link_and_join(books[1], "doi", "10.5555/flag", second)
+                    .await
+                    .unwrap();
+                assert_eq!(at_link.joined, 0, "{case}, at the link");
+            }
+        }
     }
 
     /// A fold sync refuses is undone whole, the moves before it included, and nothing deleted.
@@ -535,13 +577,13 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            s.link_and_join(b, "doi", "10.5555/same", Source::User)
+            s.link_and_join(b, "doi", "10.5555/same", Source::Crossref)
                 .await
                 .is_err()
         );
         assert!(s.item_identifiers(b).await.unwrap().is_empty(), "no link");
 
-        s.link_item_identifier(b, "doi", "10.5555/same", Source::User)
+        s.link_item_identifier(b, "doi", "10.5555/same", Source::Crossref)
             .await
             .unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
@@ -806,7 +848,7 @@ mod tests {
         let y = paper(&s, "Middlemarch, preprint", None, "10.5555/x").await;
         let z = paper(&s, "Middlemarch, notes", None, "10.5555/z").await;
         for id in [y, z] {
-            s.link_item_identifier(id, "arxiv", "2401.00001", Source::User)
+            s.link_item_identifier(id, "arxiv", "2401.00001", Source::Crossref)
                 .await
                 .unwrap();
         }
