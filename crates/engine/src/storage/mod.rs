@@ -14,6 +14,7 @@ mod history;
 pub(crate) mod identifiers;
 mod imported_highlights;
 mod item_fields;
+pub(crate) mod item_records;
 mod lists;
 mod moments;
 mod note_files;
@@ -61,7 +62,7 @@ pub use fts::{SearchHit, SearchSource};
 pub(crate) use highlights::DeviceDigest;
 pub use highlights::{Highlight, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
-pub use identifiers::ItemIdentifier;
+pub use identifiers::{ItemCandidate, ItemIdentifier, PendingItem};
 pub use imported_highlights::imported_identity_hash;
 pub use item_fields::{
     ItemField, ItemSuggestion, MAX_FIELD_NAME_LEN, MAX_FIELD_VALUE_LEN, MAX_SUGGESTION_LEN,

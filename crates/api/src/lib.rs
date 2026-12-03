@@ -110,7 +110,10 @@ impl Api {
         book: BookDto,
         claims: Vec<FieldClaimDto>,
     ) -> ApiResult<BookDto> {
-        let claims: Vec<FieldClaim> = claims.into_iter().map(Into::into).collect();
+        let claims = claims
+            .into_iter()
+            .map(FieldClaim::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let (saved, restored) = self
             .engine
             .save_search_result_reported(&book.into(), &claims)
@@ -2729,7 +2732,10 @@ impl Api {
         claims: Vec<FieldClaimDto>,
         note: Option<&str>,
     ) -> ApiResult<ListEntryDto> {
-        let claims: Vec<FieldClaim> = claims.into_iter().map(Into::into).collect();
+        let claims = claims
+            .into_iter()
+            .map(FieldClaim::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let (entry, restored) = self
             .engine
             .add_search_result_to_list_reported(list_id, &book.into(), &claims, note)

@@ -61,7 +61,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .local_dependent("cover_backfill", "book_id")
             .local_dependent("book_removals", "book_id")
             .local_dependent("removal_notices", "book_id")
-            .local_dependent("item_suggestions", "book_id"),
+            .local_dependent("item_suggestions", "book_id")
+            .local_dependent("item_candidates", "book_id"),
         Collection::minted("rating_scales", "rating_scales", "id")
             .field("name")
             .field("min")

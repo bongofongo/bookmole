@@ -1522,6 +1522,9 @@ mod flow_tests {
                     .map(|(i, (t, a))| match self.id {
                         ProviderId::OpenLibrary => ol_work(t, a, i + 1, i),
                         ProviderId::GoogleBooks => gb_volume(t, a, i + 1, i),
+                        ProviderId::Crossref | ProviderId::Arxiv => {
+                            unreachable!("no search asks a provider of identifiers")
+                        }
                     })
                     .collect()),
                 Answer::Unreachable => Err(EngineError::Provider {

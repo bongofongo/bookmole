@@ -123,6 +123,176 @@ impl Storage {
     }
 }
 
+/// An identifier a file names, not yet answered about by a provider (`item_candidates`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemCandidate {
+    pub scheme: String,
+    pub value: String,
+    /// Where in the file it was read.
+    pub found_in: String,
+}
+
+/// A book's candidates still to ask about, and the titles its file states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingItem {
+    pub book_id: i64,
+    pub candidates: Vec<ItemCandidate>,
+    pub titles: Vec<String>,
+}
+
+impl Storage {
+    /// Keeps identifiers a file names to ask about later, with the titles the file states. One
+    /// already kept for the book is left as it is.
+    pub async fn keep_item_candidates(
+        &self,
+        book_id: i64,
+        candidates: &[ItemCandidate],
+        titles: &[String],
+    ) -> Result<()> {
+        let titles = serde_json::to_string(titles)?;
+        let mut tx = self.pool().begin().await?;
+        for c in candidates {
+            sqlx::query(
+                "INSERT INTO item_candidates (book_id, scheme, value, found_in, titles)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (book_id, scheme, value) DO NOTHING",
+            )
+            .bind(book_id)
+            .bind(&c.scheme)
+            .bind(&c.value)
+            .bind(&c.found_in)
+            .bind(&titles)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// At most `limit` books in the library with candidates to ask about, those asked about least
+    /// recently first.
+    pub async fn pending_items(&self, limit: usize) -> Result<Vec<PendingItem>> {
+        let books: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT c.book_id FROM item_candidates c
+              WHERE {}
+              GROUP BY c.book_id
+              ORDER BY max(coalesce(c.tried_at, 0)), c.book_id
+              LIMIT ?",
+            super::present_sql("c.book_id")
+        ))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(books.len());
+        for book_id in books {
+            out.extend(self.pending_of(book_id).await?);
+        }
+        Ok(out)
+    }
+
+    /// The candidates kept for one book.
+    pub async fn item_candidates(&self, book_id: i64) -> Result<Vec<ItemCandidate>> {
+        Ok(self
+            .pending_of(book_id)
+            .await?
+            .map(|p| p.candidates)
+            .unwrap_or_default())
+    }
+
+    async fn pending_of(&self, book_id: i64) -> Result<Option<PendingItem>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT scheme, value, found_in, titles FROM item_candidates
+              WHERE book_id = ? ORDER BY rowid",
+        )
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let titles = serde_json::from_str(&rows[0].3).unwrap_or_default();
+        Ok(Some(PendingItem {
+            book_id,
+            candidates: rows
+                .into_iter()
+                .map(|(scheme, value, found_in, _)| ItemCandidate {
+                    scheme,
+                    value,
+                    found_in,
+                })
+                .collect(),
+            titles,
+        }))
+    }
+
+    /// Records that a provider was asked about a candidate and could not answer.
+    pub async fn tried_item_candidate(
+        &self,
+        book_id: i64,
+        scheme: &str,
+        value: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE item_candidates SET tried_at = ? WHERE book_id = ? AND scheme = ? AND value = ?",
+        )
+        .bind(now_unix())
+        .bind(book_id)
+        .bind(scheme)
+        .bind(value)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// At most `limit` books in the library with no kind that have an EPUB file on this device: in
+    /// the file store, or at a path last seen present.
+    pub async fn epub_books_without_kind(&self, limit: usize) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT b.id FROM books b
+              WHERE b.kind IS NULL AND b.removed_at IS NULL
+                AND (EXISTS (SELECT 1 FROM book_files f
+                              WHERE f.book_id = b.id AND f.format = 'epub')
+                     OR EXISTS (SELECT 1 FROM copies c JOIN copy_places p ON p.copy_id = c.id
+                                 WHERE c.book_id = b.id AND p.kind = 'path'
+                                   AND p.missing_since IS NULL
+                                   AND lower(p.ref) LIKE '%.epub'))
+              ORDER BY b.id LIMIT ?",
+        )
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// Forgets a candidate a provider answered about.
+    pub async fn drop_item_candidate(&self, book_id: i64, scheme: &str, value: &str) -> Result<()> {
+        sqlx::query("DELETE FROM item_candidates WHERE book_id = ? AND scheme = ? AND value = ?")
+            .bind(book_id)
+            .bind(scheme)
+            .bind(value)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+}
+
+/// A fold of `goes` into `stays` gives `stays` the candidates `goes` had.
+pub(super) async fn repoint_candidates(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    stays: i64,
+) -> Result<()> {
+    sqlx::query("UPDATE OR IGNORE item_candidates SET book_id = ? WHERE book_id = ?")
+        .bind(stays)
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM item_candidates WHERE book_id = ?")
+        .bind(goes)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn link_in(
     conn: &mut SqliteConnection,
     book_id: i64,

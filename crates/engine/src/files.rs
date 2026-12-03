@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::book::Book;
 use crate::copies::{CopyForm, LearnedFrom, NewCopy, NewPlace, PlaceAttach, PlaceKind, Tenure};
 use crate::error::{EngineError, Result};
+use crate::identify::FoundIdentifier;
 use crate::koreader::MatchCandidate;
 use crate::storage::{BookFile, LinkedBy, Storage};
 
@@ -23,6 +24,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub enum FileMatch {
     Sha256,
     Isbn,
+    /// A DOI or arXiv id the file names as its own, which a book in the library holds.
+    Identifier,
     Md5,
     Title,
 }
@@ -32,6 +35,7 @@ impl std::fmt::Display for FileMatch {
         match self {
             FileMatch::Sha256 => write!(f, "sha256"),
             FileMatch::Isbn => write!(f, "isbn"),
+            FileMatch::Identifier => write!(f, "identifier"),
             FileMatch::Md5 => write!(f, "md5"),
             FileMatch::Title => write!(f, "title"),
         }
@@ -52,6 +56,11 @@ pub struct FileIdentity {
     pub page_count: Option<i64>,
     pub matched: Option<(i64, FileMatch)>,
     pub candidates: Vec<MatchCandidate>,
+    /// Identifiers the file names as its own, strongest first (see `identify`): ISBNs only from
+    /// a PDF's text, an EPUB's being read when it is imported.
+    pub identifiers: Vec<FoundIdentifier>,
+    /// Titles the file states, strongest first: what a provider's record is checked against.
+    pub title_evidence: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -249,6 +258,27 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         .and_then(|i| i.title.clone())
         .or_else(|| pdf.title.clone())
         .or_else(|| stem_title(path));
+    let (identifiers, title_evidence) = match (&info, format.as_str()) {
+        (Some(info), _) => (
+            info.identifiers.clone(),
+            info.title.iter().cloned().collect(),
+        ),
+        (None, "pdf") => {
+            let owned = path.to_path_buf();
+            match tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned)).await {
+                Ok(Ok(ev)) => (ev.identifiers, ev.titles),
+                Ok(Err(d)) => {
+                    tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
+                    (Vec::new(), Vec::new())
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
+                    (Vec::new(), Vec::new())
+                }
+            }
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
 
     if let Some(existing) = storage.book_file(&sha256).await? {
         return Ok(FileIdentity {
@@ -261,6 +291,8 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
             page_count: pdf.page_count,
             matched: Some((existing.book_id, FileMatch::Sha256)),
             candidates: Vec::new(),
+            identifiers,
+            title_evidence,
         });
     }
 
@@ -270,6 +302,18 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         && let Some(id) = book.id
     {
         matched = Some((id, FileMatch::Isbn));
+    }
+    if matched.is_none() {
+        for f in identifiers.iter().filter(|f| f.scheme != "isbn") {
+            if let Some(&book) = storage
+                .books_for_identifier(f.scheme, &f.value)
+                .await?
+                .first()
+            {
+                matched = Some((book, FileMatch::Identifier));
+                break;
+            }
+        }
     }
     if matched.is_none()
         && let Some(book) = storage.find_book_by_partial_md5(&partial_md5).await?
@@ -305,6 +349,8 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         page_count: pdf.page_count,
         matched,
         candidates,
+        identifiers,
+        title_evidence,
     })
 }
 
@@ -640,8 +686,45 @@ pub async fn import(
         });
     }
 
-    let book_id = create_book_for(engine, &id).await?;
-    attach_identified(storage, book_id, &id, true, Annotations::Read).await
+    // Nothing in the library is this file: ask the owners of the identifiers it names what it
+    // is, and take a record only where its title is one the file states.
+    let answers = if id.identifiers.is_empty() {
+        crate::identify::Answers::default()
+    } else {
+        engine.ask_about(&id.identifiers, &id.title_evidence).await
+    };
+    for d in &answers.warnings {
+        tracing::debug!(diagnostic = %d, "a provider could not say what a file is");
+    }
+    let taken = answers.verified.first().map(|(_, r)| r);
+    let (book_id, created) = match taken {
+        Some(record) => match engine.home_of(record).await? {
+            Some(home) => (
+                engine.write_record(record, Some(home), None).await?.0,
+                false,
+            ),
+            None if id.format == "epub" => {
+                let made = create_book_for(engine, &id).await?;
+                (engine.write_record(record, Some(made), None).await?.0, true)
+            }
+            None => engine.write_record(record, None, None).await?,
+        },
+        None => (create_book_for(engine, &id).await?, true),
+    };
+    if id.format == "epub" {
+        engine.fill_epub_kind(book_id).await?;
+    }
+    let mut report = attach_identified(storage, book_id, &id, created, Annotations::Read).await?;
+    let settled = engine
+        .settle(
+            book_id,
+            &answers,
+            taken.map(|r| r.key.as_str()),
+            &id.title_evidence,
+        )
+        .await?;
+    report.book_id = Some(settled);
+    Ok(report)
 }
 
 async fn create_book_for(engine: &crate::Engine, id: &FileIdentity) -> Result<i64> {

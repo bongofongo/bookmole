@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 
+use bookmole::FoundIdentifier;
 use bookmole::koreader::UnmatchedSidecar;
 use bookmole::providers::ProviderId;
 use bookmole::{
@@ -1985,8 +1986,13 @@ impl From<BookFile> for BookFileDto {
 pub enum FileMatchDto {
     Sha256,
     Isbn,
+    /// A DOI or arXiv id the file names as its own, which the book holds.
+    Identifier,
     Md5,
     Title,
+    /// A rung a client's build is too old to name.
+    #[serde(other)]
+    Other,
 }
 
 impl From<FileMatch> for FileMatchDto {
@@ -1994,8 +2000,41 @@ impl From<FileMatch> for FileMatchDto {
         match m {
             FileMatch::Sha256 => FileMatchDto::Sha256,
             FileMatch::Isbn => FileMatchDto::Isbn,
+            FileMatch::Identifier => FileMatchDto::Identifier,
             FileMatch::Md5 => FileMatchDto::Md5,
             FileMatch::Title => FileMatchDto::Title,
+        }
+    }
+}
+
+/// An identifier a file names as its own, and where in the file it was read.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundIdentifierDto {
+    /// `doi`, `arxiv` or `isbn`.
+    pub scheme: String,
+    /// As the scheme normalises it.
+    pub value: String,
+    /// `xmp`, `info`, `arxiv-stamp`, `first-page`, `copyright-page` or `epub`; text, so a place a
+    /// newer engine reads still parses.
+    pub found_in: String,
+}
+
+impl From<FoundIdentifier> for FoundIdentifierDto {
+    fn from(f: FoundIdentifier) -> Self {
+        let FoundIdentifier {
+            scheme,
+            value,
+            found_in,
+        } = f;
+        FoundIdentifierDto {
+            scheme: scheme.to_string(),
+            value,
+            found_in: found_in.as_str().to_string(),
         }
     }
 }
@@ -2046,6 +2085,10 @@ pub struct FileIdentityDto {
     pub matched_by: Option<FileMatchDto>,
     #[serde(default)]
     pub candidates: Vec<MatchCandidateDto>,
+    /// Identifiers the file names as its own, strongest first. `null` from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub identifiers: Option<Vec<FoundIdentifierDto>>,
 }
 
 impl From<FileIdentity> for FileIdentityDto {
@@ -2062,6 +2105,10 @@ impl From<FileIdentity> for FileIdentityDto {
             page_count,
             matched,
             candidates,
+            identifiers,
+            // The file's own titles are checked against a provider's record below the seam; no
+            // screen shows them apart from `title`.
+            title_evidence: _,
         } = i;
         FileIdentityDto {
             path: path_str(&path),
@@ -2074,6 +2121,7 @@ impl From<FileIdentity> for FileIdentityDto {
             matched_book_id: matched.map(|(id, _)| id),
             matched_by: matched.map(|(_, m)| m.into()),
             candidates: candidates.into_iter().map(Into::into).collect(),
+            identifiers: Some(identifiers.into_iter().map(Into::into).collect()),
         }
     }
 }
@@ -2344,6 +2392,13 @@ impl From<SearchRequestDto> for SearchRequest {
 pub enum ProviderIdDto {
     OpenLibrary,
     GoogleBooks,
+    /// Answers a DOI only; never asked by a search.
+    Crossref,
+    /// Answers an arXiv id only; never asked by a search.
+    Arxiv,
+    /// A provider a client's build is too old to name. Refused where a request names it.
+    #[serde(other)]
+    Other,
 }
 
 impl From<ProviderId> for ProviderIdDto {
@@ -2351,16 +2406,27 @@ impl From<ProviderId> for ProviderIdDto {
         match p {
             ProviderId::OpenLibrary => ProviderIdDto::OpenLibrary,
             ProviderId::GoogleBooks => ProviderIdDto::GoogleBooks,
+            ProviderId::Crossref => ProviderIdDto::Crossref,
+            ProviderId::Arxiv => ProviderIdDto::Arxiv,
         }
     }
 }
 
-impl From<ProviderIdDto> for ProviderId {
-    fn from(p: ProviderIdDto) -> Self {
-        match p {
+impl TryFrom<ProviderIdDto> for ProviderId {
+    type Error = bookmole::EngineError;
+
+    fn try_from(p: ProviderIdDto) -> Result<Self, Self::Error> {
+        Ok(match p {
             ProviderIdDto::OpenLibrary => ProviderId::OpenLibrary,
             ProviderIdDto::GoogleBooks => ProviderId::GoogleBooks,
-        }
+            ProviderIdDto::Crossref => ProviderId::Crossref,
+            ProviderIdDto::Arxiv => ProviderId::Arxiv,
+            ProviderIdDto::Other => {
+                return Err(bookmole::EngineError::InvalidInput(
+                    "a provider this build does not know".into(),
+                ));
+            }
+        })
     }
 }
 
@@ -2387,13 +2453,15 @@ impl From<FieldClaim> for FieldClaimDto {
     }
 }
 
-impl From<FieldClaimDto> for FieldClaim {
-    fn from(c: FieldClaimDto) -> Self {
+impl TryFrom<FieldClaimDto> for FieldClaim {
+    type Error = bookmole::EngineError;
+
+    fn try_from(c: FieldClaimDto) -> Result<Self, Self::Error> {
         let FieldClaimDto { field, provider } = c;
-        FieldClaim {
+        Ok(FieldClaim {
             field,
-            provider: provider.into(),
-        }
+            provider: provider.try_into()?,
+        })
     }
 }
 
@@ -4469,7 +4537,12 @@ pub enum SourceDto {
     Pdf,
     Koreader,
     Goodreads,
+    Crossref,
+    Arxiv,
     User,
+    /// A source a client's build is too old to name.
+    #[serde(other)]
+    Other,
 }
 
 impl From<Source> for SourceDto {
@@ -4482,6 +4555,8 @@ impl From<Source> for SourceDto {
             Source::Pdf => SourceDto::Pdf,
             Source::KOReader => SourceDto::Koreader,
             Source::Goodreads => SourceDto::Goodreads,
+            Source::Crossref => SourceDto::Crossref,
+            Source::Arxiv => SourceDto::Arxiv,
             Source::User => SourceDto::User,
         }
     }

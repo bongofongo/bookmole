@@ -1,3 +1,5 @@
+pub mod arxiv;
+pub mod crossref;
 pub mod googlebooks;
 pub mod openlibrary;
 
@@ -10,6 +12,10 @@ use crate::error::Result;
 pub enum ProviderId {
     OpenLibrary,
     GoogleBooks,
+    /// The registration agency of most scholarly DOIs; answers a DOI only.
+    Crossref,
+    /// The preprint server; answers an arXiv id only.
+    Arxiv,
 }
 
 impl std::fmt::Display for ProviderId {
@@ -20,12 +26,28 @@ impl std::fmt::Display for ProviderId {
 
 impl ProviderId {
     /// Every provider this build knows, in the order a search lists them.
-    pub const ALL: [ProviderId; 2] = [ProviderId::OpenLibrary, ProviderId::GoogleBooks];
+    pub const ALL: [ProviderId; 4] = [
+        ProviderId::OpenLibrary,
+        ProviderId::GoogleBooks,
+        ProviderId::Crossref,
+        ProviderId::Arxiv,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             ProviderId::OpenLibrary => "openlibrary",
             ProviderId::GoogleBooks => "googlebooks",
+            ProviderId::Crossref => "crossref",
+            ProviderId::Arxiv => "arxiv",
+        }
+    }
+
+    /// Whether a search or an ISBN lookup asks it. A provider that answers only an identifier of
+    /// its own is left out of both, so a search never lists it and its state never shows there.
+    pub fn searches_books(self) -> bool {
+        match self {
+            ProviderId::OpenLibrary | ProviderId::GoogleBooks => true,
+            ProviderId::Crossref | ProviderId::Arxiv => false,
         }
     }
 
@@ -69,6 +91,18 @@ pub const PROVIDER_DEFAULTS: &[ProviderDefaults] = &[
         needs_key: true,
         kept_for: None,
     },
+    ProviderDefaults {
+        id: ProviderId::Crossref,
+        on_by_default: true,
+        needs_key: false,
+        kept_for: Some(std::time::Duration::from_secs(180 * DAY.as_secs())),
+    },
+    ProviderDefaults {
+        id: ProviderId::Arxiv,
+        on_by_default: true,
+        needs_key: false,
+        kept_for: Some(std::time::Duration::from_secs(180 * DAY.as_secs())),
+    },
 ];
 
 /// The reader's choice where made, else the default. A keyed provider is never built without a
@@ -101,6 +135,8 @@ impl From<ProviderId> for crate::storage::Source {
         match id {
             ProviderId::OpenLibrary => crate::storage::Source::OpenLibrary,
             ProviderId::GoogleBooks => crate::storage::Source::GoogleBooks,
+            ProviderId::Crossref => crate::storage::Source::Crossref,
+            ProviderId::Arxiv => crate::storage::Source::Arxiv,
         }
     }
 }
@@ -135,6 +171,50 @@ pub struct ProviderBook {
     pub book: Book,
     pub provider: ProviderId,
     pub position: usize,
+}
+
+/// One provider's record of one item, found by an identifier: the book's columns, the details
+/// beyond them, and every identifier the record names.
+#[derive(Debug, Clone)]
+pub struct ItemRecord {
+    pub provider: ProviderId,
+    /// The record's identity at its provider (`doi:…`, `arxiv:…`, `isbn:…`).
+    pub key: String,
+    /// The book's columns; ISBNs only where the record is a book's.
+    pub book: Book,
+    /// Which provider supplied each field of `book`.
+    pub claims: Vec<crate::search::FieldClaim>,
+    /// Details by CSL variable name: `container-title`, `volume`, `page`, `editor`, ...
+    pub fields: Vec<(String, String)>,
+    /// Identifiers other than ISBNs, as `(scheme, value)` normalised by their scheme.
+    pub identifiers: Vec<(String, String)>,
+}
+
+impl ItemRecord {
+    /// A record whose every field said is `provider`'s.
+    pub fn of(
+        provider: ProviderId,
+        key: String,
+        book: Book,
+        fields: Vec<(String, String)>,
+        identifiers: Vec<(String, String)>,
+    ) -> Self {
+        let claims = crate::storage::fields_said(&book)
+            .into_iter()
+            .map(|field| crate::search::FieldClaim {
+                field: field.to_string(),
+                provider,
+            })
+            .collect();
+        ItemRecord {
+            provider,
+            key,
+            book,
+            claims,
+            fields,
+            identifiers,
+        }
+    }
 }
 
 /// What a provider says about the work a result stands for. Read by ranking; never written to a
@@ -179,7 +259,7 @@ impl ProviderWork {
                 .openlibrary_key
                 .as_deref()
                 .filter(|k| k.starts_with("/works/")),
-            ProviderId::GoogleBooks => None,
+            ProviderId::GoogleBooks | ProviderId::Crossref | ProviderId::Arxiv => None,
         }
     }
 }
@@ -239,6 +319,18 @@ pub trait MetadataProvider: Send + Sync {
     fn id(&self) -> ProviderId;
     async fn search(&self, req: &SearchRequest) -> Result<Vec<ProviderBook>>;
     async fn by_isbn(&self, isbn: &str) -> Result<Option<ProviderBook>>;
+
+    /// The record a DOI names, normalised as `identifiers` normalises it; `None` when this provider
+    /// does not know it.
+    async fn by_doi(&self, _doi: &str) -> Result<Option<ItemRecord>> {
+        Ok(None)
+    }
+
+    /// The record an arXiv id names, normalised and without a version; `None` when this provider
+    /// does not know it.
+    async fn by_arxiv(&self, _arxiv: &str) -> Result<Option<ItemRecord>> {
+        Ok(None)
+    }
 
     async fn search_works(&self, req: &SearchRequest) -> Result<Vec<ProviderWork>> {
         Ok(self
@@ -306,6 +398,17 @@ impl Manners {
         Self::new(2.0, 4)
     }
 
+    /// Five lookups a second, one at a time: Crossref's published limit for a single DOI in its
+    /// public pool.
+    pub fn crossref() -> Self {
+        Self::new(5.0, 1)
+    }
+
+    /// One request every three seconds: arXiv's published limit for its API.
+    pub fn arxiv() -> Self {
+        Self::new(1.0 / 3.0, 1)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MannersState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -358,6 +461,28 @@ impl Manners {
             None => None,
         }
     }
+}
+
+/// A response's body as text, refused once it passes `cap` bytes; errors carry no URL.
+pub(crate) async fn body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+    provider: ProviderId,
+) -> Result<String> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+        if body.len() + chunk.len() > cap {
+            return Err(crate::error::EngineError::Provider {
+                provider,
+                message: "the answer is larger than any record".into(),
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| crate::error::EngineError::Provider {
+        provider,
+        message: "the answer is not text".into(),
+    })
 }
 
 pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {

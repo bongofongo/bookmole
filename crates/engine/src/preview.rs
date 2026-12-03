@@ -21,7 +21,7 @@ use crate::storage::Storage;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Most one page's content may inflate to; `Content::decode` holds every operation in memory.
-const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 /// Most content one file may inflate across pages; pages may share a stream and each decodes it
 /// again.
 const MAX_FILE_CONTENT_BYTES: usize = 128 * 1024 * 1024;
@@ -33,7 +33,7 @@ const MAX_QUADS: usize = 256;
 const MAX_FILE_QUADS: usize = 50_000;
 const MAX_GLYPHS: usize = 400_000;
 const MAX_UNMEASURED: usize = 100_000;
-const MAX_GSTATE_DEPTH: usize = 256;
+pub(crate) const MAX_GSTATE_DEPTH: usize = 256;
 /// Glyph and run visits one file's extraction may make; an annotation crossing it is
 /// `text_unavailable`.
 const MAX_EXTRACTION_WORK: usize = 50_000_000;
@@ -119,6 +119,20 @@ impl PdfScan {
 
 /// `Err` is a typed [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
 pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
+    let doc = load_untrusted(path)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_document(&doc))) {
+        Ok(scan) => Ok(scan),
+        Err(_) => Err(Diagnostic::pdf_unreadable(
+            path.to_path_buf(),
+            ErrorClass::Parse,
+            "malformed PDF",
+        )),
+    }
+}
+
+/// Loads a PDF from bytes nobody vouches for, within this module's size caps. `Err` is a typed
+/// [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
+pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagnostic> {
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
@@ -150,21 +164,18 @@ pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnos
     if doc.trailer.has(b"Encrypt") && !doc.was_encrypted() {
         return Err(Diagnostic::pdf_encrypted(path.to_path_buf()));
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_document(&doc))) {
-        Ok(scan) => Ok(scan),
-        Err(_) => Err(unreadable(ErrorClass::Parse, "malformed PDF".into())),
-    }
+    Ok(doc)
 }
 
-struct Budget {
+pub(crate) struct Budget {
     quads: usize,
     work: usize,
-    content_bytes: usize,
-    font_bytes: usize,
+    pub(crate) content_bytes: usize,
+    pub(crate) font_bytes: usize,
 }
 
 impl Budget {
-    fn new() -> Budget {
+    pub(crate) fn new() -> Budget {
         Budget {
             quads: MAX_FILE_QUADS,
             work: MAX_EXTRACTION_WORK,
@@ -309,11 +320,11 @@ fn page_annotations(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
         .collect()
 }
 
-fn deref<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Object> {
+pub(crate) fn deref<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Object> {
     doc.dereference(o).ok().map(|(_, o)| o)
 }
 
-fn string_of(o: &Object) -> Option<&[u8]> {
+pub(crate) fn string_of(o: &Object) -> Option<&[u8]> {
     match o {
         Object::String(b, _) => Some(b),
         _ => None,
@@ -321,7 +332,7 @@ fn string_of(o: &Object) -> Option<&[u8]> {
 }
 
 /// At most the first `n` bytes: cut before decoding so a string's length never sizes an allocation.
-fn head(b: &[u8], n: usize) -> &[u8] {
+pub(crate) fn head(b: &[u8], n: usize) -> &[u8] {
     &b[..b.len().min(n)]
 }
 
@@ -389,7 +400,7 @@ fn page_bounds(doc: &Document, page_id: ObjectId) -> Bounds {
     }
 }
 
-fn number(doc: &Document, o: &Object) -> Option<f64> {
+pub(crate) fn number(doc: &Document, o: &Object) -> Option<f64> {
     match deref(doc, o)? {
         Object::Integer(i) => Some(*i as f64),
         Object::Real(r) => Some(f64::from(*r)),
@@ -414,7 +425,7 @@ fn number_array(doc: &Document, o: &Object, len: usize) -> Option<Vec<f64>> {
 }
 
 /// A PDF text string: UTF-16BE or UTF-8 with a BOM, else PDFDocEncoding read as Latin-1.
-fn pdf_text(b: &[u8]) -> String {
+pub(crate) fn pdf_text(b: &[u8]) -> String {
     if let Some(rest) = b.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
             .chunks_exact(2)
@@ -538,15 +549,15 @@ struct PageGlyphs {
 }
 
 #[derive(Clone, Copy)]
-struct Mat([f64; 6]);
+pub(crate) struct Mat(pub(crate) [f64; 6]);
 
 impl Mat {
-    const ID: Mat = Mat([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    fn translate(x: f64, y: f64) -> Mat {
+    pub(crate) const ID: Mat = Mat([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    pub(crate) fn translate(x: f64, y: f64) -> Mat {
         Mat([1.0, 0.0, 0.0, 1.0, x, y])
     }
     /// `self` applied first, then `o` (row-vector convention).
-    fn then(self, o: Mat) -> Mat {
+    pub(crate) fn then(self, o: Mat) -> Mat {
         let (a, b) = (self.0, o.0);
         Mat([
             a[0] * b[0] + a[1] * b[2],
@@ -557,7 +568,7 @@ impl Mat {
             a[4] * b[1] + a[5] * b[3] + b[5],
         ])
     }
-    fn apply(self, x: f64, y: f64) -> (f64, f64) {
+    pub(crate) fn apply(self, x: f64, y: f64) -> (f64, f64) {
         (
             x * self.0[0] + y * self.0[2] + self.0[4],
             x * self.0[1] + y * self.0[3] + self.0[5],
@@ -577,7 +588,7 @@ impl FontInfo<'_> {
     };
 }
 
-enum Widths {
+pub(crate) enum Widths {
     Fixed(f64),
     Table {
         first: i64,
@@ -587,7 +598,7 @@ enum Widths {
 }
 
 impl Widths {
-    fn of(&self, code: u8) -> f64 {
+    pub(crate) fn of(&self, code: u8) -> f64 {
         match self {
             Widths::Fixed(w) => *w,
             Widths::Table {
@@ -634,47 +645,70 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
     if subtype == Some(b"Type0") {
         return FontInfo::UNMEASURED;
     }
+    let Some(widths) = font_widths(doc, dict) else {
+        return FontInfo::UNMEASURED;
+    };
+    match probed_encoding(doc, dict, budget) {
+        Ok(encoding) => FontInfo {
+            encoding,
+            widths: Some(widths),
+        },
+        Err(Refused) => FontInfo::UNMEASURED,
+    }
+}
+
+/// A simple font's advance widths, from `/Widths` or, for Courier, its one fixed width; `None`
+/// when they are not known.
+pub(crate) fn font_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
     let base = dict
         .get(b"BaseFont")
         .ok()
         .and_then(|o| deref(doc, o))
         .and_then(|o| o.as_name().ok())
         .unwrap_or(b"");
-    let widths =
-        if let Some(Object::Array(ws)) = dict.get(b"Widths").ok().and_then(|o| deref(doc, o)) {
-            let first = dict
-                .get(b"FirstChar")
-                .ok()
-                .and_then(|o| number(doc, o))
-                .filter(|n| n.is_finite())
-                .map_or(0, |n| n as i64);
-            let table: Vec<f64> = ws
-                .iter()
-                .take(256)
-                .map(|w| number(doc, w).filter(|n| n.is_finite()).unwrap_or(0.0))
-                .collect();
-            let missing = dict
-                .get(b"FontDescriptor")
-                .ok()
-                .and_then(|o| deref(doc, o))
-                .and_then(|o| o.as_dict().ok())
-                .and_then(|d| d.get(b"MissingWidth").ok())
-                .and_then(|o| number(doc, o))
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0);
-            Some(Widths::Table {
-                first,
-                widths: table,
-                missing,
-            })
-        } else if base.starts_with(b"Courier") || base.windows(8).any(|w| w == b"+Courier") {
-            Some(Widths::Fixed(600.0))
-        } else {
-            None
-        };
-    if widths.is_none() {
-        return FontInfo::UNMEASURED;
+    if let Some(Object::Array(ws)) = dict.get(b"Widths").ok().and_then(|o| deref(doc, o)) {
+        let first = dict
+            .get(b"FirstChar")
+            .ok()
+            .and_then(|o| number(doc, o))
+            .filter(|n| n.is_finite())
+            .map_or(0, |n| n as i64);
+        let table: Vec<f64> = ws
+            .iter()
+            .take(256)
+            .map(|w| number(doc, w).filter(|n| n.is_finite()).unwrap_or(0.0))
+            .collect();
+        let missing = dict
+            .get(b"FontDescriptor")
+            .ok()
+            .and_then(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"MissingWidth").ok())
+            .and_then(|o| number(doc, o))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        Some(Widths::Table {
+            first,
+            widths: table,
+            missing,
+        })
+    } else if base.starts_with(b"Courier") || base.windows(8).any(|w| w == b"+Courier") {
+        Some(Widths::Fixed(600.0))
+    } else {
+        None
     }
+}
+
+/// The file's budget would not let a font's encoding streams be inflated.
+pub(crate) struct Refused;
+
+/// A font's encoding, with every stream lopdf would inflate for it charged to the file's budget
+/// first. `Ok(None)` when lopdf cannot read the encoding.
+pub(crate) fn probed_encoding<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    budget: &mut Budget,
+) -> std::result::Result<Option<lopdf::Encoding<'a>>, Refused> {
     // Probe, under the file's budget, every stream lopdf would inflate for the encoding before it runs:
     // `/ToUnicode` when `/Encoding` is absent or the name `Identity-H`/`Identity-V`, and an `/Encoding`
     // stream. A plain name or `/Differences` dictionary inflates nothing.
@@ -707,7 +741,7 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
             }
             Err(_) => {
                 budget.font_bytes -= limit;
-                return FontInfo::UNMEASURED;
+                return Err(Refused);
             }
         }
     }
@@ -715,14 +749,13 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
     // total.
     if largest > budget.font_bytes {
         budget.font_bytes = 0;
-        return FontInfo::UNMEASURED;
+        return Err(Refused);
     }
     budget.font_bytes -= largest;
-    let encoding = dict.get_font_encoding_with_limit(doc, largest).ok();
-    FontInfo { encoding, widths }
+    Ok(dict.get_font_encoding_with_limit(doc, largest).ok())
 }
 
-fn operand(doc_ops: &[Object], i: usize) -> f64 {
+pub(crate) fn operand(doc_ops: &[Object], i: usize) -> f64 {
     let n = match doc_ops.get(i) {
         Some(Object::Integer(n)) => *n as f64,
         Some(Object::Real(r)) => f64::from(*r),
@@ -1309,6 +1342,16 @@ pub struct SyntheticPage {
 /// `lopdf`. Courier 12 is 7.2 points per character, which the tests' quad points assume.
 #[cfg(any(test, feature = "internals"))]
 pub fn synthetic_annotated_pdf(pages: &[SyntheticPage]) -> Vec<u8> {
+    synthetic_annotated_pdf_with(pages, &[], None)
+}
+
+/// [`synthetic_annotated_pdf`] with `/Info` entries and an XMP packet, as a paper carries them.
+#[cfg(any(test, feature = "internals"))]
+pub fn synthetic_annotated_pdf_with(
+    pages: &[SyntheticPage],
+    info: &[(&str, &str)],
+    xmp: Option<&str>,
+) -> Vec<u8> {
     let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
     let mut offsets: Vec<usize> = Vec::new();
     let push = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, n: usize, body: &str| {
@@ -1322,11 +1365,16 @@ pub fn synthetic_annotated_pdf(pages: &[SyntheticPage]) -> Vec<u8> {
         bases.push(next);
         next += 2 + p.annots.len();
     }
+    // The XMP packet and `/Info` follow the pages, numbered from the first number they leave.
+    let xmp_at = xmp.map(|_| next);
+    let metadata = xmp_at
+        .map(|n| format!(" /Metadata {n} 0 R"))
+        .unwrap_or_default();
     push(
         &mut out,
         &mut offsets,
         1,
-        "<< /Type /Catalog /Pages 2 0 R >>",
+        &format!("<< /Type /Catalog /Pages 2 0 R{metadata} >>"),
     );
     let kids: String = bases.iter().map(|b| format!("{b} 0 R ")).collect();
     push(
@@ -1385,14 +1433,43 @@ pub fn synthetic_annotated_pdf(pages: &[SyntheticPage]) -> Vec<u8> {
             );
         }
     }
+    if let (Some(n), Some(packet)) = (xmp_at, xmp) {
+        push(
+            &mut out,
+            &mut offsets,
+            n,
+            &format!(
+                "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{packet}\nendstream",
+                packet.len()
+            ),
+        );
+    }
+    let info_at = (!info.is_empty()).then(|| {
+        let entries: String = info
+            .iter()
+            .map(|(k, v)| {
+                let v = v
+                    .replace('\\', "\\\\")
+                    .replace('(', "\\(")
+                    .replace(')', "\\)");
+                format!(" /{k} ({v})")
+            })
+            .collect();
+        let n = offsets.len() + 1;
+        push(&mut out, &mut offsets, n, &format!("<<{entries} >>"));
+        n
+    });
     let count = offsets.len() + 1;
     let xref_at = out.len();
     out.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
     for off in &offsets {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
+    let info = info_at
+        .map(|n| format!(" /Info {n} 0 R"))
+        .unwrap_or_default();
     out.extend_from_slice(
-        format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n")
+        format!("trailer\n<< /Size {count} /Root 1 0 R{info} >>\nstartxref\n{xref_at}\n%%EOF\n")
             .as_bytes(),
     );
     out
