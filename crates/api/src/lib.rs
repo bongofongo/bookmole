@@ -2647,6 +2647,9 @@ impl Api {
             R::HighlightPositions { book_id } => {
                 Response::HighlightPositions(self.highlight_positions(book_id).await?)
             }
+            R::CountBooksOfKind { kind } => {
+                Response::Count(self.count_books_of_kind(kind.as_deref()).await?)
+            }
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2687,11 +2690,7 @@ impl Api {
     }
 
     pub async fn set_item_kind(&self, book_id: i64, kind: &str) -> ApiResult<BookDto> {
-        let fields = Book {
-            kind: Some(kind.to_owned()),
-            ..Default::default()
-        };
-        Ok(self.engine.set_book_fields(book_id, &fields).await?.into())
+        Ok(self.engine.set_item_kind(book_id, kind).await?.into())
     }
 
     pub async fn list_books_of_kind(
@@ -2701,20 +2700,17 @@ impl Api {
         sort: BookSortDto,
         offset: i64,
     ) -> ApiResult<Vec<BookDto>> {
-        let filter = BookFilter {
-            kind: Some(match kind {
-                Some(kind) => bookmole::KindFilter::Is(kind.to_owned()),
-                None => bookmole::KindFilter::NotKnown,
-            }),
-            ..BookFilterDto::default().into()
-        };
         let query = BookQuery {
             sort: sort.into(),
-            filter,
+            filter: of_kind(kind),
             limit,
             offset,
         };
         Ok(map(self.engine.list_books(&query).await?))
+    }
+
+    pub async fn count_books_of_kind(&self, kind: Option<&str>) -> ApiResult<i64> {
+        Ok(self.engine.count_books(&of_kind(kind)).await?)
     }
 
     pub async fn item_suggestions(&self, book_id: i64) -> ApiResult<Vec<ItemSuggestionDto>> {
@@ -3521,7 +3517,19 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::AcceptItemSuggestion { .. }
         | R::DismissItemSuggestion { .. }
         | R::IdentifyPending
-        | R::HighlightPositions { .. } => 8,
+        | R::HighlightPositions { .. }
+        | R::CountBooksOfKind { .. } => 8,
+    }
+}
+
+/// The library's books of one kind, or of no known kind: one filter for a page and its count.
+fn of_kind(kind: Option<&str>) -> BookFilter {
+    BookFilter {
+        kind: Some(match kind {
+            Some(kind) => bookmole::KindFilter::Is(kind.to_owned()),
+            None => bookmole::KindFilter::NotKnown,
+        }),
+        ..BookFilterDto::default().into()
     }
 }
 

@@ -334,3 +334,50 @@ fn what_identified_an_imported_file_is_ignored_by_an_older_reader_and_null_from_
     .unwrap();
     assert!(from_older.identified_by.is_none());
 }
+
+#[test]
+fn a_position_unit_a_client_does_not_know_reads_as_null_and_known_ones_round_trip() {
+    let newer: bookmole_api::HighlightPositionDto = serde_json::from_value(serde_json::json!({
+        "highlight_id": 3,
+        "page": 12,
+        "pos_kind": "audiobook_second",
+        "pos0": "61.5",
+    }))
+    .unwrap();
+    assert_eq!(newer.pos_kind, None);
+    assert_eq!(newer.pos0.as_deref(), Some("61.5"));
+
+    let known = bookmole_api::HighlightPositionDto {
+        highlight_id: 3,
+        page: Some(12),
+        pos_kind: Some(bookmole_api::PosKindDto::PdfRect),
+        pos0: Some("p12:quad:1 2 3 4".into()),
+    };
+    let json = serde_json::to_value(&known).unwrap();
+    assert_eq!(json["pos_kind"], "pdf_rect");
+    assert_eq!(
+        serde_json::from_value::<bookmole_api::HighlightPositionDto>(json).unwrap(),
+        known
+    );
+    let absent: bookmole_api::HighlightPositionDto =
+        serde_json::from_str(r#"{"highlight_id":3}"#).unwrap();
+    assert_eq!(absent.pos_kind, None);
+}
+
+#[test]
+fn whether_a_lookup_asked_anyone_is_ignored_by_an_older_reader_and_false_from_an_older_build() {
+    #[derive(Deserialize)]
+    struct Before {
+        results: Vec<serde_json::Value>,
+    }
+    let newer = bookmole_api::ItemLookupDto {
+        results: Vec::new(),
+        warnings: Vec::new(),
+        none_asked: true,
+    };
+    let read: Before = older(&newer);
+    assert!(read.results.is_empty());
+    let from_older: bookmole_api::ItemLookupDto =
+        serde_json::from_str(r#"{"results":[],"warnings":[]}"#).unwrap();
+    assert!(!from_older.none_asked);
+}

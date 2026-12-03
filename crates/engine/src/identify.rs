@@ -633,8 +633,10 @@ pub(crate) enum Asked {
     Found(Box<ItemRecord>),
     /// Every provider asked answered, and none knows it: an answer, not a failure.
     Unknown,
-    /// No provider could be asked, or every one asked failed.
+    /// Every provider asked failed, or a provider's turn was not free.
     Unanswered,
+    /// No provider that could answer is enabled.
+    Nobody,
 }
 
 /// What asking about a file's identifiers came to.
@@ -786,7 +788,7 @@ impl Engine {
         if scheme == "isbn" {
             let providers = self.providers();
             if providers.is_empty() {
-                return (Asked::Unanswered, Vec::new());
+                return (Asked::Nobody, Vec::new());
             }
             let outcome = search::lookup_isbn_result(&providers, value).await;
             // A provider that failed, or whose turn was not free, may still know it.
@@ -817,7 +819,7 @@ impl Engine {
         let asked: Vec<&Box<dyn MetadataProvider>> =
             providers.iter().filter(|p| p.id() == owner).collect();
         if asked.is_empty() {
-            return (Asked::Unanswered, Vec::new());
+            return (Asked::Nobody, Vec::new());
         }
         let mut warnings = Vec::new();
         let mut answered = false;
@@ -838,7 +840,10 @@ impl Engine {
                 }
             };
             match search::ask_provider(p.as_ref(), search::provider_deadline(), call).await {
-                Ok(Some(record)) => return (Asked::Found(Box::new(record)), warnings),
+                Ok(Some(mut record)) => {
+                    record.hold_own_identifiers_to_one();
+                    return (Asked::Found(Box::new(record)), warnings);
+                }
                 Ok(None) => answered = true,
                 Err(d) => warnings.push(d),
             }
@@ -876,7 +881,7 @@ impl Engine {
                 }
                 Asked::Found(record) => answers.unverified.push((f.clone(), *record)),
                 Asked::Unknown => answers.unknown.push(f.clone()),
-                Asked::Unanswered => answers.unanswered.push(f.clone()),
+                Asked::Unanswered | Asked::Nobody => answers.unanswered.push(f.clone()),
             }
         }
         answers
@@ -947,6 +952,9 @@ impl Engine {
         onto: Option<i64>,
         first_copy: Option<fn(i64) -> NewCopy>,
     ) -> Result<Written> {
+        let mut held = record.clone();
+        held.hold_own_identifiers_to_one();
+        let record = &held;
         let claims = crate::claimed_columns(&record.claims)?;
         let mut warnings = Vec::new();
         let mut book = record.book.clone();
@@ -1158,6 +1166,7 @@ impl Engine {
             .ok_or_else(|| EngineError::InvalidInput("not an ISBN, a DOI or an arXiv id".into()))?;
         let mut out = ItemLookup::default();
         if scheme == "isbn" {
+            out.none_asked = self.providers().is_empty();
             let outcome = self.lookup_isbn_result(&value).await?;
             out.warnings = outcome.warnings;
             for r in outcome.results {
@@ -1171,6 +1180,7 @@ impl Engine {
         }
         let (asked, warnings) = self.ask_identifier(scheme, &value, Patience::Wait).await;
         out.warnings = warnings;
+        out.none_asked = matches!(asked, Asked::Nobody);
         if let Asked::Found(record) = asked {
             let shelf_id = self.shelf_of_item(&record).await?;
             out.results.push(ItemResult {
@@ -1195,8 +1205,10 @@ impl Engine {
     /// ([`Engine::landing`]), else as a new book with a first copy, as
     /// [`Engine::save_book_unrecorded`] makes one. Its identifiers are linked and join the books
     /// holding them where a join may be made, its details written, each field stamped with its
-    /// provider. Saving it twice makes one book.
+    /// provider. Saving it twice makes one book. A record whose own identifiers are not one
+    /// record's is refused ([`ItemRecord::check_own_identifiers`]).
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
+        record.check_own_identifiers()?;
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
         let written = match self.landing(record, None, true).await? {
@@ -1248,9 +1260,24 @@ impl Engine {
     }
 
     /// Sets a suggestion aside for good; the same record offered again stays dismissed. Whether
-    /// it stood.
+    /// it stood until now; not found where there is no such suggestion.
     pub async fn dismiss_item_suggestion(&self, suggestion_id: i64) -> Result<bool> {
+        if self.storage.item_suggestion(suggestion_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("suggestion {suggestion_id}")));
+        }
         self.storage.dismiss_item_suggestion(suggestion_id).await
+    }
+
+    /// Sets what kind of item a book is, as the reader's: no provider's kind replaces it. A kind
+    /// cannot be cleared, and a book in Recently deleted is not changed.
+    pub async fn set_item_kind(&self, book_id: i64, kind: &str) -> Result<Book> {
+        let kind = crate::kinds::normalise(kind)?;
+        self.refuse_removed(book_id).await?;
+        let fields = Book {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        self.set_book_fields(book_id, &fields).await
     }
 
     /// Sets one detail of an item as the reader's: no provider's value replaces it. A detail
@@ -1316,6 +1343,8 @@ pub struct ItemLookup {
     /// At most one: the identifier's record.
     pub results: Vec<ItemResult>,
     pub warnings: Vec<Diagnostic>,
+    /// No provider that could answer is enabled, so nothing was asked.
+    pub none_asked: bool,
 }
 
 #[derive(Debug, Clone)]

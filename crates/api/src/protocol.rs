@@ -1531,7 +1531,7 @@ pub enum Request {
         id: i64,
     },
     /// Sets an offered record aside for good; offered again, it stays dismissed. Answered with
-    /// `Bool`: whether it stood.
+    /// `Bool`: whether it stood until now. No such offer is `NotFound`.
     DismissItemSuggestion {
         id: i64,
     },
@@ -1543,6 +1543,12 @@ pub enum Request {
     /// the position as stored. In `ListHighlights` order. Answered with `HighlightPositions`.
     HighlightPositions {
         book_id: i64,
+    },
+    /// How many of the library's books `ListBooksOfKind` pages for `kind`, by the same filter;
+    /// `null` is the books whose kind nobody has said. Answered with `Count`.
+    CountBooksOfKind {
+        #[serde(default)]
+        kind: Option<String>,
     },
 }
 

@@ -9843,7 +9843,8 @@ pub struct ItemResultDto {
 }
 
 /// What looking an identifier up found: at most one result. An identifier no provider knows is
-/// an empty `results`, not an error; a provider that failed is in `warnings`.
+/// an empty `results`, not an error; a provider that failed is in `warnings`; and where no
+/// provider that could answer is enabled, `none_asked` is set.
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -9853,12 +9854,20 @@ pub struct ItemResultDto {
 pub struct ItemLookupDto {
     pub results: Vec<ItemResultDto>,
     pub warnings: Vec<DiagnosticDto>,
+    /// Absent from an older engine's answer, and read as `false` there.
+    #[serde(default)]
+    pub none_asked: bool,
 }
 
 impl From<bookmole::ItemLookup> for ItemLookupDto {
     fn from(l: bookmole::ItemLookup) -> Self {
-        let bookmole::ItemLookup { results, warnings } = l;
+        let bookmole::ItemLookup {
+            results,
+            warnings,
+            none_asked,
+        } = l;
         ItemLookupDto {
+            none_asked,
             results: results
                 .into_iter()
                 .map(|r| {
@@ -10031,12 +10040,23 @@ pub struct HighlightPositionDto {
     pub highlight_id: i64,
     #[serde(default)]
     pub page: Option<i64>,
-    #[serde(default)]
+    /// A unit this build does not know reads as `null`.
+    #[serde(default, deserialize_with = "known_or_none")]
     pub pos_kind: Option<PosKindDto>,
     /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,
     /// the marked quads or rectangle in PDF points.
     #[serde(default)]
     pub pos0: Option<String>,
+}
+
+/// A value a client's build can read, or `None` where it names something newer.
+fn known_or_none<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 impl From<bookmole::HighlightPosition> for HighlightPositionDto {
