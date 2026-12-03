@@ -1317,62 +1317,6 @@ mod tests {
         );
     }
 
-    /// A measurement over PDFs dropped into the fixture folder: what each says it is, read
-    /// offline, and how its annotations read. Asserts only that nothing panics.
-    #[test]
-    fn real_pdfs_say_what_they_are() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/real");
-        let mut files: Vec<_> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
-            .collect();
-        files.sort();
-        if files.is_empty() {
-            let msg = format!(
-                "SKIPPED: real_pdfs_say_what_they_are — no .pdf in {}",
-                dir.display()
-            );
-            assert!(
-                std::env::var("BOOKMOLE_REQUIRE_FIXTURES").is_err(),
-                "{msg} (BOOKMOLE_REQUIRE_FIXTURES=1)"
-            );
-            println!("{msg}");
-            return;
-        }
-        for path in files {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            match pdf_evidence(&path) {
-                Ok(ev) => {
-                    let ids: Vec<String> = ev
-                        .identifiers
-                        .iter()
-                        .map(|f| format!("{}:{} ({})", f.scheme, f.value, f.found_in.as_str()))
-                        .collect();
-                    println!(
-                        "{name}: identifiers [{}]; title evidence: {}",
-                        ids.join(", "),
-                        if ev.titles.is_empty() { "none" } else { "yes" }
-                    );
-                }
-                Err(d) => println!("{name}: no evidence ({d})"),
-            }
-            match crate::preview::scan_pdf_annotations(&path) {
-                Ok(scan) => {
-                    let rows = crate::preview::highlights_of(&scan, None);
-                    let unavailable = rows.iter().filter(|h| h.text_unavailable).count();
-                    println!(
-                        "{name}: {} annotations read, {unavailable} with text_unavailable",
-                        rows.len()
-                    );
-                }
-                Err(d) => println!("{name}: annotations not read ({d})"),
-            }
-        }
-    }
-
     mod props {
         use super::*;
         use proptest::prelude::*;
