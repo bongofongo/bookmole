@@ -46,11 +46,13 @@ pub(crate) fn registry() -> Result<Registry> {
             // Covers no provider can give back; every device fetches them unasked.
             .file_fetched("reader_cover", Fetch::Automatic)
             .file_fetched("file_cover", Fetch::Automatic)
+            // A row's fields are sent in this order, and a device may catch up between two: a
+            // removal's token goes first (`removals::keep_folds_shown`).
+            .field("removal_token")
             .field("removed_at")
             .field("held_isbn")
             .field("rescued_from")
             .field("kind")
-            .field("removal_token")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
