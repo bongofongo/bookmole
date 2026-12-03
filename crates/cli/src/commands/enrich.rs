@@ -160,6 +160,7 @@ fn flag_of(field: &str) -> Option<&'static str> {
         "subjects" => "subject",
         "series" => "series",
         "series_index" => "series-index",
+        "kind" => "kind",
         _ => return None,
     })
 }
@@ -203,6 +204,10 @@ pub struct SetArgs {
     pub subjects: Vec<String>,
     #[arg(long)]
     pub series: Option<String>,
+    /// What kind of item it is: book, paper, chapter, article, essay, poem, thesis, report, or
+    /// a word of your own
+    #[arg(long)]
+    pub kind: Option<String>,
     /// Fractional is fine. Refused when the book is in no series and `--series` is not given.
     #[arg(long = "series-index")]
     pub series_index: Option<f64>,
@@ -231,6 +236,11 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         subjects: args.subjects.clone(),
         series: args.series.clone(),
         series_index: args.series_index,
+        kind: args
+            .kind
+            .as_deref()
+            .map(bookmole::kinds::normalise)
+            .transpose()?,
         ..Default::default()
     };
     if let Some(raw) = &args.isbn {
@@ -323,6 +333,7 @@ fn changed(fields: &Book) -> Vec<(&'static str, String)> {
     );
     push("series", fields.series.clone());
     push("series_index", fields.series_index.map(series_index_text));
+    push("kind", fields.kind.clone());
     out
 }
 
@@ -406,6 +417,7 @@ mod tests {
             "subjects",
             "series",
             "series_index",
+            "kind",
         ] {
             let flag = flag_of(field).unwrap_or_else(|| panic!("{field} has no `set` flag"));
             assert!(
