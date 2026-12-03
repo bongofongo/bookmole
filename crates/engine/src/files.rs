@@ -304,10 +304,12 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         matched = Some((id, FileMatch::Isbn));
     }
     if matched.is_none() {
-        for f in identifiers.iter().filter(|f| f.scheme != "isbn") {
-            if let Some(&book) = storage.books_holding_own(f.scheme, &f.value).await?.first() {
-                matched = Some((book, FileMatch::Identifier));
-                break;
+        'named: for f in identifiers.iter().filter(|f| f.scheme != "isbn") {
+            for (book, source, held) in storage.identifier_holders(f.scheme, &f.value).await? {
+                if crate::identify::file_is_holder(f, &title_evidence, &source, held.as_deref()) {
+                    matched = Some((book, FileMatch::Identifier));
+                    break 'named;
+                }
             }
         }
     }
@@ -709,7 +711,7 @@ pub async fn import(
             };
             // A record that cannot be written does not keep the file out: the item is made from
             // the file, and the identifier is asked about again later.
-            match engine.write_record(&record, onto, None, false).await {
+            match engine.write_record(&record, onto, None).await {
                 Ok(written) => {
                     taken = Some(record.key);
                     let created = if onto.is_some() {
@@ -734,11 +736,10 @@ pub async fn import(
     if id.format == "epub" {
         engine.fill_epub_kind(book_id).await?;
     }
-    let mut report = attach_identified(storage, book_id, &id, created, Annotations::Read).await?;
-    let settled = engine
+    let report = attach_identified(storage, book_id, &id, created, Annotations::Read).await?;
+    engine
         .settle(book_id, &answers, taken.as_deref(), &id.title_evidence)
         .await?;
-    report.book_id = Some(settled);
     Ok(report)
 }
 

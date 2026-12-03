@@ -50,7 +50,7 @@ impl OpenLibraryProvider {
                 message: "asked to wait; not asked again yet".into(),
             });
         }
-        self.manners.wait_turn().await;
+        self.manners.turn(ProviderId::OpenLibrary).await?;
         let resp = self
             .client
             .get(url)

@@ -93,7 +93,7 @@ impl GoogleBooksProvider {
                 message: "asked to wait; not asked again yet".into(),
             });
         }
-        self.manners.wait_turn().await;
+        self.manners.turn(ProviderId::GoogleBooks).await?;
         let resp = self.client.get(url).send().await.map_err(scrubbed)?;
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
