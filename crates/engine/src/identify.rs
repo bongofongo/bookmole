@@ -243,20 +243,24 @@ fn title_forms(title: &str) -> Vec<String> {
     forms
 }
 
-/// Whether `record` is the file's: its title is one of the titles the file states, by the same
-/// measure that decides two books are one. A file stating no title verifies nothing.
+/// Whether two titles name one work, by the same measure that decides two books are one: whole,
+/// or before a subtitle's colon.
+pub(crate) fn titles_agree(a: &str, b: &str) -> bool {
+    let (ours, theirs) = (title_forms(a), title_forms(b));
+    ours.iter().any(|o| {
+        theirs
+            .iter()
+            .any(|t| matching::title_similarity(o, t) >= matching::AUTO_MATCH)
+    })
+}
+
+/// Whether `record` is the file's: its title is one of the titles the file states. A file
+/// stating no title verifies nothing.
 pub(crate) fn verified(record: &ItemRecord, titles: &[String]) -> bool {
     let Some(theirs) = record.book.title.as_deref() else {
         return false;
     };
-    let theirs = title_forms(theirs);
-    titles.iter().any(|t| {
-        title_forms(t).iter().any(|ours| {
-            theirs
-                .iter()
-                .any(|th| matching::title_similarity(th, ours) >= matching::AUTO_MATCH)
-        })
-    })
+    titles.iter().any(|t| titles_agree(theirs, t))
 }
 
 /// A record as `item_suggestions` keeps it.
@@ -277,6 +281,8 @@ struct Kept {
     fields: Vec<(String, String)>,
     #[serde(default)]
     identifiers: Vec<(String, String)>,
+    #[serde(default)]
+    related: Vec<(String, String)>,
 }
 
 pub(crate) fn encode(record: &ItemRecord) -> Result<String> {
@@ -294,6 +300,7 @@ pub(crate) fn encode(record: &ItemRecord) -> Result<String> {
         isbn_13: b.isbn_13.clone(),
         fields: record.fields.clone(),
         identifiers: record.identifiers.clone(),
+        related: record.related.clone(),
     })?)
 }
 
@@ -319,19 +326,34 @@ pub(crate) fn decode(s: &ItemSuggestion) -> Result<ItemRecord> {
         isbn_13: k.isbn_13.as_deref().and_then(normalize_isbn),
         ..Default::default()
     };
-    let identifiers = k
-        .identifiers
-        .into_iter()
-        .filter_map(|(scheme, value)| identifiers::normalise(&scheme, &value).map(|v| (scheme, v)))
-        .collect();
+    let normal = |ids: Vec<(String, String)>| -> Vec<(String, String)> {
+        ids.into_iter()
+            .filter_map(|(scheme, value)| {
+                identifiers::normalise(&scheme, &value).map(|v| (scheme, v))
+            })
+            .collect()
+    };
     Ok(ItemRecord::of(
         provider,
         s.key.clone(),
         book,
         k.fields,
-        identifiers,
-    ))
+        normal(k.identifiers),
+    )
+    .with_related(normal(k.related)))
 }
+
+/// Whether asking may wait for a provider's turn. Adding a file does not: a provider whose turn
+/// is further off than [`IMPATIENT_WAIT`] is not asked, and what it would have been asked waits
+/// for [`Engine::identify_pending`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Patience {
+    Wait,
+    NoWait,
+}
+
+/// The longest wait for a provider's turn that adding a file takes.
+const IMPATIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What asking about one identifier came to.
 #[derive(Debug)]
@@ -351,6 +373,8 @@ pub(crate) struct Answers {
     pub unverified: Vec<(FoundIdentifier, ItemRecord)>,
     pub unknown: Vec<FoundIdentifier>,
     pub unanswered: Vec<FoundIdentifier>,
+    /// Not asked about: a record the file bears out names it already.
+    pub covered: Vec<FoundIdentifier>,
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -358,8 +382,14 @@ impl Answers {
     fn covers(&self, f: &FoundIdentifier) -> bool {
         self.verified
             .iter()
-            .chain(&self.unverified)
             .any(|(_, r)| holds(r, f.scheme, &f.value))
+    }
+
+    /// Takes back the record of `f` that was to be the item's, whose write failed: `f` waits to
+    /// be asked about again.
+    pub(crate) fn unwrite(&mut self, f: &FoundIdentifier) {
+        self.verified.retain(|(g, _)| g != f);
+        self.unanswered.push(f.clone());
     }
 }
 
@@ -373,6 +403,7 @@ fn holds(record: &ItemRecord, scheme: &str, value: &str) -> bool {
         _ => record
             .identifiers
             .iter()
+            .chain(&record.related)
             .any(|(s, v)| s == scheme && v == value),
     }
 }
@@ -407,6 +438,16 @@ fn file_source(f: &FoundIdentifier) -> Source {
     }
 }
 
+/// What writing a record did.
+#[derive(Debug)]
+pub(crate) struct Written {
+    /// The book that holds the record now.
+    pub book_id: i64,
+    pub created: bool,
+    /// Details and identifiers left out.
+    pub warnings: Vec<Diagnostic>,
+}
+
 /// What the work of identifying items did.
 #[derive(Debug, Default)]
 pub struct IdentifyReport {
@@ -427,6 +468,7 @@ impl Engine {
         &self,
         scheme: &str,
         value: &str,
+        patience: Patience,
     ) -> (Asked, Vec<Diagnostic>) {
         if scheme == "isbn" {
             let providers = self.providers();
@@ -466,6 +508,13 @@ impl Engine {
         let mut warnings = Vec::new();
         let mut answered = false;
         for p in asked {
+            let off = p.manners().map_or(
+                std::time::Duration::ZERO,
+                crate::providers::Manners::wait_before_turn,
+            );
+            if patience == Patience::NoWait && off > IMPATIENT_WAIT {
+                continue;
+            }
             let call = async {
                 match &arxiv {
                     Some(id) => p.by_arxiv(id).await,
@@ -491,13 +540,19 @@ impl Engine {
     /// Asks about a file's identifiers, strongest first, and checks each record found against
     /// the titles the file states. An identifier a record already found names is not asked
     /// about again.
-    pub(crate) async fn ask_about(&self, found: &[FoundIdentifier], titles: &[String]) -> Answers {
+    pub(crate) async fn ask_about(
+        &self,
+        found: &[FoundIdentifier],
+        titles: &[String],
+        patience: Patience,
+    ) -> Answers {
         let mut answers = Answers::default();
         for f in found.iter().take(MOST_ASKED) {
             if answers.covers(f) {
+                answers.covered.push(f.clone());
                 continue;
             }
-            let (asked, warnings) = self.ask_identifier(f.scheme, &f.value).await;
+            let (asked, warnings) = self.ask_identifier(f.scheme, &f.value, patience).await;
             answers.warnings.extend(warnings);
             match asked {
                 Asked::Found(record) if verified(&record, titles) => {
@@ -515,12 +570,7 @@ impl Engine {
     /// the one holding one of its ISBNs.
     pub(crate) async fn home_of(&self, record: &ItemRecord) -> Result<Option<i64>> {
         for (scheme, value) in &record.identifiers {
-            if let Some(&id) = self
-                .storage
-                .books_for_identifier(scheme, value)
-                .await?
-                .first()
-            {
+            if let Some(&id) = self.storage.books_holding_own(scheme, value).await?.first() {
                 return Ok(Some(id));
             }
         }
@@ -539,16 +589,28 @@ impl Engine {
     }
 
     /// Writes a record onto `onto`, or where [`Storage::write_item_record`] puts it, with its
-    /// provider's provenance; a value the user gave stays. Returns the book that holds it.
+    /// provider's provenance; a value the user gave stays. The identifiers its relations name
+    /// are linked as the relation's unless `confirmed` (the reader took the record). A detail or
+    /// identifier the library cannot hold is left out and said in the warnings.
     pub(crate) async fn write_record(
         &self,
         record: &ItemRecord,
         onto: Option<i64>,
         first_copy: Option<fn(i64) -> NewCopy>,
-    ) -> Result<(i64, bool)> {
+        confirmed: bool,
+    ) -> Result<Written> {
         let claims = crate::claimed_columns(&record.claims)?;
+        let mut warnings = Vec::new();
         let mut book = record.book.clone();
-        crate::kinds::normalise_in(&mut book)?;
+        if crate::kinds::normalise_in(&mut book).is_err() {
+            book.kind = None;
+            warnings.push(Diagnostic::provider_record_trimmed(
+                record.provider,
+                "kind".into(),
+            ));
+        }
+        let relation = crate::providers::relation_source(record.provider);
+        let source: Source = record.provider.into();
         let written = self
             .storage
             .write_item_record(
@@ -557,7 +619,13 @@ impl Engine {
                     claims: &claims,
                     fields: &record.fields,
                     identifiers: &record.identifiers,
-                    source: record.provider.into(),
+                    related: &record.related,
+                    source,
+                    related_source: if confirmed {
+                        source.as_str()
+                    } else {
+                        &relation
+                    },
                 },
                 onto,
                 first_copy,
@@ -568,7 +636,20 @@ impl Engine {
         }
         self.remove_cover_files(&written.joined.orphaned_covers)
             .await;
-        Ok((written.book_id, written.created))
+        warnings.extend(
+            written
+                .skipped
+                .into_iter()
+                .map(|field| Diagnostic::provider_record_trimmed(record.provider, field)),
+        );
+        for d in &warnings {
+            tracing::debug!(diagnostic = %d, "a provider's record was written in part");
+        }
+        Ok(Written {
+            book_id: written.book_id,
+            created: written.created,
+            warnings,
+        })
     }
 
     /// What follows asking about a file's identifiers, once the item it went to is `book_id`:
@@ -599,7 +680,9 @@ impl Engine {
                 tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item was not kept as a suggestion");
             }
         }
-        for f in &answers.unknown {
+        // The file's own word: an identifier it declares joins whether a provider knows it or a
+        // record taken names it only by a relation.
+        for f in answers.unknown.iter().chain(&answers.covered) {
             if f.scheme == "isbn" || !f.found_in.is_declared() {
                 continue;
             }
@@ -654,8 +737,28 @@ impl Engine {
                         .await?;
                 }
             }
-            let answers = self.ask_about(&found, &pending.titles).await;
+            let mut answers = self
+                .ask_about(&found, &pending.titles, Patience::Wait)
+                .await;
             report.warnings.extend(answers.warnings.iter().cloned());
+            let mut book_id = pending.book_id;
+            let mut taken = None;
+            if let Some((f, record)) = answers.verified.first().cloned() {
+                match self.write_record(&record, Some(book_id), None, false).await {
+                    Ok(written) => {
+                        book_id = written.book_id;
+                        report.warnings.extend(written.warnings);
+                        report.identified.push(book_id);
+                        taken = Some(record.key);
+                    }
+                    Err(e) => {
+                        tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item could not be written; asked again later");
+                        answers.unwrite(&f);
+                    }
+                }
+            }
+            // Only now is it known which were answered: a candidate goes once what answered it is
+            // written, and one whose answer could not be written stays.
             for f in &found {
                 if answers.unanswered.contains(f) {
                     self.storage
@@ -666,12 +769,6 @@ impl Engine {
                         .drop_item_candidate(pending.book_id, f.scheme, &f.value)
                         .await?;
                 }
-            }
-            let mut book_id = pending.book_id;
-            let taken = answers.verified.first().map(|(_, r)| r.key.clone());
-            if let Some((_, record)) = answers.verified.first() {
-                book_id = self.write_record(record, Some(book_id), None).await?.0;
-                report.identified.push(book_id);
             }
             // Its unanswered candidates are kept already, with the time they were tried.
             let rest = Answers {
@@ -731,7 +828,7 @@ impl Engine {
             }
             return Ok(out);
         }
-        let (asked, warnings) = self.ask_identifier(scheme, &value).await;
+        let (asked, warnings) = self.ask_identifier(scheme, &value, Patience::Wait).await;
         out.warnings = warnings;
         if let Asked::Found(record) = asked {
             let shelf_id = self.shelf_of_item(&record).await?;
@@ -747,12 +844,7 @@ impl Engine {
     /// by its ISBNs.
     pub async fn shelf_of_item(&self, record: &ItemRecord) -> Result<Option<i64>> {
         for (scheme, value) in &record.identifiers {
-            if let Some(&id) = self
-                .storage
-                .books_for_identifier(scheme, value)
-                .await?
-                .first()
-            {
+            if let Some(&id) = self.storage.books_holding_own(scheme, value).await?.first() {
                 return Ok(Some(id));
             }
         }
@@ -767,7 +859,10 @@ impl Engine {
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
-        let (id, _) = self.write_record(record, None, Some(first_copy)).await?;
+        let id = self
+            .write_record(record, None, Some(first_copy), false)
+            .await?
+            .book_id;
         self.storage
             .get_book(id)
             .await?
@@ -795,9 +890,10 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("suggestion {suggestion_id}")))?;
         self.refuse_removed(suggestion.book_id).await?;
         let record = decode(&suggestion)?;
-        let (book_id, _) = self
-            .write_record(&record, Some(suggestion.book_id), None)
-            .await?;
+        let book_id = self
+            .write_record(&record, Some(suggestion.book_id), None, true)
+            .await?
+            .book_id;
         self.storage.delete_item_suggestion(suggestion_id).await?;
         for (scheme, value) in &record.identifiers {
             self.storage
@@ -838,6 +934,7 @@ fn isbn_record(r: search::RankedResult, isbn: &str) -> ItemRecord {
         claims,
         fields: Vec::new(),
         identifiers: Vec::new(),
+        related: Vec::new(),
     }
 }
 
@@ -966,7 +1063,8 @@ mod tests {
             },
             vec![("volume".into(), "12".into())],
             vec![("doi".into(), "10.5555/x".into())],
-        );
+        )
+        .with_related(vec![("arxiv".into(), "2401.00001".into())]);
         let kept = ItemSuggestion {
             id: 1,
             book_id: 1,
@@ -980,6 +1078,7 @@ mod tests {
         assert_eq!(back.book.authors, r.book.authors);
         assert_eq!(back.fields, r.fields);
         assert_eq!(back.identifiers, r.identifiers);
+        assert_eq!(back.related, r.related);
         assert_eq!(back.claims, r.claims);
         let newer = ItemSuggestion {
             provider: "somewhere-new".into(),

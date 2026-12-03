@@ -186,8 +186,12 @@ pub struct ItemRecord {
     pub claims: Vec<crate::search::FieldClaim>,
     /// Details by CSL variable name: `container-title`, `volume`, `page`, `editor`, ...
     pub fields: Vec<(String, String)>,
-    /// Identifiers other than ISBNs, as `(scheme, value)` normalised by their scheme.
+    /// The record's own identifiers (the one it was found by, and those of the same record),
+    /// as `(scheme, value)` normalised by their scheme; ISBNs are `book`'s.
     pub identifiers: Vec<(String, String)>,
+    /// Identifiers the record names for another form of the same work (a preprint's published
+    /// DOI): only the record says so, so they make two items one only where their titles agree.
+    pub related: Vec<(String, String)>,
 }
 
 impl ItemRecord {
@@ -213,8 +217,49 @@ impl ItemRecord {
             claims,
             fields,
             identifiers,
+            related: Vec::new(),
         }
     }
+
+    pub fn with_related(mut self, related: Vec<(String, String)>) -> Self {
+        self.related = related;
+        self
+    }
+}
+
+/// The source an identifier named only in a provider's relations is linked as.
+pub fn relation_source(provider: ProviderId) -> String {
+    format!("{}{RELATION_SUFFIX}", provider.as_str())
+}
+
+/// What ends the source of an identifier named only in a provider's relations.
+pub const RELATION_SUFFIX: &str = "-relation";
+
+/// Text from a provider as one line: control characters and runs of space become one space,
+/// and at most `max` bytes are kept, cut at a character. `None` when nothing is left.
+pub(crate) fn bounded(text: &str, max: usize) -> Option<String> {
+    let mut out = String::new();
+    for word in text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+    {
+        if out.len() >= max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.len() > max {
+        let mut end = max;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.truncate(out.trim_end().len());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// What a provider says about the work a result stands for. Read by ranking; never written to a
@@ -415,6 +460,28 @@ impl Manners {
 
     fn limited(&self) -> bool {
         self.per_second.is_finite() && self.per_second > 0.0
+    }
+
+    /// How long a request made now would wait for its turn; zero when one is free. Takes no
+    /// turn.
+    pub fn wait_before_turn(&self) -> std::time::Duration {
+        if !self.limited() {
+            return std::time::Duration::ZERO;
+        }
+        let s = self.lock();
+        let mut tokens = s.tokens;
+        if let Some(last) = s.refilled {
+            let gained = tokio::time::Instant::now()
+                .duration_since(last)
+                .as_secs_f64()
+                * self.per_second;
+            tokens = (tokens + gained).min(self.burst);
+        }
+        if tokens >= 1.0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs_f64((1.0 - tokens) / self.per_second)
+        }
     }
 
     pub async fn wait_turn(&self) {
@@ -648,6 +715,38 @@ mod tests {
         assert_eq!(idle.elapsed(), std::time::Duration::ZERO);
         m.wait_turn().await;
         assert!(idle.elapsed() >= std::time::Duration::from_millis(999));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_before_a_turn_is_said_without_taking_one() {
+        let m = Manners::arxiv();
+        assert_eq!(m.wait_before_turn(), std::time::Duration::ZERO);
+        assert_eq!(
+            m.wait_before_turn(),
+            std::time::Duration::ZERO,
+            "nothing taken"
+        );
+        m.wait_turn().await;
+        let left = m.wait_before_turn();
+        assert!(left > std::time::Duration::from_secs(2), "{left:?}");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(m.wait_before_turn(), std::time::Duration::ZERO);
+        assert_eq!(
+            Manners::unlimited().wait_before_turn(),
+            std::time::Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn provider_text_is_one_bounded_line() {
+        assert_eq!(bounded("  a\u{0}b\n\tc  ", 64).as_deref(), Some("a b c"));
+        assert_eq!(bounded("\u{7}\u{1b} ", 64), None);
+        assert_eq!(bounded("Middlemarch", 6).as_deref(), Some("Middle"));
+        assert_eq!(bounded("é".repeat(10).as_str(), 5).as_deref(), Some("éé"));
+        assert_eq!(
+            bounded(&"word ".repeat(100_000), 32).map(|s| s.len()),
+            Some(32)
+        );
     }
 
     #[tokio::test(start_paused = true)]

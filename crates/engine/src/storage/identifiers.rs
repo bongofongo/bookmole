@@ -105,6 +105,25 @@ impl Storage {
         Ok(done.rows_affected() > 0)
     }
 
+    /// The books in the library holding the identifier as their own: not only because a
+    /// provider's relation names it. Ascending.
+    pub async fn books_holding_own(&self, scheme: &str, value: &str) -> Result<Vec<i64>> {
+        let Some(value) = identifiers::normalise(scheme, value) else {
+            return Ok(Vec::new());
+        };
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT i.book_id FROM item_identifiers i
+              WHERE i.scheme = ? AND i.value = ? AND i.source NOT LIKE '%' || ? AND {}
+              ORDER BY i.book_id",
+            super::present_sql("i.book_id")
+        ))
+        .bind(scheme)
+        .bind(value)
+        .bind(crate::providers::RELATION_SUFFIX)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// The books in the library, not in Recently deleted, that hold the identifier, ascending.
     pub async fn books_for_identifier(&self, scheme: &str, value: &str) -> Result<Vec<i64>> {
         let Some(value) = identifiers::normalise(scheme, value) else {
@@ -300,6 +319,20 @@ pub(crate) async fn link_in(
     value: &str,
     source: Source,
 ) -> Result<Vec<(&'static str, String)>> {
+    link_in_as(conn, book_id, scheme, value, source.as_str()).await
+}
+
+/// [`link_in`] with the source as written: a provider's relation source
+/// ([`crate::providers::relation_source`]) included. An identifier a book holds only by a
+/// relation takes the source of any later link that is not one, which is how the reader or the
+/// file confirms it.
+pub(crate) async fn link_in_as(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    scheme: &str,
+    value: &str,
+    source: &str,
+) -> Result<Vec<(&'static str, String)>> {
     let Some(found) = identifiers::scheme(scheme) else {
         return Err(EngineError::InvalidInput(format!(
             "no identifier scheme is named {scheme:?}"
@@ -323,14 +356,17 @@ pub(crate) async fn link_in(
     for (scheme, value) in &all {
         sqlx::query(
             "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (book_id, scheme, value) DO NOTHING",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (book_id, scheme, value) DO UPDATE SET source = excluded.source
+              WHERE item_identifiers.source LIKE '%' || ?6
+                AND excluded.source NOT LIKE '%' || ?6",
         )
         .bind(book_id)
         .bind(scheme)
         .bind(value)
-        .bind(source.as_str())
+        .bind(source)
         .bind(now)
+        .bind(crate::providers::RELATION_SUFFIX)
         .execute(&mut *conn)
         .await?;
     }
@@ -411,6 +447,21 @@ pub(crate) fn isbns_differ(a: &Isbns, b: &Isbns) -> bool {
 /// A fold of `goes` into `stays` gives `stays` the identifiers `goes` had; one both hold stays
 /// once.
 pub(super) async fn repoint(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
+    // One both hold keeps the stronger word for it: a relation's gives way to any other.
+    sqlx::query(
+        "UPDATE item_identifiers AS s
+            SET source = (SELECT g.source FROM item_identifiers g
+                           WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value)
+          WHERE s.book_id = ?1 AND s.source LIKE '%' || ?3
+            AND EXISTS (SELECT 1 FROM item_identifiers g
+                         WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value
+                           AND g.source NOT LIKE '%' || ?3)",
+    )
+    .bind(stays)
+    .bind(goes)
+    .bind(crate::providers::RELATION_SUFFIX)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("UPDATE OR IGNORE item_identifiers SET book_id = ? WHERE book_id = ?")
         .bind(stays)
         .bind(goes)

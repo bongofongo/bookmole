@@ -8,7 +8,7 @@ use reqwest::Client;
 
 use super::{
     ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest, body_capped,
-    retry_after, year_of_date,
+    bounded, retry_after, year_of_date,
 };
 use crate::book::Book;
 use crate::error::{EngineError, Result};
@@ -22,9 +22,15 @@ const MAX_FEED_BYTES: usize = 1024 * 1024;
 /// Most entries looked at in one answer; one is asked for.
 const MAX_ENTRIES: usize = 4;
 /// Most authors read from one entry.
-const MAX_AUTHORS: usize = 500;
+const MAX_AUTHORS: usize = 200;
 /// Longest abstract kept, in bytes.
 const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+/// Longest title kept, in bytes.
+const MAX_TITLE_BYTES: usize = 1024;
+/// Longest author name kept, in bytes.
+const MAX_NAME_BYTES: usize = 256;
+/// Longest journal reference kept, in bytes.
+const MAX_REFERENCE_BYTES: usize = 512;
 
 pub struct ArxivProvider {
     client: Client,
@@ -103,17 +109,6 @@ fn entry_id(raw: &str) -> Option<String> {
     identifiers::normalise_arxiv(rest)
 }
 
-fn cut(mut text: String, max: usize) -> String {
-    if text.len() > max {
-        let mut end = max;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
-}
-
 /// The record of the entry for `asked` in an Atom answer; `None` when the answer holds none, or
 /// only an error entry.
 pub(crate) fn record_of(feed: &str, asked: &str) -> Option<ItemRecord> {
@@ -129,7 +124,7 @@ pub(crate) fn record_of(feed: &str, asked: &str) -> Option<ItemRecord> {
             .map(xmlscan::Element::text)
             .filter(|t| !t.is_empty())
     };
-    let title = one("title")?;
+    let title = one("title").and_then(|t| bounded(&t, MAX_TITLE_BYTES))?;
     let published = one("published").and_then(|d| year_of_date(&d));
     let book = Book {
         title: Some(title),
@@ -137,30 +132,40 @@ pub(crate) fn record_of(feed: &str, asked: &str) -> Option<ItemRecord> {
             .iter()
             .filter_map(|a| {
                 let name = xmlscan::elements(a.inner?, "name", 1).first()?.text();
-                (!name.is_empty()).then_some(name)
+                bounded(&name, MAX_NAME_BYTES)
             })
             .collect(),
         publish_year: published,
         first_published: published,
-        description: one("summary").map(|s| cut(s, MAX_SUMMARY_BYTES)),
+        description: one("summary").and_then(|s| bounded(&s, MAX_SUMMARY_BYTES)),
         kind: Some("paper".into()),
         ..Default::default()
     };
-    let mut fields = vec![("type".to_string(), "preprint".to_string())];
-    if let Some(note) = one("arxiv:journal_ref") {
-        fields.push(("note".into(), note));
+    let mut fields: Vec<(String, String)> = crate::kinds::csl_type("preprint")
+        .map(|t| ("type".to_string(), t.to_string()))
+        .into_iter()
+        .collect();
+    // The reference its authors give to where it was published: free text no CSL variable names.
+    if let Some(reference) = one("arxiv:journal_ref").and_then(|r| bounded(&r, MAX_REFERENCE_BYTES))
+    {
+        fields.push(("arxiv-journal-ref".into(), reference));
     }
-    let mut ids = vec![("arxiv".to_string(), asked.to_string())];
-    if let Some(doi) = one("arxiv:doi").and_then(|d| identifiers::normalise_doi(&d)) {
-        ids.push(("doi".into(), doi));
-    }
-    Some(ItemRecord::of(
-        ProviderId::Arxiv,
-        format!("arxiv:{asked}"),
-        book,
-        fields,
-        ids,
-    ))
+    let ids = vec![("arxiv".to_string(), asked.to_string())];
+    let related: Vec<(String, String)> = one("arxiv:doi")
+        .and_then(|d| identifiers::normalise_doi(&d))
+        .map(|doi| ("doi".to_string(), doi))
+        .into_iter()
+        .collect();
+    Some(
+        ItemRecord::of(
+            ProviderId::Arxiv,
+            format!("arxiv:{asked}"),
+            book,
+            fields,
+            ids,
+        )
+        .with_related(related),
+    )
 }
 
 #[async_trait]
@@ -282,7 +287,8 @@ mod tests {
             r.identifiers,
             [("arxiv".to_string(), "2401.00001".to_string())]
         );
-        assert_eq!(r.fields, [("type".to_string(), "preprint".to_string())]);
+        assert!(r.related.is_empty());
+        assert_eq!(r.fields, [("type".to_string(), "article".to_string())]);
     }
 
     #[test]
@@ -290,15 +296,40 @@ mod tests {
         let r = record_of(&feed(&ENTRY.replace("DOI_HERE", PUBLISHED)), "2401.00001").unwrap();
         assert_eq!(
             r.identifiers,
-            [
-                ("arxiv".to_string(), "2401.00001".to_string()),
-                ("doi".into(), "10.5555/middlemarch.1871".into()),
-            ]
+            [("arxiv".to_string(), "2401.00001".to_string())]
         );
-        assert!(
-            r.fields
-                .contains(&("note".into(), "J. Prov. Stud. 12 (1871) 45-67".into()))
+        assert_eq!(
+            r.related,
+            [("doi".to_string(), "10.5555/middlemarch.1871".to_string())],
+            "its authors' word, not arXiv's own identifier"
         );
+        assert!(r.fields.contains(&(
+            "arxiv-journal-ref".into(),
+            "J. Prov. Stud. 12 (1871) 45-67".into()
+        )));
+    }
+
+    #[test]
+    fn an_entry_is_bounded_where_it_is_read() {
+        let authors: String = (0..10_000)
+            .map(|i| format!("<author><name>Author\u{1}{i}</name></author>"))
+            .collect();
+        let entry = format!(
+            "<entry><id>http://arxiv.org/abs/2401.00001</id><title>{}</title>\
+             <summary>{}</summary>{authors}\
+             <arxiv:journal_ref>{}</arxiv:journal_ref></entry>",
+            "t".repeat(50_000),
+            "word ".repeat(100_000),
+            "r".repeat(50_000)
+        );
+        let r = record_of(&feed(&entry), "2401.00001").unwrap();
+        assert!(r.book.title.unwrap().len() <= MAX_TITLE_BYTES);
+        assert!(r.book.description.unwrap().len() <= MAX_SUMMARY_BYTES);
+        assert_eq!(r.book.authors.len(), MAX_AUTHORS);
+        assert_eq!(r.book.authors[0], "Author 0");
+        for (_, value) in &r.fields {
+            assert!(value.len() <= MAX_REFERENCE_BYTES);
+        }
     }
 
     #[test]
