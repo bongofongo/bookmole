@@ -132,37 +132,25 @@ impl Pass {
         if self.survivors.is_none() {
             self.survivors = Some(Survivors::of(&mut *conn).await?);
         }
-        let mut refused = BTreeSet::new();
-        let mut tried = 0;
-        loop {
-            let Some(survivors) = &self.survivors else {
-                return Ok(true);
-            };
-            let members = members(conn, survivors, &listed.scheme, &listed.value).await?;
-            let Some((keep, other)) = next_pair(&members, &refused) else {
-                return Ok(true);
-            };
-            if tried >= MOST_TRIES_PER_GROUP {
-                return Ok(true);
-            }
+        let Some(survivors) = &self.survivors else {
+            return Ok(true);
+        };
+        let members = members(conn, survivors, &listed.scheme, &listed.value).await?;
+        let joins = plan(&members, reader_titles_agree);
+        for (keep, other) in joins.into_iter().take(MOST_TRIES_PER_GROUP) {
             if self.done.joined >= MOST_JOINS || self.tries >= MOST_TRIES {
                 return Ok(false);
             }
-            tried += 1;
             self.tries += 1;
-            match join_pair(conn, keep, other, self.on_error).await? {
-                Some(report) => {
-                    self.done.joined += 1;
-                    self.done.remains.remove(&keep);
-                    self.done.remains.remove(&other);
-                    self.done.remains.insert(report.remains);
-                    self.done.orphaned_covers.extend(report.orphaned_cover);
-                }
-                None => {
-                    refused.insert((keep, other));
-                }
+            if let Some(report) = join_pair(conn, keep, other, self.on_error).await? {
+                self.done.joined += 1;
+                self.done.remains.remove(&keep);
+                self.done.remains.remove(&other);
+                self.done.remains.insert(report.remains);
+                self.done.orphaned_covers.extend(report.orphaned_cover);
             }
         }
+        Ok(true)
     }
 }
 
@@ -207,28 +195,86 @@ async fn members(
     Ok(ranked.into_iter().map(|(_, m)| m).collect())
 }
 
-/// The next two books to join, as `(keep, other)`, or none when no two left may be joined. A
-/// join cannot be undone, so only two books holding the identifier by providers' records of them
-/// join whatever their titles (a retitled book is still the item), and those are joined first. A
-/// reader's link or a relation joins a book only where their titles agree; the others stay apart
-/// and are listed as possible duplicates, for the reader to merge.
-fn next_pair(members: &[Member], refused: &BTreeSet<(i64, i64)>) -> Option<(i64, i64)> {
-    let pairs = || {
-        members.iter().enumerate().flat_map(move |(i, a)| {
-            members[i + 1..]
-                .iter()
-                .map(move |b| (a, b))
-                .filter(|(a, b)| !refused.contains(&(a.id, b.id)))
-        })
-    };
-    let agree = |a: &Member, b: &Member| match (&a.title, &b.title) {
-        (Some(x), Some(y)) => crate::identify::titles_agree(x, y),
+/// Whether two titles agree where one of the books holds the identifier by the reader's link or
+/// a relation: compared whole, a subtitle counting, as an identifier a file does not declare is.
+fn reader_titles_agree(a: &Member, b: &Member) -> bool {
+    match (&a.title, &b.title) {
+        (Some(x), Some(y)) => crate::identify::titles_agree_as(x, y, false),
         _ => false,
+    }
+}
+
+/// The joins to make, as `(keep, other)`, decided from the members as they stand so that no
+/// order of arrival changes the outcome. Books holding the identifier by providers' records of
+/// them are one item whatever their titles (a retitled book is still the item). A book the
+/// reader linked joins a member whose title agrees with its own, and with what that member is
+/// joined to; but where that would make one item of two reader-linked books whose titles do not
+/// agree, none of that item's reader-linked books joins. A join cannot be undone; what stays
+/// apart is listed as possible duplicates, for the reader to merge.
+fn plan(members: &[Member], agree: impl Fn(&Member, &Member) -> bool) -> Vec<(i64, i64)> {
+    let n = members.len();
+    let linked = |i: usize, j: usize, readers: bool| {
+        let (a, b) = (&members[i], &members[j]);
+        if a.by_record && b.by_record {
+            return true;
+        }
+        readers && agree(a, b)
     };
-    pairs()
-        .find(|(a, b)| a.by_record && b.by_record)
-        .or_else(|| pairs().find(|(a, b)| agree(a, b)))
-        .map(|(a, b)| (a.id, b.id))
+    let components = |readers: bool| {
+        let mut root: Vec<usize> = (0..n).collect();
+        fn find(root: &mut [usize], i: usize) -> usize {
+            let mut i = i;
+            while root[i] != i {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            i
+        }
+        for i in 0..n {
+            for j in i + 1..n {
+                if linked(i, j, readers) {
+                    let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+                    if ri != rj {
+                        root[ri.max(rj)] = ri.min(rj);
+                    }
+                }
+            }
+        }
+        (0..n).map(|i| find(&mut root, i)).collect::<Vec<_>>()
+    };
+    let first = components(true);
+    let held_apart: BTreeSet<usize> = (0..n)
+        .filter(|&i| {
+            (0..n).any(|j| {
+                i != j
+                    && first[i] == first[j]
+                    && !members[i].by_record
+                    && !members[j].by_record
+                    && !agree(&members[i], &members[j])
+            })
+        })
+        .map(|i| first[i])
+        .collect();
+    let mut root: Vec<usize> = (0..n).collect();
+    let records = components(false);
+    for i in 0..n {
+        root[i] = if held_apart.contains(&first[i]) {
+            if members[i].by_record { records[i] } else { i }
+        } else {
+            first[i]
+        };
+    }
+    // Members come in survivor order, so the first of each item is the one that remains.
+    let mut joins = Vec::new();
+    for i in 0..n {
+        if root[i] != i {
+            let keep = (0..n).find(|&k| root[k] == root[i]).unwrap_or(i);
+            if keep != i {
+                joins.push((members[keep].id, members[i].id));
+            }
+        }
+    }
+    joins
 }
 
 /// Where the last whole-library pass stopped.
@@ -638,6 +684,100 @@ mod tests {
                 "{order:?}"
             );
         }
+    }
+
+    const CHAIN: [&str; 3] = [
+        "Middlemarch: A Study of Provincial Life",
+        "Middlemarch: Bulstrode's Bank",
+        "Middlemarch",
+    ];
+
+    /// Every order of three things, by index.
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    /// Two reader-linked books whose titles differ never become one by way of a third whose title
+    /// is like each, in whatever order the three were made; nor does a reader's link join a book
+    /// whose title is its own without the subtitle.
+    #[tokio::test]
+    async fn reader_linked_books_under_disagreeing_titles_do_not_join_through_a_third() {
+        for third in [Source::User, Source::Crossref] {
+            for order in ORDERS {
+                let s = synced().await;
+                let mut ids = [0; 3];
+                for i in order {
+                    let source = if i == 2 { third } else { Source::User };
+                    let book = Book {
+                        title: Some(CHAIN[i].into()),
+                        ..Default::default()
+                    };
+                    ids[i] = s.upsert_book(&book, None).await.unwrap();
+                    s.link_item_identifier(ids[i], "doi", "10.5555/chain", source)
+                        .await
+                        .unwrap();
+                }
+                let case = format!("{third:?} {order:?}");
+                pass(&s).await;
+                pass(&s).await;
+                assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 3, "{case}");
+                let found = s.possible_duplicates().await.unwrap().books;
+                assert!(
+                    found
+                        .iter()
+                        .any(|g| ids.iter().all(|id| g.book_ids.contains(id))
+                            && g.alike.contains(&crate::BooksAlike::SameIdentifier)),
+                    "{case}: {found:?}"
+                );
+            }
+        }
+    }
+
+    fn member(id: i64, by_record: bool) -> Member {
+        Member {
+            id,
+            by_record,
+            title: None,
+        }
+    }
+
+    /// Where a reader-linked book is like a second and the second like a third, but the first is
+    /// not like the third, the outcome is decided for the three together: none of the
+    /// reader-linked books joins, and the records still join each other.
+    #[test]
+    fn a_chain_of_likeness_joins_no_reader_linked_book() {
+        let like = |pairs: &'static [(i64, i64)]| {
+            move |a: &Member, b: &Member| {
+                pairs
+                    .iter()
+                    .any(|&(x, y)| (x, y) == (a.id, b.id) || (y, x) == (a.id, b.id))
+            }
+        };
+        let readers = [member(1, false), member(2, false), member(3, false)];
+        assert!(plan(&readers, like(&[(1, 3), (2, 3)])).is_empty());
+        assert_eq!(
+            plan(&readers, like(&[(1, 3), (2, 3), (1, 2)])),
+            vec![(1, 2), (1, 3)]
+        );
+
+        let mixed = [
+            member(1, false),
+            member(2, true),
+            member(3, false),
+            member(4, true),
+        ];
+        assert_eq!(plan(&mixed, like(&[(1, 2), (3, 4)])), vec![(2, 4)]);
+        assert_eq!(
+            plan(&mixed, like(&[(1, 2), (3, 4), (1, 3)])),
+            vec![(1, 2), (1, 3), (1, 4)]
+        );
+        let apart = [member(1, false), member(2, true), member(3, false)];
+        assert_eq!(plan(&apart, like(&[(1, 2)])), vec![(1, 2)]);
     }
 
     /// Known gap: once two records of different titles are one book, a reader's link agreeing only

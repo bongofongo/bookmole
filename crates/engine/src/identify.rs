@@ -493,7 +493,8 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     }
 }
 
-/// Whether two titles name one work, by the measure that decides two books are one.
+/// Whether two titles name one work, a subtitle dropped where one has it.
+#[cfg(test)]
 pub(crate) fn titles_agree(a: &str, b: &str) -> bool {
     titles_agree_as(a, b, true)
 }
