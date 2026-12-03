@@ -165,11 +165,12 @@ impl Pass {
 /// relation is one record's say-so, and a join cannot be undone, so it joins only books whose
 /// titles also agree; the others stay apart and are listed as possible duplicates.
 async fn related_titles_differ(conn: &mut SqliteConnection, group: &Shared) -> Result<bool> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
-          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
+          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
           ORDER BY b.id",
-    )
+        identifiers::joins_sql("i.source")
+    ))
     .bind(&group.scheme)
     .bind(&group.value)
     .fetch_all(&mut *conn)
@@ -212,14 +213,15 @@ async fn set_cursor(conn: &mut SqliteConnection, at: Option<Key>) -> Result<()> 
     Ok(())
 }
 
-/// The live books holding one identifier, as they stand now.
+/// The live books holding one identifier by a source that joins, as they stand now.
 async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Result<Shared> {
-    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT b.id, b.isbn_10, b.isbn_13 FROM item_identifiers i
            JOIN books b ON b.id = i.book_id
-          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
+          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
           ORDER BY b.id",
-    )
+        identifiers::joins_sql("i.source")
+    ))
     .bind(scheme)
     .bind(value)
     .fetch_all(&mut *conn)
@@ -404,6 +406,43 @@ mod tests {
         let found = s.possible_duplicates().await.unwrap();
         assert_eq!(found.books.len(), 1, "{found:?}");
         assert_eq!(found.books[0].book_ids.len(), 3);
+    }
+
+    /// An identifier only a file declares joins nothing; once a provider's record or the reader
+    /// confirms it on both books, they are one.
+    #[tokio::test]
+    async fn an_identifier_only_files_declare_joins_nothing_until_confirmed() {
+        let s = synced().await;
+        let mut books = Vec::new();
+        for (source, title) in [
+            (Source::Pdf, "Middlemarch"),
+            (Source::Epub, "Middlemarch, again"),
+        ] {
+            let book = Book {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            let id = s.upsert_book(&book, None).await.unwrap();
+            s.link_item_identifier(id, "doi", "10.5555/template", source)
+                .await
+                .unwrap();
+            books.push(id);
+        }
+        assert_eq!(pass(&s).await.joined, 0);
+        let found = s.possible_duplicates().await.unwrap();
+        assert!(found.books.iter().any(|g| g.book_ids == books), "{found:?}");
+        s.link_item_identifier(books[0], "doi", "10.5555/template", Source::User)
+            .await
+            .unwrap();
+        assert_eq!(
+            pass(&s).await.joined,
+            0,
+            "the other holds it on a file's word"
+        );
+        s.link_item_identifier(books[1], "doi", "10.5555/template", Source::Crossref)
+            .await
+            .unwrap();
+        assert_eq!(pass(&s).await.joined, 1);
     }
 
     /// A fold sync refuses is undone whole, the moves before it included, and nothing deleted.

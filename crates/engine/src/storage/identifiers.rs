@@ -47,6 +47,38 @@ fn joining_json() -> String {
     serde_json::to_string(&identifiers::joining().collect::<Vec<_>>()).unwrap_or_default()
 }
 
+/// The sources of an identifier only a file declares and no provider has confirmed. Such a row
+/// joins nothing: two files can carry one placeholder DOI.
+const FILE_SOURCES: [&str; 2] = ["pdf", "epub"];
+
+/// Whether a row's source is one that only a file states.
+pub(crate) fn from_file_only(source: &str) -> bool {
+    FILE_SOURCES.contains(&source)
+}
+
+/// Whether a row's source is a provider's record of the item itself or the reader: not a file's
+/// word alone, and not a relation another record names.
+pub(crate) fn confirmed(source: &str) -> bool {
+    !from_file_only(source) && !source.ends_with(crate::providers::RELATION_SUFFIX)
+}
+
+/// SQL: the row whose source is `col` may join items.
+pub(crate) fn joins_sql(col: &str) -> String {
+    format!(
+        "{col} NOT IN ('{}', '{}')",
+        FILE_SOURCES[0], FILE_SOURCES[1]
+    )
+}
+
+/// SQL: [`confirmed`] for the source `col`.
+pub(crate) fn confirmed_sql(col: &str) -> String {
+    format!(
+        "({} AND {col} NOT LIKE '%{}')",
+        joins_sql(col),
+        crate::providers::RELATION_SUFFIX
+    )
+}
+
 impl Storage {
     /// Gives book `book_id` the identifier `value` of `scheme`, normalised, and every identifier it
     /// implies (an arXiv DOI its arXiv id). Linking one the book has already changes nothing.
@@ -105,21 +137,45 @@ impl Storage {
         Ok(done.rows_affected() > 0)
     }
 
-    /// The books in the library holding the identifier as their own: not only because a
-    /// provider's relation names it. Ascending.
+    /// The books in the library holding the identifier as their own, by a provider's record of
+    /// them or the reader's word: not only because a provider's relation names it or a file
+    /// declares it. Ascending.
     pub async fn books_holding_own(&self, scheme: &str, value: &str) -> Result<Vec<i64>> {
         let Some(value) = identifiers::normalise(scheme, value) else {
             return Ok(Vec::new());
         };
         Ok(sqlx::query_scalar(&format!(
             "SELECT i.book_id FROM item_identifiers i
-              WHERE i.scheme = ? AND i.value = ? AND i.source NOT LIKE '%' || ? AND {}
+              WHERE i.scheme = ? AND i.value = ? AND {} AND {}
+              ORDER BY i.book_id",
+            confirmed_sql("i.source"),
+            super::present_sql("i.book_id")
+        ))
+        .bind(scheme)
+        .bind(value)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
+    /// The books in the library holding the identifier, ascending, each with its row's source
+    /// and its title.
+    pub(crate) async fn identifier_holders(
+        &self,
+        scheme: &str,
+        value: &str,
+    ) -> Result<Vec<(i64, String, Option<String>)>> {
+        let Some(value) = identifiers::normalise(scheme, value) else {
+            return Ok(Vec::new());
+        };
+        Ok(sqlx::query_as(&format!(
+            "SELECT i.book_id, i.source, b.title FROM item_identifiers i
+               JOIN books b ON b.id = i.book_id
+              WHERE i.scheme = ? AND i.value = ? AND {}
               ORDER BY i.book_id",
             super::present_sql("i.book_id")
         ))
         .bind(scheme)
         .bind(value)
-        .bind(crate::providers::RELATION_SUFFIX)
         .fetch_all(self.pool())
         .await?)
     }
@@ -209,7 +265,7 @@ impl Storage {
         Ok(out)
     }
 
-    /// The candidates kept for one book.
+    /// The candidates kept for one book, those asked about least recently first.
     pub async fn item_candidates(&self, book_id: i64) -> Result<Vec<ItemCandidate>> {
         Ok(self
             .pending_of(book_id)
@@ -221,7 +277,7 @@ impl Storage {
     async fn pending_of(&self, book_id: i64) -> Result<Option<PendingItem>> {
         let rows: Vec<(String, String, String, String)> = sqlx::query_as(
             "SELECT scheme, value, found_in, titles FROM item_candidates
-              WHERE book_id = ? ORDER BY rowid",
+              WHERE book_id = ? ORDER BY coalesce(tried_at, 0), rowid",
         )
         .bind(book_id)
         .fetch_all(self.pool())
@@ -324,8 +380,8 @@ pub(crate) async fn link_in(
 
 /// [`link_in`] with the source as written: a provider's relation source
 /// ([`crate::providers::relation_source`]) included. An identifier a book holds only by a
-/// relation takes the source of any later link that is not one, which is how the reader or the
-/// file confirms it.
+/// relation or a file's word takes the source of any later link that is [`confirmed`], which is
+/// how the reader or a provider's record of the item confirms it.
 pub(crate) async fn link_in_as(
     conn: &mut SqliteConnection,
     book_id: i64,
@@ -354,26 +410,26 @@ pub(crate) async fn link_in_as(
     all.extend(identifiers::implied(found.name, &normal));
     let now = now_unix();
     for (scheme, value) in &all {
-        sqlx::query(
+        sqlx::query(&format!(
             "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (book_id, scheme, value) DO UPDATE SET source = excluded.source
-              WHERE item_identifiers.source LIKE '%' || ?6
-                AND excluded.source NOT LIKE '%' || ?6",
-        )
+              WHERE NOT {} AND {}",
+            confirmed_sql("item_identifiers.source"),
+            confirmed_sql("excluded.source")
+        ))
         .bind(book_id)
         .bind(scheme)
         .bind(value)
         .bind(source)
         .bind(now)
-        .bind(crate::providers::RELATION_SUFFIX)
         .execute(&mut *conn)
         .await?;
     }
     Ok(all)
 }
 
-/// Joining identifiers held by more than one live book, at most `limit` of them, in order of
+/// Joining identifiers held by more than one live book by a source that joins, at most `limit` of them, in order of
 /// scheme and value, starting after `after`. With `only`, just the identifiers that book holds.
 pub(crate) async fn shared(
     conn: &mut SqliteConnection,
@@ -386,11 +442,12 @@ pub(crate) async fn shared(
     } else {
         "AND ?2 IS NULL"
     };
+    let joins = joins_sql("i.source");
     let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
         "SELECT scheme, value, json_group_array(json_array(book_id, isbn_10, isbn_13)) FROM (
             SELECT i.scheme, i.value, i.book_id, b.isbn_10, b.isbn_13 FROM item_identifiers i
               JOIN books b ON b.id = i.book_id
-             WHERE b.removed_at IS NULL
+             WHERE b.removed_at IS NULL AND {joins}
                AND i.scheme IN (SELECT value FROM json_each(?1)) {mine}
                AND (?3 IS NULL OR (i.scheme, i.value) > (?3, ?4))
              ORDER BY i.scheme, i.value, i.book_id)
@@ -447,19 +504,21 @@ pub(crate) fn isbns_differ(a: &Isbns, b: &Isbns) -> bool {
 /// A fold of `goes` into `stays` gives `stays` the identifiers `goes` had; one both hold stays
 /// once.
 pub(super) async fn repoint(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
-    // One both hold keeps the stronger word for it: a relation's gives way to any other.
-    sqlx::query(
+    // One both hold keeps the stronger word for it: a relation's or a file's gives way to a
+    // confirmed one.
+    sqlx::query(&format!(
         "UPDATE item_identifiers AS s
             SET source = (SELECT g.source FROM item_identifiers g
                            WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value)
-          WHERE s.book_id = ?1 AND s.source LIKE '%' || ?3
+          WHERE s.book_id = ?1 AND NOT {}
             AND EXISTS (SELECT 1 FROM item_identifiers g
                          WHERE g.book_id = ?2 AND g.scheme = s.scheme AND g.value = s.value
-                           AND g.source NOT LIKE '%' || ?3)",
-    )
+                           AND {})",
+        confirmed_sql("s.source"),
+        confirmed_sql("g.source")
+    ))
     .bind(stays)
     .bind(goes)
-    .bind(crate::providers::RELATION_SUFFIX)
     .execute(&mut *conn)
     .await?;
     sqlx::query("UPDATE OR IGNORE item_identifiers SET book_id = ? WHERE book_id = ?")
@@ -546,6 +605,31 @@ mod tests {
             .unwrap();
         assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
         assert!(s.unlink_item_identifier(id, "doi", &stored).await.unwrap());
+    }
+
+    /// More candidates than one call asks about take their turns: those never asked come first.
+    #[tokio::test]
+    async fn candidates_asked_least_recently_come_first() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s, "Middlemarch", None).await;
+        let kept: Vec<ItemCandidate> = (1..=5)
+            .map(|n| ItemCandidate {
+                scheme: "doi".into(),
+                value: format!("10.5555/own.{n}"),
+                found_in: "xmp".into(),
+            })
+            .collect();
+        s.keep_item_candidates(id, &kept, &["Middlemarch".into()])
+            .await
+            .unwrap();
+        for c in &kept[..4] {
+            s.tried_item_candidate(id, &c.scheme, &c.value)
+                .await
+                .unwrap();
+        }
+        let pending = s.pending_items(16).await.unwrap();
+        assert_eq!(pending[0].candidates[0].value, "10.5555/own.5");
+        assert_eq!(pending[0].candidates.len(), 5);
     }
 
     #[tokio::test]

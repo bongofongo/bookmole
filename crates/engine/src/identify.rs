@@ -233,34 +233,74 @@ pub(crate) fn isbns_labelled_in(text: &str) -> Vec<String> {
     out
 }
 
-/// A title in the forms it may be written: whole, and before a subtitle's colon.
-fn title_forms(title: &str) -> Vec<String> {
-    let mut forms = vec![search::normalize(title)];
-    if let Some((main, _)) = title.split_once(':') {
-        forms.push(search::normalize(main));
+/// A title before its subtitle's colon, where it has one.
+fn main_title(title: &str) -> Option<String> {
+    let (main, subtitle) = title.split_once(':')?;
+    let main = search::normalize(main);
+    (!main.is_empty() && !search::normalize(subtitle).is_empty()).then_some(main)
+}
+
+/// Whether two titles name one work, compared whole. With `drop_subtitle`, a title with a
+/// subtitle also agrees with one without where the part before its colon does; two titles that
+/// both have a subtitle are always compared whole.
+pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
+    let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
+    let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
+    if whole_a.is_empty() || whole_b.is_empty() {
+        return false;
     }
-    forms.retain(|f| !f.is_empty());
-    forms
+    if similar(&whole_a, &whole_b) {
+        return true;
+    }
+    if !drop_subtitle {
+        return false;
+    }
+    match (main_title(a), main_title(b)) {
+        (Some(main), None) => similar(&main, &whole_b),
+        (None, Some(main)) => similar(&whole_a, &main),
+        _ => false,
+    }
 }
 
-/// Whether two titles name one work, by the same measure that decides two books are one: whole,
-/// or before a subtitle's colon.
+/// Whether two titles name one work, by the measure that decides two books are one.
 pub(crate) fn titles_agree(a: &str, b: &str) -> bool {
-    let (ours, theirs) = (title_forms(a), title_forms(b));
-    ours.iter().any(|o| {
-        theirs
-            .iter()
-            .any(|t| matching::title_similarity(o, t) >= matching::AUTO_MATCH)
-    })
+    titles_agree_as(a, b, true)
 }
 
-/// Whether `record` is the file's: its title is one of the titles the file states. A file
-/// stating no title verifies nothing.
-pub(crate) fn verified(record: &ItemRecord, titles: &[String]) -> bool {
+/// Whether `record`, found by an identifier the file names `found_in` there, is the file's: its
+/// title is one of the titles the file states. A subtitle may be missing on one side only where
+/// the file declares the identifier; a DOI read off a first page may be a cited work's, whose
+/// title the citing one often repeats. A file stating no title verifies nothing.
+pub(crate) fn verified(record: &ItemRecord, titles: &[String], found_in: FoundIn) -> bool {
     let Some(theirs) = record.book.title.as_deref() else {
         return false;
     };
-    titles.iter().any(|t| titles_agree(theirs, t))
+    titles
+        .iter()
+        .any(|t| titles_agree_as(theirs, t, found_in.is_declared()))
+}
+
+/// Whether a file naming `f`, and stating `titles`, is the book holding it by a row of `source`
+/// under the title `held`. A file stating titles is that book only where one agrees with its
+/// title; a file stating none, only where it declares the identifier and a provider's record of
+/// the book or the reader gave the book it.
+pub(crate) fn file_is_holder(
+    f: &FoundIdentifier,
+    titles: &[String],
+    source: &str,
+    held: Option<&str>,
+) -> bool {
+    if source.ends_with(crate::providers::RELATION_SUFFIX) {
+        return false;
+    }
+    if titles.is_empty() {
+        return f.found_in.is_declared() && crate::storage::identifiers::confirmed(source);
+    }
+    held.is_some_and(|held| {
+        titles
+            .iter()
+            .any(|t| titles_agree_as(t, held, f.found_in.is_declared()))
+    })
 }
 
 /// A record as `item_suggestions` keeps it.
@@ -470,13 +510,32 @@ impl Engine {
         value: &str,
         patience: Patience,
     ) -> (Asked, Vec<Diagnostic>) {
+        match patience {
+            Patience::Wait => self.ask_identifier_now(scheme, value, patience).await,
+            Patience::NoWait => {
+                crate::providers::with_patience(
+                    IMPATIENT_WAIT,
+                    self.ask_identifier_now(scheme, value, patience),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn ask_identifier_now(
+        &self,
+        scheme: &str,
+        value: &str,
+        patience: Patience,
+    ) -> (Asked, Vec<Diagnostic>) {
         if scheme == "isbn" {
             let providers = self.providers();
             if providers.is_empty() {
                 return (Asked::Unanswered, Vec::new());
             }
             let outcome = search::lookup_isbn_result(&providers, value).await;
-            let failed = outcome.warnings.len() >= providers.len();
+            // A provider that failed, or whose turn was not free, may still know it.
+            let failed = !outcome.warnings.is_empty();
             return match outcome.results.into_iter().next() {
                 Some(r) => (
                     Asked::Found(Box::new(isbn_record(r, value))),
@@ -507,12 +566,14 @@ impl Engine {
         }
         let mut warnings = Vec::new();
         let mut answered = false;
+        let mut skipped = false;
         for p in asked {
             let off = p.manners().map_or(
                 std::time::Duration::ZERO,
                 crate::providers::Manners::wait_before_turn,
             );
             if patience == Patience::NoWait && off > IMPATIENT_WAIT {
+                skipped = true;
                 continue;
             }
             let call = async {
@@ -528,7 +589,7 @@ impl Engine {
             }
         }
         (
-            if answered {
+            if answered && !skipped && warnings.is_empty() {
                 Asked::Unknown
             } else {
                 Asked::Unanswered
@@ -555,7 +616,7 @@ impl Engine {
             let (asked, warnings) = self.ask_identifier(f.scheme, &f.value, patience).await;
             answers.warnings.extend(warnings);
             match asked {
-                Asked::Found(record) if verified(&record, titles) => {
+                Asked::Found(record) if verified(&record, titles, f.found_in) => {
                     answers.verified.push((f.clone(), *record));
                 }
                 Asked::Found(record) => answers.unverified.push((f.clone(), *record)),
@@ -590,14 +651,14 @@ impl Engine {
 
     /// Writes a record onto `onto`, or where [`Storage::write_item_record`] puts it, with its
     /// provider's provenance; a value the user gave stays. The identifiers its relations name
-    /// are linked as the relation's unless `confirmed` (the reader took the record). A detail or
-    /// identifier the library cannot hold is left out and said in the warnings.
+    /// are linked as the relation's, even where the reader took the record: taking it confirms
+    /// its own identifiers, not another work's. A detail or identifier the library cannot hold
+    /// is left out and said in the warnings.
     pub(crate) async fn write_record(
         &self,
         record: &ItemRecord,
         onto: Option<i64>,
         first_copy: Option<fn(i64) -> NewCopy>,
-        confirmed: bool,
     ) -> Result<Written> {
         let claims = crate::claimed_columns(&record.claims)?;
         let mut warnings = Vec::new();
@@ -621,11 +682,7 @@ impl Engine {
                     identifiers: &record.identifiers,
                     related: &record.related,
                     source,
-                    related_source: if confirmed {
-                        source.as_str()
-                    } else {
-                        &relation
-                    },
+                    related_source: &relation,
                 },
                 onto,
                 first_copy,
@@ -654,16 +711,15 @@ impl Engine {
 
     /// What follows asking about a file's identifiers, once the item it went to is `book_id`:
     /// the records not taken offered as suggestions, with their identifiers; an identifier no
-    /// provider knows linked where the file declares it its own; an unanswered one kept to ask
-    /// about again. Returns the book that holds the item now, which a join may have changed.
+    /// provider knows linked, joining nothing, where the file declares it its own; an unanswered
+    /// one kept to ask about again.
     pub(crate) async fn settle(
         &self,
         book_id: i64,
         answers: &Answers,
         taken: Option<&str>,
         titles: &[String],
-    ) -> Result<i64> {
-        let mut book_id = book_id;
+    ) -> Result<()> {
         let offered = answers
             .verified
             .iter()
@@ -680,29 +736,14 @@ impl Engine {
                 tracing::warn!(class = ?crate::ErrorClass::from(&e), "a record found for an item was not kept as a suggestion");
             }
         }
-        // The file's own word: an identifier it declares joins whether a provider knows it or a
-        // record taken names it only by a relation.
+        // Kept as the file's word, which joins nothing: two files can declare one placeholder DOI.
         for f in answers.unknown.iter().chain(&answers.covered) {
             if f.scheme == "isbn" || !f.found_in.is_declared() {
                 continue;
             }
-            let joined = self
-                .storage
-                .link_and_join(book_id, f.scheme, &f.value, file_source(f))
+            self.storage
+                .link_item_identifier(book_id, f.scheme, &f.value, file_source(f))
                 .await?;
-            for &book in &joined.remains {
-                self.follow_book_in_store(book).await;
-            }
-            self.remove_cover_files(&joined.orphaned_covers).await;
-            if !joined.remains.is_empty()
-                && let Some(&holder) = self
-                    .storage
-                    .books_for_identifier(f.scheme, &f.value)
-                    .await?
-                    .first()
-            {
-                book_id = holder;
-            }
         }
         let waiting: Vec<ItemCandidate> = answers
             .unanswered
@@ -714,7 +755,7 @@ impl Engine {
                 .keep_item_candidates(book_id, &waiting, titles)
                 .await?;
         }
-        Ok(book_id)
+        Ok(())
     }
 
     /// Asks again about the identifiers files named that no provider could answer when they were
@@ -744,7 +785,7 @@ impl Engine {
             let mut book_id = pending.book_id;
             let mut taken = None;
             if let Some((f, record)) = answers.verified.first().cloned() {
-                match self.write_record(&record, Some(book_id), None, false).await {
+                match self.write_record(&record, Some(book_id), None).await {
                     Ok(written) => {
                         book_id = written.book_id;
                         report.warnings.extend(written.warnings);
@@ -775,8 +816,7 @@ impl Engine {
                 unanswered: Vec::new(),
                 ..answers
             };
-            book_id = self
-                .settle(book_id, &rest, taken.as_deref(), &pending.titles)
+            self.settle(book_id, &rest, taken.as_deref(), &pending.titles)
                 .await?;
             if !rest.unverified.is_empty() || rest.verified.len() > usize::from(taken.is_some()) {
                 report.suggested.push(book_id);
@@ -860,7 +900,7 @@ impl Engine {
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
         let id = self
-            .write_record(record, None, Some(first_copy), false)
+            .write_record(record, None, Some(first_copy))
             .await?
             .book_id;
         self.storage
@@ -891,7 +931,7 @@ impl Engine {
         self.refuse_removed(suggestion.book_id).await?;
         let record = decode(&suggestion)?;
         let book_id = self
-            .write_record(&record, Some(suggestion.book_id), None, true)
+            .write_record(&record, Some(suggestion.book_id), None)
             .await?
             .book_id;
         self.storage.delete_item_suggestion(suggestion_id).await?;
@@ -1037,17 +1077,82 @@ mod tests {
     #[test]
     fn a_record_is_the_file_s_when_its_title_is_one_the_file_states() {
         let r = record("Provincial Life in Middlemarch: A Study");
-        assert!(verified(&r, &["Provincial life in Middlemarch".into()]));
+        let declared = FoundIn::Xmp;
         assert!(verified(
             &r,
-            &["PROVINCIAL LIFE IN MIDDLEMARCH: A STUDY".into()]
+            &["Provincial life in Middlemarch".into()],
+            declared
         ));
-        assert!(!verified(&r, &["Bulstrode's Bank and Its Failure".into()]));
+        assert!(verified(
+            &r,
+            &["PROVINCIAL LIFE IN MIDDLEMARCH: A STUDY".into()],
+            FoundIn::FirstPage
+        ));
+        assert!(!verified(
+            &r,
+            &["Bulstrode's Bank and Its Failure".into()],
+            declared
+        ));
         assert!(
-            !verified(&r, &[]),
+            !verified(&r, &[], declared),
             "a file stating no title verifies nothing"
         );
-        assert!(!verified(&record("Middlesex"), &["Middlemarch".into()]));
+        assert!(!verified(
+            &record("Middlesex"),
+            &["Middlemarch".into()],
+            declared
+        ));
+    }
+
+    #[test]
+    fn a_subtitle_is_dropped_only_from_one_side_and_only_for_a_declared_identifier() {
+        let review = record("Middlemarch: A Review of the Novel and Its Critics");
+        let file = ["Middlemarch".to_string()];
+        assert!(
+            !verified(&review, &file, FoundIn::FirstPage),
+            "a DOI read off a page may be a cited work's"
+        );
+        assert!(verified(&review, &file, FoundIn::Info));
+        assert!(
+            !verified(
+                &record("Introduction: Provincial Life"),
+                &["Introduction: Bulstrode's Bank".into()],
+                FoundIn::Xmp
+            ),
+            "two subtitles are compared whole"
+        );
+        assert!(!titles_agree(
+            "Introduction: Provincial Life",
+            "Introduction: Bulstrode's Bank"
+        ));
+        assert!(titles_agree(
+            "Middlemarch",
+            "Middlemarch: A Study of Provincial Life"
+        ));
+    }
+
+    #[test]
+    fn a_file_is_the_holding_book_by_its_title_or_by_a_declared_confirmed_identifier() {
+        let found = |found_in| FoundIdentifier {
+            scheme: "doi",
+            value: "10.5555/own.1".into(),
+            found_in,
+        };
+        let titled = ["Middlemarch".to_string()];
+        let (declared, read) = (found(FoundIn::Xmp), found(FoundIn::FirstPage));
+        assert!(file_is_holder(&read, &titled, "pdf", Some("Middlemarch")));
+        assert!(!file_is_holder(&declared, &titled, "user", Some("Romola")));
+        assert!(!file_is_holder(
+            &declared,
+            &titled,
+            "arxiv-relation",
+            Some("Middlemarch")
+        ));
+        assert!(file_is_holder(&declared, &[], "user", Some("Romola")));
+        assert!(file_is_holder(&declared, &[], "crossref", None));
+        assert!(!file_is_holder(&declared, &[], "pdf", Some("Romola")));
+        assert!(!file_is_holder(&declared, &[], "epub", Some("Romola")));
+        assert!(!file_is_holder(&read, &[], "user", Some("Romola")));
     }
 
     #[test]

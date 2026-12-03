@@ -28,7 +28,7 @@ struct Owner {
 impl Owner {
     async fn answer(&self, key: &str) -> bookmole::Result<Option<ItemRecord>> {
         if let Some(m) = &self.manners {
-            m.wait_turn().await;
+            m.turn(self.id).await?;
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
@@ -61,6 +61,56 @@ impl MetadataProvider for Owner {
     fn manners(&self) -> Option<&Manners> {
         self.manners.as_deref()
     }
+}
+
+/// A book provider that knows no ISBN, or fails while `down` is set.
+struct Shelf {
+    id: ProviderId,
+    down: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+    manners: Arc<Manners>,
+}
+
+#[async_trait::async_trait]
+impl MetadataProvider for Shelf {
+    fn id(&self) -> ProviderId {
+        self.id
+    }
+    async fn search(&self, _: &SearchRequest) -> bookmole::Result<Vec<ProviderBook>> {
+        panic!("a book provider was searched")
+    }
+    async fn by_isbn(&self, _: &str) -> bookmole::Result<Option<ProviderBook>> {
+        self.manners.turn(self.id).await?;
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(EngineError::Provider {
+                provider: self.id,
+                message: "error sending request: connection refused".into(),
+            });
+        }
+        Ok(None)
+    }
+    fn manners(&self) -> Option<&Manners> {
+        Some(&self.manners)
+    }
+}
+
+/// A PDF long enough to be a book whose first page labels an ISBN.
+fn book_with_isbn(dir: &Path, name: &str) -> PathBuf {
+    let bytes = SyntheticPdf {
+        pages: 60,
+        text: vec![vec![SyntheticText::at(
+            72.0,
+            700.0,
+            10.0,
+            "ISBN 978-1-900000-17-8",
+        )]],
+        ..Default::default()
+    }
+    .build();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
 }
 
 /// Crossref and arXiv, scripted, with a switch that takes both down and a count of what was
@@ -273,7 +323,10 @@ async fn a_record_the_file_does_not_bear_out_is_a_suggestion_and_joins_nothing()
         .unwrap();
     let theirs = paper(tmp.path(), "b.pdf", "10.5555/cited.1", Some(TITLE));
     let r = engine.identify_file(&theirs).await.unwrap();
-    assert_eq!(r.matched.map(|m| m.1), Some(FileMatch::Identifier));
+    assert_eq!(
+        r.matched, None,
+        "a book holding the DOI under another title is not the file's"
+    );
 
     // The same DOI on a file whose identity a book does not hold yet.
     let (tmp2, engine) = common::engine().await;
@@ -382,11 +435,36 @@ async fn offline_the_file_is_added_and_a_later_call_identifies_it() {
     );
 }
 
+/// A paper whose first page labels `doi` and whose `/Info` states `title`, if any: the DOI is
+/// read from its text, not declared.
+fn cited_on_first_page(dir: &Path, name: &str, doi: &str, title: Option<&str>) -> PathBuf {
+    let bytes = SyntheticPdf {
+        pages: 4,
+        info: title
+            .map(|t| vec![("Title".to_string(), t.as_bytes().to_vec())])
+            .unwrap_or_default(),
+        text: vec![vec![SyntheticText::at(
+            72.0,
+            700.0,
+            10.0,
+            &format!("doi:{doi}"),
+        )]],
+        ..Default::default()
+    }
+    .build();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// A file naming an identifier a book holds is that book's where the file's title agrees with
+/// the book's, asking nothing; a file stating no title is only where it declares the identifier
+/// and the reader or a provider's record gave the book it.
 #[tokio::test]
-async fn a_file_naming_an_identifier_a_book_holds_is_that_book_s() {
+async fn a_file_naming_an_identifier_a_book_holds_is_that_book_s_when_its_title_agrees() {
     let (tmp, engine) = engine().await;
-    let owners = install(&engine, vec![crossref("10.5555/own.4", TITLE)]);
-    let held = common::seed_book(&engine, "Something else entirely").await;
+    let owners = install(&engine, Vec::new());
+    let held = common::seed_book(&engine, TITLE).await;
     engine
         .link_item_identifier(held, "doi", "10.5555/own.4")
         .await
@@ -399,11 +477,132 @@ async fn a_file_naming_an_identifier_a_book_holds_is_that_book_s() {
     assert_eq!(r.book_id, Some(held));
     assert_eq!(r.matched_by, Some(FileMatch::Identifier));
     assert!(!r.created_book);
+
+    let untitled = paper(tmp.path(), "e2.pdf", "10.5555/own.4", None);
+    let r = engine.identify_file(&untitled).await.unwrap();
+    assert_eq!(
+        r.matched,
+        Some((held, FileMatch::Identifier)),
+        "declared in its metadata, and the reader linked it"
+    );
     assert_eq!(live_books(&engine).await, 1);
     assert_eq!(
         owners.asked.load(Ordering::SeqCst),
         0,
         "a match asks nothing"
+    );
+
+    let read = cited_on_first_page(tmp.path(), "e3.pdf", "10.5555/own.4", None);
+    let r = engine.identify_file(&read).await.unwrap();
+    assert_eq!(
+        r.matched, None,
+        "read off a first page, with no title to bear it out"
+    );
+}
+
+/// A book holding the identifier under a title the file does not state is another work: the
+/// file is its own item, and the two are listed as possible duplicates.
+#[tokio::test]
+async fn a_file_whose_title_is_not_the_holding_book_s_is_its_own_item() {
+    let (tmp, engine) = engine().await;
+    install(&engine, Vec::new());
+    let held = common::seed_book(&engine, "Bulstrode's Bank and Its Failure").await;
+    engine
+        .link_item_identifier(held, "doi", "10.5555/own.41")
+        .await
+        .unwrap();
+    let path = paper(tmp.path(), "e4.pdf", "10.5555/own.41", Some(TITLE));
+    let r = engine
+        .import_file(&path, FileImportOptions::default())
+        .await
+        .unwrap();
+    let mine = r.book_id.unwrap();
+    assert_ne!(mine, held);
+    assert!(r.created_book);
+    assert_eq!(live_books(&engine).await, 2);
+    assert!(engine.copies_for_book(held).await.unwrap().is_empty());
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [held, mine]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
+    );
+}
+
+/// A reply names the DOI of the work it answers on its first page; the book holding that DOI
+/// is not the reply's.
+#[tokio::test]
+async fn a_doi_cited_on_a_first_page_under_another_title_files_nothing_under_it() {
+    let (tmp, engine) = engine().await;
+    install(&engine, vec![crossref("10.5555/parent.1", TITLE)]);
+    let parent = common::seed_book(&engine, TITLE).await;
+    engine
+        .link_item_identifier(parent, "doi", "10.5555/parent.1")
+        .await
+        .unwrap();
+    let reply = cited_on_first_page(
+        tmp.path(),
+        "reply.pdf",
+        "10.5555/parent.1",
+        Some("Bulstrode's Bank and Its Failure"),
+    );
+    let mine = import(&engine, &reply).await;
+    assert_ne!(mine, parent);
+    assert_eq!(live_books(&engine).await, 2);
+    assert!(engine.copies_for_book(parent).await.unwrap().is_empty());
+    assert!(
+        ids(&engine, mine).await.is_empty(),
+        "a cited DOI is not linked"
+    );
+    assert_eq!(
+        engine
+            .get_book(mine)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+}
+
+/// Two papers made from one template declare its placeholder DOI, which no provider knows. Each
+/// keeps it as the file's word, and they stay two.
+#[tokio::test]
+async fn two_files_declaring_one_unknown_doi_under_different_titles_stay_two() {
+    let (tmp, engine) = engine().await;
+    install(&engine, Vec::new());
+    let a = import(
+        &engine,
+        &paper(tmp.path(), "t1.pdf", "10.5555/nnnnnnn.nnnnnnn", Some(TITLE)),
+    )
+    .await;
+    let b = import(
+        &engine,
+        &paper(
+            tmp.path(),
+            "t2.pdf",
+            "10.5555/nnnnnnn.nnnnnnn",
+            Some("Bulstrode's Bank and Its Failure"),
+        ),
+    )
+    .await;
+    assert_ne!(a, b);
+    assert_eq!(live_books(&engine).await, 2);
+    for book in [a, b] {
+        assert_eq!(
+            ids(&engine, book).await,
+            [("doi".into(), "10.5555/nnnnnnn.nnnnnnn".into(), "pdf".into())]
+        );
+    }
+    engine.identify_pending().await.unwrap();
+    assert_eq!(live_books(&engine).await, 2);
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(
+            |g| g.book_ids == [a, b] && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)
+        ),
+        "{listed:?}"
     );
 }
 
@@ -976,5 +1175,149 @@ async fn an_unbounded_record_does_not_keep_the_file_out() {
         ids(&engine, book_id).await.len(),
         16,
         "its own DOI and as many related as one record links"
+    );
+}
+
+/// Adding a book's PDF waits on no book provider's turn for its ISBN either: the ISBN waits for
+/// a later call.
+#[tokio::test]
+async fn adding_waits_on_no_provider_s_turn_for_an_isbn() {
+    let (tmp, engine) = engine().await;
+    let manners = Arc::new(Manners::new(0.2, 1));
+    manners.wait_turn().await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    engine.replace_providers(vec![Box::new(Shelf {
+        id: ProviderId::OpenLibrary,
+        down: Arc::new(AtomicBool::new(false)),
+        asked: asked.clone(),
+        manners,
+    })]);
+    let start = std::time::Instant::now();
+    let book_id = import(&engine, &book_with_isbn(tmp.path(), "book.pdf")).await;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "waited {:?}",
+        start.elapsed()
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    let waiting = engine.storage().item_candidates(book_id).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (waiting[0].scheme.as_str(), waiting[0].value.as_str()),
+        ("isbn", "9781900000178")
+    );
+}
+
+/// An ISBN is dropped as unknown only once every book provider answered: one failing while
+/// another knows nothing leaves it to ask again.
+#[tokio::test]
+async fn an_isbn_one_provider_could_not_answer_for_is_asked_again() {
+    let (tmp, engine) = engine().await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let down = Arc::new(AtomicBool::new(true));
+    engine.replace_providers(vec![
+        Box::new(Shelf {
+            id: ProviderId::OpenLibrary,
+            down: Arc::new(AtomicBool::new(false)),
+            asked: asked.clone(),
+            manners: Arc::new(Manners::unlimited()),
+        }),
+        Box::new(Shelf {
+            id: ProviderId::GoogleBooks,
+            down: down.clone(),
+            asked: asked.clone(),
+            manners: Arc::new(Manners::unlimited()),
+        }),
+    ]);
+    let book_id = import(&engine, &book_with_isbn(tmp.path(), "book.pdf")).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        engine
+            .storage()
+            .item_candidates(book_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "one provider failed"
+    );
+    engine.identify_pending().await.unwrap();
+    assert_eq!(
+        engine
+            .storage()
+            .item_candidates(book_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "still failing"
+    );
+    down.store(false, Ordering::SeqCst);
+    engine.identify_pending().await.unwrap();
+    assert!(
+        engine
+            .storage()
+            .item_candidates(book_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "every provider said it knows none"
+    );
+}
+
+/// Taking a suggestion confirms the record's own identifiers, not those its relations name: a
+/// relation to a DOI a book of another title holds leaves the two apart, listed.
+#[tokio::test]
+async fn accepting_a_suggestion_joins_nothing_by_its_relations_across_titles() {
+    let (tmp, engine) = engine().await;
+    let other = common::seed_book(&engine, "Bulstrode's Bank and Its Failure").await;
+    engine
+        .link_item_identifier(other, "doi", "10.5555/elsewhere.2")
+        .await
+        .unwrap();
+    install(
+        &engine,
+        vec![arxiv(
+            "2401.00060",
+            "A Study of Provincial Life",
+            Some("10.5555/elsewhere.2"),
+        )],
+    );
+    let bytes = SyntheticPdf {
+        pages: 2,
+        info: vec![("Title".into(), TITLE.as_bytes().to_vec())],
+        text: vec![vec![SyntheticText::at(
+            20.0,
+            400.0,
+            10.0,
+            "arXiv:2401.00060v1  [cs.CL]  1 Jan 2024",
+        )]],
+        ..Default::default()
+    }
+    .build();
+    let path = tmp.path().join("preprint.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let mine = import(&engine, &path).await;
+    let offered = engine.item_suggestions(mine).await.unwrap();
+    assert_eq!(offered.len(), 1);
+    let holder = engine.accept_item_suggestion(offered[0].id).await.unwrap();
+    assert_eq!(holder, mine);
+    assert_eq!(live_books(&engine).await, 2);
+    assert_eq!(
+        ids(&engine, mine).await,
+        [
+            ("arxiv".into(), "2401.00060".into(), "arxiv".into()),
+            (
+                "doi".into(),
+                "10.5555/elsewhere.2".into(),
+                "arxiv-relation".into()
+            ),
+        ]
+    );
+    let listed = engine.storage().possible_duplicates().await.unwrap().books;
+    assert!(
+        listed.iter().any(|g| g.book_ids == [other, mine]
+            && g.alike.contains(&bookmole::BooksAlike::SameIdentifier)),
+        "{listed:?}"
     );
 }

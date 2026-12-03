@@ -395,6 +395,19 @@ pub trait MetadataProvider: Send + Sync {
 
 pub const MAX_CLOSED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+tokio::task_local! {
+    static PATIENCE: std::time::Duration;
+}
+
+/// Runs `call` with every provider it asks waiting at most `patience` for its turn
+/// ([`Manners::turn`]); one whose turn is further off fails at once.
+pub async fn with_patience<T>(
+    patience: std::time::Duration,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    PATIENCE.scope(patience, call).await
+}
+
 /// A provider's rate limit and *closed until* state. A token bucket: `burst` requests at once,
 /// tokens return at `per_second`, and a request without one waits inside the caller's search
 /// budget. A 429 or 503 with `Retry-After` closes it (capped at [`MAX_CLOSED`]) instead of being
@@ -485,9 +498,29 @@ impl Manners {
     }
 
     pub async fn wait_turn(&self) {
-        if !self.limited() {
-            return;
+        self.take_turn(None).await;
+    }
+
+    /// Takes a turn as [`Manners::wait_turn`] does, unless it is further off than the patience
+    /// [`with_patience`] set for this task: then none is taken, and the provider is not asked.
+    pub async fn turn(&self, provider: ProviderId) -> Result<()> {
+        if self.take_turn(PATIENCE.try_with(|p| *p).ok()).await {
+            Ok(())
+        } else {
+            Err(crate::error::EngineError::Provider {
+                provider,
+                message: "its turn is not free yet; asked later".into(),
+            })
         }
+    }
+
+    /// Whether a turn was taken. Each look takes the turn when it is free, so two callers never
+    /// both count on one.
+    async fn take_turn(&self, patience: Option<std::time::Duration>) -> bool {
+        if !self.limited() {
+            return true;
+        }
+        let started = tokio::time::Instant::now();
         loop {
             let wait = {
                 let mut s = self.lock();
@@ -499,11 +532,15 @@ impl Manners {
                 s.refilled = Some(now);
                 if s.tokens >= 1.0 {
                     s.tokens -= 1.0;
-                    return;
+                    return true;
                 }
                 std::time::Duration::from_secs_f64((1.0 - s.tokens) / self.per_second)
             };
-            tokio::time::sleep(wait).await;
+            if patience.is_some_and(|p| started.elapsed() + wait > p) {
+                return false;
+            }
+            // Rounding can leave the wait at zero, which a paused clock never passes.
+            tokio::time::sleep(wait.max(std::time::Duration::from_millis(1))).await;
         }
     }
 
@@ -735,6 +772,33 @@ mod tests {
             Manners::unlimited().wait_before_turn(),
             std::time::Duration::ZERO
         );
+    }
+
+    /// Two callers that find one free turn do not both count on it: the second, bounded by its
+    /// patience, is refused at once rather than waiting out the provider's interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_patient_turn_is_taken_or_refused_within_its_patience() {
+        let m = Manners::arxiv();
+        let patience = std::time::Duration::from_millis(250);
+        let start = tokio::time::Instant::now();
+        let (a, b) = tokio::join!(
+            with_patience(patience, m.turn(ProviderId::Arxiv)),
+            with_patience(patience, m.turn(ProviderId::Arxiv)),
+        );
+        assert_eq!(
+            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "one turn, one taker"
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        tokio::time::sleep(std::time::Duration::from_millis(2900)).await;
+        let near = tokio::time::Instant::now();
+        with_patience(patience, m.turn(ProviderId::Arxiv))
+            .await
+            .unwrap();
+        assert!(near.elapsed() <= patience, "{:?}", near.elapsed());
+        m.turn(ProviderId::Arxiv).await.unwrap();
+        assert!(near.elapsed() >= std::time::Duration::from_secs(2));
     }
 
     #[test]
