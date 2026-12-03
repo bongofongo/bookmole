@@ -529,7 +529,7 @@ mod tests {
                 .unwrap();
                 sqlx::query(
                     "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
-                     VALUES (?, 'doi', ?, 'user', 0)",
+                     VALUES (?, 'doi', ?, 'crossref', 0)",
                 )
                 .bind(id)
                 .bind(format!("10.5555/a{n:05}"))
@@ -719,7 +719,7 @@ mod tests {
             .unwrap();
             sqlx::query(
                 "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
-                 VALUES (?, 'doi', '10.5555/big', 'user', 0)",
+                 VALUES (?, 'doi', '10.5555/big', 'crossref', 0)",
             )
             .bind(id)
             .execute(&mut *tx)
@@ -793,7 +793,7 @@ mod tests {
                 .unwrap();
                 sqlx::query(
                     "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
-                     VALUES (?, 'doi', ?, 'user', 0)",
+                     VALUES (?, 'doi', ?, 'crossref', 0)",
                 )
                 .bind(id)
                 .bind(format!("10.5555/a{n:05}"))
