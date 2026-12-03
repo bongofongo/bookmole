@@ -216,16 +216,26 @@ pub(crate) async fn shared(
         .collect()
 }
 
-/// Whether two books each carry an ISBN and the ISBNs name different books: an ISBN-10 and the
-/// ISBN-13 of the same book are not different.
+/// Whether two books each carry an ISBN and the ISBNs name different books. Each ISBN of one is
+/// held against each of the other: two are one book when both normalise ([`crate::normalize_isbn`])
+/// to one ISBN-13, the ISBN-10 of a book and its ISBN-13 included, or are written alike; any other
+/// two, one that does not normalise among them, are different books.
 pub(crate) fn isbns_differ(a: &Isbns, b: &Isbns) -> bool {
-    let canonical = |(i10, i13): &Isbns| {
-        i13.clone()
-            .or_else(|| i10.as_deref().and_then(crate::isbn10_to_13))
+    let as_13 = |isbn: &str| {
+        crate::normalize_isbn(isbn).and_then(|n| match n.len() {
+            10 => crate::isbn10_to_13(&n),
+            _ => Some(n),
+        })
     };
-    let differ_on =
-        |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if x != y);
-    differ_on(&canonical(a), &canonical(b)) || differ_on(&a.0, &b.0) || differ_on(&a.1, &b.1)
+    let same = |x: &str, y: &str| x == y || as_13(x).is_some_and(|x13| Some(x13) == as_13(y));
+    let held = |(i10, i13): &Isbns| {
+        [i10.clone(), i13.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let (of_a, of_b) = (held(a), held(b));
+    of_a.iter().any(|x| of_b.iter().any(|y| !same(x, y)))
 }
 
 /// A fold of `goes` into `stays` gives `stays` the identifiers `goes` had; one both hold stays
@@ -423,6 +433,20 @@ mod tests {
         let thirteen = isbns(None, Some("9780141439549"));
         let ten = isbns(Some("0141439548"), None);
         let other = isbns(None, Some("9780140434705"));
+        let hyphenated = isbns(Some("0-14-143954-8"), None);
+        let other_hyphenated = isbns(None, Some("978-0-14-043470-5"));
+        let bad_check = isbns(Some("0141439549"), None);
+        assert!(isbns_differ(&hyphenated, &other_hyphenated));
+        assert!(
+            isbns_differ(&bad_check, &thirteen),
+            "an ISBN that does not normalise"
+        );
+        assert!(!isbns_differ(&hyphenated, &thirteen));
+        assert!(!isbns_differ(
+            &hyphenated,
+            &isbns(None, Some("978-0-14-143954-9"))
+        ));
+        assert!(!isbns_differ(&bad_check, &bad_check), "written alike");
         assert!(!isbns_differ(&none, &thirteen));
         assert!(!isbns_differ(&thirteen, &ten));
         assert!(isbns_differ(&thirteen, &other));

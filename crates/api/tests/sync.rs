@@ -2270,3 +2270,182 @@ async fn known_a_join_of_books_both_removed_elsewhere_brings_them_back_once() {
         assert_eq!(counts(d).await.books, 0, "removed again, it stays removed");
     }
 }
+
+/// Devices of one library, the first making it, each holding what it holds already.
+async fn library_of(http: &HttpServer, devices: &[&Device]) {
+    let code = devices[0]
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    for (n, d) in devices[1..].iter().enumerate() {
+        d.api
+            .join_sync_library(&http.url(), &code, &format!("Device {n}"))
+            .await
+            .unwrap();
+    }
+}
+
+/// Every highlight's text on the books `d` shows, sorted.
+async fn marked_texts(d: &Device) -> Vec<String> {
+    let mut texts = Vec::new();
+    for book in d.api.resolve_books("").await.unwrap() {
+        for h in d.api.list_highlights(book.id.unwrap()).await.unwrap() {
+            texts.push(h.text);
+        }
+    }
+    texts.sort();
+    texts
+}
+
+/// One device folds a book into Middlemarch, a second has heard of it and a third has not and
+/// folds another into it. The second folds a fourth into a fifth, removes both books, and folds
+/// them together. Middlemarch is in the library on all three, holding every book's passages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folds_and_removals_on_three_devices_never_hide_a_book_kept() {
+    for keep_k in [true, false] {
+        let server = TestServer::default();
+        let http = server.serve().unwrap();
+        let (d1, d2, d3) = (device().await, device().await, device().await);
+        for title in ["K", "X", "Z", "W", "Y"] {
+            paper(&d1, title, None, None).await;
+        }
+        library_of(&http, &[&d1, &d2, &d3]).await;
+        converge(&[&d1, &d2, &d3]).await;
+
+        merge(&d1, titled(&d1, "X").await, titled(&d1, "K").await).await;
+        converge(&[&d1, &d2]).await;
+        merge(&d3, titled(&d3, "Z").await, titled(&d3, "K").await).await;
+        merge(&d2, titled(&d2, "W").await, titled(&d2, "Y").await).await;
+        let (y, k) = (titled(&d2, "Y").await, titled(&d2, "K").await);
+        d2.api.remove_book(y).await.unwrap();
+        d2.api.remove_book(k).await.unwrap();
+        if keep_k {
+            merge(&d2, y, k).await;
+        } else {
+            merge(&d2, k, y).await;
+        }
+        converge(&[&d1, &d2, &d3]).await;
+        for d in [&d1, &d2, &d3] {
+            assert_eq!(counts(d).await.books, 1, "keep K {keep_k}");
+            assert_eq!(
+                marked_texts(d).await,
+                [
+                    "Marked in K.",
+                    "Marked in W.",
+                    "Marked in X.",
+                    "Marked in Y.",
+                    "Marked in Z."
+                ],
+                "keep K {keep_k}"
+            );
+        }
+    }
+}
+
+/// One device folds a book into Middlemarch; the other, not yet told, folds a third book into a
+/// fourth, removes the fourth and Middlemarch in either order, and folds those two in either
+/// direction. Middlemarch is in the library on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fold_of_books_removed_elsewhere_never_hides_a_book_kept() {
+    for (k_first, keep_k) in [(true, true), (true, false), (false, true), (false, false)] {
+        let server = TestServer::default();
+        let http = server.serve().unwrap();
+        let (a, b) = (device().await, device().await);
+        for title in ["K", "X", "W", "Y"] {
+            paper(&a, title, None, None).await;
+        }
+        library_of(&http, &[&a, &b]).await;
+        converge(&[&a, &b]).await;
+
+        merge(&a, titled(&a, "X").await, titled(&a, "K").await).await;
+        merge(&b, titled(&b, "W").await, titled(&b, "Y").await).await;
+        let (y, k) = (titled(&b, "Y").await, titled(&b, "K").await);
+        let order = if k_first { [k, y] } else { [y, k] };
+        for id in order {
+            b.api.remove_book(id).await.unwrap();
+        }
+        if keep_k {
+            merge(&b, y, k).await;
+        } else {
+            merge(&b, k, y).await;
+        }
+        converge(&[&a, &b]).await;
+        for d in [&a, &b] {
+            assert_eq!(
+                (counts(d).await.books, marked_texts(d).await.len()),
+                (1, 4),
+                "K first {k_first}, keep K {keep_k}"
+            );
+        }
+    }
+}
+
+/// Two books removed on both devices; one device brings one back, and the other, not yet told,
+/// folds the two together. The book is in the library on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fold_crossing_a_restore_leaves_the_book_shown() {
+    for keep_k in [true, false] {
+        let server = TestServer::default();
+        let http = server.serve().unwrap();
+        let (a, b) = (device().await, device().await);
+        let (k, y) = (
+            paper(&a, "K", None, None).await,
+            paper(&a, "Y", None, None).await,
+        );
+        library_of(&http, &[&a, &b]).await;
+        a.api.remove_book(k).await.unwrap();
+        a.api.remove_book(y).await.unwrap();
+        converge(&[&a, &b]).await;
+
+        assert!(a.api.restore_book(k).await.unwrap());
+        let removed = b.api.removed_books().await.unwrap();
+        assert_eq!(removed.len(), 2);
+        let on_b = |title: &str| {
+            removed
+                .iter()
+                .find(|r| r.book.title.as_deref() == Some(title))
+                .and_then(|r| r.book.id)
+                .unwrap()
+        };
+        let (k_on_b, y_on_b) = (on_b("K"), on_b("Y"));
+        if keep_k {
+            merge(&b, y_on_b, k_on_b).await;
+        } else {
+            merge(&b, k_on_b, y_on_b).await;
+        }
+        converge(&[&a, &b]).await;
+        for d in [&a, &b] {
+            assert_eq!(
+                (counts(d).await.books, marked_texts(d).await.len()),
+                (1, 2),
+                "keep K {keep_k}"
+            );
+        }
+    }
+}
+
+/// Recorded behaviour, not wanted behaviour: two devices fold a book each into Middlemarch, each
+/// before hearing of the other's; a third hears only of the fold whose mark is written last and
+/// removes Middlemarch. Middlemarch stays removed on every device, though no one who removed it
+/// knew of the other fold: one mark per book cannot say which folds a removal knew of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_a_removal_knowing_one_of_two_concurrent_folds_hides_the_other() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (d1, d2, d3) = (device().await, device().await, device().await);
+    for title in ["K", "X", "Z"] {
+        paper(&d1, title, None, None).await;
+    }
+    library_of(&http, &[&d1, &d2, &d3]).await;
+    converge(&[&d1, &d2, &d3]).await;
+
+    merge(&d1, titled(&d1, "X").await, titled(&d1, "K").await).await;
+    merge(&d3, titled(&d3, "Z").await, titled(&d3, "K").await).await;
+    converge(&[&d3, &d2]).await;
+    d2.api.remove_book(titled(&d2, "K").await).await.unwrap();
+    converge(&[&d1, &d2, &d3]).await;
+    for d in [&d1, &d2, &d3] {
+        assert_eq!(counts(d).await.books, 0);
+    }
+}
