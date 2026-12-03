@@ -1613,6 +1613,15 @@ pub(crate) async fn fold_books(
         .bind(stays)
         .fetch_one(&mut *conn)
         .await?;
+    // A rescued book's ISBN, held while it is in Recently deleted, comes with it.
+    sqlx::query(
+        "UPDATE books SET held_isbn = (SELECT held_isbn FROM books WHERE id = ?1)
+          WHERE id = ?2 AND held_isbn IS NULL",
+    )
+    .bind(goes)
+    .bind(stays)
+    .execute(&mut *conn)
+    .await?;
     let declared = match how {
         Fold::Manual => super::fold_away(conn, "books", stays, goes).await?,
         Fold::Join => match super::fold_away_unless_refused(conn, "books", stays, goes).await? {

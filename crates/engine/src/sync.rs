@@ -50,8 +50,7 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("held_isbn")
             .field("rescued_from")
             .field("kind")
-            .field("fold_mark")
-            .field("removed_knowing")
+            .field("removal_token")
             .identity(&["isbn_13"])
             .identity(&["isbn_10"])
             .together(&["series", "series_index"])
@@ -256,6 +255,18 @@ pub(crate) fn registry() -> Result<Registry> {
         .field("source")
         .field("created_at")
         .together(&["source", "created_at"]),
+        // Folds of a book, and the folds each removal of it knew of: see `removals::keep_folds_shown`.
+        Collection::natural("book_folds", "book_folds", &["book_id", "mark"])
+            .owner("book_id", "books")
+            .field("mark"),
+        Collection::natural(
+            "book_removal_knew",
+            "book_removal_knew",
+            &["book_id", "removal_token", "mark"],
+        )
+        .owner("book_id", "books")
+        .field("removal_token")
+        .field("mark"),
         // A value travels with who gave it, or another device's `user` could guard a provider's.
         Collection::natural("item_fields", "item_fields", &["book_id", "field"])
             .owner("book_id", "books")

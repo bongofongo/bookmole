@@ -443,9 +443,8 @@ async fn new_book_from(
             "removed_at",
             "last_modified",
             "rescued_from",
-            // A new book, folded with nothing: it stays in Recently deleted.
-            "fold_mark",
-            "removed_knowing",
+            // A new book, folded with nothing and removed by no one: it stays in Recently deleted.
+            "removal_token",
         ],
     )
     .await?;

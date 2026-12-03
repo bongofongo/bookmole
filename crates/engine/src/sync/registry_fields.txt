@@ -171,5 +171,9 @@ item_fields.field
 item_fields.value
 item_fields.source
 item_fields.fetched_at
-books.fold_mark
-books.removed_knowing
+books.removal_token
+book_folds.book_id
+book_folds.mark
+book_removal_knew.book_id
+book_removal_knew.removal_token
+book_removal_knew.mark

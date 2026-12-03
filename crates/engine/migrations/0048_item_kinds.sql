@@ -88,22 +88,37 @@ CREATE TABLE item_suggestions (
 );
 
 -- ---------------------------------------------------------------------------
--- `books.fold_mark`, `books.removed_knowing`: synced. Tell a removal made
--- without knowing of a fold from one made knowing of it.
+-- Telling a removal made without knowing of a fold from one made knowing of
+-- every fold, so that a fold another device made, which kept the book in the
+-- library, is never hidden by a removal that did not know of it.
 --
--- * `fold_mark`: written anew, a random token, by every fold of two books into
---   one (a reader's, or two items found to be one), which leaves the book in
---   the library. NULL: never folded.
--- * `removed_knowing`: written with `removed_at` when a book is removed: the
---   `fold_mark` the device removing it held then.
+-- * `book_folds`: synced. One row per fold of two books into one (a reader's,
+--   or two items found to be one): `mark`, a random token. When two books
+--   become one, their rows become the one book's.
+-- * `books.removal_token`: synced. A random token naming the removal that put
+--   the book in Recently deleted, written with `removed_at`.
+-- * `book_removal_knew`: synced. The folds each removal knew of: one row per
+--   fold mark the book held on the device that removed it, at that moment.
 --
--- A book in Recently deleted whose `removed_knowing` is not its `fold_mark`
--- was removed by a device that had not heard of its latest fold, which kept it
--- in the library; it is brought back. No back-fill: no book has been folded
--- under these rules yet.
+-- A book in Recently deleted holding a fold mark that its removal
+-- (`removal_token`) did not know is brought back. NULL `removal_token`: no
+-- removal under these rules, which knew of no fold. No back-fill: no book has
+-- been folded under these rules yet.
 -- ---------------------------------------------------------------------------
-ALTER TABLE books ADD COLUMN fold_mark TEXT;
-ALTER TABLE books ADD COLUMN removed_knowing TEXT;
+ALTER TABLE books ADD COLUMN removal_token TEXT;
+
+CREATE TABLE book_folds (
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    mark    TEXT NOT NULL,
+    PRIMARY KEY (book_id, mark)
+);
+
+CREATE TABLE book_removal_knew (
+    book_id       INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    removal_token TEXT NOT NULL,
+    mark          TEXT NOT NULL,
+    PRIMARY KEY (book_id, removal_token, mark)
+);
 
 -- ---------------------------------------------------------------------------
 -- `item_join_cursor`: not synced. Where the last pass making items one stopped,
