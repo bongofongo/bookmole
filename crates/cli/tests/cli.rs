@@ -1762,3 +1762,74 @@ fn zotero_read_says_when_zotero_listed_nothing_or_the_read_stopped() {
     assert!(!out.ok);
     out.has("stopped part way").has("503");
 }
+
+#[test]
+fn a_highlight_a_newer_build_wrote_is_listed_and_found() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let book = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        let book = engine
+            .save_book(&bookmole::Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "INSERT INTO highlights
+                    (book_id, text, page, pos0, source, identity_hash, created_at, origin, pos_kind)
+                 VALUES ({book}, 'a meaning which is not a meaning', 3, 'q1:0.5', 'scanned_margin',
+                         'newer-1', 1, 'scanned_margin', 'pdf_quad')"
+            ))
+            .await
+            .unwrap();
+        book
+    });
+    let book = book.to_string();
+    cli.run(&["highlights", &book])
+        .has("a meaning which is not a meaning");
+    cli.run(&["find", "meaning", "--highlights"])
+        .has("which is not a >>meaning<<");
+    cli.run(&["show", &book]);
+}
+
+#[test]
+fn a_note_of_a_kind_a_newer_build_wrote_is_listed_with_its_word() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let note = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        let note = engine
+            .create_note(bookmole::NewNoteInput {
+                title: Some("Dorothea's error".into()),
+                body: "She took him for a Locke.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "UPDATE notes SET kind = 'thesis' WHERE id = {note}"
+            ))
+            .await
+            .unwrap();
+        note
+    });
+    cli.run(&["notes"]).has("Dorothea's error [thesis]");
+    cli.run(&["links", &note.to_string()])
+        .has("Dorothea's error");
+    cli.run(&["find", "Locke", "--notes"]).has("Locke");
+}

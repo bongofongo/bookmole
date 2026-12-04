@@ -5016,6 +5016,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_highlight_a_newer_build_wrote_is_listed() {
+        let mut app = test_app().await;
+        let book = app.library.first().cloned().expect("seeded book");
+        let id = book.id.expect("id");
+        app.engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "INSERT INTO highlights
+                    (book_id, text, page, pos0, source, identity_hash, created_at, origin, pos_kind)
+                 VALUES ({id}, 'kept from a newer build', 59, 'q1:0.5', 'scanned_margin',
+                         'newer-1', 1, 'scanned_margin', 'pdf_quad')"
+            ))
+            .await
+            .expect("row");
+        let text = highlights_text(&mut app, book).await;
+        assert!(row_body(&text, "p.59").starts_with("p.59 · kept"), "{text}");
+        assert!(
+            row_body(&text, "p.58").starts_with("p.58 · survival"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_of_a_kind_a_newer_build_wrote_is_listed_as_a_note() {
+        let mut app = test_app().await;
+        let book = app.library.first().cloned().expect("seeded book");
+        let id = book.id.expect("id");
+        let note = app
+            .engine
+            .create_note(NewNoteInput {
+                book_id: Some(id),
+                title: Some("A thesis on the Symphony".into()),
+                body: "Argued from the road.".into(),
+                ..NewNoteInput::default()
+            })
+            .await
+            .expect("note")
+            .id;
+        app.engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "UPDATE notes SET kind = 'thesis' WHERE id = {note}"
+            ))
+            .await
+            .expect("kind");
+        app.open_book(book).await.expect("open");
+        app.book_tab = BookTab::Notes;
+        app.in_section = true;
+        app.clamp_tab_selection();
+        let text = screen_text(&mut app, 100, 24);
+        assert!(
+            row_body(&text, "A thesis").starts_with("A thesis"),
+            "no reflection or review mark before it:\n{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_reread_marks_each_highlight_with_the_read_it_came_from() {
         let mut app = test_app().await;
         // Own book: the fixture's reading is opened at the machine's "now", so its dates are not fixed.

@@ -1253,6 +1253,8 @@ mod not_duplicates_tests;
 #[cfg(test)]
 mod note_file_tests;
 #[cfg(test)]
+mod note_kind_tests;
+#[cfg(test)]
 mod notice_tests;
 #[cfg(test)]
 mod part_scenario_tests;

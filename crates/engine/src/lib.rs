@@ -4376,7 +4376,7 @@ impl Engine {
         }
         let mut groups = std::collections::BTreeMap::new();
         for h in self.storage.list_highlights(book_id).await? {
-            groups.insert((h.copy_id, h.origin.as_str()), h.origin);
+            groups.insert((h.copy_id, h.origin.as_str().to_owned()), h.origin);
         }
         let seen = |copy: &Copy, kind: PlaceKind, pdf_only: bool| {
             copy.places
@@ -4398,7 +4398,7 @@ impl Engine {
                     | HighlightOrigin::KindleApp
                     | HighlightOrigin::Zotero
                     | HighlightOrigin::User
-                    | HighlightOrigin::Other => None,
+                    | HighlightOrigin::Unknown(_) => None,
                 });
                 CopyHighlightSource {
                     copy_id,

@@ -1809,8 +1809,15 @@ async fn a_mark_from_an_app_not_known_here_travels_whole() {
         .await
         .unwrap();
     let read = b.list_highlights(on_b).await.unwrap().remove(0);
-    assert_eq!(read.origin, crate::HighlightOrigin::Other);
-    assert_eq!((read.pos_kind, read.mark), (None, None));
+    assert_eq!(
+        read.origin,
+        crate::HighlightOrigin::Unknown("another_app".into())
+    );
+    assert_eq!(
+        read.pos_kind,
+        Some(crate::PosKind::Unknown("another_unit".into()))
+    );
+    assert_eq!(read.mark, None);
     assert_eq!(read.page_label.as_deref(), Some("xiv"));
 
     b.set_annotation(read.id, Some("the roar on the other side of silence"))

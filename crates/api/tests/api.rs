@@ -5939,7 +5939,7 @@ async fn highlight_positions_say_where_each_mark_sits() {
         .iter()
         .find(|p| p.highlight_id == typed.id)
         .unwrap();
-    assert_eq!((mine.pos_kind, mine.pos0.as_deref()), (None, None));
+    assert_eq!((mine.pos_kind.as_ref(), mine.pos0.as_deref()), (None, None));
     let err = api
         .dispatch(Request::HighlightPositions { book_id: 9999 })
         .await

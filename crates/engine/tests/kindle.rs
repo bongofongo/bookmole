@@ -225,7 +225,10 @@ async fn importing_the_fixture_matches_three_books_and_reports_the_rest() {
         .unwrap();
     assert_eq!(old.ko_datetime.as_deref(), Some("2012-03-30 15:49:00"));
     let page_only = m.iter().find(|h| h.text.starts_with("Page only")).unwrap();
-    assert_eq!((page_only.page, page_only.pos_kind), (Some(7), None));
+    assert_eq!(
+        (page_only.page, page_only.pos_kind.clone()),
+        (Some(7), None)
+    );
     let g = rows(s, geb, HighlightOrigin::Kindle).await;
     assert!(
         g.iter()
@@ -775,8 +778,8 @@ async fn the_same_passage_from_the_kindle_and_its_app_stays_two_rows() {
     let mut ids: Vec<i64> = all.iter().map(|h| h.id).collect();
     ids.sort_unstable();
     assert_eq!(same_passages(&all), vec![ids]);
-    let mut origins: Vec<HighlightOrigin> = all.iter().map(|h| h.origin).collect();
-    origins.sort_by_key(|o| o.as_str());
+    let mut origins: Vec<HighlightOrigin> = all.iter().map(|h| h.origin.clone()).collect();
+    origins.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     assert_eq!(
         origins,
         vec![HighlightOrigin::Kindle, HighlightOrigin::KindleApp]

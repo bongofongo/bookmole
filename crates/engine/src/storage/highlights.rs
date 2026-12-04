@@ -305,16 +305,16 @@ pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight>
         annotation: r.try_get("annotation")?,
         ko_datetime: r.try_get("ko_datetime")?,
         reading_id: r.try_get("reading_id")?,
-        origin: match r.try_get::<Option<String>, _>("origin")? {
-            Some(word) => word.parse().unwrap_or(HighlightOrigin::Other),
-            None => HighlightOrigin::from_source(&source),
-        },
+        origin: r
+            .try_get::<Option<String>, _>("origin")?
+            .map(|o| HighlightOrigin::from_stored(&o))
+            .unwrap_or_else(|| HighlightOrigin::from_source(&source)),
         source,
         copy_id: r.try_get("copy_id")?,
         origin_id: r.try_get("origin_id")?,
         pos_kind: r
             .try_get::<Option<String>, _>("pos_kind")?
-            .and_then(|k| k.parse().ok()),
+            .map(|k| PosKind::from_stored(&k)),
         text_unavailable: r.try_get::<i64, _>("text_unavailable")? != 0,
         created_at: r.try_get("created_at")?,
         page_label: r.try_get("page_label")?,
@@ -417,7 +417,7 @@ pub(crate) enum Revision {
 }
 
 /// The unit a highlight's `pos0` is in, from its origin: only KOReader's are known by shape.
-fn pos_kind_of(origin: Option<HighlightOrigin>, pos0: Option<&str>) -> Option<PosKind> {
+fn pos_kind_of(origin: Option<&HighlightOrigin>, pos0: Option<&str>) -> Option<PosKind> {
     match (origin, pos0) {
         (Some(HighlightOrigin::Koreader), Some(pos0)) if crate::koreader::is_page_point(pos0) => {
             Some(PosKind::KoreaderPage)
@@ -441,7 +441,7 @@ impl Storage {
     ) -> Result<Option<i64>> {
         // A `source` naming no origin is stored with none rather than guessed to be KOReader's.
         let origin = h.source.parse::<HighlightOrigin>().ok();
-        let pos_kind = pos_kind_of(origin, h.pos0.as_deref());
+        let pos_kind = pos_kind_of(origin.as_ref(), h.pos0.as_deref());
         let row = sqlx::query(
             r#"INSERT INTO highlights
                 (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
@@ -465,9 +465,9 @@ impl Storage {
         .bind(&h.source)
         .bind(h.identity_hash())
         .bind(now_unix())
-        .bind(origin.map(|o| o.as_str()))
+        .bind(origin.as_ref().map(HighlightOrigin::as_str))
         .bind(copy_id)
-        .bind(pos_kind.map(|k| k.as_str()))
+        .bind(pos_kind.as_ref().map(PosKind::as_str))
         .bind(h.ko_datetime_updated.as_ref())
         .fetch_optional(self.pool())
         .await?;
@@ -560,7 +560,11 @@ impl Storage {
             .bind(&h.text)
             .bind(h.pos0.as_ref())
             .bind(h.pos1.as_ref())
-            .bind(pos_kind_of(origin, h.pos0.as_deref()).map(|k| k.as_str()))
+            .bind(
+                pos_kind_of(origin.as_ref(), h.pos0.as_deref())
+                    .as_ref()
+                    .map(PosKind::as_str),
+            )
             .bind(h.ko_datetime_updated.as_ref())
             .fetch_optional(self.pool())
             .await?)
@@ -780,7 +784,7 @@ impl Storage {
                     page: r.try_get("page")?,
                     pos_kind: r
                         .try_get::<Option<String>, _>("pos_kind")?
-                        .and_then(|k| k.parse().ok()),
+                        .map(|k| PosKind::from_stored(&k)),
                     pos0: r.try_get("pos0")?,
                 })
             })
