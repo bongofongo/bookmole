@@ -211,6 +211,11 @@ pub enum ErrorCode {
     /// item already has its one note of the kind; the message names that note. Nothing changed.
     /// Older builds answered `invalid_input` or `database`.
     NoteKindRefused,
+    /// `Query`: the query cannot be read (a field no scope has, a field of another scope, a value
+    /// of the wrong shape, a range that ends before it starts, unbalanced parentheses or quotes),
+    /// cannot be answered yet, or the request around it is wrong (sort, cursor, limit, today,
+    /// offset). `detail` is `query`: what is wrong and where.
+    InvalidQuery,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -233,8 +238,9 @@ pub struct ApiError {
     pub detail: Option<ApiErrorDetail>,
 }
 
-/// What `changed_since_read` carries: the value stored now. The reader's own text is in it, so
-/// show it, never log it.
+/// What an error carries beyond its message: for `changed_since_read`, the value stored now, and
+/// for `invalid_query`, what is wrong with the query. The reader's own text is in both, so show
+/// it, never log it.
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -247,6 +253,8 @@ pub enum ApiErrorDetail {
     NoteBody { body: String, base: String },
     /// A highlight's annotation as stored now (`null` for none): give it as `was` to replace it.
     Annotation { annotation: Option<String> },
+    /// `invalid_query`: why the query was refused, and where in its text.
+    Query { error: Box<crate::QueryErrorDto> },
     /// A detail this build does not know.
     #[serde(other)]
     Unknown,
@@ -286,6 +294,9 @@ impl From<EngineError> for ApiError {
                     annotation: a.clone(),
                 },
             }),
+            EngineError::Query(q) => Some(ApiErrorDetail::Query {
+                error: Box::new(q.clone().into()),
+            }),
             _ => None,
         };
         ApiError {
@@ -299,9 +310,7 @@ impl From<EngineError> for ApiError {
 fn code_for(e: &EngineError) -> ErrorCode {
     match e {
         EngineError::NotFound(_) => ErrorCode::NotFound,
-        EngineError::InvalidInput(_)
-        | EngineError::TiedThroughHidden(_)
-        | EngineError::Query(_) => ErrorCode::InvalidInput,
+        EngineError::InvalidInput(_) | EngineError::TiedThroughHidden(_) => ErrorCode::InvalidInput,
         EngineError::InRecentlyDeleted { .. } => ErrorCode::InRecentlyDeleted,
         EngineError::InLibrary { .. } => ErrorCode::InLibrary,
         EngineError::FileKept { reason, .. } => match reason {
@@ -336,6 +345,7 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::ChangedSinceRead { .. } => ErrorCode::ChangedSinceRead,
         EngineError::NoteKindRefused(bookmole::KindRefusal::Unknown(_)) => ErrorCode::InvalidInput,
         EngineError::NoteKindRefused(_) => ErrorCode::NoteKindRefused,
+        EngineError::Query(_) => ErrorCode::InvalidQuery,
     }
 }
 

@@ -298,3 +298,5 @@ StartHostedRemake device_label site library_id
 SetNoteKind note_id kind
 OpenLiteratureNote book_id
 LiteratureNoteFor book_id
+Query scope query sort limit cursor today utc_offset_minutes
+ParseQuery scope text
