@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 bookmole = { path = "../engine" }
+# `query --json` prints the wire shape, so a script reads what an API client reads.
+bookmole-api = { path = "../api" }
+serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

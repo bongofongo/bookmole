@@ -69,6 +69,17 @@ struct Cli {
     cmd: Cmd,
 }
 
+const QUERY_HELP: &str = "\
+Examples:
+  bookmole query 'author:eliot year:1850..1880'
+  bookmole query --passages 'item:(middlemarch) marked:30d'
+  bookmole query --notes 'kind:question -has:links'
+
+Sorts: items take relevance, changed, title, progress, author, year; passages take relevance,
+marked, item, page; notes take relevance, changed, created, title.
+
+The whole language, every field and its values: docs/query.md in the source.";
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Search OpenLibrary + Google Books (fielded, merged, ranked)
@@ -268,6 +279,35 @@ enum Cmd {
         /// How many hits
         #[arg(long, default_value_t = commands::find::DEFAULT_LIMIT)]
         limit: i64,
+    },
+    /// Find items, passages or notes with the query language, one page at a time
+    #[command(after_help = QUERY_HELP)]
+    Query {
+        /// What to find, e.g. 'author:eliot year:1850..1880 -state:finished'. Empty finds
+        /// everything.
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        query: String,
+        /// Look among passages instead of items
+        #[arg(long)]
+        passages: bool,
+        /// Look among notes instead of items
+        #[arg(long, conflicts_with = "passages")]
+        notes: bool,
+        /// Order of the rows; the default is relevance when the query has free text
+        #[arg(long)]
+        sort: Option<String>,
+        /// Rows per page, 1 to 500
+        #[arg(long, default_value_t = commands::query::DEFAULT_LIMIT)]
+        limit: i64,
+        /// Continue from where the previous page stopped
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Your zone as minutes east of UTC, for days like `today` and `2024-03` (default: UTC)
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        utc_offset: i32,
+        /// Print the page as JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// List notes, or full-text search them
     Notes {
@@ -871,6 +911,36 @@ async fn run() -> Result<()> {
                 _ => None,
             };
             commands::find::find(&engine, &query, source, limit, cli.quiet).await?
+        }
+        Cmd::Query {
+            query,
+            passages,
+            notes,
+            sort,
+            limit,
+            cursor,
+            utc_offset,
+            json,
+        } => {
+            let scope = match (passages, notes) {
+                (true, _) => bookmole::query::Scope::Passages,
+                (_, true) => bookmole::query::Scope::Notes,
+                _ => bookmole::query::Scope::Items,
+            };
+            commands::query::run(
+                &engine,
+                commands::query::Args {
+                    scope,
+                    text: query,
+                    sort,
+                    limit,
+                    cursor,
+                    utc_offset_minutes: utc_offset,
+                    json,
+                    quiet: cli.quiet,
+                },
+            )
+            .await?
         }
         Cmd::Notes { book, search } => {
             commands::note::list_or_search(&engine, book.as_deref(), search.as_deref(), cli.quiet)

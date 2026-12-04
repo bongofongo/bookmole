@@ -217,6 +217,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "notes",
         "part",
         "progress",
+        "query",
         "quotes",
         "rating",
         "reflect",
@@ -1978,4 +1979,46 @@ fn a_note_takes_a_kind_when_written_and_another_kind_later() {
     let unknown = cli.try_run(&["note", "kind", "Why Casaubon", "thesis"]);
     assert!(!unknown.ok);
     unknown.has("thesis");
+}
+
+#[test]
+fn a_query_runs_from_the_command_line_and_points_at_its_mistakes() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    cli.run(&["query", "--passages", "passage"]).has("passage");
+    cli.run(&["query", "-has:cover"]).has("#");
+
+    let json = cli.run(&["query", "--passages", "item:()", "--limit", "1", "--json"]);
+    assert!(
+        json.stdout.starts_with("{\"canonical\":\"item:()\""),
+        "{}",
+        json.stdout
+    );
+    assert!(
+        json.stdout.contains("\"scope\":\"passages\""),
+        "{}",
+        json.stdout
+    );
+
+    cli.run(&["query", "--notes", "kind:question"])
+        .has("nothing among notes matches `kind:question`");
+
+    let wrong = cli.try_run(&["query", "grief shelf:read"]);
+    assert!(!wrong.ok);
+    assert!(wrong.stdout.is_empty(), "{}", wrong.stdout);
+    wrong
+        .has("there is no field `shelf`")
+        .has("  grief shelf:read\n        ^^^^^");
+
+    let inverted = cli.try_run(&["query", "year:1880..1850"]);
+    assert!(!inverted.ok);
+    inverted
+        .has("the range given for `year` ends before it starts")
+        .has("  year:1880..1850\n       ^^^^^^^^^^");
+    let later = cli.try_run(&["query", "added:2999..7d"]);
+    assert!(!later.ok);
+    later.has("  added:2999..7d\n        ^^^^^^^^");
 }

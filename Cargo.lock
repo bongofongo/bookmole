@@ -315,6 +315,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bookmole",
+ "bookmole-api",
  "clap",
  "rpassword",
  "serde",
