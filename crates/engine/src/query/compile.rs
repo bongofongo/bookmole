@@ -1,0 +1,745 @@
+//! A parsed query to SQL against the existing tables. Every value is bound, never interpolated;
+//! free text reaches `MATCH` only through `fts_query`/`fts_phrase`; dates compare bare columns
+//! (or the one expression a passage is dated by) against unix bounds; sub-queries are
+//! uncorrelated `IN (SELECT ..)`, so each runs once.
+//!
+//! A negation is `(x) IS NOT 1`, not `NOT x`: a comparison with a NULL column is NULL, and `NOT
+//! NULL` would drop the row that `-kind:poem` is meant to keep. The same reading makes a NULL in
+//! an `IN` list harmless; only the two `NOT IN` lists must hold none.
+
+use time::Date;
+
+use super::ast::{Cmp, DateExpr, Match, Node, NodeKind, Query, Scope, Span, Term, Value};
+use super::dates::bounds;
+use super::error::{QueryError, QueryErrorKind};
+use super::fields::{self, Shape};
+use crate::storage::{fts_phrase, fts_query};
+
+/// One value bound to `?N`, numbered in the order compiled.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Bind {
+    Text(String),
+    Int(i64),
+    Real(f64),
+}
+
+/// The year an item is filed under: first published, else this edition's.
+pub(crate) fn year_sql(a: &str) -> String {
+    format!("COALESCE({a}.first_published, {a}.publish_year)")
+}
+
+/// When a passage was marked: the source's own stamp, else when it was stored. The same
+/// expression the reading history dates passages by.
+pub(crate) fn marked_sql(a: &str) -> String {
+    format!("COALESCE(CAST(strftime('%s', {a}.ko_datetime) AS INTEGER), {a}.created_at)")
+}
+
+/// A passage's origin as stored, or as `row_to_highlight` reads the legacy `source` word.
+pub(crate) fn origin_sql(a: &str) -> String {
+    format!(
+        "COALESCE({a}.origin, CASE WHEN {a}.source IN \
+         ('koreader', 'preview', 'apple_books', 'kindle', 'kindle_app', 'user') \
+         THEN {a}.source ELSE 'koreader' END)"
+    )
+}
+
+/// The state of an item's current reading (the open one, else the most recent), in the
+/// language's words; NULL for an item never opened.
+fn state_sql(a: &str, r: &str) -> String {
+    format!(
+        "(SELECT CASE {r}.status WHEN 'abandoned' THEN 'put-down' ELSE {r}.status END \
+           FROM readings {r} WHERE {r}.book_id = {a}.id \
+          ORDER BY ({r}.finished_at IS NULL) DESC, \
+                   COALESCE({r}.started_at, {r}.created_at) DESC, {r}.id DESC LIMIT 1)"
+    )
+}
+
+/// A copy the reader has: `have_now` is three-valued and only an explicit 0 says it is gone.
+fn held(c: &str) -> String {
+    format!("({c}.have_now IS NULL OR {c}.have_now <> 0)")
+}
+
+fn like_escape(needle: &str) -> String {
+    let mut out = String::with_capacity(needle.len());
+    for c in needle.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The shortest text the trigram index can find: shorter needles fall back to `LIKE`.
+const TRIGRAM: usize = 3;
+
+pub(crate) struct Compiler {
+    pub binds: Vec<Bind>,
+    /// `None` while only checking a query: relative days are then not placed.
+    today: Option<Date>,
+    offset_s: i64,
+    depth: usize,
+}
+
+/// What a top-level query compiled to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Compiled {
+    /// A boolean SQL expression over the scope's top-level alias.
+    pub predicate: String,
+    /// The full-text expression relevance ranks by: every free-text atom of the top level that
+    /// is not negated, joined by `OR`. `None` when there is none.
+    pub relevance: Option<String>,
+}
+
+impl Compiler {
+    pub(crate) fn new(today: Option<Date>, offset_s: i64) -> Compiler {
+        Compiler {
+            binds: Vec::new(),
+            today,
+            offset_s,
+            depth: 0,
+        }
+    }
+
+    pub(crate) fn bind(&mut self, b: Bind) -> String {
+        self.binds.push(b);
+        format!("?{}", self.binds.len())
+    }
+
+    /// The top-level alias of each scope; sub-queries take numbered ones so no two nest alike.
+    pub(crate) fn top_alias(scope: Scope) -> &'static str {
+        match scope {
+            Scope::Items => "books",
+            Scope::Passages => "h",
+            Scope::Notes => "n",
+        }
+    }
+
+    fn fresh(&self, stem: &str) -> String {
+        format!("{stem}{}", self.depth)
+    }
+
+    pub(crate) fn top(&mut self, scope: Scope, q: &Query) -> Result<Compiled, QueryError> {
+        let alias = Self::top_alias(scope);
+        let mut predicate = self.query(scope, alias, q)?;
+        if scope == Scope::Passages && !asks_for_removed_items(q) {
+            predicate = format!("({predicate}) AND pb.removed_at IS NULL");
+        }
+        let mut atoms = Vec::new();
+        if let Some(root) = &q.root {
+            positive_text(scope, root, &mut atoms);
+        }
+        let relevance = (!atoms.is_empty()).then(|| atoms.join(" OR "));
+        Ok(Compiled {
+            predicate,
+            relevance,
+        })
+    }
+
+    /// `q` in `scope` over `alias`. An items query leaves out items in Recently deleted unless it
+    /// names `removed`.
+    fn query(&mut self, scope: Scope, alias: &str, q: &Query) -> Result<String, QueryError> {
+        let body = match &q.root {
+            Some(root) => self.node(scope, alias, root)?,
+            None => "1".to_string(),
+        };
+        let names_removed =
+            q.any_node(&|n| matches!(&n.kind, NodeKind::Term(t) if t.field == "removed"));
+        Ok(if scope == Scope::Items && !names_removed {
+            format!("({body}) AND {alias}.removed_at IS NULL")
+        } else {
+            body
+        })
+    }
+
+    /// `q` as `SELECT select FROM` its scope's table. `of_outer_item`: the rows are an outer item's
+    /// own passages, which follow that item's removed decision rather than adding one.
+    fn sub(
+        &mut self,
+        scope: Scope,
+        q: &Query,
+        select: &str,
+        of_outer_item: bool,
+    ) -> Result<String, QueryError> {
+        self.depth += 1;
+        let (table, stem) = match scope {
+            Scope::Items => ("books", "qb"),
+            Scope::Passages => ("highlights", "qh"),
+            Scope::Notes => ("notes", "qn"),
+        };
+        let alias = self.fresh(stem);
+        let predicate = self.query(scope, &alias, q);
+        let x = self.fresh("x");
+        self.depth -= 1;
+        let mut predicate = predicate?;
+        if scope == Scope::Passages && !of_outer_item && !asks_for_removed_items(q) {
+            predicate = format!(
+                "({predicate}) AND {alias}.book_id NOT IN \
+                 (SELECT {x}.id FROM books {x} WHERE {x}.removed_at IS NOT NULL)"
+            );
+        }
+        let column = select.replace("{}", &alias);
+        Ok(format!(
+            "SELECT {column} FROM {table} {alias} WHERE {predicate}"
+        ))
+    }
+
+    fn node(&mut self, scope: Scope, a: &str, n: &Node) -> Result<String, QueryError> {
+        Ok(match &n.kind {
+            NodeKind::And(items) | NodeKind::Or(items) => {
+                let joiner = if matches!(n.kind, NodeKind::And(_)) {
+                    " AND "
+                } else {
+                    " OR "
+                };
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(format!("({})", self.node(scope, a, item)?));
+                }
+                parts.join(joiner)
+            }
+            NodeKind::Not(inner) => format!("({}) IS NOT 1", self.node(scope, a, inner)?),
+            NodeKind::Word(w) => self.text(scope, a, w, false),
+            NodeKind::Phrase(p) => self.text(scope, a, p, true),
+            NodeKind::Term(t) => self.term(scope, a, t)?,
+        })
+    }
+
+    fn text(&mut self, scope: Scope, a: &str, s: &str, phrase: bool) -> String {
+        if !has_searchable(s) {
+            return "1".into();
+        }
+        match scope {
+            Scope::Items => {
+                let needle = if phrase { s } else { s.trim_end_matches('*') };
+                match trigram_expr(needle) {
+                    Some(expr) => {
+                        let p = self.bind(Bind::Text(expr));
+                        format!(
+                            "{a}.id IN (SELECT rowid FROM books_search WHERE books_search MATCH {p})"
+                        )
+                    }
+                    None => {
+                        let p = self.bind(Bind::Text(format!("%{}%", like_escape(needle))));
+                        format!(
+                            "({a}.title LIKE {p} ESCAPE '\\' OR {a}.authors LIKE {p} ESCAPE '\\' \
+                             OR {a}.series LIKE {p} ESCAPE '\\')"
+                        )
+                    }
+                }
+            }
+            Scope::Passages | Scope::Notes => {
+                let index = if scope == Scope::Passages {
+                    "highlights_fts"
+                } else {
+                    "notes_fts"
+                };
+                match text_expr(s, phrase) {
+                    Some(expr) => {
+                        let p = self.bind(Bind::Text(expr));
+                        format!("{a}.id IN (SELECT rowid FROM {index} WHERE {index} MATCH {p})")
+                    }
+                    None => "1".into(),
+                }
+            }
+        }
+    }
+
+    fn not_yet(what: &str, span: Span) -> QueryError {
+        QueryError::at(
+            QueryErrorKind::NotYetAvailable {
+                what: what.to_string(),
+            },
+            span,
+        )
+    }
+
+    fn term(&mut self, scope: Scope, a: &str, t: &Term) -> Result<String, QueryError> {
+        let def = fields::canonical(scope, &t.field).ok_or_else(|| {
+            QueryError::at(
+                QueryErrorKind::UnknownField {
+                    field: t.field.clone(),
+                },
+                t.field_span,
+            )
+        })?;
+        let wrong = || {
+            QueryError::at(
+                QueryErrorKind::BadValue {
+                    field: t.field.clone(),
+                    value: super::print::print(&Query {
+                        root: Some(Node::new(NodeKind::Term(t.clone()))),
+                    })
+                    .split_once(':')
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default(),
+                    expected: super::parser::expected(def.shape),
+                },
+                t.value_span,
+            )
+        };
+        if def.shape == Shape::Ref {
+            return Err(Self::not_yet("Finding by reference (`ref:`)", t.value_span));
+        }
+        let d = self.depth;
+        match (&t.value, scope, t.field.as_str()) {
+            (Value::Query(q), Scope::Items, "passage") => Ok(format!(
+                "{a}.id IN ({})",
+                self.sub(Scope::Passages, q, "{}.book_id", true)?
+            )),
+            (Value::Query(q), Scope::Items, "note") => Ok(format!(
+                "{a}.id IN ({})",
+                self.sub(Scope::Notes, q, "{}.book_id", false)?
+            )),
+            (Value::Query(q), Scope::Passages | Scope::Notes, "item") => Ok(format!(
+                "{a}.book_id IN ({})",
+                self.sub(Scope::Items, q, "{}.id", false)?
+            )),
+            (Value::Text(_), Scope::Passages | Scope::Notes, "item") => Err(Self::not_yet(
+                "Naming an item by reference (`item:<ref>`)",
+                t.value_span,
+            )),
+            (Value::Query(q), Scope::Passages, "cited-by") => Ok(format!(
+                "{a}.id IN (SELECT c{d}.highlight_id FROM citations c{d} WHERE c{d}.note_id IN ({}))",
+                self.sub(Scope::Notes, q, "{}.id", false)?
+            )),
+            (Value::Query(q), Scope::Notes, "cites") => Ok(format!(
+                "{a}.id IN (SELECT c{d}.note_id FROM citations c{d} WHERE c{d}.highlight_id IN ({}))",
+                self.sub(Scope::Passages, q, "{}.id", false)?
+            )),
+            (Value::Query(q), Scope::Notes, "links-to") => Ok(format!(
+                "{a}.id IN (SELECT l{d}.from_note FROM note_links l{d} WHERE l{d}.to_note IN ({}))",
+                self.sub(Scope::Notes, q, "{}.id", false)?
+            )),
+            (Value::Query(q), Scope::Notes, "links-from") => Ok(format!(
+                "{a}.id IN (SELECT l{d}.to_note FROM note_links l{d} \
+                 WHERE l{d}.to_note IS NOT NULL AND l{d}.from_note IN ({}))",
+                self.sub(Scope::Notes, q, "{}.id", false)?
+            )),
+            (Value::Text(title), Scope::Notes, "links-to" | "links-from") => {
+                if title.starts_with("bookmole://") {
+                    return Err(Self::not_yet(
+                        "Naming a note by reference in links",
+                        t.value_span,
+                    ));
+                }
+                if title.contains('#') {
+                    return Err(Self::not_yet(
+                        "Matching a link's heading or block (`#`)",
+                        t.value_span,
+                    ));
+                }
+                let p = self.bind(Bind::Text(title.clone()));
+                Ok(if t.field == "links-to" {
+                    format!(
+                        "{a}.id IN (SELECT l{d}.from_note FROM note_links l{d} \
+                         WHERE l{d}.target_title = {p} COLLATE NOCASE)"
+                    )
+                } else {
+                    format!(
+                        "{a}.id IN (SELECT l{d}.to_note FROM note_links l{d} \
+                         JOIN notes f{d} ON f{d}.id = l{d}.from_note \
+                         WHERE l{d}.to_note IS NOT NULL AND f{d}.title = {p} COLLATE NOCASE)"
+                    )
+                })
+            }
+            (Value::Text(v), _, _) => self.text_term(scope, a, &t.field, v),
+            (Value::Number(m), Scope::Items, "year") => self.number(&year_sql(a), m, t),
+            (Value::Number(m), Scope::Passages, "page") => self.number(&format!("{a}.page"), m, t),
+            (Value::Date(m), Scope::Items, "added") => self.date(&format!("{a}.created_at"), m, t),
+            (Value::Date(m), Scope::Items, "removed") => {
+                self.date(&format!("{a}.removed_at"), m, t)
+            }
+            (Value::Date(m), Scope::Items, "started") => {
+                let span = self.date(&format!("r{d}.started_at"), m, t)?;
+                Ok(format!(
+                    "{a}.id IN (SELECT r{d}.book_id FROM readings r{d} WHERE {span})"
+                ))
+            }
+            (Value::Date(m), Scope::Items, "finished") => {
+                let span = self.date(&format!("r{d}.finished_at"), m, t)?;
+                Ok(format!(
+                    "{a}.id IN (SELECT r{d}.book_id FROM readings r{d} \
+                     WHERE r{d}.status = 'finished' AND {span})"
+                ))
+            }
+            (Value::Date(m), Scope::Passages, "marked") => self.date(&marked_sql(a), m, t),
+            (Value::Date(m), Scope::Notes, "created") => {
+                self.date(&format!("{a}.created_at"), m, t)
+            }
+            (Value::Date(m), Scope::Notes, "changed") => {
+                self.date(&format!("{a}.last_modified"), m, t)
+            }
+            _ => Err(wrong()),
+        }
+    }
+
+    fn text_term(
+        &mut self,
+        scope: Scope,
+        a: &str,
+        field: &str,
+        v: &str,
+    ) -> Result<String, QueryError> {
+        let d = self.depth;
+        let like = |c: &mut Compiler, col: String| {
+            let p = c.bind(Bind::Text(format!("%{}%", like_escape(v))));
+            format!("{col} LIKE {p} ESCAPE '\\'")
+        };
+        Ok(match (scope, field) {
+            (Scope::Items, "kind") | (Scope::Notes, "kind") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!("{a}.kind = {p}")
+            }
+            (Scope::Items, "title") | (Scope::Notes, "title") => like(self, format!("{a}.title")),
+            (Scope::Items, "author") => {
+                // Within one name: a needle must not match the list's JSON punctuation.
+                let p = self.bind(Bind::Text(format!("%{}%", like_escape(v))));
+                format!(
+                    "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({a}.authors) \
+                     THEN {a}.authors ELSE '[]' END) WHERE value LIKE {p} ESCAPE '\\')"
+                )
+            }
+            (Scope::Items, "series") => like(self, format!("{a}.series")),
+            (Scope::Items, "publisher") => like(self, format!("{a}.publisher")),
+            (Scope::Items, "tag") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!(
+                    "{a}.id IN (SELECT t{d}.book_id FROM book_tags t{d} \
+                     WHERE t{d}.tag = {p} COLLATE NOCASE)"
+                )
+            }
+            (Scope::Items, "lang") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                let q = self.bind(Bind::Text(format!("{}-%", like_escape(v))));
+                format!("({a}.language = {p} COLLATE NOCASE OR {a}.language LIKE {q} ESCAPE '\\')")
+            }
+            (Scope::Items, "isbn") => {
+                let (thirteen, ten) = isbn_pair(v);
+                let mut parts = Vec::new();
+                if let Some(x) = thirteen {
+                    let p = self.bind(Bind::Text(x));
+                    parts.push(format!("{a}.isbn_13 = {p}"));
+                }
+                if let Some(x) = ten {
+                    let p = self.bind(Bind::Text(x));
+                    parts.push(format!("{a}.isbn_10 = {p}"));
+                }
+                if parts.is_empty() {
+                    "0".into()
+                } else {
+                    format!("({})", parts.join(" OR "))
+                }
+            }
+            (Scope::Items, scheme @ ("doi" | "arxiv")) => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!(
+                    "{a}.id IN (SELECT i{d}.book_id FROM item_identifiers i{d} \
+                     WHERE i{d}.scheme = '{scheme}' AND i{d}.value = {p})"
+                )
+            }
+            (Scope::Items, "list") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!(
+                    "{a}.id IN (SELECT e{d}.book_id FROM book_list_entries e{d} \
+                     JOIN book_lists l{d} ON l{d}.id = e{d}.list_id \
+                     WHERE l{d}.name = {p} COLLATE NOCASE)"
+                )
+            }
+            (Scope::Items, "state") => {
+                if v == "unread" {
+                    format!("{a}.id NOT IN (SELECT r{d}.book_id FROM readings r{d})")
+                } else {
+                    let p = self.bind(Bind::Text(v.to_string()));
+                    format!("{} = {p}", state_sql(a, &format!("r{d}")))
+                }
+            }
+            (Scope::Items, "copy") => {
+                let c = format!("c{d}");
+                if v == "none" {
+                    format!(
+                        "{a}.id NOT IN (SELECT {c}.book_id FROM copies {c} WHERE {})",
+                        held(&c)
+                    )
+                } else {
+                    let p = self.bind(Bind::Text(v.to_string()));
+                    format!(
+                        "{a}.id IN (SELECT {c}.book_id FROM copies {c} WHERE {c}.form = {p} AND {})",
+                        held(&c)
+                    )
+                }
+            }
+            (Scope::Items, "has") => match v {
+                "cover" => format!("{a}.cover_path IS NOT NULL"),
+                "notes" => {
+                    format!("{a}.id IN (SELECT book_id FROM notes WHERE book_id IS NOT NULL)")
+                }
+                "passages" => format!("{a}.id IN (SELECT book_id FROM highlights)"),
+                _ => format!("{a}.id IN (SELECT book_id FROM book_files)"),
+            },
+            (Scope::Passages, "colour") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!("{a}.color = {p} COLLATE NOCASE")
+            }
+            (Scope::Passages, "origin") => {
+                let p = self.bind(Bind::Text(v.to_string()));
+                format!("replace({}, '_', '-') = {p}", origin_sql(a))
+            }
+            (Scope::Passages, "has") => match v {
+                "note" => format!("trim(COALESCE({a}.origin_note, '')) <> ''"),
+                "annotation" => format!("trim(COALESCE({a}.annotation, '')) <> ''"),
+                _ => format!("{a}.id IN (SELECT highlight_id FROM citations)"),
+            },
+            (Scope::Notes, "has") => match v {
+                "links" => format!("{a}.id IN (SELECT from_note FROM note_links)"),
+                "backlinks" => format!(
+                    "{a}.id IN (SELECT to_note FROM note_links \
+                     WHERE to_note IS NOT NULL AND to_note <> from_note)"
+                ),
+                _ => format!("{a}.parts > 1"),
+            },
+            _ => unreachable!("every text field of every scope has an arm"),
+        })
+    }
+
+    fn number(&mut self, col: &str, m: &Match<i64>, t: &Term) -> Result<String, QueryError> {
+        Ok(match m {
+            Match::Is(n) => {
+                let p = self.bind(Bind::Int(*n));
+                format!("{col} = {p}")
+            }
+            Match::Range(None, None) => format!("{col} IS NOT NULL"),
+            Match::Range(lo, hi) => {
+                if let (Some(lo), Some(hi)) = (lo, hi)
+                    && lo > hi
+                {
+                    return Err(inverted(t));
+                }
+                let mut parts = Vec::new();
+                if let Some(lo) = lo {
+                    let p = self.bind(Bind::Int(*lo));
+                    parts.push(format!("{col} >= {p}"));
+                }
+                if let Some(hi) = hi {
+                    let p = self.bind(Bind::Int(*hi));
+                    parts.push(format!("{col} <= {p}"));
+                }
+                parts.join(" AND ")
+            }
+            Match::Compare(cmp, n) => {
+                let p = self.bind(Bind::Int(*n));
+                format!("{col} {} {p}", cmp.as_str())
+            }
+        })
+    }
+
+    fn date(&mut self, col: &str, m: &Match<DateExpr>, t: &Term) -> Result<String, QueryError> {
+        // `None`: a relative day while only checking, with no today to count it from.
+        let span = |d: &DateExpr| -> Result<Option<(i64, i64)>, QueryError> {
+            let today = match self.today {
+                Some(today) => today,
+                None if is_relative(d) => return Ok(None),
+                None => Date::MIN,
+            };
+            bounds(d, today, self.offset_s).map(Some).ok_or_else(|| {
+                QueryError::at(
+                    QueryErrorKind::BadValue {
+                        field: t.field.clone(),
+                        value: super::dates::print_date(d),
+                        expected: super::parser::expected(Shape::Date),
+                    },
+                    t.value_span,
+                )
+            })
+        };
+        let (lo, hi): (Option<i64>, Option<i64>) = match m {
+            Match::Is(d) => {
+                let b = span(d)?;
+                (b.map(|(s, _)| s), b.map(|(_, e)| e))
+            }
+            Match::Range(None, None) => return Ok(format!("{col} IS NOT NULL")),
+            Match::Range(a, b) => {
+                let lo = a.as_ref().map(&span).transpose()?.flatten().map(|(s, _)| s);
+                let hi = b.as_ref().map(&span).transpose()?.flatten().map(|(_, e)| e);
+                if let (Some(lo), Some(hi)) = (lo, hi)
+                    && lo >= hi
+                {
+                    return Err(inverted(t));
+                }
+                (lo, hi)
+            }
+            Match::Compare(cmp, d) => match span(d)? {
+                None => (None, None),
+                Some((s, e)) => match cmp {
+                    Cmp::Gt => (Some(e), None),
+                    Cmp::Ge => (Some(s), None),
+                    Cmp::Lt => (None, Some(s)),
+                    Cmp::Le => (None, Some(e)),
+                },
+            },
+        };
+        let mut parts = Vec::new();
+        if let Some(lo) = lo {
+            let p = self.bind(Bind::Int(lo));
+            parts.push(format!("{col} >= {p}"));
+        }
+        if let Some(hi) = hi {
+            let p = self.bind(Bind::Int(hi));
+            parts.push(format!("{col} < {p}"));
+        }
+        if parts.is_empty() {
+            return Ok("1".into());
+        }
+        Ok(parts.join(" AND "))
+    }
+}
+
+fn is_relative(d: &DateExpr) -> bool {
+    matches!(
+        d,
+        DateExpr::Today | DateExpr::Yesterday | DateExpr::Last(..)
+    )
+}
+
+fn inverted(t: &Term) -> QueryError {
+    QueryError::at(
+        QueryErrorKind::InvertedRange {
+            field: t.field.clone(),
+        },
+        t.value_span,
+    )
+}
+
+/// Free text with no letter or digit finds nothing to match, so it is left out rather than
+/// emptying the answer.
+fn has_searchable(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+fn text_expr(s: &str, phrase: bool) -> Option<String> {
+    if phrase { fts_phrase(s) } else { fts_query(s) }
+}
+
+/// The trigram expression for a needle long enough for the index.
+fn trigram_expr(needle: &str) -> Option<String> {
+    (needle.trim().chars().count() >= TRIGRAM)
+        .then(|| fts_phrase(needle.trim()))
+        .flatten()
+}
+
+/// The free-text atoms of the top level not under a negation, as full-text expressions.
+fn positive_text(scope: Scope, n: &Node, out: &mut Vec<String>) {
+    match &n.kind {
+        NodeKind::And(items) | NodeKind::Or(items) => {
+            for item in items {
+                positive_text(scope, item, out);
+            }
+        }
+        NodeKind::Word(w) | NodeKind::Phrase(w) if has_searchable(w) => {
+            let phrase = matches!(n.kind, NodeKind::Phrase(_));
+            let expr = match scope {
+                Scope::Items => trigram_expr(if phrase { w } else { w.trim_end_matches('*') }),
+                _ => text_expr(w, phrase),
+            };
+            out.extend(expr);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a passages query asks about items in Recently deleted, through an `item:(..)` that
+/// names `removed`.
+fn asks_for_removed_items(q: &Query) -> bool {
+    q.any_node(&|n| match &n.kind {
+        NodeKind::Term(Term {
+            field,
+            value: Value::Query(sub),
+            ..
+        }) if field == "item" => {
+            sub.any_node(&|m| matches!(&m.kind, NodeKind::Term(t) if t.field == "removed"))
+        }
+        _ => false,
+    })
+}
+
+/// Both forms of a normalised ISBN, as stored in `isbn_13` and `isbn_10`.
+fn isbn_pair(isbn: &str) -> (Option<String>, Option<String>) {
+    if isbn.len() == 10 {
+        return (crate::book::isbn10_to_13(isbn), Some(isbn.to_string()));
+    }
+    let ten = isbn.strip_prefix("978").and_then(|body| {
+        let body = body.get(..9)?;
+        let mut sum = 0u32;
+        for (i, c) in body.chars().enumerate() {
+            sum += c.to_digit(10)? * (10 - i as u32);
+        }
+        let check = (11 - sum % 11) % 11;
+        let check = if check == 10 {
+            'X'
+        } else {
+            char::from_digit(check, 10)?
+        };
+        Some(format!("{body}{check}"))
+    });
+    (Some(isbn.to_string()), ten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::macros::date;
+
+    fn compile(scope: Scope, text: &str) -> (Compiled, Vec<Bind>) {
+        let q = super::super::parse(scope, text).unwrap();
+        let mut c = Compiler::new(Some(date!(2026 - 12 - 04)), 0);
+        let out = c.top(scope, &q).unwrap();
+        (out, c.binds)
+    }
+
+    #[test]
+    fn every_value_is_bound_and_none_is_spliced() {
+        let hostile = r#"'); DROP TABLE books; -- %_* NEAR"#;
+        let text = format!(
+            "title:\"{h}\" author:\"{h}\" tag:\"{h}\" list:\"{h}\" \"{h}\"",
+            h = hostile.replace('"', "\\\"")
+        );
+        let (c, binds) = compile(Scope::Items, &text);
+        assert!(!c.predicate.contains("DROP"), "{}", c.predicate);
+        assert!(
+            binds
+                .iter()
+                .any(|b| matches!(b, Bind::Text(t) if t.contains("DROP")))
+        );
+    }
+
+    #[test]
+    fn a_negation_keeps_rows_whose_column_is_null() {
+        let (c, _) = compile(Scope::Items, "-kind:poem");
+        assert!(c.predicate.contains("IS NOT 1"), "{}", c.predicate);
+    }
+
+    #[test]
+    fn relevance_ranks_by_the_free_text_that_is_not_negated() {
+        let (c, _) = compile(Scope::Notes, "grief -joy kind:question \"moral stupidity\"");
+        assert_eq!(
+            c.relevance.as_deref(),
+            Some(r#""grief" OR "moral stupidity""#)
+        );
+        let (c, _) = compile(Scope::Notes, "kind:question");
+        assert_eq!(c.relevance, None);
+        let (c, _) = compile(Scope::Items, "of middlemarch");
+        assert_eq!(c.relevance.as_deref(), Some(r#""middlemarch""#));
+    }
+
+    #[test]
+    fn isbns_match_in_both_forms() {
+        assert_eq!(
+            isbn_pair("9780141439549"),
+            (Some("9780141439549".into()), Some("0141439548".into()))
+        );
+        assert_eq!(
+            isbn_pair("0141439548"),
+            (Some("9780141439549".into()), Some("0141439548".into()))
+        );
+    }
+}

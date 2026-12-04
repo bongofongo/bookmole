@@ -29,6 +29,7 @@ mod notes;
 mod paired_devices;
 mod provenance;
 mod query;
+mod query_pages;
 mod ratings;
 mod reader_values;
 mod reading_events;
@@ -72,6 +73,7 @@ pub use duplicates::{
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};
+pub(crate) use fts::{fts_phrase, fts_query};
 pub(crate) use highlights::{DeviceDigest, Revision, is_ko_time};
 pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};

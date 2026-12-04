@@ -15,6 +15,8 @@ const MATCH_FILES: &[&str] = &[
     "storage/search_cache.rs",
     "storage/note_rows.rs",
     "search/wellknown.rs",
+    "query/compile.rs",
+    "storage/query_pages.rs",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

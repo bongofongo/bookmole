@@ -1,0 +1,257 @@
+# Queries
+
+One small language finds things in a Bookmole library. The same text works in the command line
+(`bookmole query`), in the API (`Query` and `ParseQuery`) and in any app built on it.
+
+A query looks in one of three places, its **scope**:
+
+- **items**: the books, papers and other things in the library;
+- **passages**: the passages marked in them (highlights, with any annotation);
+- **notes**: the notes in the vault.
+
+```
+author:eliot year:1850..1880 -state:finished
+```
+
+finds items by an author whose name contains "eliot", first published between 1850 and 1880, that
+you have not finished. *Middlemarch* (1871) is one.
+
+## The shape of a query
+
+| You write | It finds |
+|---|---|
+| `dorothea` | free text: the word anywhere it is searched (see below) |
+| `dorot*` | words that start with `dorot` (in passages and notes; see below) |
+| `"unhistoric acts"` | the words in this order |
+| `title:middlemarch` | a field holding a value |
+| `title:"the mill"` | a value with spaces, in quotes |
+| `a b` | both `a` and `b` |
+| `a OR b` | either; `OR` is written in capitals |
+| `-a` | leaves out what `a` finds |
+| `(a OR b) c` | parentheses group |
+| `field:(…)` | a query of another scope, for fields that take one |
+
+The space between terms binds tighter than `OR`, so `a b OR c` means `(a b) OR c`: both `a` and
+`b`, or else `c`. Write `a (b OR c)` for `a` with either of the others. Use parentheses when in
+doubt; they cost nothing. Field names are case-blind and have aliases, so
+`Authors:Eliot` is read as `author:Eliot`.
+
+Inside quotes, `\"` is a quote and `\\` is a backslash. Everything else is taken as it is, so
+`"100% pure"` looks for the percent sign and `title:"Who's afraid"` for the apostrophe.
+
+Free text works differently in each scope:
+
+- **items**: a word or phrase is found anywhere inside the title, authors, series or ISBN, case
+  and accents ignored, so `eliot` finds George Eliot's books and `march` finds *Middlemarch*. A
+  trailing `*` changes nothing there. Text of fewer than three letters is looked for in the
+  title, authors and series only, and more slowly.
+- **passages** and **notes**: a word matches a whole word of a passage's text, its app's note or
+  your annotation, or of a note's title or body, case ignored and endings folded (`vocations`
+  finds *vocation*). A trailing `*` matches words that start with what comes before it. Several
+  words must all be there; a phrase in quotes must be there in that order.
+
+Free text with no letters or digits in it (`"..."`) finds everything.
+
+### Canonical text
+
+Every query has one canonical form: canonical field names, single spaces, the fewest parentheses
+that keep its meaning and quotes only where they are needed. `ParseQuery` returns it, and it is
+what a saved query should keep. `Authors:eliot  (dorothea)` reads back as `author:eliot dorothea`.
+
+## Numbers and dates
+
+Fields that take a number (`year`, `page`) accept:
+
+| You write | It finds |
+|---|---|
+| `year:1871` | exactly 1871 |
+| `year:1850..1880` | 1850 to 1880, both included |
+| `year:1850..` / `year:..1880` | from 1850 / up to 1880 |
+| `year:>1850`, `year:>=1850`, `year:<1880`, `year:<=1880` | comparisons |
+| `year:..` | any value at all: the field is filled in |
+
+Fields that take a date (`added`, `marked`, `created`, …) accept days, months and years, and the
+same ranges and comparisons:
+
+| You write | It finds |
+|---|---|
+| `marked:2024` | any time in 2024 |
+| `marked:2024-03` | any time in March 2024 |
+| `marked:2024-03-05` | that day |
+| `marked:today`, `marked:yesterday` | that day |
+| `marked:7d` | the last 7 days, today included; also `2w`, `3m`, `1y` |
+| `marked:2023..2024-06` | from the start of 2023 to the end of June 2024 |
+| `marked:>2024-03` | after March 2024 |
+| `marked:<=2024` | up to the end of 2024 |
+
+A day is a calendar day where you are: the caller says what today is and how far its zone is from
+UTC. On the command line that is `--utc-offset` in minutes (`--utc-offset 60` for an hour east);
+without it, days are cut in UTC.
+
+## Items
+
+Removed items are left out unless the query names `removed`.
+
+### Fields of items
+
+| Field | Aliases | Value | Finds items |
+|---|---|---|---|
+| `kind` | | one word | of this kind: `kind:book`, `kind:paper` |
+| `title` | | text | whose title contains it |
+| `author` | `authors` | text | with an author whose name contains it |
+| `tag` | `tags` | text | with this tag, whole and case-blind |
+| `year` | | number | first published in that year, or published if that is all that is known |
+| `lang` | `language` | text | in this language: `lang:en` also finds `en-GB` |
+| `series` | | text | whose series contains it |
+| `publisher` | | text | whose publisher contains it |
+| `isbn` | | an ISBN | with this ISBN, written as 10 or 13 digits, with or without hyphens |
+| `doi` | | a DOI | with this DOI: `doi:10.1000/182`, or a doi.org link |
+| `arxiv` | | an arXiv id | with this arXiv id: `arxiv:2401.00001` |
+| `list` | | text | on the list of this name, whole and case-blind |
+| `state` | | `reading`, `finished`, `put-down` or `unread` | whose current reading is in this state; `unread` is never opened |
+| `started` | | date | with a reading started then |
+| `finished` | | date | with a reading finished then |
+| `added` | | date | added to the library then |
+| `removed` | | date | removed then; `removed:..` finds every removed item |
+| `copy` | | `file`, `print`, `app` or `none` | of which you have a copy in this form now; `none` is no copy you have now (a copy you no longer have does not count) |
+| `has` | | `cover`, `notes`, `passages` or `file` | that have one |
+| `ref` | | a reference | by permanent reference (not available yet) |
+| `passage` | `passages` | a passages query | with a passage the sub-query finds |
+| `note` | `notes` | a notes query | with a note the sub-query finds |
+
+Examples:
+
+```
+middlemarch
+author:eliot -kind:poem
+tag:victorian state:unread copy:print
+passage:(marked:30d)              items with a passage marked in the last 30 days
+note:(kind:question) -state:finished
+passages:()                       items with any passage at all
+```
+
+Sorts: `relevance`, `changed` (the default without free text: most recently changed first),
+`title`, `progress` (furthest through first), `author`, `year` (newest first).
+
+## Passages
+
+Passages of removed items are left out unless an `item:(…)` sub-query names `removed`. This
+holds wherever a passages query appears on its own, so `cites:(colour:yellow)` among notes does
+not count a note that cites only a passage of a removed item, while `cites:(item:(removed:..))`
+finds it. An item's own passages, in `passage:(…)` and `has:passages`, go with the item: a
+removed item that a query names `removed` to find is found by its passages too, so
+`removed:.. passage:(colour:yellow)` finds it.
+
+### Fields of passages
+
+| Field | Aliases | Value | Finds passages |
+|---|---|---|---|
+| `item` | `book` | an items query | in an item the sub-query finds |
+| `colour` | `color` | one word | marked in this colour: `colour:yellow` |
+| `origin` | | one word | marked in this app: `koreader`, `apple-books`, `kindle`, `kindle-app`, `preview`, `user` |
+| `marked` | | date | marked then |
+| `page` | | number | on this page |
+| `has` | | `note`, `annotation` or `citation` | with a note from the app that marked it, an annotation of yours, or a note citing it |
+| `ref` | | a reference | by permanent reference (not available yet) |
+| `cited-by` | | a notes query | cited by a note the sub-query finds |
+
+Examples:
+
+```
+item:(middlemarch) colour:yellow
+"unhistoric acts"
+item:(author:eliot) marked:2024 -has:annotation
+cited-by:(kind:question)
+```
+
+Sorts: `relevance`, `marked` (the default without free text: newest first), `item` (by title, then
+page), `page`.
+
+## Notes
+
+No note is left out because of its item: a note about a removed item is still found by free text
+and by the fields below. `item:(…)` is an items query, though, and leaves removed items out like
+any other, so `item:(mill)` finds no note about a removed *The Mill on the Floss* until it names
+`removed`: `item:(mill removed:..)`.
+
+### Fields of notes
+
+| Field | Aliases | Value | Finds notes |
+|---|---|---|---|
+| `kind` | | one word | of this kind: `kind:question` |
+| `title` | | text | whose title contains it |
+| `item` | `book` | an items query | about an item the sub-query finds |
+| `links-to` | | a notes query, or a title | that link to a note the sub-query finds, or to a note of this title (whether it exists yet or not) |
+| `links-from` | | a notes query, or a title | linked to from a note the sub-query finds, or from the note of this title |
+| `cites` | | a passages query | citing a passage the sub-query finds |
+| `created` | | date | created then |
+| `changed` | | date | last changed then |
+| `has` | | `links`, `backlinks` or `parts` | that link somewhere, are linked to, or have more than one part |
+| `ref` | | a reference | by permanent reference (not available yet) |
+
+Examples:
+
+```
+item:(middlemarch) kind:question
+links-to:"Casaubon"
+links-from:(item:(author:eliot)) -has:backlinks
+cites:(colour:yellow) changed:1y
+```
+
+Sorts: `relevance`, `changed` (the default without free text: most recently changed first),
+`created` (newest first), `title`.
+
+## Order and pages
+
+With free text, rows come best match first unless a sort is asked for; without it, in the scope's
+default sort. Rows that tie keep a fixed order, so the same query always gives the same rows in
+the same order.
+
+A page holds 1 to 500 rows. Each page but the last comes with a cursor; pass it back to get the
+next page. A cursor belongs to its scope, query and sort, and is refused for any other.
+
+A cursor marks a place in the order, not a snapshot. A row whose place in the order does not
+change between pages is neither repeated nor skipped. A row that changes in between can be: with
+`--sort changed`, an item edited after the first page moves to the top, so later pages skip it
+if it was not listed yet; with relevance, a passage whose text changed can move past the cursor or back
+before it. Rows added in between show up if they fall after the cursor.
+
+```
+bookmole query --passages 'item:(middlemarch)' --limit 50
+bookmole query --passages 'item:(middlemarch)' --limit 50 --cursor <the cursor it printed>
+bookmole query --notes 'kind:question' --json
+```
+
+`--json` prints the page as the API returns it: `canonical`, `sort`, `rows` and `next`.
+
+## When a query is wrong
+
+A query that cannot be read is refused with what is wrong and where, never answered with nothing:
+
+```
+$ bookmole query 'grief shelf:read'
+Error: there is no field `shelf`
+  grief shelf:read
+        ^^^^^
+```
+
+Other refusals name a field of another scope (``"`colour` is not a field of items; it belongs to
+passages"``), a value of the wrong shape (``"`year:soon` does not work: year takes a whole number,
+…"``), a date past the calendar (`added:9999`), a range that ends before it starts, an unclosed
+`(` or `"`, an `OR` or `-` with nothing to work on, and a field with no value. `ParseQuery`
+finds all of these without running the query. The one thing it cannot check is a range with a
+relative end, such as `added:2030..7d`, which needs today to place; running the query refuses
+that one.
+
+A query built as a tree rather than typed is checked the same way: its field names must be
+fields of its scope, its values must have their field's shape, a `word` must be one word, and an
+`and` or `or` must hold something. Values are taken as they are and quoted when printed, so a
+value can never become an operator.
+
+## Not available yet
+
+These are part of the language and are read, but are refused with "… is not available yet":
+
+- `ref:` in every scope, finding something by its permanent reference;
+- `item:<ref>`, naming an item by reference rather than by a sub-query;
+- in `links-to` and `links-from`, a reference (`bookmole://…`) or a heading or block after `#`.

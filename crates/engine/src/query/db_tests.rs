@@ -1,0 +1,1112 @@
+//! Queries run against a small library whose every row is known: a test per documented field,
+//! the default exclusions, hostile values, and paging that partitions every sort.
+
+use std::collections::HashSet;
+
+use super::{
+    QueryErrorKind, QueryInput, QueryPage, QueryRequest, QueryRows, QuerySort, Scope, field_names,
+};
+use crate::error::EngineError;
+use crate::notes::{NewNoteInput, NoteKind};
+use crate::{Engine, EngineConfig};
+
+/// Unix seconds at midnight UTC of a `YYYY-MM-DD` day, plus `hour` hours.
+fn at(day: &str, hour: i64) -> i64 {
+    crate::storage::parse_local_date(day)
+        .unwrap()
+        .midnight()
+        .assume_utc()
+        .unix_timestamp()
+        + hour * 3600
+}
+
+pub(super) async fn engine() -> (tempfile::TempDir, Engine) {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Engine::open(EngineConfig::in_memory(tmp.path()))
+        .await
+        .unwrap();
+    (tmp, engine)
+}
+
+pub(super) async fn exec(e: &Engine, sql: &str) {
+    sqlx::query(sql)
+        .execute(e.storage().pool())
+        .await
+        .unwrap_or_else(|err| panic!("{err}: {sql}"));
+}
+
+struct B<'a> {
+    id: i64,
+    title: &'a str,
+    authors: &'a [&'a str],
+    publish_year: Option<i64>,
+    first_published: Option<i64>,
+    language: Option<&'a str>,
+    series: Option<&'a str>,
+    publisher: Option<&'a str>,
+    kind: Option<&'a str>,
+    created: i64,
+    removed: Option<i64>,
+}
+
+async fn book(e: &Engine, b: B<'_>) {
+    let authors: Vec<String> = b.authors.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO books (id, title, sort_title, sort_author, authors, publish_year,
+                            first_published, language, series, publisher, kind, page_count,
+                            created_at, last_modified, removed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 200, ?, ?, ?)",
+    )
+    .bind(b.id)
+    .bind(b.title)
+    .bind(crate::sort::sort_title(b.title))
+    .bind(crate::sort::author_key(&authors))
+    .bind(serde_json::to_string(&authors).unwrap())
+    .bind(b.publish_year)
+    .bind(b.first_published)
+    .bind(b.language)
+    .bind(b.series)
+    .bind(b.publisher)
+    .bind(b.kind)
+    .bind(b.created)
+    .bind(b.id * 100)
+    .bind(b.removed)
+    .execute(e.storage().pool())
+    .await
+    .unwrap();
+}
+
+async fn note(e: &Engine, book: Option<i64>, title: &str, body: &str) -> i64 {
+    e.create_note(NewNoteInput {
+        book_id: book,
+        reading_id: None,
+        highlight_id: None,
+        page: None,
+        location: None,
+        kind: NoteKind::Note,
+        title: Some(title.into()),
+        body: body.into(),
+    })
+    .await
+    .unwrap()
+    .id
+}
+
+/// The library every field test reads. Ids are fixed so each test names what it expects.
+pub(super) struct Lib {
+    _tmp: tempfile::TempDir,
+    pub e: Engine,
+    /// Notes, by title: egoism, vocation, casaubon, loose.
+    pub n: [i64; 4],
+}
+
+#[expect(clippy::too_many_lines)]
+async fn library() -> Lib {
+    let (tmp, e) = engine().await;
+    let eliot: &[&str] = &["George Eliot"];
+    for b in [
+        B {
+            id: 1,
+            title: "Middlemarch",
+            authors: eliot,
+            publish_year: Some(1994),
+            first_published: Some(1871),
+            language: Some("en-GB"),
+            series: None,
+            publisher: Some("Penguin Classics"),
+            kind: Some("book"),
+            created: at("2024-01-01", 0),
+            removed: None,
+        },
+        B {
+            id: 2,
+            title: "Silas Marner",
+            authors: eliot,
+            publish_year: Some(1996),
+            first_published: Some(1861),
+            language: Some("en"),
+            series: Some("Eliot novels"),
+            publisher: Some("Penguin"),
+            kind: Some("book"),
+            created: at("2025-05-01", 0),
+            removed: None,
+        },
+        B {
+            id: 3,
+            title: "Attention Is All You Need",
+            authors: &["Ashish Vaswani", "Noam Shazeer"],
+            publish_year: Some(2017),
+            first_published: None,
+            language: Some("en"),
+            series: None,
+            publisher: None,
+            kind: Some("paper"),
+            created: at("2026-11-30", 0),
+            removed: None,
+        },
+        B {
+            id: 4,
+            title: "The Mill on the Floss",
+            authors: eliot,
+            publish_year: Some(1860),
+            first_published: None,
+            language: Some("en"),
+            series: None,
+            publisher: None,
+            kind: Some("book"),
+            created: at("2023-01-01", 0),
+            removed: Some(at("2026-11-20", 0)),
+        },
+        B {
+            id: 5,
+            title: "Daniel Deronda",
+            authors: eliot,
+            publish_year: Some(1876),
+            first_published: None,
+            language: Some("fr"),
+            series: None,
+            publisher: None,
+            kind: None,
+            created: at("2023-02-01", 0),
+            removed: None,
+        },
+        B {
+            id: 6,
+            title: "Ozymandias",
+            authors: &["Percy Bysshe Shelley"],
+            publish_year: Some(1818),
+            first_published: None,
+            language: None,
+            series: None,
+            publisher: None,
+            kind: Some("poem"),
+            created: at("2023-03-01", 0),
+            removed: None,
+        },
+        B {
+            id: 7,
+            title: "100% Pure_Fun",
+            authors: &[],
+            publish_year: None,
+            first_published: None,
+            language: None,
+            series: None,
+            publisher: None,
+            kind: None,
+            created: at("2023-04-01", 0),
+            removed: None,
+        },
+    ] {
+        book(&e, b).await;
+    }
+    let doi = crate::identifiers::normalise_doi("10.48550/arXiv.1706.03762").unwrap();
+    let t = |d: &str| at(d, 0);
+    for sql in [
+        "UPDATE books SET isbn_13 = '9780141439549', isbn_10 = '0141439548', \
+         cover_path = 'covers/1.jpg' WHERE id = 1"
+            .to_string(),
+        format!(
+            "INSERT INTO readings (id, book_id, status, started_at, finished_at, current_page,
+                                   created_at, last_modified) VALUES
+             (1, 1, 'finished', {}, {}, NULL, 1, 1),
+             (2, 2, 'reading', {}, NULL, 50, 1, 1),
+             (3, 5, 'abandoned', {}, NULL, NULL, 1, 1),
+             (4, 1, 'abandoned', {}, {}, NULL, 1, 1)",
+            t("2024-01-10"),
+            t("2024-03-05"),
+            t("2026-11-01"),
+            t("2025-01-01"),
+            t("2020-01-01"),
+            t("2020-02-01"),
+        ),
+        "INSERT INTO book_tags (book_id, tag, source) VALUES
+         (1, 'classic', 'goodreads'), (2, 'Classic', 'calibre'), (3, 'attention', 'user')"
+            .into(),
+        "INSERT INTO book_lists (id, name, created_at, updated_at) VALUES
+         (1, 'Victorian', 0, 0), (2, 'To read', 0, 0)"
+            .into(),
+        "INSERT INTO book_list_entries (list_id, book_id, position, added_at) VALUES
+         (1, 1, 0, 0), (1, 2, 1, 0), (2, 3, 0, 0)"
+            .into(),
+        format!(
+            "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at) VALUES
+             (3, 'doi', '{doi}', 'user', 0), (3, 'arxiv', '1706.03762', 'user', 0)"
+        ),
+        "INSERT INTO copies (book_id, form, tenure, have_now, learned_from, created_at,
+                             updated_at) VALUES
+         (1, 'print', 'own', NULL, 'user', 0, 0), (2, 'file', 'own', 1, 'user', 0, 0),
+         (5, 'app', 'subscription', 0, 'user', 0, 0)"
+            .into(),
+        "INSERT INTO book_files (sha256, book_id, format, size, added_at)
+         VALUES ('aa', 1, 'epub', 1, 0)"
+            .into(),
+        format!(
+            "INSERT INTO highlights (id, book_id, text, page, color, origin, source, ko_datetime,
+                                     origin_note, annotation, identity_hash, created_at) VALUES
+             (1, 1, 'born in moral stupidity', 211, 'yellow', 'koreader', 'koreader',
+              '2024-02-01 10:00:00', NULL, 'egoism', 'h1', {}),
+             (2, 1, 'the growing good of the world', 896, 'red', 'apple_books', 'apple_books',
+              NULL, 'ending', NULL, 'h2', {}),
+             (3, 2, 'gold', 10, NULL, 'user', 'user', NULL, NULL, '  ', 'h3', {}),
+             (4, 4, 'the river', 1, 'yellow', 'koreader', 'koreader', NULL, NULL, NULL, 'h4', {}),
+             (5, 3, 'attention weights', 3, NULL, NULL, 'preview', NULL, NULL, NULL, 'h5', {}),
+             (6, 1, '100% of_it', NULL, NULL, NULL, 'weird', NULL, '', NULL, 'h6', {})",
+            t("2024-02-02"),
+            t("2024-03-04"),
+            t("2025-06-01"),
+            t("2026-11-01"),
+            t("2026-12-03"),
+            t("2023-01-01"),
+        ),
+    ] {
+        exec(&e, &sql).await;
+    }
+    let casaubon = note(&e, None, "Casaubon", "The key to all mythologies.").await;
+    let vocation = note(
+        &e,
+        Some(2),
+        "On vocation",
+        "What is a vocation? A question.",
+    )
+    .await;
+    let egoism = note(
+        &e,
+        Some(1),
+        "On egoism",
+        "Dorothea and [[Casaubon]]. See [[On vocation]].",
+    )
+    .await;
+    let loose = note(
+        &e,
+        None,
+        "Loose ends",
+        "Nothing written yet: [[Nowhere#Heading]]",
+    )
+    .await;
+    e.cite(egoism, 1).await.unwrap();
+    e.cite(vocation, 3).await.unwrap();
+    for (id, kind, created, changed, parts) in [
+        (egoism, "note", at("2024-02-10", 0), at("2024-02-11", 0), 1),
+        (
+            vocation,
+            "question",
+            at("2026-12-01", 0),
+            at("2026-12-04", 12),
+            1,
+        ),
+        (
+            casaubon,
+            "note",
+            at("2025-01-01", 0),
+            at("2025-01-02", 0),
+            2,
+        ),
+        (
+            loose,
+            "session",
+            at("2026-12-04", 8),
+            at("2026-12-04", 8),
+            1,
+        ),
+    ] {
+        exec(
+            &e,
+            &format!(
+                "UPDATE notes SET kind = '{kind}', created_at = {created},
+                        last_modified = {changed}, parts = {parts} WHERE id = {id}"
+            ),
+        )
+        .await;
+    }
+    Lib {
+        _tmp: tmp,
+        e,
+        n: [egoism, vocation, casaubon, loose],
+    }
+}
+
+pub(super) fn request(scope: Scope, text: &str) -> QueryRequest {
+    QueryRequest {
+        scope,
+        input: QueryInput::Text(text.into()),
+        sort: None,
+        limit: super::MAX_LIMIT,
+        cursor: None,
+        today: "2026-12-04".into(),
+        utc_offset_minutes: 0,
+    }
+}
+
+pub(super) fn ids(page: &QueryPage) -> Vec<i64> {
+    match &page.rows {
+        QueryRows::Items(r) => r.iter().map(|b| b.id.unwrap()).collect(),
+        QueryRows::Passages(r) => r.iter().map(|p| p.id).collect(),
+        QueryRows::Notes(r) => r.iter().map(|n| n.note.id).collect(),
+    }
+}
+
+impl Lib {
+    async fn found(&self, scope: Scope, text: &str) -> Vec<i64> {
+        let page = self
+            .e
+            .query(&request(scope, text))
+            .await
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        let mut found = ids(&page);
+        found.sort_unstable();
+        found
+    }
+
+    async fn refused(&self, scope: Scope, text: &str) -> QueryErrorKind {
+        match self.e.query(&request(scope, text)).await {
+            Err(EngineError::Query(q)) => q.kind,
+            other => panic!("{text} was not refused: {other:?}"),
+        }
+    }
+
+    /// Note ids, sorted, from the fixture's names.
+    fn notes(&self, which: &[usize]) -> Vec<i64> {
+        let mut v: Vec<i64> = which.iter().map(|i| self.n[*i]).collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+const EGOISM: usize = 0;
+const VOCATION: usize = 1;
+const CASAUBON: usize = 2;
+const LOOSE: usize = 3;
+
+/// Each case is `(scope, query, expected ids)`; for notes the ids are fixture indexes.
+async fn check(lib: &Lib, cases: &[(Scope, &str, &[i64])]) -> HashSet<(Scope, String)> {
+    let mut covered = HashSet::new();
+    for (scope, text, want) in cases {
+        let want: Vec<i64> = if *scope == Scope::Notes {
+            lib.notes(&want.iter().map(|i| *i as usize).collect::<Vec<_>>())
+        } else {
+            let mut w = want.to_vec();
+            w.sort_unstable();
+            w
+        };
+        assert_eq!(lib.found(*scope, text).await, want, "{scope}: {text}");
+        let canonical = super::print(&super::parse(*scope, text).unwrap());
+        for f in field_names(*scope) {
+            if canonical.contains(&format!("{f}:")) {
+                covered.insert((*scope, f.to_string()));
+            }
+        }
+    }
+    covered
+}
+
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn every_documented_field_finds_what_it_says() {
+    let lib = library().await;
+    use Scope::{Items, Notes, Passages};
+    let (e, v, c, l) = (
+        EGOISM as i64,
+        VOCATION as i64,
+        CASAUBON as i64,
+        LOOSE as i64,
+    );
+    let cases: &[(Scope, &str, &[i64])] = &[
+        (Items, "", &[1, 2, 3, 5, 6, 7]),
+        (Items, "kind:paper", &[3]),
+        (Items, "kind:BOOK", &[1, 2]),
+        (Items, "-kind:book", &[3, 5, 6, 7]),
+        (Items, "title:march", &[1]),
+        (Items, "author:eliot", &[1, 2, 5]),
+        (Items, "authors:Vaswani", &[3]),
+        (Items, "tag:classic", &[1, 2]),
+        (Items, "year:1850..1880", &[1, 2, 5]),
+        (Items, "year:<1850", &[6]),
+        (Items, "year:2017", &[3]),
+        (Items, "year:..", &[1, 2, 3, 5, 6]),
+        (Items, "lang:en", &[1, 2, 3]),
+        (Items, "lang:en-gb", &[1]),
+        (Items, "language:fr", &[5]),
+        (Items, "series:eliot", &[2]),
+        (Items, "publisher:penguin", &[1, 2]),
+        (Items, "isbn:0141439548", &[1]),
+        (Items, "isbn:978-0-14-143954-9", &[1]),
+        (Items, "doi:10.48550/arXiv.1706.03762", &[3]),
+        (Items, "doi:https://doi.org/10.48550/ARXIV.1706.03762", &[3]),
+        (Items, "arxiv:1706.03762v2", &[3]),
+        (Items, "list:victorian", &[1, 2]),
+        (Items, r#"list:"to read""#, &[3]),
+        (Items, "state:finished", &[1]),
+        (Items, "state:reading", &[2]),
+        (Items, "state:put-down", &[5]),
+        (Items, "state:unread", &[3, 6, 7]),
+        (Items, "started:2024", &[1]),
+        (Items, "started:2026-11", &[2]),
+        (Items, "finished:2024-03", &[1]),
+        (Items, "finished:..", &[1]),
+        (Items, "added:2026-11-30", &[3]),
+        (Items, "added:7d", &[3]),
+        (Items, "added:<2024", &[5, 6, 7]),
+        (Items, "removed:2026-11", &[4]),
+        (Items, "removed:..", &[4]),
+        (Items, "-removed:..", &[1, 2, 3, 5, 6, 7]),
+        (Items, "removed:.. OR kind:poem", &[4, 6]),
+        (Items, "copy:print", &[1]),
+        (Items, "copy:file", &[2]),
+        (Items, "copy:app", &[]),
+        (Items, "copy:none", &[3, 5, 6, 7]),
+        (Items, "has:cover", &[1]),
+        (Items, "has:notes", &[1, 2]),
+        (Items, "has:passages", &[1, 2, 3]),
+        (Items, "has:file", &[1]),
+        (Items, "passage:(colour:yellow)", &[1]),
+        (Items, "passages:(has:annotation)", &[1]),
+        (Items, "passage:()", &[1, 2, 3]),
+        (Items, "note:(kind:question)", &[2]),
+        (Items, "-note:()", &[3, 5, 6, 7]),
+        (Items, "middlemarch", &[1]),
+        (Items, "eli*", &[1, 2, 5]),
+        (Items, "ma", &[1, 2, 6]),
+        (Items, r#""silas marner""#, &[2]),
+        (Passages, "", &[1, 2, 3, 5, 6]),
+        (Passages, "item:(author:eliot)", &[1, 2, 3, 6]),
+        (Passages, "book:(removed:..)", &[4]),
+        (Passages, "colour:yellow", &[1]),
+        (Passages, "color:YELLOW", &[1]),
+        (Passages, "-colour:yellow", &[2, 3, 5, 6]),
+        (Passages, "origin:apple-books", &[2]),
+        (Passages, "origin:apple_books", &[2]),
+        (Passages, "origin:preview", &[5]),
+        (Passages, "origin:koreader", &[1, 6]),
+        (Passages, "marked:2024-02", &[1]),
+        (Passages, "marked:2024-03-04", &[2]),
+        (Passages, "marked:2025", &[3]),
+        (Passages, "marked:yesterday", &[5]),
+        (Passages, "page:200..900", &[1, 2]),
+        (Passages, "page:<20", &[3, 5]),
+        (Passages, "page:..", &[1, 2, 3, 5]),
+        (Passages, "has:note", &[2]),
+        (Passages, "has:annotation", &[1]),
+        (Passages, "has:citation", &[1, 3]),
+        (Passages, "cited-by:(title:egoism)", &[1]),
+        (Passages, "cited-by:(kind:question)", &[3]),
+        (Passages, "moral stupidity", &[1]),
+        (Passages, r#""good of the world""#, &[2]),
+        (Passages, r#""world of good""#, &[]),
+        (Passages, "egoism", &[1]),
+        (Passages, "grow*", &[2]),
+        (Notes, "", &[e, v, c, l]),
+        (Notes, "kind:question", &[v]),
+        (Notes, "kind:session", &[l]),
+        (Notes, "-kind:note", &[v, l]),
+        (Notes, "title:vocation", &[v]),
+        (Notes, "item:(title:middlemarch)", &[e]),
+        (Notes, "book:()", &[e, v]),
+        (Notes, "links-to:(title:casaubon)", &[e]),
+        (Notes, "links-to:Casaubon", &[e]),
+        (Notes, "links-to:nowhere", &[l]),
+        (Notes, "links-from:(title:egoism)", &[v, c]),
+        (Notes, r#"links-from:"On egoism""#, &[v, c]),
+        (Notes, "cites:(page:211)", &[e]),
+        (Notes, "cites:()", &[e, v]),
+        (Notes, "created:2026-12", &[v, l]),
+        (Notes, "changed:today", &[v, l]),
+        (Notes, "created:<=2025", &[e, c]),
+        (Notes, "has:links", &[e, l]),
+        (Notes, "has:backlinks", &[v, c]),
+        (Notes, "has:parts", &[c]),
+        (Notes, "mythologies", &[c]),
+        (Notes, "dorothea OR question", &[e, v]),
+    ];
+    let covered = check(&lib, cases).await;
+    for scope in Scope::ALL {
+        for f in field_names(scope) {
+            if f == "ref" {
+                continue;
+            }
+            assert!(
+                covered.contains(&(scope, f.to_string())),
+                "no case for {scope} field `{f}`"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_not_available_yet_says_so() {
+    let lib = library().await;
+    for (scope, text) in [
+        (Scope::Items, "ref:abcdefghjkmnpqrstvwxyz012"),
+        (Scope::Passages, "ref:abcdefghjkmnpqrstvwxyz012"),
+        (Scope::Notes, "ref:abcdefghjkmnpqrstvwxyz012"),
+        (Scope::Passages, "item:abcdefghjkmnpqrstvwxyz012"),
+        (Scope::Notes, "item:abcdefghjkmnpqrstvwxyz012"),
+        (Scope::Notes, r#"links-to:"Nowhere#Heading""#),
+        (
+            Scope::Notes,
+            "links-from:bookmole://note/abcdefghjkmnpqrstvwxyz012",
+        ),
+    ] {
+        assert!(
+            matches!(
+                lib.refused(scope, text).await,
+                QueryErrorKind::NotYetAvailable { .. }
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_field_is_an_error_naming_it_never_an_empty_answer() {
+    let lib = library().await;
+    let e = lib
+        .e
+        .query(&request(Scope::Items, "kind:paper colur:red"))
+        .await;
+    let Err(EngineError::Query(q)) = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        q.kind,
+        QueryErrorKind::UnknownField {
+            field: "colur".into()
+        }
+    );
+    assert_eq!(q.span, Some(super::Span::new(11, 16)));
+    assert_eq!(
+        EngineError::Query(q).to_string(),
+        "there is no field `colur`"
+    );
+    assert!(matches!(
+        lib.refused(Scope::Items, "colour:red").await,
+        QueryErrorKind::WrongScope { .. }
+    ));
+    assert!(matches!(
+        lib.refused(Scope::Items, "year:1880..1850").await,
+        QueryErrorKind::InvertedRange { .. }
+    ));
+    assert!(matches!(
+        lib.refused(Scope::Notes, "created:2025..2024").await,
+        QueryErrorKind::InvertedRange { .. }
+    ));
+}
+
+#[tokio::test]
+async fn hostile_values_are_bound_as_text() {
+    let lib = library().await;
+    let cases: &[(Scope, &str, &[i64])] = &[
+        (Scope::Items, r#"title:"100%""#, &[7]),
+        (Scope::Items, "title:_", &[7]),
+        (Scope::Items, "title:%", &[7]),
+        (Scope::Items, r#"title:"'; DROP TABLE books; --""#, &[]),
+        (Scope::Items, r#"author:"\"""#, &[]),
+        (Scope::Items, "tag:%", &[]),
+        (Scope::Items, "list:_", &[]),
+        (Scope::Items, "NEAR", &[]),
+        (Scope::Items, r#""100% pure""#, &[7]),
+        (Scope::Passages, r#""100%""#, &[6]),
+        (Scope::Passages, "of_it", &[6]),
+        (Scope::Passages, "NEAR OR AND", &[]),
+        (Scope::Passages, r#""NEAR(moral stupidity)""#, &[]),
+        (Scope::Passages, "*", &[1, 2, 3, 5, 6]),
+        (Scope::Passages, "colour:'", &[]),
+        (Scope::Notes, r#""Dorothéa ʕ•ᴥ•ʔ 中文""#, &[]),
+        (Scope::Notes, "key*", &[CASAUBON as i64]),
+        (Scope::Notes, r#"links-to:"%""#, &[]),
+        (Scope::Notes, "title:\"'\"", &[]),
+    ];
+    check(&lib, cases).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+        .fetch_one(lib.e.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 7);
+}
+
+#[tokio::test]
+async fn relevance_is_the_default_order_with_free_text_and_none_without() {
+    let lib = library().await;
+    let page = lib
+        .e
+        .query(&request(Scope::Passages, "the OR world"))
+        .await
+        .unwrap();
+    assert_eq!(page.sort, QuerySort::Relevance);
+    assert_eq!(ids(&page)[0], 2, "the passage holding both words first");
+    let page = lib
+        .e
+        .query(&request(Scope::Passages, "page:.."))
+        .await
+        .unwrap();
+    assert_eq!(page.sort, QuerySort::Marked);
+    assert_eq!(ids(&page), vec![5, 3, 2, 1], "most recently marked first");
+    let mut r = request(Scope::Passages, "-grief");
+    r.sort = Some(QuerySort::Relevance);
+    let page = lib.e.query(&r).await.unwrap();
+    assert_eq!(page.sort, QuerySort::Marked, "nothing to rank by");
+    let mut r = request(Scope::Notes, "");
+    r.sort = Some(QuerySort::Marked);
+    assert!(matches!(
+        lib.e.query(&r).await,
+        Err(EngineError::Query(q)) if matches!(q.kind, QueryErrorKind::BadSort { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_query_built_as_a_tree_runs_as_its_text_does() {
+    let lib = library().await;
+    let tree = super::parse(Scope::Items, "author:eliot -kind:book").unwrap();
+    let mut r = request(Scope::Items, "");
+    r.input = QueryInput::Ast(tree.without_spans());
+    let page = lib.e.query(&r).await.unwrap();
+    assert_eq!(page.canonical, "author:eliot -kind:book");
+    assert_eq!(ids(&page), vec![5]);
+}
+
+#[tokio::test]
+async fn the_request_is_checked_before_it_runs() {
+    let lib = library().await;
+    for (change, kind) in [
+        (
+            (|r: &mut QueryRequest| r.limit = 0) as fn(&mut QueryRequest),
+            "limit",
+        ),
+        (
+            |r: &mut QueryRequest| r.limit = super::MAX_LIMIT + 1,
+            "limit",
+        ),
+        (|r: &mut QueryRequest| r.today = "4 Dec".into(), "today"),
+        (
+            |r: &mut QueryRequest| r.utc_offset_minutes = 19 * 60,
+            "offset",
+        ),
+        (|r: &mut QueryRequest| r.cursor = Some("x".into()), "cursor"),
+    ] {
+        let mut r = request(Scope::Items, "");
+        change(&mut r);
+        let Err(EngineError::Query(q)) = lib.e.query(&r).await else {
+            panic!("{kind} was not refused")
+        };
+        assert!(q.span.is_none(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn the_day_is_the_readers() {
+    let lib = library().await;
+    // Passage 1 was marked at 10:00 UTC on 1 February 2024: still 31 January eleven hours west.
+    let mut r = request(Scope::Passages, "marked:2024-01-31");
+    r.utc_offset_minutes = -11 * 60;
+    assert_eq!(ids(&lib.e.query(&r).await.unwrap()), vec![1]);
+    r.utc_offset_minutes = 0;
+    assert_eq!(ids(&lib.e.query(&r).await.unwrap()), Vec::<i64>::new());
+}
+
+/// Every page of `scope` under `sort`, `limit` at a time, joined.
+async fn paged(e: &Engine, scope: Scope, text: &str, sort: QuerySort, limit: i64) -> Vec<i64> {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    for _ in 0..1000 {
+        let mut r = request(scope, text);
+        r.sort = Some(sort);
+        r.limit = limit;
+        r.cursor = cursor;
+        let page = e.query(&r).await.unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert!(page.rows.len() as i64 <= limit);
+        all.extend(ids(&page));
+        cursor = page.next;
+        if cursor.is_none() {
+            return all;
+        }
+    }
+    panic!("paging never ended");
+}
+
+#[tokio::test]
+async fn pages_partition_every_sort_of_every_scope() {
+    let (_tmp, e) = engine().await;
+    // Ties everywhere: three values of each key, so most rows tie with others on every key but
+    // the id.
+    exec(
+        &e,
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 60)
+         INSERT INTO books (id, title, sort_title, sort_author, authors, publish_year,
+                            first_published, page_count, kind, created_at, last_modified)
+         SELECT n, 'Book ' || (n % 3), CASE WHEN n % 4 = 0 THEN NULL ELSE 'Book ' || (n % 3) END,
+                CASE WHEN n % 5 = 0 THEN NULL ELSE 'k' || (n % 3) END,
+                '[\"George Eliot\"]', CASE WHEN n % 7 = 0 THEN NULL ELSE 1870 + n % 3 END,
+                NULL, CASE WHEN n % 6 = 0 THEN NULL ELSE 300 END, 'book', 0, 1000 + n % 3
+           FROM i",
+    )
+    .await;
+    exec(
+        &e,
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 40)
+         INSERT INTO readings (book_id, status, current_page, created_at, last_modified)
+         SELECT n, 'reading', CASE WHEN n % 3 = 0 THEN NULL ELSE 10 * (n % 4) END, 0, 0 FROM i",
+    )
+    .await;
+    exec(
+        &e,
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 150)
+         INSERT INTO highlights (book_id, text, page, ko_datetime, identity_hash, created_at)
+         SELECT 1 + n % 60, 'grief ' || CASE WHEN n % 2 = 0 THEN 'and grief' ELSE 'alone' END,
+                CASE WHEN n % 5 = 0 THEN NULL ELSE n % 4 END,
+                CASE WHEN n % 3 = 0 THEN '2024-01-0' || (1 + n % 2) || ' 10:00:00' END,
+                'p' || n, 1700000000 + n % 4
+           FROM i",
+    )
+    .await;
+    for i in 0..30 {
+        let id = note(
+            &e,
+            None,
+            &format!("Note {}", i % 3),
+            &format!("grief {}", "grief ".repeat(i % 3)),
+        )
+        .await;
+        exec(
+            &e,
+            &format!(
+                "UPDATE notes SET created_at = {}, last_modified = {} WHERE id = {id}",
+                1000 + i % 2,
+                2000 + i % 3
+            ),
+        )
+        .await;
+    }
+    for (scope, texts) in [
+        (Scope::Items, ["", "book", r#""book 1" OR kind:book"#]),
+        (Scope::Passages, ["", "grief", r#""and grief" OR page:.."#]),
+        (
+            Scope::Notes,
+            ["", "grief", r#""grief grief" OR title:note"#],
+        ),
+    ] {
+        for text in texts {
+            for sort in QuerySort::of(scope) {
+                let whole = paged(&e, scope, text, *sort, super::MAX_LIMIT).await;
+                assert!(!whole.is_empty(), "{scope} {text:?} finds something");
+                for limit in [1, 4, 7] {
+                    let pages = paged(&e, scope, text, *sort, limit).await;
+                    assert_eq!(pages, whole, "{scope} {text:?} {sort:?} by {limit}");
+                }
+                let distinct: HashSet<i64> = whole.iter().copied().collect();
+                assert_eq!(
+                    distinct.len(),
+                    whole.len(),
+                    "{scope} {sort:?}: no row twice"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cursor_from_another_query_is_refused() {
+    let lib = library().await;
+    let mut r = request(Scope::Items, "author:eliot");
+    r.limit = 1;
+    let next = lib.e.query(&r).await.unwrap().next.unwrap();
+    let mut other = request(Scope::Items, "author:shelley");
+    other.cursor = Some(next.clone());
+    assert!(matches!(
+        lib.e.query(&other).await,
+        Err(EngineError::Query(q)) if q.kind == QueryErrorKind::BadCursor
+    ));
+    let mut same = request(Scope::Items, "  authors:eliot ");
+    same.cursor = Some(next);
+    same.limit = 1;
+    assert!(
+        lib.e.query(&same).await.is_ok(),
+        "the same query typed differently pages on"
+    );
+}
+
+/// A term built from parts, as a client sends one: field and value as given.
+fn built_term(field: &str, value: super::Value) -> super::Node {
+    super::Node::new(super::NodeKind::Term(super::Term {
+        field: field.into(),
+        value,
+        field_span: super::Span::default(),
+        value_span: super::Span::default(),
+    }))
+}
+
+fn built(root: super::Node) -> super::Query {
+    super::Query { root: Some(root) }
+}
+
+async fn run_tree(lib: &Lib, scope: Scope, q: super::Query) -> Result<QueryPage, QueryErrorKind> {
+    let mut r = request(scope, "");
+    r.input = QueryInput::Ast(q);
+    lib.e.query(&r).await.map_err(|e| match e {
+        EngineError::Query(q) => {
+            assert_eq!(q.span, None, "a built query has no text to point into");
+            q.kind
+        }
+        other => panic!("{other}"),
+    })
+}
+
+#[tokio::test]
+async fn a_built_query_is_checked_as_strictly_as_text() {
+    use super::{NodeKind, Value};
+    let lib = library().await;
+    let text = |s: &str| Value::Text(s.into());
+
+    for field in [
+        "kind:paper OR title",
+        "title)",
+        "",
+        "title ",
+        "-title",
+        "colur",
+    ] {
+        let q = built(built_term(field, text("gammaword")));
+        assert_eq!(
+            run_tree(&lib, Scope::Items, q).await.unwrap_err(),
+            QueryErrorKind::UnknownField {
+                field: field.into()
+            },
+            "{field:?}"
+        );
+    }
+    assert!(matches!(
+        run_tree(&lib, Scope::Items, built(built_term("colour", text("red")))).await,
+        Err(QueryErrorKind::WrongScope { .. })
+    ));
+    let page = run_tree(
+        &lib,
+        Scope::Items,
+        built(built_term("Authors", text("eliot"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.canonical, "author:eliot");
+
+    for empty in [NodeKind::And(vec![]), NodeKind::Or(vec![])] {
+        let q = built(super::Node::new(empty));
+        assert_eq!(
+            run_tree(&lib, Scope::Items, q).await.unwrap_err(),
+            QueryErrorKind::EmptyNode
+        );
+    }
+    for word in [
+        "a OR b",
+        "OR",
+        "-moral",
+        "two words",
+        "kind:paper",
+        "(x",
+        "\"x",
+    ] {
+        let q = built(super::Node::new(NodeKind::Word(word.into())));
+        assert_eq!(
+            run_tree(&lib, Scope::Passages, q).await.unwrap_err(),
+            QueryErrorKind::NotAWord { word: word.into() },
+            "{word:?}"
+        );
+    }
+    assert!(matches!(
+        run_tree(&lib, Scope::Items, built(built_term("year", text("soon")))).await,
+        Err(QueryErrorKind::BadValue { .. })
+    ));
+    let sub = Value::Query(Box::default());
+    assert!(matches!(
+        run_tree(&lib, Scope::Items, built(built_term("title", sub))).await,
+        Err(QueryErrorKind::BadValue { .. })
+    ));
+    assert!(matches!(
+        run_tree(
+            &lib,
+            Scope::Items,
+            built(built_term("year", text("1880..1850")))
+        )
+        .await,
+        Err(QueryErrorKind::InvertedRange { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_built_value_stays_one_value_whatever_it_holds() {
+    use super::{NodeKind, Value};
+    let lib = library().await;
+    let hostile = [
+        ") OR (",
+        "gamma\") OR title:(\"",
+        "\" OR \"",
+        "a:b",
+        "kind:paper",
+        "\\",
+        "\\\"",
+        "(",
+        ")",
+        "OR",
+        "-x",
+        "x..y",
+        "'; DROP TABLE books; --",
+        "  spaced  ",
+    ];
+    for v in hostile {
+        let and = built(super::Node::new(NodeKind::And(vec![
+            built_term("title", Value::Text(v.into())),
+            built_term("kind", Value::Text("book".into())),
+        ])));
+        let page = run_tree(&lib, Scope::Items, and.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{v:?}: {e}"));
+        assert!(ids(&page).is_empty(), "{v:?} found {:?}", ids(&page));
+        let read_back = super::parse(Scope::Items, &page.canonical)
+            .unwrap_or_else(|e| panic!("{v:?} printed as {}: {e}", page.canonical));
+        assert_eq!(
+            read_back.without_spans(),
+            super::check_tree(Scope::Items, &and).unwrap().query,
+            "{v:?} printed as {}",
+            page.canonical
+        );
+        let phrase = built(super::Node::new(NodeKind::Phrase(v.into())));
+        let page = run_tree(&lib, Scope::Notes, phrase.clone()).await.unwrap();
+        assert_eq!(
+            super::parse(Scope::Notes, &page.canonical)
+                .unwrap()
+                .without_spans(),
+            super::check_tree(Scope::Notes, &phrase).unwrap().query,
+            "{v:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checking_text_finds_what_running_it_would_refuse() {
+    let refused = |scope, text: &str| {
+        super::check(scope, text)
+            .map(|p| p.canonical)
+            .expect_err(text)
+    };
+    let e = refused(Scope::Items, "kind:book year:1880..1850");
+    assert_eq!(
+        e.kind,
+        QueryErrorKind::InvertedRange {
+            field: "year".into()
+        }
+    );
+    assert_eq!(e.span, Some(super::Span::new(15, 25)));
+    let e = refused(Scope::Notes, "created:2025..2024-06");
+    assert!(matches!(e.kind, QueryErrorKind::InvertedRange { .. }));
+    assert_eq!(e.span, Some(super::Span::new(8, 21)));
+    assert_eq!(
+        e.to_string(),
+        "the range given for `created` ends before it starts"
+    );
+
+    let e = refused(Scope::Items, "grief ref:abcdefghjkmnpqrstvwxyz012");
+    assert!(matches!(e.kind, QueryErrorKind::NotYetAvailable { .. }));
+    assert_eq!(e.span, Some(super::Span::new(10, 35)));
+    assert_eq!(
+        e.to_string(),
+        "Finding by reference (`ref:`) is not available yet"
+    );
+    for (scope, text) in [
+        (Scope::Passages, "item:middlemarch"),
+        (Scope::Notes, r#"links-to:"Nowhere#Heading""#),
+        (Scope::Items, "note:(item:middlemarch)"),
+    ] {
+        assert!(
+            matches!(
+                refused(scope, text).kind,
+                QueryErrorKind::NotYetAvailable { .. }
+            ),
+            "{text}"
+        );
+    }
+
+    let e = refused(Scope::Items, "added:9999");
+    assert!(matches!(e.kind, QueryErrorKind::BadValue { .. }));
+    assert_eq!(e.span, Some(super::Span::new(6, 10)));
+    assert!(matches!(
+        refused(Scope::Passages, "marked:>9999-12").kind,
+        QueryErrorKind::BadValue { .. }
+    ));
+    assert!(matches!(
+        refused(Scope::Items, "added:1001y").kind,
+        QueryErrorKind::BadValue { .. }
+    ));
+
+    assert!(super::check(Scope::Items, "added:1000y").is_ok());
+    assert!(
+        super::check(Scope::Items, "added:2030..7d").is_ok(),
+        "a relative day is placed only when the query runs"
+    );
+    let lib = library().await;
+    assert!(matches!(
+        lib.refused(Scope::Items, "added:2030..7d").await,
+        QueryErrorKind::InvertedRange { .. }
+    ));
+}
+
+#[tokio::test]
+async fn sub_queries_leave_out_removed_items_as_the_top_level_does() {
+    let lib = library().await;
+    lib.e.cite(lib.n[LOOSE], 4).await.unwrap();
+    // Written before the item was removed: a removed item takes no new notes.
+    let mill = note(&lib.e, Some(2), "On the mill", "Maggie and the river.").await;
+    exec(
+        &lib.e,
+        &format!("UPDATE notes SET book_id = 4 WHERE id = {mill}"),
+    )
+    .await;
+
+    assert_eq!(
+        lib.found(Scope::Notes, "cites:(colour:yellow)").await,
+        lib.notes(&[EGOISM])
+    );
+    assert_eq!(
+        lib.found(Scope::Notes, "cites:()").await,
+        lib.notes(&[EGOISM, VOCATION])
+    );
+    assert_eq!(
+        lib.found(Scope::Notes, "cites:(item:(removed:..))").await,
+        lib.notes(&[LOOSE])
+    );
+    assert_eq!(
+        lib.found(Scope::Notes, "cites:(colour:yellow OR item:(removed:..))")
+            .await,
+        lib.notes(&[EGOISM, LOOSE])
+    );
+    assert_eq!(
+        lib.found(Scope::Items, "passage:(river)").await,
+        Vec::<i64>::new()
+    );
+    assert_eq!(lib.found(Scope::Passages, "river").await, Vec::<i64>::new());
+    assert_eq!(
+        lib.found(Scope::Passages, "river item:(removed:..)").await,
+        vec![4]
+    );
+
+    for (text, want) in [
+        ("removed:.. has:passages", vec![4]),
+        ("removed:.. passage:()", vec![4]),
+        ("passage:(colour:yellow) removed:..", vec![4]),
+        ("removed:.. passage:(river)", vec![4]),
+        ("removed:.. -has:passages", vec![]),
+        ("removed:.. -passage:()", vec![]),
+        ("has:passages", vec![1, 2, 3]),
+        ("passage:()", vec![1, 2, 3]),
+    ] {
+        assert_eq!(lib.found(Scope::Items, text).await, want, "{text}");
+    }
+
+    assert_eq!(
+        lib.found(Scope::Notes, "item:(mill)").await,
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        lib.found(Scope::Notes, "item:(mill removed:..)").await,
+        vec![mill]
+    );
+    assert!(
+        lib.found(Scope::Notes, "maggie").await.contains(&mill),
+        "a note about a removed item is still a note"
+    );
+}

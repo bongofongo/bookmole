@@ -183,7 +183,7 @@ impl Engine {
         Ok(out)
     }
 
-    async fn rows_by_id(&self, ids: Vec<i64>) -> Result<HashMap<i64, NoteRow>> {
+    pub(crate) async fn rows_by_id(&self, ids: Vec<i64>) -> Result<HashMap<i64, NoteRow>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }

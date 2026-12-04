@@ -299,7 +299,9 @@ impl From<EngineError> for ApiError {
 fn code_for(e: &EngineError) -> ErrorCode {
     match e {
         EngineError::NotFound(_) => ErrorCode::NotFound,
-        EngineError::InvalidInput(_) | EngineError::TiedThroughHidden(_) => ErrorCode::InvalidInput,
+        EngineError::InvalidInput(_)
+        | EngineError::TiedThroughHidden(_)
+        | EngineError::Query(_) => ErrorCode::InvalidInput,
         EngineError::InRecentlyDeleted { .. } => ErrorCode::InRecentlyDeleted,
         EngineError::InLibrary { .. } => ErrorCode::InLibrary,
         EngineError::FileKept { reason, .. } => match reason {
