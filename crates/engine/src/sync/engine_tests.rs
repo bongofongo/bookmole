@@ -254,13 +254,19 @@ async fn three_engines_share_what_each_writes_and_derive_the_same_from_it() {
     converge(&all, &server).await;
 
     let on_b = book(&b, "Middlemarch").await;
+    let reading = b
+        .engine
+        .storage()
+        .open_reading(on_b, None, "manual")
+        .await
+        .unwrap();
     let review = b
         .engine
         .storage()
         .insert_note(
             NewNoteMeta {
                 book_id: Some(on_b),
-                reading_id: None,
+                reading_id: Some(reading),
                 highlight_id: None,
                 page: None,
                 location: None,

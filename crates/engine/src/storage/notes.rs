@@ -7,6 +7,7 @@ use super::begin;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
 use super::{Highlight, Storage, now_unix};
 use crate::error::{EngineError, Result};
+use crate::notes::{KindRefusal, NoteAnchor, NoteKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct NewNoteMeta<'a> {
@@ -241,6 +242,98 @@ async fn write_links(
     .execute(&mut *tx)
     .await?;
     Ok(())
+}
+
+/// What asking a note to take a kind did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KindTaken {
+    Same,
+    Changed,
+    Refused(KindRefusal),
+}
+
+/// Why `kind` cannot be the kind of a note on `book_id` and `reading_id`; `note_id` is the
+/// note itself when it exists, never counted as the one already there.
+pub(crate) async fn kind_refusal_in(
+    conn: &mut sqlx::SqliteConnection,
+    note_id: Option<i64>,
+    kind: &NoteKind,
+    book_id: Option<i64>,
+    reading_id: Option<i64>,
+) -> Result<Option<KindRefusal>> {
+    if let NoteKind::Other(word) = kind {
+        return Ok(Some(KindRefusal::Unknown(word.clone())));
+    }
+    Ok(match kind.anchor() {
+        NoteAnchor::Free => None,
+        NoteAnchor::Reading => match reading_id {
+            None => Some(KindRefusal::NeedsReading(kind.clone())),
+            Some(reading) => sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, title FROM notes WHERE reading_id = ? AND kind = ? AND id IS NOT ?
+                 ORDER BY created_at, file_path, id LIMIT 1",
+            )
+            .bind(reading)
+            .bind(kind.as_str())
+            .bind(note_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|(note_id, title)| KindRefusal::ReadingTaken {
+                kind: kind.clone(),
+                note_id,
+                title,
+            }),
+        },
+        NoteAnchor::Item => match book_id {
+            None => Some(KindRefusal::NeedsItem),
+            Some(book) => sqlx::query_as::<_, (i64, String)>(&format!(
+                "SELECT id, title FROM notes WHERE book_id = ? AND kind = 'literature'
+                   AND id IS NOT ? {LITERATURE_ORDER} LIMIT 1"
+            ))
+            .bind(book)
+            .bind(note_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|(note_id, title)| KindRefusal::LiteratureTaken { note_id, title }),
+        },
+    })
+}
+
+/// Every device orders an item's literature notes alike: synced duplicates are kept, and the
+/// oldest is the item's.
+const LITERATURE_ORDER: &str = "ORDER BY created_at, file_path, id";
+
+/// Gives note `note_id` the kind `kind` when the rules allow it; a kind it already has, under
+/// any spelling, is no change.
+pub(crate) async fn take_kind_in(
+    conn: &mut sqlx::SqliteConnection,
+    note_id: i64,
+    kind: &NoteKind,
+) -> Result<KindTaken> {
+    let Some((stored, book_id, reading_id)) =
+        sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
+            "SELECT kind, book_id, reading_id FROM notes WHERE id = ?",
+        )
+        .bind(note_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Err(EngineError::NotFound(format!("note id {note_id}")));
+    };
+    if NoteKind::from_stored(&stored)
+        .as_str()
+        .eq_ignore_ascii_case(kind.as_str())
+    {
+        return Ok(KindTaken::Same);
+    }
+    if let Some(refusal) = kind_refusal_in(conn, Some(note_id), kind, book_id, reading_id).await? {
+        return Ok(KindTaken::Refused(refusal));
+    }
+    sqlx::query("UPDATE notes SET kind = ? WHERE id = ?")
+        .bind(kind.as_str())
+        .bind(note_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(KindTaken::Changed)
 }
 
 /// [`Storage::reindex_note`] inside a transaction the caller holds.
@@ -506,6 +599,8 @@ impl Storage {
                 "a note's file is not a markdown file inside the vault".into(),
             ));
         }
+        // Immediate, so the kind's one-per-reading or one-per-item check and the insert are one
+        // step: two notes made at once cannot both pass it.
         let mut tx = begin::write(self.pool()).await?;
         let key = path_key(file_path);
         if groups(&mut tx, &[key.clone()].into())
@@ -516,6 +611,17 @@ impl Storage {
             return Err(EngineError::InvalidInput(
                 "another note's file has this name but for case or accents".into(),
             ));
+        }
+        if let Some(refusal) = kind_refusal_in(
+            &mut tx,
+            None,
+            &NoteKind::from_stored(kind),
+            book_id,
+            reading_id,
+        )
+        .await?
+        {
+            return Err(refusal.into());
         }
         let now = now_unix();
         let note_id: i64 = sqlx::query_scalar(
@@ -702,6 +808,20 @@ impl Storage {
         let row = sqlx::query(&sql)
             .bind(reading_id)
             .bind(kind)
+            .fetch_optional(self.pool())
+            .await?;
+        row.as_ref().map(row_to_note).transpose()
+    }
+
+    /// The item's literature note: the oldest by `(created_at, file_path)`, which every device
+    /// computes alike when duplicates arrive by sync.
+    pub async fn literature_note_for(&self, book_id: i64) -> Result<Option<NoteRecord>> {
+        let sql = format!(
+            "SELECT {NOTE_COLUMNS} FROM notes WHERE book_id = ? AND kind = 'literature'
+             {LITERATURE_ORDER} LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(book_id)
             .fetch_optional(self.pool())
             .await?;
         row.as_ref().map(row_to_note).transpose()

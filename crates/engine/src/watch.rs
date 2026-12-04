@@ -1191,6 +1191,56 @@ mod vault_tests {
         assert_eq!(out[0].to.as_ref().map(|n| n.id), Some(target));
     }
 
+    /// The row is the note's kind: a `kind:` typed into the header is not taken in, and a body
+    /// edited in a text editor leaves the header's kind as it was.
+    #[tokio::test]
+    async fn a_kind_typed_into_the_header_is_not_taken_in_and_a_body_edit_keeps_the_kind() {
+        let v = Vault::new().await;
+        let (id, path) = v.note("Is Casaubon's key ever finished?").await;
+        let kind = |id| {
+            let storage = v.storage.clone();
+            async move { storage.get_note(id).await.unwrap().unwrap().kind }
+        };
+        let (tx, mut watcher) = v.watcher();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let (header, _) = crate::notes::frontmatter_and_body(&content);
+        std::fs::write(&path, format!("{header}Never, it seems.\n")).unwrap();
+        tx.send(VaultStir(path.clone())).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(EVENTUALLY, watcher.next())
+                .await
+                .unwrap(),
+            Some(VaultEvent::Reindexed { note_id: id }),
+        );
+        assert_eq!(v.finds("seems").await, vec![id]);
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            crate::notes::header_kind(&content),
+            Some(crate::NoteKind::Note)
+        );
+        assert_eq!(kind(id).await, "note");
+
+        let edited = content
+            .replacen("kind: note", "kind: question", 1)
+            .replacen("Never, it seems.", "Never, it seems; never.", 1);
+        std::fs::write(&path, &edited).unwrap();
+        tx.send(VaultStir(path.clone())).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(EVENTUALLY, watcher.next())
+                .await
+                .unwrap(),
+            Some(VaultEvent::Reindexed { note_id: id }),
+            "the body is taken in"
+        );
+        assert_eq!(kind(id).await, "note", "the header's kind is not");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "and the file is left as the reader wrote it"
+        );
+    }
+
     #[tokio::test]
     async fn cancelling_the_wait_does_not_lose_the_edit() {
         let v = Vault::new().await;

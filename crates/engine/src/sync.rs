@@ -1651,11 +1651,12 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let reading = a.open_reading(book, None, "manual").await.unwrap();
         let review = a
             .insert_note(
                 crate::storage::NewNoteMeta {
                     book_id: Some(book),
-                    reading_id: None,
+                    reading_id: Some(reading),
                     highlight_id: None,
                     page: None,
                     location: None,

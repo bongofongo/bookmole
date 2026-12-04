@@ -85,11 +85,12 @@ async fn fill(d: &Device, title: &str, isbn: &str, passage: &str, word: &str) {
             .await
             .unwrap()
     );
+    let reading = storage.open_reading(book, None, "manual").await.unwrap();
     let note = storage
         .insert_note(
             NewNoteMeta {
                 book_id: Some(book),
-                reading_id: None,
+                reading_id: Some(reading),
                 highlight_id: Some(highlight),
                 page: None,
                 location: None,

@@ -16,18 +16,49 @@ pub enum NoteKind {
     Reflection,
     /// Public prose, and the only kind that carries a rating; never derived from a reflection.
     Review,
+    /// An open question the reader is carrying.
+    Question,
+    /// A statement the reader holds or is testing.
+    Claim,
+    /// The one note about an item as a source: what it says, where.
+    Literature,
     /// A kind a newer build wrote, kept as stored. It behaves as a note here, and this build
     /// never writes it.
     Other(String),
 }
 
+/// What a note of a kind hangs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteAnchor {
+    /// A reading, and at most one note of the kind per reading: reflection, review.
+    Reading,
+    /// An item, and at most one note of the kind per item: literature.
+    Item,
+    /// An item or nothing, and any number of them.
+    Free,
+}
+
 impl NoteKind {
+    /// The kinds this build writes, in the order a reader is offered them.
+    pub const KNOWN: &'static [NoteKind] = &[
+        NoteKind::Note,
+        NoteKind::Session,
+        NoteKind::Reflection,
+        NoteKind::Review,
+        NoteKind::Question,
+        NoteKind::Claim,
+        NoteKind::Literature,
+    ];
+
     pub fn as_str(&self) -> &str {
         match self {
             NoteKind::Note => "note",
             NoteKind::Session => "session",
             NoteKind::Reflection => "reflection",
             NoteKind::Review => "review",
+            NoteKind::Question => "question",
+            NoteKind::Claim => "claim",
+            NoteKind::Literature => "literature",
             NoteKind::Other(word) => word,
         }
     }
@@ -40,6 +71,9 @@ impl NoteKind {
             "session" => NoteKind::Session,
             "reflection" | "final" => NoteKind::Reflection,
             "review" => NoteKind::Review,
+            "question" => NoteKind::Question,
+            "claim" => NoteKind::Claim,
+            "literature" => NoteKind::Literature,
             _ => NoteKind::Other(word.to_owned()),
         }
     }
@@ -48,8 +82,16 @@ impl NoteKind {
         !matches!(self, NoteKind::Other(_))
     }
 
-    pub fn is_anchored(&self) -> bool {
-        matches!(self, NoteKind::Reflection | NoteKind::Review)
+    pub fn anchor(&self) -> NoteAnchor {
+        match self {
+            NoteKind::Reflection | NoteKind::Review => NoteAnchor::Reading,
+            NoteKind::Literature => NoteAnchor::Item,
+            NoteKind::Note
+            | NoteKind::Session
+            | NoteKind::Question
+            | NoteKind::Claim
+            | NoteKind::Other(_) => NoteAnchor::Free,
+        }
     }
 }
 
@@ -444,6 +486,69 @@ pub fn parse_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
         })
         .collect();
     (pairs, body)
+}
+
+/// Why a note cannot take a kind. Its `Display` is CLI output.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KindRefusal {
+    #[error("unknown note kind: {0}")]
+    Unknown(String),
+    #[error("a {0} belongs to a reading, and this note has none")]
+    NeedsReading(NoteKind),
+    #[error("a literature note belongs to an item, and this note has none")]
+    NeedsItem,
+    #[error("this item already has a literature note: #{note_id} \u{201c}{title}\u{201d}")]
+    LiteratureTaken { note_id: i64, title: String },
+    #[error("this reading already has a {kind}: #{note_id} \u{201c}{title}\u{201d}")]
+    ReadingTaken {
+        kind: NoteKind,
+        note_id: i64,
+        title: String,
+    },
+}
+
+/// The kind a note file's header names, if it names one.
+pub fn header_kind(content: &str) -> Option<NoteKind> {
+    parse_frontmatter(content)
+        .0
+        .into_iter()
+        .find(|(k, _)| k == "kind")
+        .map(|(_, v)| v)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| NoteKind::from_stored(&v))
+}
+
+/// `content` with its header's `kind:` set to `kind` and every other byte kept: the first
+/// `kind:` line's value replaced, or a line added before the closing fence when the header has
+/// none. `None` when the file has no header.
+pub(crate) fn with_kind(content: &str, kind: &str) -> Option<String> {
+    let (header, body) = frontmatter_and_body(content);
+    let bare = header.strip_prefix(BOM).unwrap_or(header);
+    if bare.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len() + 16);
+    let mut done = false;
+    for (i, line) in header.split_inclusive('\n').enumerate() {
+        let text = line.trim_end_matches(['\n', '\r']);
+        let eol = &line[text.len()..];
+        if i > 0 && !done {
+            if text == "---" {
+                let eol = if crlf(content) { "\r\n" } else { "\n" };
+                out.push_str(&format!("kind: {}{eol}", fm_word(kind)));
+                done = true;
+            } else if let Some((key, _)) = text.split_once(':')
+                && key.trim() == "kind"
+            {
+                out.push_str(&format!("{key}: {}{eol}", fm_word(kind)));
+                done = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out.push_str(body);
+    Some(out)
 }
 
 fn derive_title(body: &str) -> String {
@@ -859,14 +964,6 @@ pub async fn create_note(
         "[year][month][day][hour][minute][second]"
     ))?;
     let base = format!("{stamp}-{}", slugify(&title));
-    let mut file_name = format!("{base}.md");
-    let mut n = 1;
-    while dir.join(&file_name).exists() {
-        n += 1;
-        file_name = format!("{base}-{n}.md");
-    }
-    let rel_path = format!("{book_dir}/{file_name}");
-    let file = note_file(vault_dir, &rel_path)?;
 
     let created_str = now.format(&time::format_description::well_known::Rfc3339)?;
     let content = format!(
@@ -882,7 +979,33 @@ pub async fn create_note(
         ),
         input.body.trim_end()
     );
-    std::fs::write(&file, &content)?;
+    // The name is claimed by creating the file, so two notes made at once with one title in one
+    // second each get a file of their own.
+    let mut n = 1;
+    let (rel_path, file) = loop {
+        let file_name = match n {
+            1 => format!("{base}.md"),
+            n => format!("{base}-{n}.md"),
+        };
+        let rel_path = format!("{book_dir}/{file_name}");
+        let file = note_file(vault_dir, &rel_path)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    std::fs::remove_file(&file).ok();
+                    return Err(e.into());
+                }
+                break (rel_path, file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
 
     // Index the body as written, not as passed in: they differ by a trim, and a mismatch would
     // make the whole vault re-index.
@@ -1003,7 +1126,9 @@ pub(crate) async fn record_written(
 }
 
 /// Reads a note's file into the index, as [`reindex_from_body`], and records the file as read
-/// in: its text is now what syncs, so a later change from another device may replace it.
+/// in: its text is now what syncs, so a later change from another device may replace it. The
+/// header is not read: the row is the note's kind, book, reading and place, and an edit to the
+/// header's `kind:` is not taken in.
 pub(crate) async fn take_in(
     storage: &Storage,
     note_id: i64,
@@ -1263,10 +1388,58 @@ mod tests {
             NoteKind::Other("thesis".into())
         );
         assert_eq!(NoteKind::from_stored("thesis").as_str(), "thesis");
-        assert!(!NoteKind::from_stored("thesis").is_anchored());
+        assert_eq!(NoteKind::from_stored("thesis").anchor(), NoteAnchor::Free);
         let refused = "thesis".parse::<NoteKind>().unwrap_err().to_string();
         assert!(refused.contains("thesis"), "{refused}");
         assert_eq!("session".parse::<NoteKind>().unwrap(), NoteKind::Session);
+    }
+
+    #[test]
+    fn a_kind_change_rewrites_the_kind_line_and_no_other_byte() {
+        let lf = "---\nbook: 42\nkind: note\ncreated: x\n---\n\nBody with kind: note inside.\n";
+        assert_eq!(
+            with_kind(lf, "question").unwrap(),
+            "---\nbook: 42\nkind: question\ncreated: x\n---\n\nBody with kind: note inside.\n"
+        );
+        let crlf = "\u{feff}---\r\nkind: note\r\ntags: eliot\r\n---\r\n\r\nText.\r\n";
+        assert_eq!(
+            with_kind(crlf, "claim").unwrap(),
+            "\u{feff}---\r\nkind: claim\r\ntags: eliot\r\n---\r\n\r\nText.\r\n"
+        );
+        let none = "---\ntags: eliot\n---\n\nText.\n";
+        assert_eq!(
+            with_kind(none, "claim").unwrap(),
+            "---\ntags: eliot\nkind: claim\n---\n\nText.\n"
+        );
+        assert_eq!(with_kind("Just prose.\n", "claim"), None);
+        assert_eq!(
+            header_kind(&with_kind(lf, "literature").unwrap()),
+            Some(NoteKind::Literature)
+        );
+        assert_eq!(header_kind("---\nkind:\n---\n\nx\n"), None);
+        assert_eq!(
+            header_kind("---\nkind: final\n---\n\nx\n"),
+            Some(NoteKind::Reflection)
+        );
+    }
+
+    #[test]
+    fn every_kind_reads_back_as_itself_and_has_one_anchor_rule() {
+        for kind in NoteKind::KNOWN {
+            assert_eq!(&NoteKind::from_stored(kind.as_str()), kind);
+            assert_eq!(&kind.as_str().parse::<NoteKind>().unwrap(), kind);
+        }
+        assert_eq!(NoteKind::Reflection.anchor(), NoteAnchor::Reading);
+        assert_eq!(NoteKind::Review.anchor(), NoteAnchor::Reading);
+        assert_eq!(NoteKind::Literature.anchor(), NoteAnchor::Item);
+        for free in [
+            NoteKind::Note,
+            NoteKind::Session,
+            NoteKind::Question,
+            NoteKind::Claim,
+        ] {
+            assert_eq!(free.anchor(), NoteAnchor::Free);
+        }
     }
 
     #[tokio::test]

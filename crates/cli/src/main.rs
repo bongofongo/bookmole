@@ -224,14 +224,18 @@ enum Cmd {
         #[arg(long)]
         reread: bool,
     },
-    /// Write a note (opens $EDITOR when TEXT is omitted)
+    /// Write a note (opens $EDITOR when TEXT is omitted), or change a note's kind
+    #[command(args_conflicts_with_subcommands = true)]
     Note {
+        #[command(subcommand)]
+        cmd: Option<NoteCmd>,
         /// Note body; omit to compose in $EDITOR
         text: Option<String>,
         /// Attach to a book (id, ISBN, or title fragment)
         #[arg(long)]
         book: Option<String>,
-        /// note | session (reflections and reviews have their own commands)
+        /// note | session | question | claim | literature (literature needs --book;
+        /// reflections and reviews have their own commands)
         #[arg(long, default_value = "note")]
         kind: String,
         #[arg(long)]
@@ -382,6 +386,17 @@ impl<'a> From<&'a ReflectArgs> for commands::reflect::ReflectOpts<'a> {
             rating: a.rating,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum NoteCmd {
+    /// Change a note's kind; its file's `kind:` line changes with it
+    Kind {
+        /// Note selector: id, or part of its title
+        note: String,
+        /// note | session | reflection | review | question | claim | literature
+        kind: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -815,6 +830,11 @@ async fn run() -> Result<()> {
             reread,
         } => commands::book::progress(&engine, &book, page, finished, reread).await?,
         Cmd::Note {
+            cmd: Some(NoteCmd::Kind { note, kind }),
+            ..
+        } => commands::note::set_kind(&engine, &note, &kind).await?,
+        Cmd::Note {
+            cmd: None,
             text,
             book,
             kind,

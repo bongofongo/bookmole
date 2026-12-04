@@ -458,12 +458,17 @@ mod tests {
 
     async fn note_on(s: &Storage, book: i64, title: &str, kind: &str, at: i64) -> i64 {
         let path = format!("vault/{}.md", crate::notes::slugify(title));
+        // A reflection or review is always of a reading.
+        let reading = match kind {
+            "reflection" | "review" => Some(s.open_reading(book, None, "manual").await.unwrap()),
+            _ => None,
+        };
         let id = s
             .insert_note(
                 NewNoteMeta {
                     book_id: Some(book),
                     highlight_id: None,
-                    reading_id: None,
+                    reading_id: reading,
                     file_path: &path,
                     title,
                     kind,

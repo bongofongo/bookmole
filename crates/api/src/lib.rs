@@ -756,6 +756,26 @@ impl Api {
             .map(Into::into))
     }
 
+    pub async fn set_note_kind(&self, note_id: i64, kind: NoteKindDto) -> ApiResult<NoteDto> {
+        Ok(self
+            .engine
+            .set_note_kind(note_id, kind.into())
+            .await?
+            .into())
+    }
+
+    pub async fn open_literature_note(&self, book_id: i64) -> ApiResult<NoteDto> {
+        Ok(self.engine.open_literature_note(book_id).await?.into())
+    }
+
+    pub async fn literature_note_for(&self, book_id: i64) -> ApiResult<Option<NoteDto>> {
+        Ok(self
+            .engine
+            .literature_note_for(book_id)
+            .await?
+            .map(Into::into))
+    }
+
     pub async fn note_path(&self, note_id: i64) -> ApiResult<String> {
         let note = self.note(note_id).await?;
         Ok(self.engine.note_path(&note)?.display().to_string())
@@ -2673,6 +2693,7 @@ impl Api {
     }
 
     /// Part 9 of [`Api::dispatch`]'s arms; [`dispatch_part`] sends no other request here.
+    #[expect(clippy::too_many_lines)]
     async fn dispatch_part_9(&self, request: Request) -> ApiResult<Response> {
         use Request as R;
         Ok(match request {
@@ -2786,6 +2807,15 @@ impl Api {
                 self.start_hosted_remake(&device_label, site.as_deref(), &library_id)
                     .await?,
             ),
+            R::SetNoteKind { note_id, kind } => {
+                Response::Note(Some(self.set_note_kind(note_id, kind).await?))
+            }
+            R::OpenLiteratureNote { book_id } => {
+                Response::Note(Some(self.open_literature_note(book_id).await?))
+            }
+            R::LiteratureNoteFor { book_id } => {
+                Response::Note(self.literature_note_for(book_id).await?)
+            }
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -3755,7 +3785,10 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::ExportQuotes { .. }
         | R::RemakeSyncLibrary { .. }
         | R::FollowSyncLibrary { .. }
-        | R::StartHostedRemake { .. } => 8,
+        | R::StartHostedRemake { .. }
+        | R::SetNoteKind { .. }
+        | R::OpenLiteratureNote { .. }
+        | R::LiteratureNoteFor { .. } => 8,
     }
 }
 

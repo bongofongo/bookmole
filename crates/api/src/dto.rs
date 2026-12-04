@@ -916,6 +916,10 @@ pub enum NoteKindDto {
     Session,
     Reflection,
     Review,
+    Question,
+    Claim,
+    /// The one note about an item as a source; needs `book_id`.
+    Literature,
 }
 
 impl From<NoteKindDto> for NoteKind {
@@ -925,6 +929,9 @@ impl From<NoteKindDto> for NoteKind {
             NoteKindDto::Session => NoteKind::Session,
             NoteKindDto::Reflection => NoteKind::Reflection,
             NoteKindDto::Review => NoteKind::Review,
+            NoteKindDto::Question => NoteKind::Question,
+            NoteKindDto::Claim => NoteKind::Claim,
+            NoteKindDto::Literature => NoteKind::Literature,
         }
     }
 }
@@ -950,7 +957,8 @@ pub struct NoteDto {
     /// Relative to the vault root; `note_path` is the absolute path.
     pub file_path: String,
     pub title: String,
-    /// `note` | `session` | `reflection` | `review`.
+    /// `note` | `session` | `reflection` | `review` | `question` | `claim` | `literature`, or a
+    /// word a newer build wrote, which behaves as `note`.
     pub kind: String,
     #[serde(default)]
     pub created_at: Option<i64>,

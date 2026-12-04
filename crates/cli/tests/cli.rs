@@ -1833,3 +1833,79 @@ fn a_note_of_a_kind_a_newer_build_wrote_is_listed_with_its_word() {
         .has("Dorothea's error");
     cli.run(&["find", "Locke", "--notes"]).has("Locke");
 }
+
+#[test]
+fn a_note_takes_a_kind_when_written_and_another_kind_later() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        engine
+            .save_book(&bookmole::Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    });
+
+    cli.run(&[
+        "note",
+        "Why does she marry him?",
+        "--kind",
+        "question",
+        "--title",
+        "Why Casaubon",
+    ]);
+    cli.run(&["notes"]).has("Why Casaubon [question]");
+
+    let loose = cli.try_run(&["note", "Of the book as a whole.", "--kind", "literature"]);
+    assert!(
+        !loose.ok,
+        "a literature note with no book must not be saved"
+    );
+    loose.has("--kind literature --book <book>");
+
+    cli.run(&[
+        "note",
+        "Read as a study of vocation.",
+        "--kind",
+        "literature",
+        "--book",
+        "Middlemarch",
+        "--title",
+        "Middlemarch as a source",
+    ]);
+    let second = cli.try_run(&[
+        "note",
+        "Another source note.",
+        "--kind",
+        "literature",
+        "--book",
+        "Middlemarch",
+    ]);
+    assert!(
+        !second.ok,
+        "a second literature note for one item must be refused"
+    );
+    second
+        .has("already has a literature note")
+        .has("Middlemarch as a source");
+
+    cli.run(&["note", "kind", "Why Casaubon", "claim"])
+        .has("is now a claim (was a question)");
+    cli.run(&["note", "kind", "Why Casaubon", "claim"])
+        .has("is already a claim");
+    cli.run(&["notes"])
+        .has("Why Casaubon [claim]")
+        .has("Middlemarch as a source [literature]");
+    let refused = cli.try_run(&["note", "kind", "Why Casaubon", "literature"]);
+    assert!(!refused.ok);
+    refused.has("a literature note belongs to an item");
+    let unknown = cli.try_run(&["note", "kind", "Why Casaubon", "thesis"]);
+    assert!(!unknown.ok);
+    unknown.has("thesis");
+}

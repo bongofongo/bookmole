@@ -465,6 +465,18 @@ impl Writer<'_> {
             || body_sha256(&notes::note_body(text)) == rec.body_sha256
     }
 
+    /// `text` with its header's `kind:` set to the row's `kind`, when it names another kind.
+    fn kind_in_step(text: &str, kind: &str) -> Option<String> {
+        let named = notes::header_kind(text)?;
+        if named
+            .as_str()
+            .eq_ignore_ascii_case(notes::NoteKind::from_stored(kind).as_str())
+        {
+            return None;
+        }
+        notes::with_kind(text, kind)
+    }
+
     /// The file a note leaves behind when it moves: moved along when it is this device's own,
     /// else left and reported. One the reader removed stays removed at the new path too.
     async fn left_after_move(&mut self, note: &NoteToWrite, rec: &NoteFileRecord) -> Result<()> {
@@ -624,6 +636,39 @@ impl Writer<'_> {
         }
     }
 
+    /// Replaces this device's own copy of `note`, whose file hashes to `sha`, with `updated`, the
+    /// same body under a header naming the note's kind.
+    async fn follow_kind(
+        &mut self,
+        note: &NoteToWrite,
+        sha: &str,
+        updated: &str,
+        incoming: &str,
+    ) -> Result<Done> {
+        Ok(
+            match self
+                .vault
+                .replace_own(&note.file_path, sha, updated.as_bytes())
+            {
+                Ok(true) => {
+                    self.storage
+                        .record_note_file(
+                            &note.file_path,
+                            note.id,
+                            &note.title,
+                            Some(&sha256_hex(updated.as_bytes())),
+                            incoming,
+                        )
+                        .await?;
+                    self.out.written.push(note.id);
+                    Done::Settled
+                }
+                Ok(false) => Done::Retry,
+                Err(e) => self.refused(note.id, &e),
+            },
+        )
+    }
+
     /// A note whose path holds a file already. `due` is `Some(contested)` for a note another
     /// device changed.
     async fn present(
@@ -647,6 +692,13 @@ impl Writer<'_> {
             let on_disk = notes::note_body(text);
             let sha = sha256_hex(text.as_bytes());
             if on_disk.trim_end() == body.trim_end() {
+                // The kind changed on another device: this device's own copy's header follows it.
+                if Self::own(rec, text)
+                    && !contested
+                    && let Some(updated) = Self::kind_in_step(text, &note.kind)
+                {
+                    return self.follow_kind(note, &sha, &updated, &incoming).await;
+                }
                 if rec.is_none_or(|r| {
                     r.file_sha256.as_deref() != Some(&sha) || r.body_sha256 != incoming
                 }) {
@@ -657,8 +709,9 @@ impl Writer<'_> {
                 return Ok(Done::Settled);
             }
             if Self::own(rec, text) && !contested {
-                // The body is this device's; a header the reader edited is kept.
+                // The body is this device's; a header the reader edited is kept, but for the kind.
                 let updated = notes::with_body(text, body);
+                let updated = Self::kind_in_step(&updated, &note.kind).unwrap_or(updated);
                 // Under the write lock a save from a base holds from its read to its write, so
                 // neither replaces the file between the other's check and its rename.
                 let mut tx = begin::write(self.storage.pool()).await?;
