@@ -104,6 +104,10 @@ pub enum EngineError {
     /// Nothing lists that tie, so a caller says how to take it back.
     #[error("{0}")]
     TiedThroughHidden(crate::storage::HiddenTie),
+    /// A note cannot take this kind: it lacks the reading or item the kind needs, or that
+    /// reading or item has its one note of the kind already.
+    #[error(transparent)]
+    NoteKindRefused(#[from] crate::notes::KindRefusal),
     #[error("{0}")]
     Other(String),
 }

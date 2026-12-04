@@ -295,3 +295,6 @@ ExportQuotes book_id
 RemakeSyncLibrary server device_label library_id entitlement
 FollowSyncLibrary server recovery_code device_label library_id
 StartHostedRemake device_label site library_id
+SetNoteKind note_id kind
+OpenLiteratureNote book_id
+LiteratureNoteFor book_id

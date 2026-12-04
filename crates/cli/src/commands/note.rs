@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bookmole::{Engine, NewNoteInput, NoteKind, NoteScope};
+use bookmole::{Engine, NewNoteInput, NoteAnchor, NoteKind, NoteScope};
 
 use super::{resolve_note, resolve_one};
 use crate::prompt;
@@ -17,12 +17,19 @@ pub struct NoteOpts<'a> {
 
 pub async fn create(engine: &Engine, opts: NoteOpts<'_>) -> Result<()> {
     let kind: NoteKind = opts.kind.parse()?;
-    if kind.is_anchored() {
+    if kind.anchor() == NoteAnchor::Reading {
         let sel = opts.book_selector.unwrap_or("<book>");
         anyhow::bail!(
             "a {} is opened per reading: `bookmole {} {sel}`",
             kind.as_str(),
             kind.as_str().replace("reflection", "reflect")
+        );
+    }
+    if kind.anchor() == NoteAnchor::Item && opts.book_selector.is_none() {
+        anyhow::bail!(
+            "a {} note is about one book: `bookmole note --kind {} --book <book>`",
+            kind.as_str(),
+            kind.as_str()
         );
     }
     let book = match opts.book_selector {
@@ -162,4 +169,24 @@ fn anchor(n: &bookmole::NoteRecord) -> String {
     } else {
         format!(" @{}", parts.join(", "))
     }
+}
+
+/// Gives a note another kind; the engine says why when it cannot.
+pub async fn set_kind(engine: &Engine, selector: &str, kind: &str) -> Result<()> {
+    let kind: NoteKind = kind.parse()?;
+    let note = resolve_note(engine, selector).await?;
+    let was = note.kind.clone();
+    let note = engine.set_note_kind(note.id, kind).await?;
+    if note.kind == was {
+        println!(
+            "note #{} “{}” is already a {}",
+            note.id, note.title, note.kind
+        );
+    } else {
+        println!(
+            "note #{} “{}” is now a {} (was a {was})",
+            note.id, note.title, note.kind
+        );
+    }
+    Ok(())
 }

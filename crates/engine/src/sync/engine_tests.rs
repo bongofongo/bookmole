@@ -12,7 +12,7 @@ use crate::config::EngineConfig;
 use crate::error::EngineError;
 use crate::lists::{EntryShow, EntrySort};
 use crate::storage::{NewHighlight, NewNoteMeta, SearchSource};
-use crate::{Book, Engine, RecoveryCode, SyncError, SyncOutcome, SyncStatus};
+use crate::{Book, Engine, RecoveryCode, SyncError, SyncOutcome, SyncRow, SyncStatus};
 
 pub(super) struct Device {
     _dir: tempfile::TempDir,
@@ -63,17 +63,29 @@ pub(super) async fn sync(d: &Device, server: &TestServer) -> SyncOutcome {
     sync_with(d, server, Receiver::default()).await.unwrap()
 }
 
-/// Every device syncs in turn until a whole round moves nothing; what is held is then empty.
+/// Every device syncs in turn until a whole round moves nothing; no sync holds a row back.
 pub(super) async fn converge(devices: &[&Device], server: &TestServer) {
+    assert_eq!(converge_past_clashes(devices, server).await, []);
+}
+
+/// [`converge`] where rows made apart clash: a device whose own row wins holds the other until
+/// the device that made it gives it up. Nothing is held once no change moves. Answers what was.
+pub(super) async fn converge_past_clashes(
+    devices: &[&Device],
+    server: &TestServer,
+) -> Vec<SyncRow> {
+    let mut held = Vec::new();
     for _ in 0..6 {
-        let mut moved = false;
+        let (mut moved, mut holding) = (false, false);
         for d in devices {
             let got = sync(d, server).await;
-            assert!(got.held.is_empty(), "held: {:?}", got.held);
+            holding |= !got.held.is_empty();
+            held.extend(got.held);
             moved |= got.received || got.sent;
         }
         if !moved {
-            return;
+            assert!(!holding, "held: {held:?}");
+            return held;
         }
     }
     panic!("the devices kept sending changes");
@@ -254,13 +266,19 @@ async fn three_engines_share_what_each_writes_and_derive_the_same_from_it() {
     converge(&all, &server).await;
 
     let on_b = book(&b, "Middlemarch").await;
+    let reading = b
+        .engine
+        .storage()
+        .open_reading(on_b, None, "manual")
+        .await
+        .unwrap();
     let review = b
         .engine
         .storage()
         .insert_note(
             NewNoteMeta {
                 book_id: Some(on_b),
-                reading_id: None,
+                reading_id: Some(reading),
                 highlight_id: None,
                 page: None,
                 location: None,

@@ -211,6 +211,11 @@ pub enum ErrorCode {
     /// lost or whose move was not made. `RemakeSyncLibrary` (or `StartHostedRemake`) again
     /// finishes it; `LeaveSyncLibrary` drops it.
     SyncRemakeUnfinished,
+    /// `SetNoteKind`, `CreateNote` or `OpenLiteratureNote`: the note cannot take that kind. A
+    /// reflection or review needs a reading and a literature note an item, and that reading or
+    /// item already has its one note of the kind; the message names that note. Nothing changed.
+    /// Older builds answered `invalid_input` or `database`.
+    NoteKindRefused,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -332,6 +337,8 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::StoreUnavailable { .. } => ErrorCode::StoreUnavailable,
         EngineError::StoreNeedsAdopting { .. } => ErrorCode::StoreNeedsAdopting,
         EngineError::ChangedSinceRead { .. } => ErrorCode::ChangedSinceRead,
+        EngineError::NoteKindRefused(bookmole::KindRefusal::Unknown(_)) => ErrorCode::InvalidInput,
+        EngineError::NoteKindRefused(_) => ErrorCode::NoteKindRefused,
     }
 }
 

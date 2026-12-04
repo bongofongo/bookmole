@@ -22,7 +22,7 @@ mod lists;
 mod moments;
 mod note_files;
 pub(crate) use note_files::record_note_file_in;
-pub(crate) use notes::reindex_note_in;
+pub(crate) use notes::{KindTaken, reindex_note_in, take_kind_in};
 pub(crate) use reader_values::providers_kind_sql;
 mod note_rows;
 mod notes;

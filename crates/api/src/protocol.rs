@@ -1736,6 +1736,24 @@ pub enum Request {
         site: Option<String>,
         library_id: String,
     },
+    /// Gives a note another kind. A reflection or review needs the note's reading and a literature
+    /// note its item, and each is one per reading or item: otherwise `note_kind_refused`, naming
+    /// the note that has it, and nothing changes. The file's header gets the new `kind:`.
+    /// Answered with `Note`.
+    SetNoteKind {
+        note_id: i64,
+        kind: NoteKindDto,
+    },
+    /// The item's literature note, made the first time (titled as the item, empty). Answered with
+    /// `Note`.
+    OpenLiteratureNote {
+        book_id: i64,
+    },
+    /// The item's literature note, or `null`. Where several arrived by sync, the oldest by
+    /// creation and then path, as every device answers. Answered with `Note`.
+    LiteratureNoteFor {
+        book_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]

@@ -42,6 +42,7 @@ pub(crate) mod matching;
 pub mod names;
 mod note_files;
 pub mod note_graph;
+mod note_kinds;
 mod notebook;
 pub mod notes;
 pub mod partial_md5;
@@ -146,8 +147,8 @@ pub use notebook::{
     NoteRow, NoteRowQuery, ReadMark, ThreadSummary,
 };
 pub use notes::{
-    CreatedNote, EXCERPT_CAP, LINK_PARAGRAPH_CAP, LinkContext, LinkDirection, LinkParagraph,
-    NewNoteInput, NoteKind, NotePart, PartMarker, VaultReconcile,
+    CreatedNote, EXCERPT_CAP, KindRefusal, LINK_PARAGRAPH_CAP, LinkContext, LinkDirection,
+    LinkParagraph, NewNoteInput, NoteAnchor, NoteKind, NotePart, PartMarker, VaultReconcile,
 };
 pub use partial_md5::partial_md5;
 pub use pdf::{PdfInfo, pdf_info};
