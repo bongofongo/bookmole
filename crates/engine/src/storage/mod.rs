@@ -253,6 +253,22 @@ impl Storage {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Runs one statement with this build's `CHECK` vocabularies set aside, as a newer build's
+    /// schema would take it: how a test stands in for a row a newer build wrote. Rows changed.
+    #[cfg(any(test, feature = "internals"))]
+    #[doc(hidden)]
+    pub async fn write_as_newer_build(&self, sql: &str) -> Result<u64> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await?;
+        let done = sqlx::query(sql).execute(&mut *conn).await;
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await?;
+        Ok(done?.rows_affected())
+    }
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ use bookmole::{
     SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule, SyncStanding, SyncState,
     SyncStatus, SyncTitled,
 };
+use bookmole::{HighlightOrigin, PosKind};
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -6304,13 +6305,44 @@ impl CopyDto {
     }
 }
 
-wire_enum! {
+/// A [`wire_enum!`] over an engine enum that reads a newer build's word as `Unknown`: on the wire
+/// the word is a plain string either way, and a word this build does not name is `Other`, kept as
+/// sent.
+macro_rules! open_wire_enum {
+    ($(#[$m:meta])* $dto:ident <=> $eng:ident { $($var:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $dto {
+            $($var,)+
+            /// A word this build does not know, as it was stored.
+            #[serde(untagged)]
+            Other(String),
+        }
+
+        impl From<$dto> for $eng {
+            fn from(d: $dto) -> Self {
+                match d {
+                    $($dto::$var => $eng::$var,)+
+                    $dto::Other(word) => $eng::from_stored(&word),
+                }
+            }
+        }
+        impl From<$eng> for $dto {
+            fn from(e: $eng) -> Self {
+                match e {
+                    $($eng::$var => $dto::$var,)+
+                    $eng::Unknown(word) => $dto::Other(word),
+                }
+            }
+        }
+    };
+}
+
+open_wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    HighlightOriginDto <=> bookmole::HighlightOrigin {
-        Koreader, Preview, AppleBooks, Kindle, KindleApp, Zotero, User,
-        /// An app a client's build is too old to name.
-        #[serde(other)]
-        Other
+    HighlightOriginDto <=> HighlightOrigin {
+        Koreader, Preview, AppleBooks, Kindle, KindleApp, Zotero, User
     }
 }
 
@@ -6323,10 +6355,10 @@ wire_enum! {
     }
 }
 
-wire_enum! {
+open_wire_enum! {
     /// The unit a highlight's stored position is in (never converted).
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    PosKindDto <=> bookmole::PosKind {
+    PosKindDto <=> PosKind {
         KoreaderXpointer, KindleLocation, EpubCfi, PdfRect, KoreaderPage
     }
 }
@@ -10387,7 +10419,7 @@ pub struct HighlightPositionDto {
     pub highlight_id: i64,
     #[serde(default)]
     pub page: Option<i64>,
-    /// A unit this build does not know reads as `null`.
+    /// A unit this build does not know reads as `other`; in a build before `other`, as `null`.
     #[serde(default, deserialize_with = "known_or_none")]
     pub pos_kind: Option<PosKindDto>,
     /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,

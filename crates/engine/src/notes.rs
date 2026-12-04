@@ -9,7 +9,7 @@ use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::storage::Storage;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum NoteKind {
     #[default]
     Note,
@@ -17,16 +17,36 @@ pub enum NoteKind {
     Reflection,
     /// Public prose, and the only kind that carries a rating; never derived from a reflection.
     Review,
+    /// A kind a newer build wrote, kept as stored. It behaves as a note here, and this build
+    /// never writes it.
+    Other(String),
 }
 
 impl NoteKind {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             NoteKind::Note => "note",
             NoteKind::Session => "session",
             NoteKind::Reflection => "reflection",
             NoteKind::Review => "review",
+            NoteKind::Other(word) => word,
         }
+    }
+
+    /// A kind as a row, a synced change or a file's header holds it, from any build: never an
+    /// error. `final` is the old name for a reflection.
+    pub fn from_stored(word: &str) -> NoteKind {
+        match word.trim().to_lowercase().as_str() {
+            "note" => NoteKind::Note,
+            "session" => NoteKind::Session,
+            "reflection" | "final" => NoteKind::Reflection,
+            "review" => NoteKind::Review,
+            _ => NoteKind::Other(word.to_owned()),
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        !matches!(self, NoteKind::Other(_))
     }
 
     pub fn is_anchored(&self) -> bool {
@@ -34,18 +54,21 @@ impl NoteKind {
     }
 }
 
+impl std::fmt::Display for NoteKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A kind the reader typed: one this build knows, or an error that names the word.
 impl std::str::FromStr for NoteKind {
     type Err = EngineError;
     fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "note" => Ok(NoteKind::Note),
-            "session" => Ok(NoteKind::Session),
-            // `final` is the old name for a reflection; parsed, never written.
-            "reflection" | "final" => Ok(NoteKind::Reflection),
-            "review" => Ok(NoteKind::Review),
-            other => Err(EngineError::InvalidInput(format!(
-                "unknown note kind: {other}"
+        match NoteKind::from_stored(s) {
+            NoteKind::Other(word) => Err(EngineError::InvalidInput(format!(
+                "unknown note kind: {word}"
             ))),
+            known => Ok(known),
         }
     }
 }
@@ -809,6 +832,11 @@ pub async fn create_note(
     book: Option<&Book>,
     input: NewNoteInput,
 ) -> Result<CreatedNote> {
+    if let NoteKind::Other(word) = &input.kind {
+        return Err(EngineError::InvalidInput(format!(
+            "unknown note kind: {word}"
+        )));
+    }
     check_body_size(&input.body)?;
     let title = title_for(input.title.as_deref(), &input.body);
 
@@ -1242,6 +1270,41 @@ pub(crate) fn hostile_note_paths() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::NoteScope;
+
+    #[test]
+    fn a_stored_kind_is_read_whatever_the_word_and_typed_input_must_be_known() {
+        assert_eq!(NoteKind::from_stored("final"), NoteKind::Reflection);
+        assert_eq!(NoteKind::from_stored("Review"), NoteKind::Review);
+        assert_eq!(
+            NoteKind::from_stored("thesis"),
+            NoteKind::Other("thesis".into())
+        );
+        assert_eq!(NoteKind::from_stored("thesis").as_str(), "thesis");
+        assert!(!NoteKind::from_stored("thesis").is_anchored());
+        let refused = "thesis".parse::<NoteKind>().unwrap_err().to_string();
+        assert!(refused.contains("thesis"), "{refused}");
+        assert_eq!("session".parse::<NoteKind>().unwrap(), NoteKind::Session);
+    }
+
+    #[tokio::test]
+    async fn a_note_is_never_made_with_a_kind_this_build_does_not_know() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let made = create_note(
+            &s,
+            &vault,
+            None,
+            NewNoteInput {
+                kind: NoteKind::Other("thesis".into()),
+                body: "x".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(made.is_err());
+        assert!(s.list_notes(NoteScope::All, None).await.unwrap().is_empty());
+    }
 
     #[test]
     fn only_a_plain_markdown_path_names_a_note() {

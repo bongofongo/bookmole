@@ -705,7 +705,7 @@ async fn highlight_sources_group_by_copy_and_origin() {
     let seen = engine.get_copy(copy.id).await.unwrap().unwrap().places[0].last_seen_at;
     assert_eq!(sources.len(), 3, "{sources:?}");
     assert_eq!(
-        (sources[0].copy_id, sources[0].origin),
+        (sources[0].copy_id, sources[0].origin.clone()),
         (None, HighlightOrigin::User)
     );
     assert_eq!(
@@ -713,13 +713,13 @@ async fn highlight_sources_group_by_copy_and_origin() {
         (None, None)
     );
     assert_eq!(
-        (sources[1].copy_id, sources[1].origin),
+        (sources[1].copy_id, sources[1].origin.clone()),
         (Some(copy.id), HighlightOrigin::Kindle)
     );
     assert_eq!(sources[1].last_read_at, None);
     assert_eq!(sources[1].device_name.as_deref(), Some("Kobo Libra"));
     assert_eq!(
-        (sources[2].copy_id, sources[2].origin),
+        (sources[2].copy_id, sources[2].origin.clone()),
         (Some(copy.id), HighlightOrigin::Koreader)
     );
     assert_eq!(sources[2].device_name.as_deref(), Some("Kobo Libra"));

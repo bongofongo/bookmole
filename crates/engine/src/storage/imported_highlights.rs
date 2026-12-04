@@ -3,6 +3,7 @@
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -290,27 +291,73 @@ const ATTACHED_SQL: &str = "(EXISTS (SELECT 1 FROM notes n WHERE n.highlight_id 
         OR EXISTS (SELECT 1 FROM citations c WHERE c.highlight_id = h.id)
         OR EXISTS (SELECT 1 FROM readings r WHERE r.card_highlight_id = h.id))";
 
+/// The stored position is in a unit this build knows. One a newer build wrote is kept, with its
+/// `pos0` and `pos1`, through every refresh: this build cannot say it changed.
+fn position_known() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let words: Vec<String> = PosKind::ALL
+            .iter()
+            .map(|k| format!("'{}'", k.as_str()))
+            .collect();
+        format!("(pos_kind IS NULL OR pos_kind IN ({}))", words.join(", "))
+    });
+    &SQL
+}
+
 /// Parameters: ?1 row id, ?2 text, ?3 text_unavailable, ?4 origin_note, ?5 colour, ?6 chapter,
 /// ?7 page, ?8 pos_kind, ?9 pos0, ?10 pos1, ?11 stamp, ?12 page label, ?13 mark. Shared by the
 /// refresh and its dry run. A source that could not read a mark's words this time says nothing
 /// of them, so words already held are kept ([`KEEPS_WORDS`]).
-const SOURCE_FIELDS_DIFFER: &str = "(((text IS NOT ?2 OR text_unavailable IS NOT ?3)
-            AND NOT (?3 = 1 AND text_unavailable = 0 AND text != ''))
-        OR origin_note IS NOT ?4 OR last_seen_origin_note IS NOT ?4 OR color IS NOT ?5
-        OR chapter IS NOT ?6 OR page IS NOT ?7 OR pos_kind IS NOT ?8 OR pos0 IS NOT ?9
-        OR pos1 IS NOT ?10 OR ko_datetime IS NOT ?11 OR page_label IS NOT ?12
-        OR mark IS NOT ?13)";
+fn source_fields_differ() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "(((text IS NOT ?2 OR text_unavailable IS NOT ?3)
+                AND NOT (?3 = 1 AND text_unavailable = 0 AND text != ''))
+              OR origin_note IS NOT ?4 OR last_seen_origin_note IS NOT ?4 OR color IS NOT ?5
+              OR chapter IS NOT ?6 OR page IS NOT ?7
+              OR ({} AND (pos_kind IS NOT ?8 OR pos0 IS NOT ?9 OR pos1 IS NOT ?10))
+              OR ko_datetime IS NOT ?11 OR page_label IS NOT ?12 OR mark IS NOT ?13)",
+            position_known()
+        )
+    });
+    &SQL
+}
 
 /// The row holds words and the source has none for it this time: the words stay.
 const KEEPS_WORDS: &str = "(?3 = 1 AND text_unavailable = 0 AND text != '')";
 
-fn check_origin(origin: HighlightOrigin) -> Result<()> {
+/// The origins written through this path. A row of any other origin, one a newer build wrote
+/// among them, is never removed here.
+fn imported_origins() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let words: Vec<String> = HighlightOrigin::ALL
+            .iter()
+            .filter(|o| check_origin(o).is_ok())
+            .map(|o| format!("'{}'", o.as_str()))
+            .collect();
+        format!("({})", words.join(", "))
+    });
+    &SQL
+}
+
+fn check_origin(origin: &HighlightOrigin) -> Result<()> {
     match origin {
-        HighlightOrigin::Koreader | HighlightOrigin::User | HighlightOrigin::Other => {
-            Err(EngineError::InvalidInput(format!(
-                "{origin} highlights are not written through the imported path"
-            )))
-        }
+        HighlightOrigin::Koreader | HighlightOrigin::User => Err(EngineError::InvalidInput(
+            format!("{origin} highlights are not written through the imported path"),
+        )),
+        HighlightOrigin::Unknown(word) => Err(EngineError::InvalidInput(format!(
+            "unknown highlight origin: {word:?}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn check_imported(h: &ImportedHighlight) -> Result<()> {
+    check_origin(&h.origin)?;
+    match &h.pos_kind {
+        Some(PosKind::Unknown(word)) => Err(EngineError::InvalidInput(format!(
+            "unknown position kind: {word:?}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -368,14 +415,14 @@ impl Storage {
         Ok(answers)
     }
 
-    /// Dry run of `upsert_imported_highlight` using the same `SOURCE_FIELDS_DIFFER` predicate; `None`
+    /// Dry run of `upsert_imported_highlight` using the same `source_fields_differ` predicate; `None`
     /// means it would insert. Stamping `copy_id` / `origin_id` is not reported.
     pub(crate) async fn preview_imported_highlight(
         &self,
         book_id: i64,
         h: &ImportedHighlight,
     ) -> Result<Option<ImportedOutcome>> {
-        check_origin(h.origin)?;
+        check_imported(h)?;
         let scope = scope_of(h);
         let hashes = key_hashes(h, scope);
         let mut conn = self.pool().acquire().await?;
@@ -383,7 +430,10 @@ impl Storage {
             return Ok(None);
         };
         let id: i64 = row.try_get("id")?;
-        let sql = format!("SELECT {SOURCE_FIELDS_DIFFER} FROM highlights WHERE id = ?1");
+        let sql = format!(
+            "SELECT {} FROM highlights WHERE id = ?1",
+            source_fields_differ()
+        );
         let differs: bool = sqlx::query_scalar(&sql)
             .bind(id)
             .bind(&h.text)
@@ -392,7 +442,7 @@ impl Storage {
             .bind(h.color.as_ref())
             .bind(h.chapter.as_ref())
             .bind(h.page)
-            .bind(h.pos_kind.map(|k| k.as_str()))
+            .bind(h.pos_kind.as_ref().map(PosKind::as_str))
             .bind(h.pos0.as_ref())
             .bind(h.pos1.as_ref())
             .bind(h.made_at.as_ref())
@@ -414,7 +464,7 @@ impl Storage {
         origin: HighlightOrigin,
         origin_id: &str,
     ) -> Result<bool> {
-        check_origin(origin)?;
+        check_origin(&origin)?;
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM highlights WHERE book_id = ? AND origin = ? AND origin_id = ?
               LIMIT 2",
@@ -438,7 +488,7 @@ impl Storage {
         copy_id: i64,
         origin_id: &str,
     ) -> Result<bool> {
-        check_origin(origin)?;
+        check_origin(&origin)?;
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM highlights
               WHERE book_id = ? AND origin = ? AND copy_id = ? AND origin_id = ?",
@@ -456,7 +506,8 @@ impl Storage {
         Ok(any)
     }
 
-    /// By row id, for sources keyed by `identity`. Same guard: kept, KOReader and user rows survive.
+    /// By row id, for sources keyed by `identity`. Same guard: kept rows, and rows of an origin not
+    /// written here (KOReader, user, a newer build's), survive.
     pub async fn remove_imported_highlight_row(&self, highlight_id: i64) -> Result<bool> {
         let removed = self.remove_imported_highlight_rows(&[highlight_id]).await?;
         Ok(removed == [true])
@@ -529,7 +580,7 @@ pub(super) async fn upsert_imported_in(
     book_id: i64,
     h: &ImportedHighlight,
 ) -> Result<ImportedOutcome> {
-    check_origin(h.origin)?;
+    check_imported(h)?;
     let scope = scope_of(h);
     let hashes = key_hashes(h, scope);
 
@@ -566,7 +617,8 @@ async fn book_here(conn: &mut SqliteConnection, book_id: i64) -> Result<bool> {
 async fn remove_imported_row_in(conn: &mut SqliteConnection, highlight_id: i64) -> Result<bool> {
     let sql = format!(
         "SELECT h.id FROM highlights h WHERE h.id = ?
-           AND h.origin NOT IN ('koreader', 'user') AND NOT {ATTACHED_SQL}"
+           AND h.origin IN {} AND NOT {ATTACHED_SQL}",
+        imported_origins()
     );
     let removable: Option<i64> = sqlx::query_scalar(&sql)
         .bind(highlight_id)
@@ -658,7 +710,7 @@ async fn insert_imported(
     .bind(h.origin.as_str())
     .bind(h.copy_id)
     .bind(h.origin_id.as_ref())
-    .bind(h.pos_kind.map(|k: PosKind| k.as_str()))
+    .bind(h.pos_kind.as_ref().map(PosKind::as_str))
     .bind(i64::from(h.text_unavailable))
     .bind(h.page_label.as_ref())
     .bind(h.mark.map(|m| m.as_str()))
@@ -724,14 +776,19 @@ async fn refresh_imported_row(
     h: &ImportedHighlight,
 ) -> Result<ImportedOutcome> {
     // `IS NOT`, not `!=`: a note deleted in the source (NULL vs 'x') must count as a change.
+    let known = position_known();
     let sql = format!(
         "UPDATE highlights
             SET text = CASE WHEN {KEEPS_WORDS} THEN text ELSE ?2 END,
                 text_unavailable = CASE WHEN {KEEPS_WORDS} THEN 0 ELSE ?3 END,
                 origin_note = ?4, last_seen_origin_note = ?4,
-                color = ?5, chapter = ?6, page = ?7, pos_kind = ?8, pos0 = ?9, pos1 = ?10,
+                color = ?5, chapter = ?6, page = ?7,
+                pos_kind = CASE WHEN {known} THEN ?8 ELSE pos_kind END,
+                pos0 = CASE WHEN {known} THEN ?9 ELSE pos0 END,
+                pos1 = CASE WHEN {known} THEN ?10 ELSE pos1 END,
                 ko_datetime = ?11, page_label = ?12, mark = ?13
-          WHERE id = ?1 AND {SOURCE_FIELDS_DIFFER}"
+          WHERE id = ?1 AND {}",
+        source_fields_differ()
     );
     let done = sqlx::query(&sql)
         .bind(id)
@@ -741,7 +798,7 @@ async fn refresh_imported_row(
         .bind(h.color.as_ref())
         .bind(h.chapter.as_ref())
         .bind(h.page)
-        .bind(h.pos_kind.map(|k| k.as_str()))
+        .bind(h.pos_kind.as_ref().map(PosKind::as_str))
         .bind(h.pos0.as_ref())
         .bind(h.pos1.as_ref())
         .bind(h.made_at.as_ref())
@@ -919,5 +976,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left.iter().map(|h| h.id).collect::<Vec<_>>(), [annotated]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_changes_the_words_and_keeps_a_newer_builds_position() {
+        let (s, book) = storage_with_book().await;
+        let mut h = ImportedHighlight::new(HighlightOrigin::Preview, "x", "words");
+        h.pos_kind = Some(PosKind::PdfRect);
+        h.pos0 = Some("p4:h:1,2".into());
+        h.pos1 = Some("old".into());
+        let id = s.upsert_imported_highlight(book, &h).await.unwrap().id();
+        sqlx::query(
+            "UPDATE highlights SET pos_kind = 'pdf_quad', pos0 = 'q1:0.1', pos1 = 'v2' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+
+        h.text = "words, corrected".into();
+        assert_eq!(
+            s.preview_imported_highlight(book, &h).await.unwrap(),
+            Some(ImportedOutcome::Updated(id))
+        );
+        assert_eq!(
+            s.upsert_imported_highlight(book, &h).await.unwrap(),
+            ImportedOutcome::Updated(id)
+        );
+        let (text, kind, pos0, pos1): (String, String, String, String) =
+            sqlx::query_as("SELECT text, pos_kind, pos0, pos1 FROM highlights WHERE id = ?")
+                .bind(id)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            (text.as_str(), kind.as_str(), pos0.as_str(), pos1.as_str()),
+            ("words, corrected", "pdf_quad", "q1:0.1", "v2")
+        );
+        assert_eq!(
+            s.upsert_imported_highlight(book, &h).await.unwrap(),
+            ImportedOutcome::Unchanged(id)
+        );
     }
 }

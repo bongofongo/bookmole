@@ -43,6 +43,65 @@ macro_rules! string_enum {
 
 pub(crate) use string_enum;
 
+/// A [`string_enum!`] for a synced column a newer build may write a new word into: a stored word
+/// this build does not know reads as `Unknown`, keeping the word, and is never an error.
+/// `FromStr` stays strict, for words this build is asked to write.
+macro_rules! open_string_enum {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$vm])* $var,)+
+            /// A word a newer build wrote. Read and kept, never written by this build.
+            Unknown(String),
+        }
+
+        impl $name {
+            /// The words this build knows.
+            pub const ALL: &'static [$name] = &[$($name::$var),+];
+
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $($name::$var => $s,)+
+                    $name::Unknown(word) => word,
+                }
+            }
+
+            /// A stored word, as it was written by any build.
+            pub fn from_stored(word: &str) -> $name {
+                match word {
+                    $($s => $name::$var,)+
+                    other => $name::Unknown(other.to_owned()),
+                }
+            }
+
+            pub fn is_known(&self) -> bool {
+                !matches!(self, $name::Unknown(_))
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = EngineError;
+            fn from_str(s: &str) -> Result<Self, EngineError> {
+                match $name::from_stored(s) {
+                    $name::Unknown(other) => Err(EngineError::InvalidInput(format!(
+                        "unknown {}: {other:?}", stringify!($name)
+                    ))),
+                    known => Ok(known),
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use open_string_enum;
+
 string_enum! {
     CopyForm {
         File => "file",

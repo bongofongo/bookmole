@@ -385,7 +385,7 @@ fn why_a_pdf_was_not_read_is_ignored_by_an_older_reader_and_null_from_an_older_b
 }
 
 #[test]
-fn a_position_unit_a_client_does_not_know_reads_as_null_and_known_ones_round_trip() {
+fn a_position_unit_a_client_does_not_know_keeps_its_word_and_known_ones_round_trip() {
     let newer: bookmole_api::HighlightPositionDto = serde_json::from_value(serde_json::json!({
         "highlight_id": 3,
         "page": 12,
@@ -393,8 +393,13 @@ fn a_position_unit_a_client_does_not_know_reads_as_null_and_known_ones_round_tri
         "pos0": "61.5",
     }))
     .unwrap();
-    assert_eq!(newer.pos_kind, None);
+    assert_eq!(
+        newer.pos_kind,
+        Some(bookmole_api::PosKindDto::Other("audiobook_second".into()))
+    );
     assert_eq!(newer.pos0.as_deref(), Some("61.5"));
+    let json = serde_json::to_value(&newer).unwrap();
+    assert_eq!(json["pos_kind"], "audiobook_second");
 
     let known = bookmole_api::HighlightPositionDto {
         highlight_id: 3,
@@ -471,7 +476,7 @@ fn a_highlights_page_label_and_mark_are_ignored_by_an_older_reader_and_null_from
 }
 
 #[test]
-fn an_app_a_client_does_not_know_reads_as_other() {
+fn an_app_a_client_does_not_know_reads_as_other_with_its_word() {
     use bookmole_api::{HighlightOriginDto, HighlightOriginFactDto};
     let fact: HighlightOriginFactDto = serde_json::from_value(serde_json::json!({
         "highlight_id": 3,
@@ -480,7 +485,10 @@ fn an_app_a_client_does_not_know_reads_as_other() {
         "text_unavailable": false,
     }))
     .unwrap();
-    assert_eq!(fact.origin, HighlightOriginDto::Other);
+    assert_eq!(
+        fact.origin,
+        HighlightOriginDto::Other("somewhere_new".into())
+    );
     assert_eq!(
         serde_json::from_str::<HighlightOriginDto>(r#""preview""#).unwrap(),
         HighlightOriginDto::Preview
