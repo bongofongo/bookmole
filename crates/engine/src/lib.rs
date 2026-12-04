@@ -54,6 +54,7 @@ pub mod plugin;
 pub mod preview;
 pub mod progress;
 pub mod providers;
+pub mod query;
 mod removal;
 pub mod search;
 pub mod sort;

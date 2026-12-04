@@ -84,9 +84,16 @@ const SNIPPET_TOKENS: i64 = 12;
 
 /// Every token becomes a quoted phrase, because fts5 reads `-`, `*`, `:`, `'` and `NEAR` as syntax.
 /// Only a trailing `*` (prefix search) survives; tokens are ANDed.
-pub(super) fn fts_query(raw: &str) -> Option<String> {
+pub(crate) fn fts_query(raw: &str) -> Option<String> {
     let phrases = fts_phrases(raw);
     (!phrases.is_empty()).then(|| phrases.join(" "))
+}
+
+/// The whole of `raw` as one quoted phrase: its words, adjacent and in order. `None` when it holds
+/// nothing but whitespace.
+pub(crate) fn fts_phrase(raw: &str) -> Option<String> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ").replace('"', "\"\"")))
 }
 
 fn fts_any(raw: &str) -> Option<String> {

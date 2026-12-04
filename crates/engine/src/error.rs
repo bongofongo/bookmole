@@ -108,6 +108,9 @@ pub enum EngineError {
     /// reading or item has its one note of the kind already.
     #[error(transparent)]
     NoteKindRefused(#[from] crate::notes::KindRefusal),
+    /// A query that cannot be read or run; the kind says why and the span where.
+    #[error(transparent)]
+    Query(#[from] crate::query::QueryError),
     #[error("{0}")]
     Other(String),
 }
