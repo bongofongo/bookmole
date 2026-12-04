@@ -5,6 +5,7 @@
 pub mod dto;
 pub mod error;
 pub mod protocol;
+pub mod query_dto;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub use bookmole::{end_helpers, run_helper_if_asked};
 pub use dto::*;
 pub use error::{ApiError, ApiErrorDetail, ApiResult, ErrorCode};
 pub use protocol::{API_VERSION, CRATE_VERSION, Call, Outcome, Reply, Request, Response};
+pub use query_dto::*;
 
 #[derive(Clone)]
 pub struct Api {
@@ -2813,12 +2815,41 @@ impl Api {
             R::LiteratureNoteFor { book_id } => {
                 Response::Note(self.literature_note_for(book_id).await?)
             }
+            R::Query {
+                scope,
+                query,
+                sort,
+                limit,
+                cursor,
+                today,
+                utc_offset_minutes,
+            } => Response::QueryPage(
+                self.query(QueryArgs {
+                    scope,
+                    query,
+                    sort,
+                    limit,
+                    cursor,
+                    today,
+                    utc_offset_minutes,
+                })
+                .await?,
+            ),
+            R::ParseQuery { scope, text } => Response::ParsedQuery(self.parse_query(scope, &text)),
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
 }
 
 impl Api {
+    pub(crate) async fn query(&self, args: QueryArgs) -> ApiResult<QueryPageDto> {
+        Ok(self.engine.query(&args.into()).await?.into())
+    }
+
+    pub fn parse_query(&self, scope: QueryScopeDto, text: &str) -> ParsedQueryDto {
+        self.engine.parse_query(scope.into(), text).into()
+    }
+
     pub async fn lookup_identifier(&self, text: &str) -> ApiResult<ItemLookupDto> {
         Ok(self.engine.lookup_identifier(text).await?.into())
     }
@@ -3785,7 +3816,9 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::StartHostedRemake { .. }
         | R::SetNoteKind { .. }
         | R::OpenLiteratureNote { .. }
-        | R::LiteratureNoteFor { .. } => 8,
+        | R::LiteratureNoteFor { .. }
+        | R::Query { .. }
+        | R::ParseQuery { .. } => 8,
     }
 }
 

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::*;
 use crate::error::ApiError;
+use crate::query_dto::*;
 
 /// Bumped when an existing request's fields or meaning change, or a request is removed. A new
 /// request does not bump it.
@@ -1754,6 +1755,30 @@ pub enum Request {
     LiteratureNoteFor {
         book_id: i64,
     },
+    /// One page of what a query finds in one scope, in the language `docs/query.md` describes.
+    /// `today` (the reader's `YYYY-MM-DD`) and `utc_offset_minutes` (east of UTC; a browser sends
+    /// `-new Date().getTimezoneOffset()`) say where relative and calendar dates fall. `sort`
+    /// absent is relevance when the query has free text, else the scope's default. `limit` is
+    /// 1 to 500. `cursor` is the previous page's `next`, absent for the first page. A query that
+    /// cannot be read or run is `invalid_query`, whose `detail` says why and where (no place for
+    /// a tree). Answered with `QueryPage`.
+    Query {
+        scope: QueryScopeDto,
+        query: QueryInputDto,
+        #[serde(default)]
+        sort: Option<QuerySortDto>,
+        limit: i64,
+        #[serde(default)]
+        cursor: Option<String>,
+        today: String,
+        utc_offset_minutes: i32,
+    },
+    /// Reads `text` as a query of `scope` without running it: its canonical text and tree, or what
+    /// is wrong and where. Answered with `ParsedQuery`, never an error for the text itself.
+    ParseQuery {
+        scope: QueryScopeDto,
+        text: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1966,6 +1991,8 @@ pub enum Response {
     ItemParts(Vec<ItemPartDto>),
     Bibliography(BibliographyDto),
     Quotes(QuotesDto),
+    QueryPage(QueryPageDto),
+    ParsedQuery(ParsedQueryDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

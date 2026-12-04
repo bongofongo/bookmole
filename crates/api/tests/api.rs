@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use bookmole::{Engine, EngineConfig};
 use bookmole_api::{
-    Api, ApiError, BibliographyFormatDto, BookDto, BookFilterDto, BookQueryDto, CopyFormDto,
-    DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, GraphEdgeKindDto, GraphScopeDto,
-    LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto, NewNoteDto, NoteKindDto, Outcome,
-    ReadingFilterDto, ReadingQueryDto, ReadingStateDto, Request, Response, SearchHitDto,
-    SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
+    Api, ApiError, ApiErrorDetail, BibliographyFormatDto, BookDto, BookFilterDto, BookQueryDto,
+    CopyFormDto, DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, GraphEdgeKindDto,
+    GraphScopeDto, LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto, NewNoteDto,
+    NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto, QueryNodeDto,
+    QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto, ReadingStateDto,
+    Request, Response, SearchHitDto, SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
 };
 
 /// The `TempDir` is returned so the vault outlives the test body.
@@ -6275,4 +6276,276 @@ async fn a_book_is_found_by_its_citation_key() {
         None,
         "a book that is not there has no key"
     );
+}
+
+fn query_request(scope: QueryScopeDto, text: &str, limit: i64) -> Request {
+    Request::Query {
+        scope,
+        query: QueryInputDto::Text { text: text.into() },
+        sort: None,
+        limit,
+        cursor: None,
+        today: "2026-12-04".into(),
+        utc_offset_minutes: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_query_pages_through_items() {
+    let (api, _tmp) = api().await;
+    let mandel = seed(&api).await;
+    let eliot = api
+        .save_book(BookDto {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("save")
+        .id
+        .expect("id");
+
+    let Response::QueryPage(page) = ok(api
+        .dispatch(query_request(QueryScopeDto::Items, "authors:eliot", 10))
+        .await)
+    else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, "author:eliot");
+    let QueryRowsDto::Items(rows) = &page.rows else {
+        panic!("expected items")
+    };
+    assert_eq!(rows.iter().map(|b| b.id).collect::<Vec<_>>(), [Some(eliot)]);
+    assert_eq!(page.next, None);
+
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut request = query_request(QueryScopeDto::Items, "", 1);
+        if let Request::Query {
+            cursor: c, sort, ..
+        } = &mut request
+        {
+            *c = cursor.clone();
+            *sort = Some(QuerySortDto::Title);
+        }
+        let Response::QueryPage(page) = ok(api.dispatch(request).await) else {
+            panic!("expected a page")
+        };
+        let QueryRowsDto::Items(rows) = page.rows else {
+            panic!("expected items")
+        };
+        seen.extend(rows.into_iter().filter_map(|b| b.id));
+        if page.next.is_none() {
+            break;
+        }
+        cursor = page.next;
+    }
+    assert_eq!(seen, [eliot, mandel]);
+}
+
+#[tokio::test]
+async fn a_query_tree_runs_like_its_text() {
+    let (api, _tmp) = api().await;
+    seed(&api).await;
+    let tree = QueryNodeDto::And {
+        items: vec![
+            QueryNodeDto::Term {
+                field: "title".into(),
+                value: "station eleven".into(),
+            },
+            QueryNodeDto::Not {
+                item: Box::new(QueryNodeDto::Sub {
+                    field: "passages".into(),
+                    query: None,
+                }),
+            },
+        ],
+    };
+    let request = Request::Query {
+        scope: QueryScopeDto::Items,
+        query: QueryInputDto::Tree { root: Some(tree) },
+        sort: None,
+        limit: 10,
+        cursor: None,
+        today: "2026-12-04".into(),
+        utc_offset_minutes: 0,
+    };
+    let Response::QueryPage(page) = ok(api.dispatch(request).await) else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, "title:\"station eleven\" -passage:()");
+    let QueryRowsDto::Items(rows) = page.rows else {
+        panic!("expected items")
+    };
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_bad_query_is_an_invalid_query_error() {
+    let (api, _tmp) = api().await;
+    let err = api
+        .dispatch(query_request(QueryScopeDto::Items, "colour:red", 10))
+        .await
+        .expect_err("passages have colours, items do not");
+    assert_eq!(err.code, ErrorCode::InvalidQuery);
+    assert!(err.message.contains("colour"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn parse_query_reads_text_or_says_where_it_goes_wrong() {
+    let (api, _tmp) = api().await;
+    let parse = |text: &str| Request::ParseQuery {
+        scope: QueryScopeDto::Passages,
+        text: text.into(),
+    };
+    let Response::ParsedQuery(ParsedQueryDto::Parsed { canonical, root }) = ok(api
+        .dispatch(parse("book:(middlemarch)  color:yellow"))
+        .await)
+    else {
+        panic!("expected a parsed query")
+    };
+    assert_eq!(canonical, "item:(middlemarch) colour:yellow");
+    let Some(QueryNodeDto::And { items }) = root else {
+        panic!("expected two terms")
+    };
+    assert_eq!(items.len(), 2);
+
+    let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+        ok(api.dispatch(parse("grief shelf:read")).await)
+    else {
+        panic!("expected an invalid query")
+    };
+    assert_eq!(
+        error.kind,
+        QueryErrorKindDto::UnknownField {
+            field: "shelf".into()
+        }
+    );
+    assert_eq!((error.start, error.end), (Some(6), Some(11)));
+    assert_eq!(error.message, "there is no field `shelf`");
+}
+
+#[tokio::test]
+async fn a_refused_query_says_what_and_where_in_its_detail() {
+    let (api, _tmp) = api().await;
+    let err = api
+        .dispatch(query_request(
+            QueryScopeDto::Items,
+            "grief year:1880..1850",
+            10,
+        ))
+        .await
+        .expect_err("the range ends before it starts");
+    assert_eq!(err.code, ErrorCode::InvalidQuery);
+    let Some(ApiErrorDetail::Query { error }) = err.detail else {
+        panic!("no query detail: {:?}", err.detail)
+    };
+    assert_eq!(
+        error.kind,
+        QueryErrorKindDto::InvertedRange {
+            field: "year".into()
+        }
+    );
+    assert_eq!((error.start, error.end), (Some(11), Some(21)));
+    let wire = serde_json::to_value(ApiErrorDetail::Query { error }).unwrap();
+    assert_eq!(wire["now"], "query");
+    assert_eq!(wire["error"]["kind"]["kind"], "inverted_range");
+}
+
+#[tokio::test]
+async fn parse_query_runs_every_check_a_run_would() {
+    let (api, _tmp) = api().await;
+    let invalid = |text: &str| Request::ParseQuery {
+        scope: QueryScopeDto::Items,
+        text: text.into(),
+    };
+    for (text, kind, span) in [
+        (
+            "year:1880..1850",
+            QueryErrorKindDto::InvertedRange {
+                field: "year".into(),
+            },
+            (5, 15),
+        ),
+        ("ref:abc", QueryErrorKindDto::NotYetAvailable, (4, 7)),
+        (
+            "added:9999",
+            QueryErrorKindDto::BadValue {
+                field: "added".into(),
+                value: "9999".into(),
+            },
+            (6, 10),
+        ),
+    ] {
+        let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+            ok(api.dispatch(invalid(text)).await)
+        else {
+            panic!("{text} was read")
+        };
+        assert_eq!(error.kind, kind, "{text}");
+        assert_eq!(
+            (error.start, error.end),
+            (Some(span.0), Some(span.1)),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tree_cannot_change_its_meaning_through_a_name_or_a_value() {
+    let (api, _tmp) = api().await;
+    seed(&api).await;
+    let send = |tree: &str| {
+        serde_json::from_str::<Request>(&format!(
+            r#"{{"method":"query","params":{{"scope":"items","query":{{"form":"tree","root":{tree}}},
+               "limit":10,"today":"2026-12-04","utc_offset_minutes":0}}}}"#
+        ))
+        .unwrap()
+    };
+    let refused = |r: Result<Response, ApiError>| {
+        let err = r.expect_err("refused");
+        assert_eq!(err.code, ErrorCode::InvalidQuery);
+        match err.detail {
+            Some(ApiErrorDetail::Query { error }) => error.kind,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(
+            api.dispatch(send(
+                r#"{"node":"term","field":"kind:paper OR title","value":"gammaword"}"#
+            ))
+            .await
+        ),
+        QueryErrorKindDto::UnknownField {
+            field: "kind:paper OR title".into()
+        }
+    );
+    assert_eq!(
+        refused(api.dispatch(send(r#"{"node":"and","items":[]}"#)).await),
+        QueryErrorKindDto::EmptyNode
+    );
+    assert_eq!(
+        refused(
+            api.dispatch(send(r#"{"node":"word","text":"a OR b"}"#))
+                .await
+        ),
+        QueryErrorKindDto::NotAWord {
+            word: "a OR b".into()
+        }
+    );
+    let Response::QueryPage(page) = ok(api
+        .dispatch(send(
+            r#"{"node":"term","field":"title","value":"x\") OR title:(\"station"}"#,
+        ))
+        .await)
+    else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, r#"title:"x\") OR title:(\"station""#);
+    let QueryRowsDto::Items(rows) = page.rows else {
+        panic!("expected items")
+    };
+    assert!(rows.is_empty(), "the value is one title, not an OR");
 }
