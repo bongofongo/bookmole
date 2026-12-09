@@ -284,7 +284,7 @@ pub(crate) fn registry() -> Result<Registry> {
         Collection::natural(
             "item_relations",
             "item_relations",
-            &["book_id", "relation", "other_id"],
+            &["book_id", "relation", "other_id", "source"],
         )
         .owner("book_id", "books")
         .field("relation")
@@ -293,7 +293,7 @@ pub(crate) fn registry() -> Result<Registry> {
         .field("locator")
         .field("source")
         .field("created_at")
-        .together(&["position", "locator", "source", "created_at"]),
+        .together(&["position", "locator"]),
     ])
     .map_err(kernel)
 }
@@ -356,6 +356,28 @@ pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Opt
         .await
         .map_err(kernel)?
         .map(|g| g.to_hex()))
+}
+
+/// [`book_gid`] of each of `ids` that has one.
+pub(crate) async fn book_gids(
+    conn: &mut SqliteConnection,
+    ids: &[i64],
+) -> Result<std::collections::HashMap<i64, String>> {
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() || !installed(&mut *conn).await? {
+        return Ok(out);
+    }
+    let replica = replica()?;
+    for &id in ids {
+        if let Some(gid) = replica
+            .gid_of(&mut *conn, "books", id)
+            .await
+            .map_err(kernel)?
+        {
+            out.insert(id, gid.to_hex());
+        }
+    }
+    Ok(out)
 }
 
 /// Whether sync was ever installed on this database. Asked before anything writes to it.

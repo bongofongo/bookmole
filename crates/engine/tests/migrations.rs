@@ -1843,6 +1843,16 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
         .await
         .unwrap();
     }
+    // Each source states its own row for a pair.
+    sqlx::query(
+        "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+         VALUES (?, 'part-of', ?, 'crossref', 0)",
+    )
+    .bind(ids[1])
+    .bind(ids[0])
+    .execute(&mut conn)
+    .await
+    .unwrap();
     // A word no build writes yet is stored as given.
     sqlx::query(
         "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
@@ -1885,7 +1895,7 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(left, [(ids[1], ids[0])]);
+    assert_eq!(left, [(ids[1], ids[0]), (ids[1], ids[0])]);
     sqlx::query("DELETE FROM books WHERE id = ?")
         .bind(ids[0])
         .execute(&mut conn)

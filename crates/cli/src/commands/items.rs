@@ -282,9 +282,40 @@ pub async fn show_item(engine: &Engine, id: i64) -> Result<()> {
 fn related_line(r: &RelatedItem) -> String {
     let id = r.book.id.map(|i| format!("#{i} ")).unwrap_or_default();
     let title = r.book.title.as_deref().unwrap_or("(untitled)");
-    match &r.tie.locator {
-        Some(locator) => format!("{id}{title}, {locator}"),
-        None => format!("{id}{title}"),
+    let mut line = format!("{id}{title}");
+    if let Some(locator) = &r.tie.locator {
+        line.push_str(&format!(", {locator}"));
+    }
+    if let Some(position) = r.tie.position {
+        line.push_str(&format!(", place {position}"));
+    }
+    line
+}
+
+/// The one item `selector` names, in the library or in Recently deleted.
+async fn resolve_even_removed(engine: &Engine, selector: &str) -> Result<bookmole::Book> {
+    let mut found = engine.resolve_books(selector).await?;
+    if found.is_empty() {
+        let id = selector.trim_start_matches('#').parse::<i64>().ok();
+        let needle = selector.to_lowercase();
+        found = engine
+            .removed_books()
+            .await?
+            .into_iter()
+            .map(|r| r.book)
+            .filter(|b| match id {
+                Some(id) => b.id == Some(id),
+                None => b.display_title().to_lowercase().contains(&needle),
+            })
+            .collect();
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => bail!(
+            "no book in the library or in Recently deleted matches '{selector}' — try \
+             `bookmole list` or `bookmole removed`"
+        ),
+        _ => bail!("'{selector}' matches more than one book — use the #id instead"),
     }
 }
 
@@ -294,16 +325,21 @@ pub async fn part(
     part: &str,
     whole: &str,
     pages: Option<&str>,
-    position: Option<i64>,
+    position: Option<u32>,
     remove: bool,
 ) -> Result<()> {
-    let part = resolve_one(engine, part).await?;
-    let whole = resolve_one(engine, whole).await?;
+    // A tie to a book in Recently deleted is not listed and can still be taken back; one said
+    // of such a book is refused with the way to bring it back.
+    let part = resolve_even_removed(engine, part).await?;
+    let whole = resolve_even_removed(engine, whole).await?;
     let (Some(part_id), Some(whole_id)) = (part.id, whole.id) else {
         bail!("both items must be in the library");
     };
     let part_title = part.title.as_deref().unwrap_or("(untitled)");
     let whole_title = whole.title.as_deref().unwrap_or("(untitled)");
+    if part_id == whole_id {
+        bail!("'#{part_id} {part_title}' was named twice; give the item it is a part of with --of");
+    }
     if remove {
         if engine.remove_part_of(part_id, whole_id).await? {
             println!("#{part_id} {part_title} is no longer a part of #{whole_id} {whole_title}");
@@ -315,9 +351,50 @@ pub async fn part(
         }
         return Ok(());
     }
-    engine
-        .set_part_of(part_id, whole_id, position, pages)
-        .await?;
+    if let Some(pages) = pages.map(str::trim)
+        && (pages.len() > bookmole::MAX_LOCATOR_LEN || pages.chars().any(char::is_control))
+    {
+        bail!(
+            "--pages takes the pages as printed, on one line and at most {} bytes: --pages 98-118",
+            bookmole::MAX_LOCATOR_LEN
+        );
+    }
+    let before = engine
+        .wholes_of(part_id)
+        .await?
+        .into_iter()
+        .find(|w| w.book.id == Some(whole_id))
+        .map(|w| w.tie);
+    match engine
+        .set_part_of(part_id, whole_id, position.map(i64::from), pages)
+        .await
+    {
+        Ok(()) => {}
+        Err(bookmole::EngineError::InRecentlyDeleted { book_id }) => bail!(
+            "#{book_id} is in Recently deleted; `bookmole restore {book_id}` brings it back, \
+             then say this again"
+        ),
+        // What is left once the input is checked: `whole` is already a part of `part`.
+        Err(bookmole::EngineError::InvalidInput(said)) => bail!(
+            "{said}\n`bookmole show {whole_id}` lists what #{whole_id} is a part of; \
+             `bookmole part <part> --of <whole> --remove` takes a tie back"
+        ),
+        Err(other) => return Err(other.into()),
+    }
     println!("#{part_id} {part_title} is a part of #{whole_id} {whole_title}");
+    // Saying a part again replaces what the reader said, so what is left out is cleared.
+    if let Some(before) = before {
+        let gone = if before.source == "user" {
+            "no longer recorded".to_owned()
+        } else {
+            format!("no longer shown, as {} gives them", before.source)
+        };
+        if let (Some(was), None) = (&before.locator, pages) {
+            println!("  its pages there ({was}) are {gone}; add `--pages {was}` to keep them");
+        }
+        if let (Some(was), None) = (before.position, position) {
+            println!("  its place ({was}) is {gone}; add `--position {was}` to keep it");
+        }
+    }
     Ok(())
 }

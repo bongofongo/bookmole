@@ -95,9 +95,9 @@ enum Cmd {
         /// Its pages there, as printed: 98-118
         #[arg(long, conflicts_with = "remove")]
         pages: Option<String>,
-        /// Its place among the parts
+        /// Its place among the parts: 0 or more
         #[arg(long, conflicts_with = "remove")]
-        position: Option<i64>,
+        position: Option<u32>,
         /// It is not a part of it after all; both items stay
         #[arg(long)]
         remove: bool,
