@@ -36,6 +36,8 @@ mod settings;
 mod sidecar_seen;
 mod store_files;
 pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
+#[cfg(test)]
+mod save_by_id_tests;
 pub(crate) mod synced;
 #[cfg(test)]
 mod waits_tests;

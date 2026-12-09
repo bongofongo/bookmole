@@ -49,6 +49,12 @@ pub enum Request {
         isbn: String,
     },
 
+    /// Saves `book` and answers the stored book with `Book`. A book is found by one of its ISBNs,
+    /// else by its `id`, and is new only when neither finds one. To edit a stored book, send back
+    /// the `BookDto` the API answered with its `id` and `created_at` as they came: once a book
+    /// goes, a new book may take its id, and then only a record with the new book's `created_at`
+    /// is saved into it; any other record of that id is saved as a new book. Send no `id` for a
+    /// new book.
     SaveBook {
         book: BookDto,
     },

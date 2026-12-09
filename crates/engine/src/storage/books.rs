@@ -772,6 +772,56 @@ impl Storage {
         Ok(id)
     }
 
+    /// `upsert_book_attributed` for a record that may be a stored book sent back: when none of its
+    /// ISBNs finds a stored book and its `id` names one, the record is merged into that book as
+    /// [`Storage::enrich_book_attributed`] merges it, where the insert would add the book a
+    /// second time. A book in Recently deleted found by its id alone stays there.
+    ///
+    /// An id a book here has lost (`book_ids_gone`) and another book has taken finds that book
+    /// only for a record whose `created_at` is that book's and no gone book's; any other record
+    /// of it is a new book.
+    pub async fn save_book_attributed(
+        &self,
+        book: &Book,
+        claims: &[(&'static str, Source)],
+    ) -> Result<i64> {
+        let mut tx = self.pool().begin().await?;
+        let mut by_isbn = false;
+        for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
+            by_isbn |= sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM books WHERE isbn_10 = ?1 OR isbn_13 = ?1)",
+            )
+            .bind(isbn)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
+        // An id that went here may since name another book: then the record must have been
+        // made when that book was, and not when one that went from the id was.
+        let stored = match book.id {
+            Some(id) if !by_isbn => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM books AS b WHERE b.id = ?1 AND (
+                     NOT EXISTS (SELECT 1 FROM book_ids_gone WHERE id = ?1)
+                     OR (b.created_at = ?2 AND NOT EXISTS (
+                         SELECT 1 FROM book_ids_gone WHERE id = ?1 AND created_at = ?2))))",
+            )
+            .bind(id)
+            .bind(book.created_at.map(OffsetDateTime::unix_timestamp))
+            .fetch_one(&mut *tx)
+            .await?
+            .then_some(id),
+            _ => None,
+        };
+        let id = match stored {
+            Some(id) => {
+                enrich_in(&mut tx, id, book, claims).await?;
+                id
+            }
+            None => upsert_book_in(&mut tx, book, claims).await?,
+        };
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// `upsert_book` that also records `first_copy(id)` when no stored book shared one of `book`'s
     /// ISBNs, in one transaction: a created book whose copy failed would stay out of the library,
     /// and a retry would find the book and add nothing.

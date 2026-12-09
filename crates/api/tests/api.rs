@@ -3964,6 +3964,95 @@ async fn a_book_sent_back_by_a_client_keeps_what_the_wire_does_not_carry() {
     }
 }
 
+/// A stored book with no ISBN, read and saved again, is the same book afterwards: with no ISBN to
+/// find it by, the save goes by its id, also when the client has given it an ISBN meanwhile. An
+/// id that names no stored book finds nothing, and the record is a new book.
+#[tokio::test]
+async fn a_stored_book_with_no_isbn_saved_again_is_not_added_a_second_time() {
+    let (api, _tmp) = api().await;
+    let first = api
+        .save_book(BookDto {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let id = first.id.expect("stored");
+
+    let mut sent = api.get_book(id).await.unwrap().expect("stored");
+    sent.page_count = Some(880);
+    let again = match ok(api.dispatch(Request::SaveBook { book: sent }).await) {
+        Response::Book(Some(book)) => book,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(again.id, Some(id), "the save made a second book");
+    assert_eq!(again.page_count, Some(880));
+
+    let mut sent = api.get_book(id).await.unwrap().expect("stored");
+    sent.isbn_13 = Some("9780141439549".into());
+    let with_isbn = api.save_book(sent).await.unwrap();
+    assert_eq!(with_isbn.id, Some(id), "the save made a second book");
+    assert_eq!(with_isbn.isbn_13.as_deref(), Some("9780141439549"));
+
+    let other = api
+        .save_book(BookDto {
+            id: Some(id + 100),
+            title: Some("Romola".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        other
+            .id
+            .is_some_and(|other| other != id && other != id + 100)
+    );
+    assert_eq!(
+        api.get_book(id).await.unwrap().unwrap().title.as_deref(),
+        Some("Middlemarch")
+    );
+}
+
+/// A record of a book that has gone, saved after a newer book took its id, is a book of its
+/// own: it never writes into the book that holds the id now. The newer book's own record, sent
+/// back as the API answered it, is saved into it.
+#[tokio::test]
+async fn a_record_of_a_book_gone_is_never_saved_into_the_book_that_took_its_id() {
+    let (api, _tmp) = api().await;
+    let save = async |title: &str| {
+        api.save_book(BookDto {
+            title: Some(title.into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap()
+    };
+    let kept = save("Adam Bede").await;
+    let gone = save("Romola").await;
+    let mut stale = api.get_book(gone).await.unwrap().expect("stored");
+    api.merge_books(gone, kept).await.unwrap();
+    // Books made in the same second as one that went from their id are not told from it.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let newer = save("The Mill on the Floss").await;
+    assert_eq!(newer, gone, "the id was not taken again");
+
+    stale.page_count = Some(880);
+    let saved = api.save_book(stale).await.unwrap();
+    assert!(
+        saved.id.is_some_and(|id| id != newer && id != kept),
+        "{saved:?}"
+    );
+    let mut other = api.get_book(newer).await.unwrap().expect("stored");
+    assert_eq!(other.title.as_deref(), Some("The Mill on the Floss"));
+    assert_eq!(other.page_count, None);
+    other.page_count = Some(500);
+    assert_eq!(api.save_book(other).await.unwrap().id, Some(newer));
+}
+
 /// A kind the reader sets is stored lowercase and is theirs; an empty one is refused.
 #[tokio::test]
 async fn a_kind_set_by_hand_is_normalised_and_owned_by_the_reader() {

@@ -60,6 +60,11 @@ pub struct Book {
 }
 
 impl Book {
+    /// Sets `created_at` from unix seconds, as the API carries it; a value out of range is none.
+    pub fn set_created_at_unix(&mut self, secs: Option<i64>) {
+        self.created_at = secs.and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok());
+    }
+
     pub fn display_title(&self) -> &str {
         self.title.as_deref().unwrap_or("(untitled)")
     }
