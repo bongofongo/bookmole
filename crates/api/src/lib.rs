@@ -2595,6 +2595,9 @@ impl Api {
             R::AllStoredFiles { limit, offset } => {
                 Response::StoredFiles(self.all_stored_files(limit, offset).await?)
             }
+            R::StoredFilesProblemsFirst { limit, offset } => {
+                Response::StoredFiles(self.stored_files_problems_first(limit, offset).await?)
+            }
             R::CheckStoreLocation { path } => {
                 Response::StoreLocationCheck(self.check_store_location(path.as_deref()).await?)
             }
@@ -3258,6 +3261,17 @@ impl Api {
         Ok(map(self.engine.all_stored_files(limit, offset).await?))
     }
 
+    pub async fn stored_files_problems_first(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> ApiResult<Vec<StoredFileDto>> {
+        Ok(map(self
+            .engine
+            .stored_files_problems_first(limit, offset)
+            .await?))
+    }
+
     pub async fn unreferenced_stored_files(&self) -> ApiResult<Vec<StoredFileDto>> {
         Ok(map(self.engine.unreferenced_stored_files().await?))
     }
@@ -3560,6 +3574,7 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::DropStoredFileCopy { .. }
         | R::TidyStoredFiles { .. }
         | R::AllStoredFiles { .. }
+        | R::StoredFilesProblemsFirst { .. }
         | R::CheckStoreLocation { .. } => 7,
         R::LookupIdentifier { .. }
         | R::SaveIdentified { .. }

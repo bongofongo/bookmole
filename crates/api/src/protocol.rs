@@ -1324,6 +1324,17 @@ pub enum Request {
         #[serde(default)]
         offset: i64,
     },
+    /// `AllStoredFiles` with the whole store in one order: every file with a problem (`missing`,
+    /// then `damaged`, then `differs`), then the rest, each group by record, and `limit` files
+    /// from `offset` of that order, a negative `limit` being every file. So a problem is on the
+    /// first pages wherever its record is, and pages never repeat or skip a file while nothing
+    /// changes on disk. Each page looks at every recorded file's size on disk and reads no
+    /// file's contents. Answered with `StoredFiles`.
+    StoredFilesProblemsFirst {
+        limit: i64,
+        #[serde(default)]
+        offset: i64,
+    },
     /// What `SetStoreLocation` would do with `path` (`null`: the default folder), by the same
     /// checks, writing nothing: no marker, no folder, no record. Ask it before asking the reader
     /// to confirm taking a folder: `needs_taking` says why, and `adoption` what taking would

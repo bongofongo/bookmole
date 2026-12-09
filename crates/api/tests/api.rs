@@ -4566,6 +4566,7 @@ async fn the_book_store_crosses_the_seam() {
         panic!("AllStoredFiles answers StoredFiles");
     };
     assert_eq!(all, listed);
+    assert_eq!(api.stored_files_problems_first(5, 0).await.unwrap(), listed);
 
     std::fs::rename(&chosen, elsewhere.path().join("unplugged")).unwrap();
     let err = api
@@ -4590,6 +4591,25 @@ async fn the_book_store_crosses_the_seam() {
             .code,
         ErrorCode::InvalidInput,
         "calibre is still the home"
+    );
+}
+
+#[tokio::test]
+async fn the_ordered_store_listing_crosses_the_wire_with_its_offset_optional() {
+    let (api, _tmp) = api().await;
+    let request: Request =
+        serde_json::from_str(r#"{"method":"stored_files_problems_first","params":{"limit":5}}"#)
+            .unwrap();
+    assert_eq!(
+        request,
+        Request::StoredFilesProblemsFirst {
+            limit: 5,
+            offset: 0
+        }
+    );
+    assert_eq!(
+        ok(api.dispatch(request).await),
+        Response::StoredFiles(vec![])
     );
 }
 

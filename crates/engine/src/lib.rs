@@ -2267,6 +2267,38 @@ impl Engine {
         self.listed(page).await
     }
 
+    /// [`Engine::all_stored_files`] with the whole store in one order, problems first
+    /// ([`book_store::problems_first`]), then by record, and a page cut from that: a problem is
+    /// on the first pages wherever its record is. Every recorded file is looked at on disk for
+    /// each page, by its size and never its contents; only the page's files are described.
+    pub async fn stored_files_problems_first(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<StoredFile>> {
+        let location = self.store_location().await?;
+        let mut all: Vec<(storage::StoreFile, Presence)> = self
+            .storage
+            .store_files_page(-1, 0)
+            .await?
+            .into_iter()
+            .map(|f| {
+                let presence = book_store::presence(&location.root, location.state, &f);
+                (f, presence)
+            })
+            .collect();
+        book_store::problems_first(&mut all, |(_, presence)| *presence);
+        let offset = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut page = Vec::new();
+        for (file, presence) in all.into_iter().skip(offset).take(limit) {
+            page.push(
+                book_store::describe_as(&self.storage, &location.root, file, presence).await?,
+            );
+        }
+        Ok(page)
+    }
+
     /// Hashes the files this device holds (one book's, or all) and records any that no longer
     /// match, then lists them, problems first, then by book's files in the order they were added
     /// (all: by record). Reads every byte, so only on the reader's word.

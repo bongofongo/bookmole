@@ -1647,6 +1647,35 @@ async fn the_whole_store_is_listed_problems_first_by_sizes_alone_with_each_books
         ],
         "bytes of the same size are not read, so not found changed"
     );
+    let page = |limit, offset| {
+        let engine = &engine;
+        async move {
+            let page = engine
+                .stored_files_problems_first(limit, offset)
+                .await
+                .unwrap();
+            page.iter().map(|f| f.id).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        engine
+            .all_stored_files(2, 0)
+            .await
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        [r.id, m.id],
+        "a page by record holds only its own records' problems"
+    );
+    assert_eq!(
+        page(2, 0).await,
+        [r.id, r2.id],
+        "both problems are on the first page, though one is the third record"
+    );
+    assert_eq!(page(2, 2).await, [m.id, a.id]);
+    assert_eq!(page(3, 1).await, [r2.id, m.id, a.id]);
+    assert!(page(2, 4).await.is_empty());
 
     engine.verify_stored_files(Some(mid)).await.unwrap();
     let all = engine.all_stored_files(-1, 0).await.unwrap();
@@ -1671,6 +1700,21 @@ async fn the_whole_store_is_listed_problems_first_by_sizes_alone_with_each_books
         [r2.id, a.id]
     );
     assert!(engine.all_stored_files(2, 4).await.unwrap().is_empty());
+    let rest = engine.stored_files_problems_first(2, 2).await.unwrap();
+    assert_eq!(
+        rest.iter()
+            .map(|f| (f.id, f.presence, f.book_title.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (r2.id, Presence::Differs, Some("Romola")),
+            (a.id, Presence::Present, None)
+        ],
+        "a page's files are described as any listing describes them"
+    );
+    assert_eq!(
+        engine.stored_files_problems_first(-1, 0).await.unwrap(),
+        engine.all_stored_files(-1, 0).await.unwrap()
+    );
     assert_eq!(
         engine.stored_files(mid).await.unwrap()[0]
             .book_title
