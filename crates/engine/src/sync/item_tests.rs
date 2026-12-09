@@ -1092,3 +1092,56 @@ async fn a_zotero_item_travels_as_an_identifier_and_joins_nothing() {
         );
     }
 }
+
+/// A book removed again elsewhere in the second of its first removal, pulled so that the new
+/// removal's token arrives in an apply of its own: the ask made here to remove the book now is
+/// ended by it, and the 30 days begin again.
+#[tokio::test]
+async fn the_token_of_a_removal_in_the_same_second_arriving_alone_ends_an_ask() {
+    use super::{receive, settle_clashes};
+
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let k = book(&a, "Middlemarch", None).await;
+    a.remove_book(k, a.removal_now()).await.unwrap();
+    sync_both((&ra, &a), (&rb, &b)).await;
+    let on_b = by_title(&b, "Middlemarch").await;
+    assert!(b.ask_removal_now(on_b, b.removal_now()).await.unwrap());
+    let first: i64 = sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
+        .bind(k)
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(a.restore_book(k).await.unwrap());
+    a.remove_book(k, a.removal_now()).await.unwrap();
+    sqlx::query("UPDATE books SET removed_at = ? WHERE id = ?")
+        .bind(first)
+        .bind(k)
+        .execute(a.pool())
+        .await
+        .unwrap();
+    let out = outbox((&ra, &a)).await;
+    let token = out
+        .changes
+        .iter()
+        .position(|c| c.collection == "books" && c.field == "removal_token")
+        .expect("the new removal's token is sent");
+    let (before, rest) = out.changes.split_at(token);
+    let (alone, after) = rest.split_at(1);
+    for part in [before, alone, after] {
+        if !part.is_empty() {
+            receive(&b, &rb, part).await.unwrap();
+            settle_clashes(&b, &rb).await.unwrap();
+        }
+    }
+
+    assert!(is_removed(&b, on_b).await);
+    let kept: (i64, i64) =
+        sqlx::query_as("SELECT now_asked, restart FROM book_removals WHERE book_id = ?")
+            .bind(on_b)
+            .fetch_one(b.pool())
+            .await
+            .unwrap();
+    assert_eq!(kept, (0, 0), "the ask outlived another removal");
+}
