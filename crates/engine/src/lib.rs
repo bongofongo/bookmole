@@ -1104,7 +1104,12 @@ impl Engine {
         Ok(outcome)
     }
 
-    /// Saves (insert-or-merge) and returns the stored copy.
+    /// Saves (insert-or-merge) and returns the stored copy. A record is merged into the stored book
+    /// one of its ISBNs finds, else into the stored book its `id` names, and is a new book only
+    /// when neither finds one: a stored book sent back is never added a second time. An id is
+    /// taken again by a new book once the book that held it goes; a record of such an id finds
+    /// the book only with that book's `created_at`, so a record of the book that went never
+    /// writes into the one that took its id.
     /// Writes no field provenance: the merged `Book` no longer says which provider supplied what.
     pub async fn save_book(&self, book: &Book) -> Result<Book> {
         self.save_book_claimed(book, &[]).await
@@ -1137,7 +1142,7 @@ impl Engine {
     ) -> Result<Book> {
         let mut book = book.clone();
         kinds::normalise_in(&mut book)?;
-        let id = self.storage.upsert_book_attributed(&book, claims).await?;
+        let id = self.storage.save_book_attributed(&book, claims).await?;
         self.storage
             .get_book(id)
             .await?

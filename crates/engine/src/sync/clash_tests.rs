@@ -16,6 +16,7 @@ use super::{Received, receive, replica, settle_clashes};
 use crate::storage::{NewNoteMeta, Storage};
 
 mod files_of_no_book;
+mod save_by_id;
 
 struct Device {
     replica: Replica,

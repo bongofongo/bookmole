@@ -1,0 +1,118 @@
+//! A record saved by its id, with no ISBN to find it by: into the book that holds the id when
+//! that book never lost it, and when it did, only a record made when the book holding it now was,
+//! and not when one that went was.
+
+use super::Storage;
+use crate::Book;
+
+async fn storage() -> Storage {
+    Storage::connect("sqlite::memory:").await.unwrap()
+}
+
+async fn add(s: &Storage, title: &str, made: i64) -> i64 {
+    let id = s
+        .upsert_book(
+            &Book {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
+        .bind(made)
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    id
+}
+
+async fn record(s: &Storage, id: i64) -> Book {
+    s.get_book(id).await.unwrap().unwrap()
+}
+
+/// Saves `record` with `pages`, answering the id it was saved into.
+async fn save(s: &Storage, record: &Book, pages: i64) -> i64 {
+    let mut sent = record.clone();
+    sent.page_count = Some(pages);
+    s.save_book_attributed(&sent, &[]).await.unwrap()
+}
+
+async fn pages(s: &Storage, id: i64) -> Option<i64> {
+    record(s, id).await.page_count
+}
+
+/// An id no book here has lost finds its book whatever the record says of when it was made: a
+/// fold elsewhere may have given the book an earlier date since the record was read, and a client
+/// may send none.
+#[tokio::test]
+async fn an_id_never_lost_finds_its_book_whatever_its_date() {
+    let s = storage().await;
+    let id = add(&s, "Middlemarch", 2_000).await;
+    let mut read = record(&s, id).await;
+    sqlx::query("UPDATE books SET created_at = 1000 WHERE id = ?")
+        .bind(id)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(save(&s, &read, 880).await, id);
+    read.created_at = None;
+    assert_eq!(save(&s, &read, 881).await, id);
+    assert_eq!(pages(&s, id).await, Some(881));
+}
+
+/// Once the book holding an id goes and another takes the id, a record of the book that went is
+/// a new book; a record of the book holding it now is saved into it, and one with no date is a
+/// new book. Where the two were made in the same second no record tells them apart, so neither
+/// writes into the book holding the id.
+#[tokio::test]
+async fn an_id_taken_again_finds_only_the_book_that_holds_it() {
+    let s = storage().await;
+    let kept = add(&s, "Adam Bede", 1_000).await;
+    let romola = add(&s, "Romola", 2_000).await;
+    let romola_read = record(&s, romola).await;
+    s.merge_books(romola, kept).await.unwrap();
+    let mill = add(&s, "The Mill on the Floss", 3_000).await;
+    assert_eq!(mill, romola, "the id was not taken again");
+
+    let stale = save(&s, &romola_read, 880).await;
+    assert!(stale != mill && stale != kept);
+    let mut mill_read = record(&s, mill).await;
+    assert_eq!(save(&s, &mill_read, 500).await, mill);
+    mill_read.created_at = None;
+    assert_ne!(save(&s, &mill_read, 501).await, mill);
+
+    sqlx::query("UPDATE books SET created_at = 2000 WHERE id = ?")
+        .bind(mill)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    assert_ne!(save(&s, &romola_read, 882).await, mill);
+    let same_second = record(&s, mill).await;
+    assert_ne!(save(&s, &same_second, 883).await, mill);
+    assert_eq!(pages(&s, mill).await, Some(500));
+    assert_eq!(pages(&s, kept).await, None);
+}
+
+/// Every book that held an id counts, not only the last: a record of the first is a new book
+/// though the book holding the id now was made in the same second as it.
+#[tokio::test]
+async fn every_book_that_held_an_id_counts() {
+    let s = storage().await;
+    add(&s, "Adam Bede", 1_000).await;
+    let romola = add(&s, "Romola", 2_000).await;
+    let romola_read = record(&s, romola).await;
+    s.delete_book(romola).await.unwrap();
+    let mill = add(&s, "The Mill on the Floss", 3_000).await;
+    s.delete_book(mill).await.unwrap();
+    let felix = add(&s, "Felix Holt", 2_000).await;
+    assert_eq!(
+        (mill, felix),
+        (romola, romola),
+        "the id was not taken again"
+    );
+    assert_ne!(save(&s, &romola_read, 880).await, felix);
+    assert_eq!(pages(&s, felix).await, None);
+}

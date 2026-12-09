@@ -139,7 +139,9 @@ pub struct BookDto {
     /// Edition shape in multiples of its own height. Read-only.
     #[serde(default)]
     pub shape: EditionShapeDto,
-    /// Unix seconds.
+    /// Unix seconds: when the book was added. Send it back unchanged with the `id` to `SaveBook`,
+    /// which tells by it a book from a later one that took the same id; the save never writes
+    /// it, and a new book gets its own.
     #[serde(default)]
     pub created_at: Option<i64>,
     #[serde(default)]
@@ -270,9 +272,11 @@ impl From<Book> for BookDto {
 }
 
 impl From<BookDto> for Book {
-    /// `created_at` and `last_modified` are dropped: storage stamps them. Derived fields are ignored.
+    /// `last_modified` is dropped: storage stamps it. `created_at` is kept only so that a save
+    /// by id can tell the book it names from a later one given the same id; storage stamps a new
+    /// book's own. Derived fields are ignored.
     fn from(d: BookDto) -> Self {
-        Book {
+        let mut book = Book {
             id: d.id,
             title: d.title,
             sort_title: d.sort_title,
@@ -309,7 +313,9 @@ impl From<BookDto> for Book {
             cover_thumb_path: None,
             created_at: None,
             last_modified: None,
-        }
+        };
+        book.set_created_at_unix(d.created_at);
+        book
     }
 }
 
@@ -9017,7 +9023,7 @@ mod tests {
         assert_eq!(back.series_index, book.series_index);
         assert_eq!(back.kind, book.kind);
         // Storage stamps these; a client must not be able to backdate a row.
-        assert_eq!(back.created_at, None);
+        assert_eq!(back.created_at, book.created_at);
         assert_eq!(back.last_modified, None);
         // `ko_percent` is a read-only projection of a device-owned column; it deliberately does not
         // round-trip.
