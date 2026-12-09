@@ -188,6 +188,8 @@ pub struct FilesOutcome {
 #[derive(Debug, Default)]
 struct Report {
     stopped: Option<FileRefusal>,
+    /// A run of downloads ended some file's download, which for all it says may have arrived.
+    downloaded: bool,
 }
 
 /// Where each file of one kind stood, by its reference.
@@ -441,7 +443,8 @@ impl Engine {
         if let Err(e) = named.and(self.show_covers().await) {
             covers.failed.get_or_insert(failure_of(e));
         }
-        match self.statuses(identity).await {
+        let arrived;
+        match self.statuses_after(identity).await {
             Ok(after) => {
                 books.settle(&before.books, &after.books, &report, true);
                 covers.settle(&before.covers, &after.covers, &report, false);
@@ -453,8 +456,12 @@ impl Engine {
                 if let Err(e) = self.storage.settle_declined_covers(&after.named).await {
                     covers.failed.get_or_insert(failure_of(e));
                 }
+                arrived = books.fetched || covers.fetched;
             }
             Err(e) => {
+                // Which files arrived cannot be said, so neither kind is said to have fetched;
+                // the mark moves all the same, since a page may show one.
+                arrived = report.downloaded;
                 let failed = failure_of(e);
                 for outcome in [&mut books, &mut covers] {
                     outcome.waiting = true;
@@ -467,6 +474,11 @@ impl Engine {
             && !writable(location)
         {
             books.failed = Some(FilesFailure::StoreUnavailable(location.state));
+        }
+        // Under the turn a leave in this process takes too, so its removal of the mark comes
+        // after this or finds the pass not begun.
+        if arrived {
+            super::report::arrived(self.data_dir(), &identity.credentials.device_id().to_hex());
         }
         moved.books = matches!(books_here, Ok(true) | Err(_)).then_some(books);
         moved.covers =
@@ -580,6 +592,7 @@ impl Engine {
                 )
                 .await
                 .map_err(failure)?;
+                report.downloaded |= run.done > 0;
                 if run.waiting <= held || run.done + run.parked == 0 {
                     break;
                 }
@@ -593,6 +606,19 @@ impl Engine {
         hold.release(&mut conn, library).await.ok();
         conn.close().await.ok();
         moved
+    }
+
+    /// [`Engine::statuses`] once a pass has moved its files.
+    async fn statuses_after(&self, identity: &Identity) -> Result<Statuses> {
+        #[cfg(test)]
+        if self
+            .sync
+            .fail_statuses_after_transfer
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::Other("injected failure".into()));
+        }
+        self.statuses(identity).await
     }
 
     /// Where each file sync carries stands in the kernel's queues, book files and covers apart.
@@ -863,6 +889,8 @@ impl Engine {
         self.fill_asks().await?;
         let described = self.describe_stored(file_id).await?;
         if described.presence == Presence::Present {
+            // Other pages, and other processes, show whether the file is here.
+            super::report::arrived(self.data_dir(), &identity.credentials.device_id().to_hex());
             return Ok(FetchOutcome::Here(described));
         }
         Ok(match fetched {

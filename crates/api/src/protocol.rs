@@ -1343,11 +1343,14 @@ pub enum Request {
     /// `sync_off` when the library does not sync. Answered with `SyncSchedule`.
     SyncSchedule,
     /// A mark that changes whenever a sync wrote here something a page shows: rows from other
-    /// devices, books removed for good, covers, notes' files or book files that arrived. It is
-    /// kept in the data directory, so it also changes when another process syncs this library,
-    /// and survives a restart. A frontend remembers the mark its pages were loaded at and loads
-    /// them again when this answers another; it reads one small file, so asking on a short
-    /// tick is fine. Never waits for a sync in progress. Answered with `SyncArrivals`.
+    /// devices, books removed for good, covers, notes' files or book files that arrived, a book
+    /// file fetched because the reader asked among them. It is kept in the data directory, so it
+    /// also changes when another process syncs this library, and survives a restart. A frontend
+    /// remembers the mark its pages were loaded at and loads them again when this answers
+    /// another. A sync that brings rows in changes it twice, when it first writes them and when
+    /// it ends, so that a sync stopped part-way has changed it too. It reads two small files,
+    /// so asking on a short tick is fine. Never waits for a sync in progress. Answered with
+    /// `SyncArrivals`.
     SyncArrivals,
     /// Turns automatic sync on or off for this device alone; off, it syncs only when asked. The
     /// setting is not synced, and leaving the library forgets it. `sync_off` when the library

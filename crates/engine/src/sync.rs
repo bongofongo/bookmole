@@ -395,9 +395,8 @@ pub(crate) struct Receiver {
     /// Seconds this device's clock for removals runs ahead of the wall clock: the engine's own,
     /// which tests move.
     pub(crate) clock_ahead: i64,
-    /// An apply wrote rows here. Only ever set: an apply that failed after its writes, or was
-    /// repeated after a rollback, may have left them.
-    pub(crate) wrote: bool,
+    /// Whether an apply or a step wrote rows here, or books were made one.
+    pub(crate) wrote: report::Wrote,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -474,7 +473,7 @@ impl Apply for Receiver {
         let vault = self.vault.as_deref();
         let (applied, timing, here) =
             apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
-        self.wrote |= applied.accepted > 0 || !applied.touched.is_empty();
+        self.wrote.set(!applied.touched.is_empty());
         self.arrived.extend(here.arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
@@ -538,7 +537,8 @@ impl Apply for Receiver {
         }
         let (applied, _, here) =
             apply_and_repair(conn, replica, &[], true, self.vault.as_deref(), self.now()).await?;
-        self.wrote |= applied.accepted > 0 || !applied.touched.is_empty();
+        self.wrote
+            .set(!applied.touched.is_empty() || here.joined.joined > 0);
         self.arrived.extend(here.arrived);
         self.joined.extend(here.joined.remains);
         self.orphaned_covers.extend(here.joined.orphaned_covers);

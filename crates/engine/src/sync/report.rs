@@ -31,34 +31,89 @@ pub struct SyncArrivals {
 struct KeptArrival {
     mark: String,
     at: i64,
+    /// The device the library was synced as when the mark was written.
+    device: String,
 }
 
-pub(super) fn arrivals(dir: &Path) -> SyncArrivals {
+/// The mark kept in `dir`, if it was written for `device`, which this library syncs as now. A
+/// mark for any other is of a library since left: a sync or a file pass under way in another
+/// process when the library was left can write its mark after the leave removed the file.
+pub(super) fn arrivals(dir: &Path, device: &str) -> SyncArrivals {
     std::fs::read(dir.join(ARRIVED_FILE_NAME))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<KeptArrival>(&bytes).ok())
+        .filter(|kept| kept.device == device)
         .map_or_else(SyncArrivals::default, |kept| SyncArrivals {
             mark: Some(kept.mark),
             at: Some(kept.at),
         })
 }
 
-/// Records that a sync wrote here something a page shows. A failure to record is logged.
+/// Records that a sync as `device` wrote here something a page shows. A failure to record is
+/// logged.
 // Its own file, written whole under no lock: the file pass of one sync and the rows of the next
 // may both write, and either mark is new to every reader, where a count could lose a step.
-pub(super) fn arrived(dir: &Path) {
+pub(super) fn arrived(dir: &Path, device: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let kept = KeptArrival {
         mark: format!("{:x}-{:x}", now.as_nanos(), std::process::id()),
         at: i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+        device: device.to_owned(),
     };
     let written = serde_json::to_vec(&kept)
         .map_err(crate::error::EngineError::from)
         .and_then(|bytes| write_whole(dir, ARRIVED_FILE_NAME, &bytes));
     if let Err(error) = written {
         tracing::warn!(%error, "could not record that a sync brought something in");
+    }
+}
+
+/// Whether a sync's applies and steps wrote rows here, marking it ([`arrived`]) twice. First
+/// when it learns of the first rows, their transaction not yet committed: a sync stopped at any
+/// time after that, its process killed, has moved the mark. Then when dropped, however the
+/// sync ends: a page that read the first mark may have loaded before those rows were committed.
+#[derive(Debug, Default)]
+pub(crate) struct Wrote {
+    /// The data directory and the device synced as; `None` marks nothing.
+    marks: Option<(std::path::PathBuf, String)>,
+    wrote: bool,
+}
+
+impl Wrote {
+    pub(super) fn marking(dir: &Path, device: String) -> Self {
+        Wrote {
+            marks: Some((dir.to_path_buf(), device)),
+            wrote: false,
+        }
+    }
+
+    /// Only ever set: an apply that failed after its writes, or was repeated after a rollback,
+    /// may have left them.
+    pub(crate) fn set(&mut self, wrote: bool) {
+        if wrote && !self.wrote {
+            self.wrote = true;
+            self.mark();
+        }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.wrote
+    }
+
+    fn mark(&self) {
+        if let Some((dir, device)) = &self.marks {
+            arrived(dir, device);
+        }
+    }
+}
+
+impl Drop for Wrote {
+    fn drop(&mut self) {
+        if self.wrote {
+            self.mark();
+        }
     }
 }
 
