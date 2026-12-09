@@ -71,6 +71,11 @@ jobs:
     name: tests — whole workspace (ubuntu-26.04)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      # Some sixty test executables each link the engine, and with full debug
+      # info they are what fills a runner's disk. Line tables keep the file and
+      # line of every backtrace frame, which is all a failed test here prints.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +85,12 @@ jobs:
         with:
           tool: nextest
 
+      - name: disk before the build
+        run: df -h /
       - run: make test NEXTEST_PROFILE=ci
+      - name: disk after the tests
+        if: always()
+        run: df -h / && du -sh target
 
   migrations:
     name: migrations are append-only
