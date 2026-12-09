@@ -194,6 +194,31 @@ impl Storage {
     }
 }
 
+#[cfg(test)]
+impl Storage {
+    /// This database's bytes, for [`Storage::from_image`].
+    pub(crate) async fn image(&self) -> Result<Vec<u8>> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(conn.serialize(None).await?.to_vec())
+    }
+
+    /// An in-memory database holding `image` as it is: nothing is migrated, installed or
+    /// collected, which an open of a file does.
+    pub(crate) async fn from_image(image: &[u8]) -> Result<Storage> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        let copy = sqlx::sqlite::SqliteOwnedBuf::try_from(image)?;
+        pool.acquire().await?.deserialize(None, copy, false).await?;
+        Ok(Storage {
+            pool,
+            clock_ahead: std::sync::Arc::default(),
+        })
+    }
+}
+
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// An in-memory database is empty at every open, and this crate's tests open thousands, a

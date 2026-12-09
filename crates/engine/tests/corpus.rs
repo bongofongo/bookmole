@@ -506,10 +506,14 @@ async fn the_statistics_layer_imports_to_the_generators_totals() {
                 .filename(&db)
                 .create_if_missing(true);
             let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+            // In one transaction: the dump is thousands of statements, and committing each one
+            // waits on the disk where the temporary directory is on one.
+            let mut tx = conn.begin().await.unwrap();
             sqlx::raw_sql(&sql)
-                .execute(&mut conn)
+                .execute(&mut *tx)
                 .await
                 .expect("the plugin DDL applies");
+            tx.commit().await.unwrap();
             conn.close().await.unwrap();
         }
 
