@@ -1206,6 +1206,17 @@ impl Engine {
     }
 
     async fn resolve_books_in(&self, selector: &str, scope: LibraryScope) -> Result<Vec<Book>> {
+        // `@key` is a citation key; one no book holds may still be a title.
+        if selector.trim_start().starts_with('@') {
+            let mut cited = Vec::new();
+            for id in self.storage.books_cited_as(selector).await? {
+                let hit = self.storage.get_book(id).await?;
+                cited.extend(self.in_scope(hit, scope).await?);
+            }
+            if !cited.is_empty() {
+                return Ok(cited);
+            }
+        }
         // ISBN before id: a bare ISBN-13 also parses as an i64, so trying the id first never resolves it.
         if let Some(isbn) = normalize_isbn(selector) {
             let hit = self.storage.find_book_by_isbn(&isbn).await?;
@@ -2718,6 +2729,21 @@ impl Engine {
         } else {
             holders[0]
         })
+    }
+
+    /// A book's citation key, where it has one.
+    pub async fn citation_key(&self, book_id: i64) -> Result<Option<String>> {
+        self.storage.citation_key(book_id).await
+    }
+
+    /// The books in the library, not in Recently deleted, that a citation key names, in id
+    /// order: more than one where two devices each gave the key before they synced.
+    pub async fn books_cited_as(&self, key: &str) -> Result<Vec<Book>> {
+        let mut books = Vec::new();
+        for id in self.storage.books_cited_as(key).await? {
+            books.extend(self.storage.get_book(id).await?);
+        }
+        Ok(books)
     }
 
     /// The identifiers a book holds besides its ISBNs.

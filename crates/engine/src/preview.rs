@@ -346,27 +346,36 @@ struct LabelRange {
 /// module reads. A range that is not well formed gives its pages no label, rather than leaving
 /// them the label of the range before it.
 fn page_label_ranges(doc: &Document) -> Vec<LabelRange> {
-    let Some(root) = doc
-        .catalog()
-        .ok()
-        .and_then(|c| c.get(b"PageLabels").ok())
-        .and_then(|o| deref(doc, o))
-        .and_then(|o| o.as_dict().ok())
-    else {
-        return Vec::new();
+    page_label_ranges_counted(doc).0
+}
+
+/// [`page_label_ranges`], and how many nodes and pairs it looked at to read them.
+fn page_label_ranges_counted(doc: &Document) -> (Vec<LabelRange>, usize) {
+    let Some(root) = doc.catalog().ok().and_then(|c| c.get(b"PageLabels").ok()) else {
+        return (Vec::new(), 0);
     };
     let mut ranges: Vec<(u32, Option<LabelRange>)> = Vec::new();
     let mut nodes = vec![root];
-    let mut visited = 0;
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    // Every node put on the stack and every pair looked at is counted, read or not: a file
+    // spends the caps, never the reader's time.
+    let (mut pushed, mut pairs, mut looked) = (1usize, 0usize, 0usize);
     while let Some(node) = nodes.pop() {
-        visited += 1;
-        if visited > MAX_LABEL_NODES {
-            return Vec::new();
+        looked += 1;
+        if let Object::Reference(id) = node
+            && !seen.insert(*id)
+        {
+            continue;
         }
+        let Some(node) = deref(doc, node).and_then(|o| o.as_dict().ok()) else {
+            continue;
+        };
         if let Some(Object::Array(nums)) = node.get(b"Nums").ok().and_then(|o| deref(doc, o)) {
             for pair in nums.chunks_exact(2) {
-                if ranges.len() >= MAX_LABEL_RANGES {
-                    return Vec::new();
+                pairs += 1;
+                looked += 1;
+                if pairs > MAX_LABEL_RANGES {
+                    return (Vec::new(), looked);
                 }
                 let Some(first) = number(doc, &pair[0])
                     .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
@@ -378,17 +387,16 @@ fn page_label_ranges(doc: &Document) -> Vec<LabelRange> {
             }
         }
         if let Some(Object::Array(kids)) = node.get(b"Kids").ok().and_then(|o| deref(doc, o)) {
-            nodes.extend(
-                kids.iter()
-                    .take(MAX_LABEL_NODES)
-                    .filter_map(|k| deref(doc, k))
-                    .filter_map(|k| k.as_dict().ok()),
-            );
+            pushed = pushed.saturating_add(kids.len());
+            if pushed > MAX_LABEL_NODES {
+                return (Vec::new(), looked);
+            }
+            nodes.extend(kids.iter());
         }
     }
     ranges.sort_by_key(|(first, _)| *first);
     ranges.dedup_by_key(|(first, _)| *first);
-    ranges
+    let ranges = ranges
         .into_iter()
         .map(|(first, range)| {
             range.unwrap_or(LabelRange {
@@ -398,7 +406,8 @@ fn page_label_ranges(doc: &Document) -> Vec<LabelRange> {
                 start: 1,
             })
         })
-        .collect()
+        .collect();
+    (ranges, looked)
 }
 
 fn label_range(doc: &Document, first: u32, o: &Object) -> Option<LabelRange> {
@@ -1693,33 +1702,59 @@ fn synthetic_pdf_in_catalog(
 mod tests {
     use super::*;
 
-    /// A label tree whose node names itself as its kid ends at a cap and labels no page.
-    #[test]
-    fn a_page_label_tree_that_names_itself_ends() {
+    /// A document whose `/PageLabels` is one node holding `nums` and naming itself as its kid
+    /// `kids` times.
+    fn labels_naming_themselves(nums: Vec<Object>, kids: usize) -> Document {
         let mut doc = Document::with_version("1.4");
         let node = doc.new_object_id();
-        let mut range = Dictionary::new();
-        range.set("S", Object::Name(b"D".to_vec()));
         let mut labels = Dictionary::new();
-        labels.set(
-            "Nums",
-            Object::Array(vec![Object::Integer(0), Object::Dictionary(range)]),
-        );
-        labels.set("Kids", Object::Array(vec![Object::Reference(node)]));
+        labels.set("Nums", Object::Array(nums));
+        labels.set("Kids", Object::Array(vec![Object::Reference(node); kids]));
         doc.objects.insert(node, Object::Dictionary(labels));
         let mut catalog = Dictionary::new();
         catalog.set("PageLabels", Object::Reference(node));
         let root = doc.add_object(Object::Dictionary(catalog));
         doc.trailer.set("Root", Object::Reference(root));
+        doc
+    }
 
-        assert!(page_label_ranges(&doc).is_empty());
+    fn decimal() -> Object {
+        let mut range = Dictionary::new();
+        range.set("S", Object::Name(b"D".to_vec()));
+        Object::Dictionary(range)
+    }
 
-        let Some(Object::Dictionary(labels)) = doc.objects.get_mut(&node) else {
-            unreachable!()
-        };
-        labels.remove(b"Kids");
-        let ranges = page_label_ranges(&doc);
+    /// A label node that names itself as its kid is read once.
+    #[test]
+    fn a_page_label_node_that_names_itself_is_read_once() {
+        let doc = labels_naming_themselves(vec![Object::Integer(0), decimal()], 1);
+        let (ranges, looked) = page_label_ranges_counted(&doc);
         assert_eq!(page_label(&ranges, 3).as_deref(), Some("3"));
+        assert_eq!(looked, 3, "the node, its pair, and the node again");
+    }
+
+    /// A node naming itself as more kids than the cap is refused before any kid is visited.
+    #[test]
+    fn a_page_label_node_with_more_kids_than_the_cap_is_refused_unvisited() {
+        let doc = labels_naming_themselves(vec![Object::Integer(0), decimal()], MAX_LABEL_NODES);
+        let (ranges, looked) = page_label_ranges_counted(&doc);
+        assert!(ranges.is_empty());
+        assert_eq!(looked, 2, "the node and its pair");
+    }
+
+    /// Pairs whose key is no page number count toward the cap like any other, however often
+    /// their node is named.
+    #[test]
+    fn page_label_pairs_that_name_no_page_still_spend_the_cap() {
+        let mut nums = Vec::new();
+        for _ in 0..10_000 {
+            nums.push(Object::Name(b"junk".to_vec()));
+            nums.push(decimal());
+        }
+        let doc = labels_naming_themselves(nums, MAX_LABEL_NODES - 1);
+        let (ranges, looked) = page_label_ranges_counted(&doc);
+        assert!(ranges.is_empty());
+        assert_eq!(looked, 1 + MAX_LABEL_RANGES + 1);
     }
 
     #[test]

@@ -62,13 +62,16 @@ UPDATE sqlite_master
 
 PRAGMA writable_schema = RESET;
 
--- Refuses the whole migration if either constraint is still there, and makes
--- every other open connection read the table's definition again.
+-- Refuses the whole migration unless the table's definition now holds exactly
+-- one CHECK, the one on `text_unavailable`: a definition that spelled either
+-- list another way would keep it. Creating and dropping a table also makes
+-- every other open connection read the definition again.
 CREATE TABLE highlight_vocabularies_opened (done INTEGER NOT NULL CHECK (done = 1));
 INSERT INTO highlight_vocabularies_opened (done)
-SELECT NOT EXISTS (SELECT 1 FROM sqlite_master
-                    WHERE type = 'table' AND name = 'highlights'
-                      AND (sql LIKE '%CHECK (origin%' OR sql LIKE '%CHECK (pos_kind%'));
+SELECT COALESCE((SELECT (length(sql) - length(replace(upper(sql), 'CHECK', ''))) = 5
+                        AND sql LIKE '%CHECK (text\_unavailable IN (0, 1))%' ESCAPE '\'
+                   FROM sqlite_master
+                  WHERE type = 'table' AND name = 'highlights'), 0);
 DROP TABLE highlight_vocabularies_opened;
 
 -- ---------------------------------------------------------------------------
