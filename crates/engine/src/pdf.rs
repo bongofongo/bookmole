@@ -487,7 +487,9 @@ fn decode_run(font: Option<&TextFont<'_>>, bytes: &[u8], size: f64) -> Option<(S
     let text = Document::decode_text(font.encoding.as_ref()?, bytes).ok()?;
     let chars = text.chars().count();
     let em = match &font.widths {
-        Some(w) if chars == bytes.len() => bytes.iter().map(|c| w.of(*c)).sum::<f64>() / 1000.0,
+        Some(w) if chars == bytes.len() => {
+            bytes.iter().map(|c| w.of(u32::from(*c))).sum::<f64>() / 1000.0
+        }
         // Unknown widths: half an em a character, enough to tell a gap from a continuation.
         _ => 0.5 * chars as f64,
     };

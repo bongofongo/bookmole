@@ -34,6 +34,18 @@ const MAX_FILE_QUADS: usize = 50_000;
 const MAX_GLYPHS: usize = 400_000;
 const MAX_UNMEASURED: usize = 100_000;
 pub(crate) const MAX_GSTATE_DEPTH: usize = 256;
+/// Forms inside forms; a deeper chain is a loop.
+const MAX_FORM_DEPTH: usize = 8;
+/// Forms one page may draw, counting each time one is drawn.
+const MAX_PAGE_FORMS: usize = 1024;
+const MAX_FORM_FONTS: usize = 4096;
+const MAX_GLYPH_WIDTHS: usize = 65_536;
+/// A move of the pen along the line wider than this share of the font's size is a space between
+/// words: a typeset space is a fifth of it at its tightest, a kern well under a tenth.
+const WORD_GAP_EMS: f64 = 0.15;
+/// A move back along the line by more than this many sizes starts other text; less is an accent
+/// set over its letter.
+const LINE_BACK_EMS: f64 = 2.0;
 /// Glyph and run visits one file's extraction may make; an annotation crossing it is
 /// `text_unavailable`.
 const MAX_EXTRACTION_WORK: usize = 50_000_000;
@@ -735,20 +747,65 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
 }
 
 struct Glyph {
-    cx: f64,
+    /// Where the glyph starts and ends along the line.
+    x0: f64,
+    x1: f64,
     cy: f64,
+    /// The font's size on the page.
+    em: f64,
     /// Order in the content stream, which is reading order within a line.
     seq: u32,
     ch: char,
 }
 
+impl Glyph {
+    fn cx(&self) -> f64 {
+        f64::midpoint(self.x0, self.x1)
+    }
+}
+
+/// Text whose words are not known: where it starts, and the unit direction it runs in.
+struct Unread {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Unread {
+    /// Whether the text, running on from its start, enters the box.
+    fn crosses(&self, x0: f64, x1: f64, y0: f64, y1: f64) -> bool {
+        let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+        for (at, d, lo, hi) in [(self.x, self.dx, x0, x1), (self.y, self.dy, y0, y1)] {
+            if d.abs() < 1e-9 {
+                if at < lo || at > hi {
+                    return false;
+                }
+            } else {
+                let (a, b) = ((lo - at) / d, (hi - at) / d);
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+        }
+        near <= far
+    }
+}
+
 #[derive(Default)]
 struct PageGlyphs {
+    /// Sorted by `cy`.
     glyphs: Vec<Glyph>,
-    /// `(x of the run's start, y)` of runs whose advance widths are unknown; sorted by `y`.
-    unmeasured: Vec<(f64, f64)>,
+    unread: Vec<Unread>,
     /// Some of the page's words were not read, so none of its quads can claim all of theirs.
     broken: bool,
+}
+
+impl PageGlyphs {
+    const BROKEN: PageGlyphs = PageGlyphs {
+        glyphs: Vec::new(),
+        unread: Vec::new(),
+        broken: true,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -782,12 +839,15 @@ impl Mat {
 struct FontInfo<'a> {
     encoding: Option<lopdf::Encoding<'a>>,
     widths: Option<Widths>,
+    /// Two bytes a glyph: a composite font whose codes are glyph numbers.
+    wide: bool,
 }
 
 impl FontInfo<'_> {
     const UNMEASURED: FontInfo<'static> = FontInfo {
         encoding: None,
         widths: None,
+        wide: false,
     };
 }
 
@@ -798,10 +858,15 @@ pub(crate) enum Widths {
         widths: Vec<f64>,
         missing: f64,
     },
+    /// A composite font's widths by glyph number.
+    ByGlyph {
+        widths: HashMap<u32, f64>,
+        missing: f64,
+    },
 }
 
 impl Widths {
-    pub(crate) fn of(&self, code: u8) -> f64 {
+    pub(crate) fn of(&self, code: u32) -> f64 {
         match self {
             Widths::Fixed(w) => *w,
             Widths::Table {
@@ -815,6 +880,7 @@ impl Widths {
                     .and_then(|i| widths.get(i).copied())
                     .unwrap_or(*missing)
             }
+            Widths::ByGlyph { widths, missing } => widths.get(&code).copied().unwrap_or(*missing),
         }
     }
 }
@@ -840,24 +906,95 @@ impl<'a> FontCache<'a> {
 }
 
 fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -> FontInfo<'a> {
-    let subtype = dict
-        .get(b"Subtype")
-        .ok()
-        .and_then(|o| deref(doc, o))
-        .and_then(|o| o.as_name().ok());
-    if subtype == Some(b"Type0") {
+    let name = |key: &[u8]| {
+        dict.get(key)
+            .ok()
+            .and_then(|o| deref(doc, o))
+            .and_then(|o| o.as_name().ok())
+    };
+    let wide = name(b"Subtype") == Some(b"Type0");
+    // A composite font is read only where its codes are two-byte glyph numbers set along the
+    // line and the file maps them to Unicode; any other code map is not known here.
+    if wide && name(b"Encoding") != Some(b"Identity-H") {
         return FontInfo::UNMEASURED;
     }
-    let Some(widths) = font_widths(doc, dict) else {
+    let widths = if wide {
+        glyph_widths(doc, dict)
+    } else {
+        font_widths(doc, dict)
+    };
+    let Some(widths) = widths else {
         return FontInfo::UNMEASURED;
     };
     match probed_encoding(doc, dict, budget) {
-        Ok(encoding) => FontInfo {
-            encoding,
-            widths: Some(widths),
-        },
-        Err(Refused) => FontInfo::UNMEASURED,
+        Ok(Some(encoding))
+            if !wide || matches!(encoding, lopdf::Encoding::UnicodeMapEncoding(_)) =>
+        {
+            FontInfo {
+                encoding: Some(encoding),
+                widths: Some(widths),
+                wide,
+            }
+        }
+        _ => FontInfo::UNMEASURED,
     }
+}
+
+/// A composite font's advance widths, from its descendant's `/W` and `/DW`; `None` when it has
+/// no descendant or more widths than this module reads.
+fn glyph_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
+    let descendant = dict
+        .get(b"DescendantFonts")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_array().ok())
+        .and_then(|a| a.first())
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok())?;
+    let missing = descendant
+        .get(b"DW")
+        .ok()
+        .and_then(|o| number(doc, o))
+        .filter(|n| n.is_finite())
+        .unwrap_or(1000.0);
+    let mut widths: HashMap<u32, f64> = HashMap::new();
+    let Some(Object::Array(w)) = descendant.get(b"W").ok().and_then(|o| deref(doc, o)) else {
+        return Some(Widths::ByGlyph { widths, missing });
+    };
+    let glyph = |o: &Object| {
+        number(doc, o)
+            .filter(|n| (0.0..=65535.0).contains(n))
+            .map(|n| n as u32)
+    };
+    let mut i = 0;
+    // `first [w w ...]` or `first last w`.
+    while i + 1 < w.len() {
+        let first = glyph(&w[i])?;
+        match deref(doc, &w[i + 1])? {
+            Object::Array(run) => {
+                for (k, o) in run.iter().enumerate() {
+                    let wd = number(doc, o).filter(|n| n.is_finite())?;
+                    widths.insert(first.checked_add(u32::try_from(k).ok()?)?, wd);
+                }
+                i += 2;
+            }
+            last => {
+                let last = glyph(last)?;
+                let wd = w
+                    .get(i + 2)
+                    .and_then(|o| number(doc, o))
+                    .filter(|n| n.is_finite())?;
+                for g in first..=last {
+                    widths.insert(g, wd);
+                }
+                i += 3;
+            }
+        }
+        if widths.len() > MAX_GLYPH_WIDTHS {
+            return None;
+        }
+    }
+    Some(Widths::ByGlyph { widths, missing })
 }
 
 /// A simple font's advance widths, from `/Widths` or, for Courier, its one fixed width; `None`
@@ -967,193 +1104,402 @@ pub(crate) fn operand(doc_ops: &[Object], i: usize) -> f64 {
     if n.is_finite() { n } else { 0.0 }
 }
 
-#[expect(clippy::too_many_lines)]
+/// The graphics state a `q` saves, with the text state it holds.
+#[derive(Clone, Copy)]
+struct Gs {
+    ctm: Mat,
+    font: Option<usize>,
+    size: f64,
+    leading: f64,
+    char_space: f64,
+    word_space: f64,
+    /// Horizontal scaling, `1.0` for the default 100.
+    stretch: f64,
+}
+
+/// Where a content stream finds what it names: its fonts, and the dictionaries its forms are in.
+struct Resources<'a> {
+    fonts: HashMap<Vec<u8>, &'a Dictionary>,
+    dicts: Vec<&'a Dictionary>,
+}
+
+impl<'a> Resources<'a> {
+    fn of_page(doc: &'a Document, page_id: ObjectId) -> Resources<'a> {
+        let fonts = doc
+            .get_page_fonts(page_id)
+            .map(|f| f.into_iter().collect())
+            .unwrap_or_default();
+        let mut dicts = Vec::new();
+        if let Ok((own, inherited)) = doc.get_page_resources(page_id) {
+            dicts.extend(own);
+            dicts.extend(
+                inherited
+                    .into_iter()
+                    .take(32)
+                    .filter_map(|id| doc.get_dictionary(id).ok()),
+            );
+        }
+        Resources { fonts, dicts }
+    }
+
+    fn of_form(doc: &'a Document, dict: &'a Dictionary) -> Resources<'a> {
+        let mut fonts = HashMap::new();
+        if let Some(Object::Dictionary(named)) = dict.get(b"Font").ok().and_then(|o| deref(doc, o))
+        {
+            for (name, o) in named.iter().take(MAX_FORM_FONTS) {
+                if let Some(Object::Dictionary(font)) = deref(doc, o) {
+                    fonts.insert(name.clone(), font);
+                }
+            }
+        }
+        Resources {
+            fonts,
+            dicts: vec![dict],
+        }
+    }
+
+    fn form(&self, doc: &'a Document, name: &[u8]) -> Option<&'a lopdf::Stream> {
+        let stream = self.dicts.iter().find_map(|d| {
+            let named = d.get(b"XObject").ok().and_then(|o| deref(doc, o))?;
+            let o = named.as_dict().ok()?.get(name).ok()?;
+            deref(doc, o)?.as_stream().ok()
+        })?;
+        let subtype = stream.dict.get(b"Subtype").ok().and_then(|o| deref(doc, o));
+        (subtype.and_then(|o| o.as_name().ok()) == Some(b"Form")).then_some(stream)
+    }
+}
+
+/// Reads one page's content, and the forms it draws, into glyphs.
+struct PageReader<'a, 'c> {
+    doc: &'a Document,
+    cache: &'c mut FontCache<'a>,
+    budget: &'c mut Budget,
+    out: PageGlyphs,
+    seq: u32,
+    forms: usize,
+    gs: Gs,
+    stack: Vec<Gs>,
+    tm: Mat,
+    tlm: Mat,
+}
+
+impl PageGlyphs {
+    /// Notes text of `size` that could not be read, `at` along the line `render` sets.
+    fn unread(&mut self, render: Mat, size: f64, at: f64) {
+        let (x, y) = render.apply(at, 0.0);
+        let (a, b) = (render.0[0], render.0[1]);
+        let norm = (a * a + b * b).sqrt();
+        let (dx, dy) = if norm > 0.0 && norm.is_finite() {
+            (a / norm, b / norm)
+        } else {
+            (1.0, 0.0)
+        };
+        let lift = 0.3 * size * (render.0[2].powi(2) + render.0[3].powi(2)).sqrt();
+        if x.is_finite() && y.is_finite() && lift.is_finite() {
+            self.unread.push(Unread {
+                x: x - dy * lift,
+                y: y + dx * lift,
+                dx,
+                dy,
+            });
+        } else {
+            self.broken = true;
+        }
+        if self.unread.len() > MAX_UNMEASURED {
+            self.broken = true;
+        }
+    }
+}
+
+impl<'a> PageReader<'a, '_> {
+    fn show(&mut self, bytes: &[u8]) {
+        let render = self.tm.then(self.gs.ctm);
+        let font = self.gs.font.map(|i| &self.cache.infos[i]);
+        let Some((encoding, widths, wide)) = font.and_then(|f| {
+            f.encoding
+                .as_ref()
+                .zip(f.widths.as_ref())
+                .map(|(e, w)| (e, w, f.wide))
+        }) else {
+            if !bytes.is_empty() {
+                self.out.unread(render, self.gs.size, 0.0);
+            }
+            return;
+        };
+        let step = if wide { 2 } else { 1 };
+        // A run that would cross the cap is refused before its bytes are decoded.
+        if bytes.len() / step > MAX_GLYPHS - self.out.glyphs.len().min(MAX_GLYPHS) {
+            self.out.broken = true;
+            return;
+        }
+        let sy = (render.0[2].powi(2) + render.0[3].powi(2)).sqrt();
+        let em = (self.gs.size * sy).abs();
+        let mut dx = 0.0;
+        let mut word = String::new();
+        for code in bytes.chunks(step) {
+            let n = code.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b));
+            let mut adv = widths.of(n) / 1000.0 * self.gs.size + self.gs.char_space;
+            if !wide && n == 32 {
+                adv += self.gs.word_space;
+            }
+            adv *= self.gs.stretch;
+            word.clear();
+            let known = code.len() == step
+                && encoding.write_to_string(code, &mut word).is_ok()
+                && !word.is_empty()
+                && !word.contains('\u{FFFD}');
+            if known {
+                let (x0, y0) = render.apply(dx, 0.0);
+                let (x1, _) = render.apply(dx + adv, 0.0);
+                let cy = y0 + 0.3 * self.gs.size * sy;
+                let parts = word.chars().count() as f64;
+                for (i, ch) in word.chars().enumerate() {
+                    // A code that reads as several letters shares its advance among them.
+                    let from = x0 + (x1 - x0) * (i as f64 / parts);
+                    let to = x0 + (x1 - x0) * ((i + 1) as f64 / parts);
+                    if from.is_finite() && to.is_finite() && cy.is_finite() {
+                        self.out.glyphs.push(Glyph {
+                            x0: from,
+                            x1: to,
+                            cy,
+                            em,
+                            seq: self.seq,
+                            ch,
+                        });
+                        self.seq = self.seq.wrapping_add(1);
+                    }
+                }
+                if self.out.glyphs.len() > MAX_GLYPHS {
+                    self.out.broken = true;
+                    return;
+                }
+            } else {
+                // A glyph the font does not name: its line cannot claim all of its words.
+                self.out.unread(render, self.gs.size, dx);
+                if self.out.broken {
+                    return;
+                }
+            }
+            dx += adv;
+        }
+        self.tm = Mat::translate(dx, 0.0).then(self.tm);
+    }
+
+    fn next_line(&mut self) {
+        self.tlm = Mat::translate(0.0, -self.gs.leading).then(self.tlm);
+        self.tm = self.tlm;
+    }
+
+    /// Draws the form `name` where the content stream asked for it. A form that cannot be read
+    /// within the caps leaves the page broken: its words would be missing from their lines.
+    fn form(&mut self, res: &Resources<'a>, name: &[u8], depth: usize) {
+        let Some(stream) = res.form(self.doc, name) else {
+            return;
+        };
+        self.forms += 1;
+        if depth >= MAX_FORM_DEPTH || self.forms > MAX_PAGE_FORMS {
+            self.out.broken = true;
+            return;
+        }
+        let limit = MAX_PAGE_CONTENT_BYTES.min(self.budget.content_bytes);
+        let Ok(bytes) = stream.get_plain_content_with_limit(limit) else {
+            self.budget.content_bytes -= limit;
+            self.out.broken = true;
+            return;
+        };
+        self.budget.content_bytes -= bytes.len().min(self.budget.content_bytes);
+        let Ok(content) = Content::decode(&bytes) else {
+            self.out.broken = true;
+            return;
+        };
+        drop(bytes);
+        let own = stream
+            .dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|o| deref(self.doc, o))
+            .and_then(|o| o.as_dict().ok())
+            .map(|d| Resources::of_form(self.doc, d));
+        let matrix = stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|o| number_array(self.doc, o, 6))
+            .map_or(Mat::ID, |m| Mat([m[0], m[1], m[2], m[3], m[4], m[5]]));
+        let (gs, tm, tlm, held) = (self.gs, self.tm, self.tlm, self.stack.len());
+        self.gs.ctm = matrix.then(self.gs.ctm);
+        self.run(&content, own.as_ref().unwrap_or(res), depth + 1);
+        self.stack.truncate(held);
+        (self.gs, self.tm, self.tlm) = (gs, tm, tlm);
+    }
+
+    fn run(&mut self, content: &Content, res: &Resources<'a>, depth: usize) {
+        for op in &content.operations {
+            let a = &op.operands;
+            match op.operator.as_str() {
+                "q" => {
+                    if self.stack.len() >= MAX_GSTATE_DEPTH {
+                        self.out.broken = true;
+                    } else {
+                        self.stack.push(self.gs);
+                    }
+                }
+                "Q" => self.gs = self.stack.pop().unwrap_or(self.gs),
+                "cm" if a.len() == 6 => {
+                    self.gs.ctm = Mat([
+                        operand(a, 0),
+                        operand(a, 1),
+                        operand(a, 2),
+                        operand(a, 3),
+                        operand(a, 4),
+                        operand(a, 5),
+                    ])
+                    .then(self.gs.ctm);
+                }
+                "BT" => {
+                    self.tm = Mat::ID;
+                    self.tlm = Mat::ID;
+                }
+                "Tf" if a.len() == 2 => {
+                    self.gs.font = a[0]
+                        .as_name()
+                        .ok()
+                        .and_then(|n| res.fonts.get(n))
+                        .map(|d| self.cache.index(self.doc, d, self.budget));
+                    self.gs.size = operand(a, 1);
+                }
+                "TL" => self.gs.leading = operand(a, 0),
+                "Tc" => self.gs.char_space = operand(a, 0),
+                "Tw" => self.gs.word_space = operand(a, 0),
+                "Tz" => self.gs.stretch = operand(a, 0) / 100.0,
+                "Td" | "TD" if a.len() == 2 => {
+                    if op.operator == "TD" {
+                        self.gs.leading = -operand(a, 1);
+                    }
+                    self.tlm = Mat::translate(operand(a, 0), operand(a, 1)).then(self.tlm);
+                    self.tm = self.tlm;
+                }
+                "Tm" if a.len() == 6 => {
+                    self.tlm = Mat([
+                        operand(a, 0),
+                        operand(a, 1),
+                        operand(a, 2),
+                        operand(a, 3),
+                        operand(a, 4),
+                        operand(a, 5),
+                    ]);
+                    self.tm = self.tlm;
+                }
+                "T*" => self.next_line(),
+                "Tj" => {
+                    if let Some(Object::String(b, _)) = a.first() {
+                        self.show(b);
+                    }
+                }
+                "'" => {
+                    self.next_line();
+                    if let Some(Object::String(b, _)) = a.last() {
+                        self.show(b);
+                    }
+                }
+                "\"" if a.len() == 3 => {
+                    self.gs.word_space = operand(a, 0);
+                    self.gs.char_space = operand(a, 1);
+                    self.next_line();
+                    if let Some(Object::String(b, _)) = a.last() {
+                        self.show(b);
+                    }
+                }
+                "TJ" => {
+                    if let Some(Object::Array(items)) = a.first() {
+                        for item in items {
+                            match item {
+                                Object::String(b, _) => self.show(b),
+                                Object::Integer(_) | Object::Real(_) => {
+                                    let adj = -operand(std::slice::from_ref(item), 0) / 1000.0
+                                        * self.gs.size
+                                        * self.gs.stretch;
+                                    self.tm = Mat::translate(adj, 0.0).then(self.tm);
+                                }
+                                _ => {}
+                            }
+                            if self.out.broken {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "Do" => {
+                    if let Some(Object::Name(name)) = a.first() {
+                        self.form(res, name, depth);
+                    }
+                }
+                _ => {}
+            }
+            if self.out.broken {
+                break;
+            }
+        }
+    }
+}
+
 fn page_glyphs<'a>(
     doc: &'a Document,
     page_id: ObjectId,
     cache: &mut FontCache<'a>,
     budget: &mut Budget,
 ) -> PageGlyphs {
-    let mut out = PageGlyphs::default();
     let limit = MAX_PAGE_CONTENT_BYTES.min(budget.content_bytes);
     let Ok(bytes) = doc.get_page_content_with_limit(page_id, limit) else {
         budget.content_bytes -= limit;
-        out.broken = true;
-        return out;
+        return PageGlyphs::BROKEN;
     };
     budget.content_bytes -= bytes.len().min(budget.content_bytes);
     let Ok(content) = Content::decode(&bytes) else {
-        out.broken = true;
-        return out;
+        return PageGlyphs::BROKEN;
     };
     drop(bytes);
-    let names: HashMap<Vec<u8>, &Dictionary> = doc
-        .get_page_fonts(page_id)
-        .map(|f| f.into_iter().collect())
-        .unwrap_or_default();
-
-    let mut ctm = Mat::ID;
-    let mut stack: Vec<Mat> = Vec::new();
-    let (mut tm, mut tlm) = (Mat::ID, Mat::ID);
-    let (mut font, mut size, mut leading): (Option<usize>, f64, f64) = (None, 0.0, 0.0);
-    let mut seq: u32 = 0;
-
-    macro_rules! show {
-        ($bytes:expr) => {{
-            let bytes: &[u8] = $bytes;
-            let render = tm.then(ctm);
-            let (ox, oy) = render.apply(0.0, 0.0);
-            let measured = font
-                .map(|i| &cache.infos[i])
-                .and_then(|f| f.widths.as_ref().map(|w| (f, w)));
-            match measured {
-                Some((f, w)) if f.encoding.is_some() => {
-                    // One byte per glyph: a run that would cross the cap is refused before its bytes are decoded.
-                    if bytes.len() > MAX_GLYPHS - out.glyphs.len() {
-                        out.broken = true;
-                    } else {
-                        let text = f
-                            .encoding
-                            .as_ref()
-                            .and_then(|e| Document::decode_text(e, bytes).ok())
-                            .unwrap_or_default();
-                        // One code per character; if the decoder disagrees, positions cannot be trusted.
-                        if text.chars().count() == bytes.len() {
-                            let sx = (render.0[0].powi(2) + render.0[1].powi(2)).sqrt();
-                            let sy = (render.0[2].powi(2) + render.0[3].powi(2)).sqrt();
-                            let mut dx = 0.0;
-                            for (ch, code) in text.chars().zip(bytes) {
-                                if out.glyphs.len() >= MAX_GLYPHS {
-                                    out.broken = true;
-                                    break;
-                                }
-                                let adv = w.of(*code) / 1000.0 * size;
-                                let (x0, y0) = render.apply(dx, 0.0);
-                                let (cx, cy) = (x0 + adv * sx / 2.0, y0 + 0.3 * size * sy);
-                                if cx.is_finite() && cy.is_finite() {
-                                    out.glyphs.push(Glyph { cx, cy, seq, ch });
-                                    seq = seq.wrapping_add(1);
-                                }
-                                dx += adv;
-                            }
-                            tm = Mat::translate(dx, 0.0).then(tm);
-                        } else {
-                            out.unmeasured.push((ox, oy + 0.3 * size));
-                        }
-                    }
-                }
-                _ => {
-                    if !bytes.is_empty() {
-                        out.unmeasured.push((ox, oy + 0.3 * size));
-                    }
-                }
-            }
-            if out.unmeasured.len() > MAX_UNMEASURED {
-                out.broken = true;
-            }
-        }};
-    }
-
-    for op in &content.operations {
-        let a = &op.operands;
-        match op.operator.as_str() {
-            "q" => {
-                if stack.len() >= MAX_GSTATE_DEPTH {
-                    out.broken = true;
-                } else {
-                    stack.push(ctm);
-                }
-            }
-            "Q" => ctm = stack.pop().unwrap_or(ctm),
-            "cm" if a.len() == 6 => {
-                ctm = Mat([
-                    operand(a, 0),
-                    operand(a, 1),
-                    operand(a, 2),
-                    operand(a, 3),
-                    operand(a, 4),
-                    operand(a, 5),
-                ])
-                .then(ctm)
-            }
-            "BT" => {
-                tm = Mat::ID;
-                tlm = Mat::ID;
-            }
-            "Tf" if a.len() == 2 => {
-                font = a[0]
-                    .as_name()
-                    .ok()
-                    .and_then(|n| names.get(n))
-                    .map(|d| cache.index(doc, d, budget));
-                size = operand(a, 1);
-            }
-            "TL" => leading = operand(a, 0),
-            "Td" | "TD" if a.len() == 2 => {
-                if op.operator == "TD" {
-                    leading = -operand(a, 1);
-                }
-                tlm = Mat::translate(operand(a, 0), operand(a, 1)).then(tlm);
-                tm = tlm;
-            }
-            "Tm" if a.len() == 6 => {
-                tlm = Mat([
-                    operand(a, 0),
-                    operand(a, 1),
-                    operand(a, 2),
-                    operand(a, 3),
-                    operand(a, 4),
-                    operand(a, 5),
-                ]);
-                tm = tlm;
-            }
-            "T*" => {
-                tlm = Mat::translate(0.0, -leading).then(tlm);
-                tm = tlm;
-            }
-            "Tj" => {
-                if let Some(Object::String(b, _)) = a.first() {
-                    show!(b);
-                }
-            }
-            "'" | "\"" => {
-                tlm = Mat::translate(0.0, -leading).then(tlm);
-                tm = tlm;
-                if let Some(Object::String(b, _)) = a.last() {
-                    show!(b);
-                }
-            }
-            "TJ" => {
-                if let Some(Object::Array(items)) = a.first() {
-                    for item in items {
-                        match item {
-                            Object::String(b, _) => show!(b),
-                            Object::Integer(_) | Object::Real(_) => {
-                                let adj = -operand(std::slice::from_ref(item), 0) / 1000.0 * size;
-                                tm = Mat::translate(adj, 0.0).then(tm);
-                            }
-                            _ => {}
-                        }
-                        if out.broken {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        if out.broken {
-            break;
-        }
-    }
+    let res = Resources::of_page(doc, page_id);
+    let mut reader = PageReader {
+        doc,
+        cache,
+        budget,
+        out: PageGlyphs::default(),
+        seq: 0,
+        forms: 0,
+        gs: Gs {
+            ctm: Mat::ID,
+            font: None,
+            size: 0.0,
+            leading: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            stretch: 1.0,
+        },
+        stack: Vec::new(),
+        tm: Mat::ID,
+        tlm: Mat::ID,
+    };
+    reader.run(&content, &res, 0);
+    let mut out = reader.out;
     if out.broken {
-        out.glyphs = Vec::new();
-        out.unmeasured = Vec::new();
-        return out;
+        return PageGlyphs::BROKEN;
     }
     out.glyphs.sort_by(|a, b| a.cy.total_cmp(&b.cy));
-    out.unmeasured.sort_by(|a, b| a.1.total_cmp(&b.1));
     out
+}
+
+/// Letters a typesetter joined into one glyph, written apart so the words can be found again.
+fn unjoined(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB06}' => "st",
+        _ => return None,
+    })
 }
 
 /// The words under a markup annotation's quads, or `None` when they cannot be stated honestly.
@@ -1168,33 +1514,47 @@ fn text_under(page: &PageGlyphs, quads: &[[f64; 8]], work: &mut usize) -> Option
         let ys = [q[1], q[3], q[5], q[7]];
         let (minx, maxx) = (min_of(&xs), max_of(&xs));
         let (miny, maxy) = (min_of(&ys), max_of(&ys));
-        let runs = {
-            let from = page.unmeasured.partition_point(|r| r.1 < miny - 1.0);
-            let to = page.unmeasured.partition_point(|r| r.1 <= maxy + 1.0);
-            &page.unmeasured[from..to.max(from)]
-        };
         let line = {
             let from = page.glyphs.partition_point(|g| g.cy < miny);
             let to = page.glyphs.partition_point(|g| g.cy <= maxy);
             &page.glyphs[from..to.max(from)]
         };
-        let cost = runs.len() + line.len();
+        let cost = page.unread.len() + line.len();
         if cost > *work {
             *work = 0;
             return None;
         }
         *work -= cost;
-        // Text on this line in an unmeasurable font: refuse rather than guess.
-        if runs.iter().any(|&(x, _)| x <= maxx) {
+        // Text on this line that could not be read: refuse rather than guess.
+        if page
+            .unread
+            .iter()
+            .any(|u| u.crosses(minx, maxx, miny - 1.0, maxy + 1.0))
+        {
             return None;
         }
         let mut hit: Vec<&Glyph> = line
             .iter()
-            .filter(|g| g.cx >= minx && g.cx <= maxx)
+            .filter(|g| (minx..=maxx).contains(&g.cx()))
             .collect();
         hit.sort_by_key(|g| g.seq);
         out.push(' ');
-        out.extend(hit.iter().map(|g| g.ch));
+        let mut last: Option<&Glyph> = None;
+        for g in hit {
+            // Typesetters move the pen between words instead of drawing a space.
+            if let Some(p) = last {
+                let em = p.em.min(g.em).max(1.0);
+                let gap = g.x0 - p.x1;
+                if gap > WORD_GAP_EMS * em || gap < -LINE_BACK_EMS * em {
+                    out.push(' ');
+                }
+            }
+            match unjoined(g.ch) {
+                Some(letters) => out.push_str(letters),
+                None => out.push(g.ch),
+            }
+            last = Some(g);
+        }
         if out.len() > MAX_TEXT_BYTES * 2 {
             break;
         }
@@ -1721,6 +2081,60 @@ fn synthetic_pdf_in_catalog(
             .as_bytes(),
     );
     out
+}
+
+/// A one-page PDF 1.4 file whose content stream and resources are written by the caller, for
+/// the shapes typeset papers take. `resources` is the page's resource dictionary's entries;
+/// `objects` are numbered from 5, as `resources` and each other name them, and a stream among
+/// them is written with [`synthetic_stream`]. Hand-assembled, as [`synthetic_annotated_pdf`] is.
+#[cfg(any(test, feature = "internals"))]
+pub fn synthetic_typeset_pdf(
+    content: &str,
+    resources: &str,
+    objects: &[String],
+    annots: &[String],
+) -> Vec<u8> {
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+    ];
+    let first_annot = 5 + objects.len();
+    let refs: String = (0..annots.len())
+        .map(|i| format!("{} 0 R ", first_annot + i))
+        .collect();
+    bodies.push(format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {resources} >> \
+         /Contents 4 0 R /Annots [{refs}] >>"
+    ));
+    bodies.push(synthetic_stream("", content));
+    bodies.extend(objects.iter().cloned());
+    bodies.extend(annots.iter().map(|a| format!("<< /Type /Annot {a} >>")));
+    let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let count = offsets.len() + 1;
+    let xref_at = out.len();
+    out.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+    for off in &offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n")
+            .as_bytes(),
+    );
+    out
+}
+
+/// A stream object's body: `entries` in its dictionary beside its length, then `data`.
+#[cfg(any(test, feature = "internals"))]
+pub fn synthetic_stream(entries: &str, data: &str) -> String {
+    format!(
+        "<< {entries} /Length {} >>\nstream\n{data}\nendstream",
+        data.len() + 1
+    )
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ Copy one or more `.pdf` files here and
 one of them. `crates/engine/tests/real_pdfs.rs` reads them too
 and prints, for each, the identifiers it names and where, whether it states a
 title, and how many of its annotations were read and how many of those have no
-text; it is a measurement, offline, and asserts only that nothing panics.
+text, then each annotation's page, page label, kind, words and note, to be read
+against the page; it is a measurement, offline, and asserts only that nothing
+panics.
 Anything here except this README and `.gitkeep` is **gitignored**
 — your books never get committed.
 
