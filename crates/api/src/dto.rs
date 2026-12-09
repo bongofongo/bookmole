@@ -7810,7 +7810,8 @@ pub enum HostedLinkStageDto {
     /// Sync is on through this link: `RenewHostedLibrary` can work.
     Linked,
     /// Started here and not confirmed while the app waited (expired, refused, or forgotten by a
-    /// restart, since the polling secret is never stored): `StartHostedLink` again, for the same
+    /// restart, since the polling secret is never stored), or the site answered a renewal that
+    /// it no longer accepts this device's grant: `StartHostedLink` again, for the same
     /// library. A reader who confirmed the earlier code chooses the subscription already paying
     /// for this library.
     Unfinished,
@@ -7859,8 +7860,10 @@ pub struct HostedLinkAbandonedDto {
     /// until they undo it on `account_page`. Say so. `false` does not say the site lists
     /// nothing: a link confirmed there whose grant never reached this device is still listed.
     pub was_confirmed: bool,
-    /// The account page of the site the dropped link was at, or of the one this device stays
-    /// linked at; `null` when this device has no link and none was under way.
+    /// The account page of the site a link under way here was at: one dropped, or one this
+    /// device never finished (stage `unfinished`), which the reader may have confirmed on the
+    /// site. `null` when no link was under way, also for a library linked here, which
+    /// abandoning leaves as it was.
     pub account_page: Option<String>,
 }
 

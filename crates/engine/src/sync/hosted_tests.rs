@@ -755,18 +755,33 @@ async fn abandoning_a_link_forgets_it_and_says_whether_it_was_confirmed() {
     assert_ne!(started[1].0, started[2].0);
 }
 
-/// Abandoning names the account page whenever this device has a link: with nothing under way
-/// and the library linked, it drops nothing and still says where the link is undone.
+/// Abandoning names the account page whenever a link was under way here, also one left
+/// unfinished while the library syncs, which the reader may have confirmed on the site. With
+/// the library linked and nothing under way it names none and leaves the link as it was.
 #[tokio::test]
-async fn abandoning_with_the_library_linked_names_the_account_page_and_keeps_the_link() {
+async fn abandoning_names_the_account_page_of_an_unfinished_link_and_not_of_a_linked_one() {
     let h = Hosting::new();
     let (d, _) = keyed().await;
     linked(&d, &h).await;
     let abandoned = d.engine.abandon_hosted_link().await.unwrap();
     assert!(!abandoned.was_confirmed);
-    assert_eq!(abandoned.account_page, Some(format!("{}/account", h.url())));
+    assert_eq!(abandoned.account_page, None);
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
     assert!(renew(&d, &h).await.unwrap().entitled);
+
+    let d = device().await;
+    start(&d, &h).await.unwrap();
+    let d = super::engine_tests::reopen(d).await;
+    let free = TestServer::default();
+    d.engine
+        .create_sync_library_via(super::http::Origin::parse(SERVER).unwrap(), "Study", &free)
+        .await
+        .unwrap();
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Unfinished));
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!abandoned.was_confirmed);
+    assert_eq!(abandoned.account_page, Some(format!("{}/account", h.url())));
+    assert!(d.engine.sync_installed().await.unwrap());
 }
 
 /// The name given when a link is started is known while sync is off, before the library has a
