@@ -92,7 +92,7 @@ enum Cmd {
         #[arg(long, default_value = "last-modified")]
         sort: String,
     },
-    /// Show one book (selector: id, ISBN, or title fragment)
+    /// Show one book (selector: id, ISBN, @citation-key, or title fragment)
     Show { book: String },
     /// The chapter list, read from the epub we own
     Toc { book: String },
@@ -279,7 +279,7 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct ReflectArgs {
-    /// Book selector: id, ISBN, or title fragment
+    /// Book selector: id, ISBN, @citation-key, or title fragment
     book: String,
     /// Which reading, as `show` numbers them (default: the current one)
     #[arg(long)]
@@ -469,7 +469,7 @@ enum KoCmd {
     Link {
         /// A sidecar file or its .sdr directory
         path: PathBuf,
-        /// Book selector: id, ISBN, or title fragment
+        /// Book selector: id, ISBN, @citation-key, or title fragment
         book: String,
     },
     /// Show the state of every book on a mounted reader. Read-only

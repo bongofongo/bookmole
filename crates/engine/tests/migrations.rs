@@ -1692,34 +1692,67 @@ async fn highlight_vocabularies_open_without_losing_what_hangs_off_a_highlight()
     assert_eq!(after, (0, 0, None), "the foreign keys still act");
 }
 
-/// A table whose definition is not the one every library has keeps a constraint, and the
-/// migration then refuses to finish rather than leave a list half open.
+/// A table whose definition spells a list another way keeps it, and the migration then
+/// refuses to finish rather than leave a list half open: nothing of it stays.
 #[tokio::test]
 async fn a_highlights_table_that_keeps_a_list_refuses_the_migration() {
-    let mut conn = migrated_below(ANNOTATION_PLACES).await;
-    sqlx::raw_sql(
-        "PRAGMA writable_schema = ON;
-         UPDATE sqlite_master SET sql = replace(sql, 'CHECK (origin IN', 'CHECK (origin  IN')
-          WHERE name = 'highlights';
-         PRAGMA writable_schema = RESET;",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    let migration = MIGRATIONS
-        .iter()
-        .find(|m| m.version == ANNOTATION_PLACES)
+    for (written, respelled) in [
+        ("CHECK (origin IN", "CHECK (origin  IN"),
+        ("CHECK (origin IN", "CHECK(origin IN"),
+        ("CHECK (origin IN", "check (origin IN"),
+        ("CHECK (origin IN", "CHECK (\"origin\" IN"),
+        ("CHECK (pos_kind IN", "CHECK\n(pos_kind IN"),
+    ] {
+        let mut conn = migrated_below(ANNOTATION_PLACES).await;
+        sqlx::raw_sql(&format!(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = replace(sql, '{written}', '{respelled}')
+              WHERE name = 'highlights';
+             PRAGMA writable_schema = RESET;"
+        ))
+        .execute(&mut conn)
+        .await
         .unwrap();
-    assert!(conn.apply(migration).await.is_err());
-    let columns: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM pragma_table_info('highlights')")
-            .fetch_all(&mut conn)
+        let stored: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'highlights'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert!(stored.contains(respelled), "{respelled:?} was written");
+
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == ANNOTATION_PLACES)
+            .unwrap();
+        assert!(conn.apply(migration).await.is_err(), "{respelled:?}");
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('highlights')")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(
+            !columns.iter().any(|c| c == "mark" || c == "page_label"),
+            "{respelled:?}: a refused migration leaves nothing behind"
+        );
+        let after: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'highlights'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(after, stored, "{respelled:?}");
+        let writable: i64 = sqlx::query_scalar("PRAGMA writable_schema")
+            .fetch_one(&mut conn)
             .await
             .unwrap();
-    assert!(
-        !columns.iter().any(|c| c == "mark"),
-        "a refused migration leaves nothing behind"
-    );
+        assert_eq!(writable, 0, "{respelled:?}");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'highlight_vocabularies_opened'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "{respelled:?}");
+    }
 }
 
 /// The index is NOCASE and partial, so only a comparison written the same way searches it.

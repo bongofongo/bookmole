@@ -847,8 +847,9 @@ pub struct HighlightDto {
     /// the page's position in the file. Absent where the source gave no label.
     #[serde(default)]
     pub page_label: Option<String>,
-    /// What kind of mark it is; absent where the source did not say.
-    #[serde(default)]
+    /// What kind of mark it is; absent where the source did not say, or names a kind a client's
+    /// build is too old to read.
+    #[serde(default, deserialize_with = "known_or_none")]
     pub mark: Option<HighlightMarkDto>,
 }
 
@@ -6208,7 +6209,10 @@ impl CopyDto {
 wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     HighlightOriginDto <=> bookmole::HighlightOrigin {
-        Koreader, Preview, AppleBooks, Kindle, KindleApp, User, Other
+        Koreader, Preview, AppleBooks, Kindle, KindleApp, User,
+        /// An app a client's build is too old to name.
+        #[serde(other)]
+        Other
     }
 }
 

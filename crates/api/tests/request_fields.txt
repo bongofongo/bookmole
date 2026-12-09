@@ -276,3 +276,5 @@ DismissItemSuggestion id
 IdentifyPending
 HighlightPositions book_id
 CountBooksOfKind kind
+CitationKey book_id
+BooksCitedAs key

@@ -4,6 +4,17 @@
 /// The detail that holds an item's citation key: the CSL variable of that name.
 pub const FIELD: &str = "citation-key";
 
+/// Whether `field` is another spelling of [`FIELD`] (`Citation-Key`, `citation_key`,
+/// `citationkey`): a detail under such a name would hold a key nothing checks or finds.
+pub fn is_near_field_name(field: &str) -> bool {
+    let letters: String = field
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    field != FIELD && letters == "citationkey"
+}
+
 /// The longest citation key accepted, in bytes.
 pub const MAX_LEN: usize = 128;
 

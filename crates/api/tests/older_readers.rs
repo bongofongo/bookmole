@@ -381,3 +381,59 @@ fn whether_a_lookup_asked_anyone_is_ignored_by_an_older_reader_and_false_from_an
         serde_json::from_str(r#"{"results":[],"warnings":[]}"#).unwrap();
     assert!(!from_older.none_asked);
 }
+
+#[test]
+fn a_highlights_page_label_and_mark_are_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{HighlightDto, HighlightMarkDto};
+    #[derive(Deserialize)]
+    struct Before {
+        id: i64,
+        text: String,
+    }
+    let older_answer = serde_json::json!({
+        "id": 3, "book_id": 1, "text": "Marked in Middlemarch.", "source": "preview",
+        "created_at": 0,
+    });
+    let from_older: HighlightDto = serde_json::from_value(older_answer.clone()).unwrap();
+    assert_eq!(from_older.page_label, None);
+    assert_eq!(from_older.mark, None);
+
+    let newer = HighlightDto {
+        page_label: Some("xiv".into()),
+        mark: Some(HighlightMarkDto::Underline),
+        ..from_older
+    };
+    let json = serde_json::to_value(&newer).unwrap();
+    assert_eq!(json["page_label"], "xiv");
+    assert_eq!(json["mark"], "underline");
+    let read: Before = older(&newer);
+    assert_eq!((read.id, read.text.as_str()), (3, "Marked in Middlemarch."));
+    assert_eq!(serde_json::from_value::<HighlightDto>(json).unwrap(), newer);
+
+    let mut unknown = older_answer;
+    unknown["mark"] = "squiggle".into();
+    unknown["page_label"] = "A-3".into();
+    let read: HighlightDto = serde_json::from_value(unknown).unwrap();
+    assert_eq!(
+        read.mark, None,
+        "a kind of mark a client does not know reads as none"
+    );
+    assert_eq!(read.page_label.as_deref(), Some("A-3"));
+}
+
+#[test]
+fn an_app_a_client_does_not_know_reads_as_other() {
+    use bookmole_api::{HighlightOriginDto, HighlightOriginFactDto};
+    let fact: HighlightOriginFactDto = serde_json::from_value(serde_json::json!({
+        "highlight_id": 3,
+        "origin": "zotero",
+        "on_this_computer": false,
+        "text_unavailable": false,
+    }))
+    .unwrap();
+    assert_eq!(fact.origin, HighlightOriginDto::Other);
+    assert_eq!(
+        serde_json::from_str::<HighlightOriginDto>(r#""preview""#).unwrap(),
+        HighlightOriginDto::Preview
+    );
+}

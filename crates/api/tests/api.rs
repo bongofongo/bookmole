@@ -5516,3 +5516,58 @@ async fn highlight_positions_say_where_each_mark_sits() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 }
+
+/// A citation key is given as a detail, read back by itself, and finds its book, with or
+/// without the `@` and whatever its case; a key no book holds, or text that could not be a key,
+/// finds none. The typed methods and `dispatch` agree.
+#[tokio::test]
+async fn a_book_is_found_by_its_citation_key() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    assert_eq!(api.citation_key(id).await.unwrap(), None);
+    api.set_item_field(id, "citation-key", "@Eliot1871")
+        .await
+        .unwrap();
+
+    match ok(api.dispatch(Request::CitationKey { book_id: id }).await) {
+        Response::CitationKey(key) => {
+            assert_eq!(key.as_deref(), Some("Eliot1871"));
+            assert_eq!(key, api.citation_key(id).await.unwrap());
+        }
+        other => panic!("{other:?}"),
+    }
+    for asked in ["eliot1871", "@ELIOT1871"] {
+        match ok(api
+            .dispatch(Request::BooksCitedAs { key: asked.into() })
+            .await)
+        {
+            Response::Books(found) => {
+                assert_eq!(found, api.books_cited_as(asked).await.unwrap());
+                assert_eq!(found.iter().map(|b| b.id).collect::<Vec<_>>(), [Some(id)]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    for asked in ["eliot187", "not a key", ""] {
+        assert!(
+            api.books_cited_as(asked).await.unwrap().is_empty(),
+            "{asked:?}"
+        );
+    }
+    let by_selector = api.resolve_books("@eliot1871").await.unwrap();
+    assert_eq!(
+        by_selector.iter().map(|b| b.id).collect::<Vec<_>>(),
+        [Some(id)]
+    );
+
+    let err = api
+        .set_item_field(id, "Citation-Key", "anything at all")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert_eq!(
+        api.citation_key(9999).await.unwrap(),
+        None,
+        "a book that is not there has no key"
+    );
+}

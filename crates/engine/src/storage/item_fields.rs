@@ -250,6 +250,12 @@ pub(super) async fn set_field_in(
             "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
         )));
     }
+    if crate::citekey::is_near_field_name(field) {
+        return Err(EngineError::InvalidInput(format!(
+            "a citation key is the detail named {}",
+            crate::citekey::FIELD
+        )));
+    }
     let key;
     let value = if field == crate::citekey::FIELD {
         key = crate::citekey::normalise(value).ok_or_else(|| {
@@ -376,6 +382,21 @@ mod tests {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
         let id = book(&s).await;
         assert_eq!(s.citation_key(id).await.unwrap(), None);
+        for near in [
+            "Citation-Key",
+            "CITATION-KEY",
+            "citation_key",
+            "citation key",
+        ] {
+            assert!(
+                matches!(
+                    s.set_item_field(id, near, "eliot1871", Source::User).await,
+                    Err(EngineError::InvalidInput(_))
+                ),
+                "{near}"
+            );
+        }
+        assert!(s.item_fields(id).await.unwrap().is_empty());
         for refused in ["eliot 1871", "eliot1871.", "{eliot}", ""] {
             assert!(matches!(
                 s.set_item_field(id, crate::citekey::FIELD, refused, Source::User)

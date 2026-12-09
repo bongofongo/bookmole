@@ -2650,6 +2650,8 @@ impl Api {
             R::CountBooksOfKind { kind } => {
                 Response::Count(self.count_books_of_kind(kind.as_deref()).await?)
             }
+            R::CitationKey { book_id } => Response::CitationKey(self.citation_key(book_id).await?),
+            R::BooksCitedAs { key } => Response::Books(self.books_cited_as(&key).await?),
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2711,6 +2713,14 @@ impl Api {
 
     pub async fn count_books_of_kind(&self, kind: Option<&str>) -> ApiResult<i64> {
         Ok(self.engine.count_books(&of_kind(kind)).await?)
+    }
+
+    pub async fn citation_key(&self, book_id: i64) -> ApiResult<Option<String>> {
+        Ok(self.engine.citation_key(book_id).await?)
+    }
+
+    pub async fn books_cited_as(&self, key: &str) -> ApiResult<Vec<BookDto>> {
+        Ok(map(self.engine.books_cited_as(key).await?))
     }
 
     pub async fn item_suggestions(&self, book_id: i64) -> ApiResult<Vec<ItemSuggestionDto>> {
@@ -3518,7 +3528,9 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::DismissItemSuggestion { .. }
         | R::IdentifyPending
         | R::HighlightPositions { .. }
-        | R::CountBooksOfKind { .. } => 8,
+        | R::CountBooksOfKind { .. }
+        | R::CitationKey { .. }
+        | R::BooksCitedAs { .. } => 8,
     }
 }
 

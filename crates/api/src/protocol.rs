@@ -1482,9 +1482,10 @@ pub enum Request {
     ItemIdentifiers {
         book_id: i64,
     },
-    /// The reader gives a book an identifier (`doi` or `arxiv`, in any form the scheme reads),
-    /// and it joins the books holding it whose titles agree. Answered with `Id`: the book that
-    /// holds it now, which may not be `book_id`.
+    /// The reader gives a book an identifier, in any form its scheme reads. A `doi` or `arxiv`
+    /// joins the books holding it whose titles agree; a `zotero` item id names one item in one
+    /// Zotero library and joins nothing. Answered with `Id`: the book that holds it now, which
+    /// may not be `book_id`.
     LinkItemIdentifier {
         book_id: i64,
         scheme: String,
@@ -1549,6 +1550,16 @@ pub enum Request {
     CountBooksOfKind {
         #[serde(default)]
         kind: Option<String>,
+    },
+    /// A book's citation key, the detail named `citation-key`. Answered with `CitationKey`.
+    CitationKey {
+        book_id: i64,
+    },
+    /// The books in the library a citation key names, compared without case and with or without
+    /// a leading `@`, in id order: none where no book holds it or it could not be a key, more
+    /// than one where two devices each gave the key before they synced. Answered with `Books`.
+    BooksCitedAs {
+        key: String,
     },
 }
 
@@ -1755,6 +1766,8 @@ pub enum Response {
     ItemSuggestions(Vec<ItemSuggestionDto>),
     IdentifyReport(IdentifyReportDto),
     HighlightPositions(Vec<HighlightPositionDto>),
+    /// `null` where the book has no citation key.
+    CitationKey(Option<String>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.
