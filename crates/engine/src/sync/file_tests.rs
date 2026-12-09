@@ -280,9 +280,17 @@ async fn a_download_cut_mid_file_resumes_from_what_arrived() {
         }
     );
     assert_eq!(only_file(&b, book).await.presence, Presence::NotHere);
+    let cut = b.engine.sync_arrivals();
 
-    let carried = sync(&b, &server).await.files.unwrap();
+    let carried = sync(&b, &server).await;
+    assert!(!carried.received, "{carried:?}");
+    let carried = carried.files.unwrap();
     assert!(carried.fetched && !carried.waiting, "{carried:?}");
+    assert_ne!(
+        b.engine.sync_arrivals().mark,
+        cut.mark,
+        "a file that arrived moves the mark, with no row arriving"
+    );
     assert_eq!(
         server.count("chunk down"),
         3,
@@ -291,6 +299,50 @@ async fn a_download_cut_mid_file_resumes_from_what_arrived() {
     let here = only_file(&b, book).await;
     assert_eq!(here.presence, Presence::Present);
     assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), bytes);
+}
+
+/// A sync's pass ends a download and then cannot read where its files stand: it cannot say
+/// which file was fetched, but the mark has moved, since the file is here to be shown.
+#[tokio::test]
+async fn a_file_fetched_by_a_pass_that_then_cannot_read_its_queues_moves_the_mark() {
+    let (server, a, b) = pair().await;
+    let bytes = bytes_of(TWO_CHUNKS);
+    let (book, file) = shared(&server, &a, &b, &bytes).await;
+    server.drop_at("chunk down", 2);
+    assert!(matches!(
+        fetch(&b, &server, file).await,
+        FetchOutcome::Waiting { .. }
+    ));
+    let before = b.engine.sync_arrivals();
+    let fails = &b.engine.sync.fail_statuses_after_transfer;
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let carried = sync(&b, &server).await;
+    assert!(!carried.received, "{carried:?}");
+    let files = carried.files.unwrap();
+    assert!(files.failed.is_some() && !files.fetched, "{files:?}");
+    assert!(
+        !fails.load(std::sync::atomic::Ordering::SeqCst),
+        "the pass came to where it fails"
+    );
+    let here = only_file(&b, book).await;
+    assert_eq!(here.presence, Presence::Present);
+    assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), bytes);
+    assert_ne!(b.engine.sync_arrivals().mark, before.mark);
+}
+
+/// A file the reader asked for moves the mark when it arrives: pages other than the one that
+/// asked show whether it is here.
+#[tokio::test]
+async fn a_file_fetched_because_the_reader_asked_moves_the_mark() {
+    let (server, a, b) = pair().await;
+    let (_book, file) = shared(&server, &a, &b, &bytes_of(4096)).await;
+    let before = b.engine.sync_arrivals();
+    assert!(matches!(
+        fetch(&b, &server, file).await,
+        FetchOutcome::Here(_)
+    ));
+    assert_ne!(b.engine.sync_arrivals().mark, before.mark);
 }
 
 #[tokio::test]

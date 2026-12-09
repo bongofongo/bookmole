@@ -1028,9 +1028,16 @@ async fn a_cover_named_here_whose_file_was_lost_is_fetched_again() {
     std::fs::remove_file(&path).unwrap();
 
     a.engine.clear_book_cover(book_on(&a).await).await.unwrap();
+    let before = a.engine.sync_arrivals();
     let got = sync(&a, &server).await;
+    assert!(!got.received, "{got:?}");
     assert!(got.covers.unwrap().fetched);
     assert_eq!(shown(&a).await, Some(from_file));
+    assert_ne!(
+        a.engine.sync_arrivals().mark,
+        before.mark,
+        "a cover that arrived moves the mark, with no row arriving"
+    );
 }
 
 /// A book of `title` on `d` with a cover from its file and one the reader chose.

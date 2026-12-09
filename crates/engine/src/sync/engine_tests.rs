@@ -2255,7 +2255,7 @@ async fn run_on(d: &Device, sql: &str, id: i64) {
 /// Another device makes a note into a reflection, which waits on `a` behind `a`'s own
 /// reflection on the same reading, until the reader on `a` makes theirs a plain note and edits
 /// the waiting one. Returns the waiting note's id on `a`; nothing on `a` is collected since.
-async fn a_reflection_freed_here(server: &TestServer) -> (Device, i64) {
+pub(super) async fn a_reflection_freed_here(server: &TestServer) -> (Device, i64) {
     let (a, b) = (device().await, device().await);
     let code = create(&a, server).await;
     join(&b, server, &code).await;
