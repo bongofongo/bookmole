@@ -63,6 +63,54 @@ impl Device {
         out(self.command(args).output().unwrap())
     }
 
+    /// `run` with another build of `bookmole`.
+    fn run_on(&self, bin: &std::path::Path, args: &[&str]) -> Out {
+        let mut cmd = sandbox::command_of(bin, self.root.path());
+        for proxy in PROXIES {
+            cmd.env_remove(proxy);
+        }
+        let got = out(cmd
+            .arg("--data-dir")
+            .arg(self.data_dir())
+            .args(args)
+            .output()
+            .unwrap());
+        assert!(
+            got.ok,
+            "`{} {}` failed\n{}",
+            bin.display(),
+            args.join(" "),
+            got.text()
+        );
+        got
+    }
+
+    /// `try_run_with_stdin` with another build of `bookmole`.
+    fn run_on_with_stdin(&self, bin: &std::path::Path, args: &[&str], stdin: &str) -> Out {
+        let mut cmd = sandbox::command_of(bin, self.root.path());
+        for proxy in PROXIES {
+            cmd.env_remove(proxy);
+        }
+        let mut child = cmd
+            .arg("--data-dir")
+            .arg(self.data_dir())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let got = out(child.wait_with_output().unwrap());
+        assert!(got.ok, "`{}` failed\n{}", args.join(" "), got.text());
+        got
+    }
+
     fn run(&self, args: &[&str]) -> Out {
         let out = self.try_run(args);
         assert!(
@@ -1022,4 +1070,101 @@ fn sync_link_keeps_a_grant_it_could_not_store_yet() {
         assert!(linked.stderr.contains("kept"), "{}", linked.text());
     }
     assert_eq!(server.devices(), 1);
+}
+
+/// A `bookmole` built on the sync kernel this build replaced, named by `BOOKMOLE_OLDER_BIN`.
+fn older_build() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("BOOKMOLE_OLDER_BIN")
+            .expect("BOOKMOLE_OLDER_BIN names a bookmole built on the earlier kernel"),
+    )
+}
+
+/// A device on a build of the sync kernel this one replaced, and devices on this build, sync one
+/// library both ways; a library the older build synced opens on this one, and its first sync
+/// there sends and brings nothing. Run by hand when the kernel moves, with `BOOKMOLE_OLDER_BIN`
+/// naming a `bookmole` built before the move:
+/// `cargo test -p bookmole-cli --test sync -- --ignored built_on_the_earlier_kernel`.
+#[test]
+#[ignore = "needs BOOKMOLE_OLDER_BIN, a bookmole built on the earlier sync kernel"]
+fn a_device_built_on_the_earlier_kernel_and_one_built_on_this_sync_both_ways() {
+    let older = older_build();
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (old, new, upgraded) = (Device::new(), Device::new(), Device::new());
+    let export = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../engine/tests/fixtures/goodreads/recorded/library-export.csv");
+    old.run_on(&older, &["goodreads", "import", export.to_str().unwrap()]);
+    let code = the_code(&old.run_on(&older, &["sync", "create", &url, "--label", "Older"]));
+    old.run_on(&older, &["sync", "now"]);
+    upgraded.run_on_with_stdin(
+        &older,
+        &["sync", "join", &url, "--label", "Upgraded"],
+        &format!("{code}\n"),
+    );
+    upgraded.run_on(&older, &["sync", "now"]);
+    let joined = new.try_run_with_stdin(
+        &["sync", "join", &url, "--label", "Newer"],
+        &format!("{code}\n"),
+    );
+    assert!(joined.ok, "{}", joined.text());
+    new.run(&["sync", "now"]);
+    let titles = new.titles();
+    assert_eq!(titles.len(), 5, "{titles:?}");
+    assert!(titles.contains(&"Middlemarch".to_string()), "{titles:?}");
+
+    // From this build to the older one, and back.
+    new.run(&["set", "Middlemarch", "--page-count", "900"]);
+    new.run(&["sync", "now"]);
+    old.run_on(&older, &["sync", "now"]);
+    let shown = old.run_on(&older, &["show", "Middlemarch"]);
+    assert!(shown.stdout.contains("900"), "{}", shown.text());
+    old.run_on(&older, &["set", "The Moonstone", "--page-count", "530"]);
+    old.run_on(&older, &["sync", "now"]);
+    new.run(&["sync", "now"]);
+    assert_eq!(new.page_count("The Moonstone"), Some(530));
+    assert_eq!(new.page_count("Middlemarch"), Some(900));
+
+    // The older build's library, synced to here, opens on this build and sends nothing.
+    upgraded.run_on(&older, &["sync", "now"]);
+    let before = server.log_len();
+    let first = upgraded.run(&["sync", "now"]);
+    assert_eq!(
+        first.stdout,
+        "nothing to send or bring in.\n",
+        "{}",
+        first.text()
+    );
+    assert_eq!(
+        server.log_len(),
+        before,
+        "the first sync on this build sent"
+    );
+    assert_eq!(upgraded.titles(), titles);
+    assert_eq!(upgraded.page_count("Middlemarch"), Some(900));
+    assert_eq!(upgraded.page_count("The Moonstone"), Some(530));
+
+    // The upgraded library and the older build go on both ways.
+    upgraded.run(&["set", "Kokoro", "--page-count", "248"]);
+    upgraded.run(&["sync", "now"]);
+    old.run_on(&older, &["sync", "now"]);
+    let shown = old.run_on(&older, &["show", "Kokoro"]);
+    assert!(shown.stdout.contains("248"), "{}", shown.text());
+    old.run_on(
+        &older,
+        &["set", "Crime and Punishment", "--page-count", "560"],
+    );
+    old.run_on(&older, &["sync", "now"]);
+    for d in [&upgraded, &new] {
+        d.run(&["sync", "now"]);
+        assert_eq!(d.page_count("Crime and Punishment"), Some(560));
+        assert_eq!(d.page_count("Kokoro"), Some(248));
+    }
+    for d in [&upgraded, &new] {
+        let settled = d.run(&["sync", "now"]);
+        assert_eq!(settled.stdout, "nothing to send or bring in.\n");
+    }
+    let settled = old.run_on(&older, &["sync", "now"]);
+    assert_eq!(settled.stdout, "nothing to send or bring in.\n");
 }
