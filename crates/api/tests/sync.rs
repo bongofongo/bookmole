@@ -1468,6 +1468,49 @@ async fn sync_if_due_runs_once_and_then_says_when() {
     assert!(!automatic && next_at.is_none());
 }
 
+/// A frontend learns that a sync brought something in from a mark that moved, also when it was
+/// not the one that asked for the sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_arrivals_mark_crosses_the_wire_and_moves_when_rows_arrive() {
+    use bookmole_api::SyncArrivalsDto;
+
+    let arrivals = async |d: &Device| match wire(d, Request::SyncArrivals).await.unwrap() {
+        Response::SyncArrivals(arrivals) => arrivals,
+        other => panic!("{other:?}"),
+    };
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    assert_eq!(
+        arrivals(&a).await,
+        SyncArrivalsDto {
+            mark: None,
+            at: None
+        }
+    );
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+    let before = arrivals(&b).await;
+
+    save(&a, "Middlemarch", "9780141439549").await;
+    a.api.sync_now().await.unwrap();
+    assert_eq!(arrivals(&b).await, before);
+    assert!(b.api.sync_now().await.unwrap().received);
+    let after = arrivals(&b).await;
+    assert!(after.mark.is_some() && after.mark != before.mark);
+    assert_eq!(after, b.api.sync_arrivals());
+    b.api.sync_now().await.unwrap();
+    assert_eq!(arrivals(&b).await, after);
+}
+
 /// A hosted link across the seam: the frontend gets the code and the page, polls until linked,
 /// is answered the recovery code, and renews through the link; no polling code, grant or token
 /// crosses the wire, and each refusal arrives as its own code.

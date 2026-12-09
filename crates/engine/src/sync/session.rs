@@ -1176,6 +1176,12 @@ impl Engine {
         let (rows, identity, transport) = rows?;
         let mut outcome = rows?;
         let moved = self.move_files(&transport, &identity).await;
+        if [&moved.books, &moved.covers]
+            .iter()
+            .any(|files| files.as_ref().is_some_and(|f| f.fetched))
+        {
+            report::arrived(self.data_dir());
+        }
         outcome.files = moved.books;
         outcome.covers = moved.covers;
         Box::pin(self.keep_told(&mut outcome)).await;
@@ -1222,6 +1228,9 @@ impl Engine {
         };
         if result.is_ok() {
             held.last = Some((receiver.held, std::time::Instant::now()));
+        }
+        if receiver.wrote || result.as_ref().is_ok_and(shows_something_new) {
+            report::arrived(self.data_dir());
         }
         self.keep_report(result.as_ref().ok());
         let mut problem = self
@@ -1488,6 +1497,7 @@ impl Engine {
                 let prepared = prepare(conn.get(), &replica, receiver).await?;
                 receiver.held += began.elapsed();
                 prepared_wrote |= !prepared.touched.is_empty();
+                receiver.wrote |= prepared_wrote;
                 prepared_too_large = prepared.too_large;
                 fongo_sync_client::sync_with(
                     conn.get(),
@@ -1694,6 +1704,13 @@ impl Engine {
 }
 
 impl Engine {
+    /// A mark that changes whenever a sync wrote here something a page shows, whichever process
+    /// ran it, kept across restarts: a frontend that loaded its pages at one mark loads them
+    /// again when it reads another. Reads one small file and never waits for a sync.
+    pub fn sync_arrivals(&self) -> super::SyncArrivals {
+        report::arrivals(self.data_dir())
+    }
+
     /// The conflicts of every apply of one [`Engine::sync_now`], and of failed syncs before it,
     /// merged as one sync merges those of its applies: each looked up as the sync left it, and a
     /// local edit reported again by a later apply counted once, with the later remote change.
@@ -1909,6 +1926,18 @@ fn held_for_size(mut held: Vec<TooLarge>, by_sync: &[TooLarge]) -> Vec<TooLarge>
         }
     }
     held
+}
+
+/// Whether a sync's rows left a page showing something it did not before.
+fn shows_something_new(outcome: &SyncOutcome) -> bool {
+    outcome.received
+        || !outcome.removed_for_good.is_empty()
+        || !outcome.removed_elsewhere.is_empty()
+        || !outcome.late_work_moved.is_empty()
+        || outcome
+            .note_files
+            .as_ref()
+            .is_some_and(|files| !files.written.is_empty())
 }
 
 fn add(outcome: &mut SyncOutcome, report: SyncReport) {
