@@ -10,7 +10,7 @@ const BIN_ENV: &str = concat!("CARGO_BIN", "_EXE_");
 const SPAWN: &str = concat!("Command", "::new");
 
 // Tests that start a program other than a workspace binary; each opens no library.
-const OTHER_PROGRAMS: &[&str] = &["api/tests/dependencies.rs"];
+const OTHER_PROGRAMS: &[&str] = &["api/tests/dependencies.rs", "cli/tests/recipes.rs"];
 
 fn workspace_crates() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
