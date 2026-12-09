@@ -591,7 +591,7 @@ impl<'a> TextSink<'a> for LineSink<'a, '_> {
         }
     }
 
-    fn done(&self, operations: usize) -> bool {
+    fn done(&mut self, operations: usize) -> bool {
         self.lines.full || operations > MAX_PAGE_OPERATIONS
     }
 }

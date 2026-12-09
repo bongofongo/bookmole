@@ -6,7 +6,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use lopdf::content::Content;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 
 use crate::copies::PlaceKind;
@@ -16,12 +15,18 @@ use crate::highlight_origin::{
     HighlightImportSummary, HighlightMark, HighlightOrigin, IdentityScope, ImportedHighlight,
     ImportedOutcome, PosKind,
 };
+use crate::pdf_content::ContentOps;
 use crate::storage::Storage;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
-/// Most one page's content may inflate to; `Content::decode` holds every operation in memory.
+/// Most one content stream, a page's or a form's, may inflate to.
 pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+/// Most content one page may inflate, its own and every form's it draws, each time it is drawn.
+/// The streams of a chain of forms are held at once, so this also bounds what a page holds.
+pub(crate) const MAX_PAGE_TOTAL_CONTENT_BYTES: usize = 32 * 1024 * 1024;
+/// Operations read of one page, across its forms, when the words under its marks are wanted.
+const MAX_MARK_PAGE_OPERATIONS: usize = 4_000_000;
 /// Most content one file may inflate across pages; pages may share a stream and each decodes it
 /// again.
 const MAX_FILE_CONTENT_BYTES: usize = 128 * 1024 * 1024;
@@ -33,13 +38,19 @@ const MAX_QUADS: usize = 256;
 const MAX_FILE_QUADS: usize = 50_000;
 const MAX_GLYPHS: usize = 400_000;
 const MAX_UNMEASURED: usize = 100_000;
+/// Forms left unread on one page whose boxes are kept; past it the whole page is unknown.
+const MAX_SKIPPED_FORMS: usize = 4096;
 pub(crate) const MAX_GSTATE_DEPTH: usize = 256;
 /// Forms inside forms; a deeper chain is a loop.
 pub(crate) const MAX_FORM_DEPTH: usize = 8;
-/// Forms one page may draw, counting each time one is drawn.
-pub(crate) const MAX_PAGE_FORMS: usize = 1024;
+/// Forms one page may draw, counting each time one is drawn. What they inflate is bounded by
+/// [`MAX_PAGE_TOTAL_CONTENT_BYTES`]; this bounds forms that draw nothing.
+pub(crate) const MAX_PAGE_FORMS: usize = 16_384;
 const MAX_FORM_FONTS: usize = 4096;
+/// Widths a composite font lists glyph by glyph.
 const MAX_GLYPH_WIDTHS: usize = 65_536;
+/// Entries read of a composite font's `/W`, and so the runs of glyphs it gives one width.
+const MAX_WIDTH_ENTRIES: usize = 65_536;
 /// A move of the pen along the line wider than this share of the font's size is a space between
 /// words: a typeset space is a fifth of it at its tightest, a kern well under a tenth.
 const WORD_GAP_EMS: f64 = 0.15;
@@ -137,8 +148,9 @@ pub struct PdfAnnotation {
 pub struct PdfScan {
     pub annotations: Vec<PdfAnnotation>,
     pub unparsed: usize,
-    /// A cap was reached or a page could not be fully read. With `unparsed`, read by
-    /// [`PdfScan::is_complete`].
+    /// A mark may be missing from `annotations`, or a file-wide cap was reached. Words that
+    /// could not be read under a mark do not set it: the mark is listed, with no `text`. With
+    /// `unparsed`, read by [`PdfScan::is_complete`].
     pub truncated: bool,
 }
 
@@ -286,7 +298,6 @@ fn scan_document(doc: &Document) -> PdfScan {
             let text = if kind.is_markup() && !quads.is_empty() {
                 let g = glyphs
                     .get_or_insert_with(|| page_glyphs(doc, page_id, &mut fonts, &mut budget));
-                scan.truncated |= g.broken;
                 text_under(g, &quads, &mut budget.work)
             } else {
                 None
@@ -747,10 +758,15 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
 }
 
 struct Glyph {
-    /// Where the glyph starts and ends along the line.
-    x0: f64,
-    x1: f64,
+    /// The middle of the glyph's body on the page.
+    cx: f64,
     cy: f64,
+    /// Where the pen is before and after it. Text runs whichever way its matrix turns it, so
+    /// a gap is measured from one glyph's `end` to the next one's `start` along `dir`.
+    start: (f64, f64),
+    end: (f64, f64),
+    /// The unit direction the pen moves in.
+    dir: (f32, f32),
     /// The font's size on the page.
     em: f64,
     /// Order in the content stream, which is reading order within a line.
@@ -758,10 +774,11 @@ struct Glyph {
     ch: char,
 }
 
-impl Glyph {
-    fn cx(&self) -> f64 {
-        f64::midpoint(self.x0, self.x1)
-    }
+/// Whether `ch` belongs to a script written right to left. Its glyphs are drawn in an order
+/// this module cannot turn back into reading order, so a mark over them states no words.
+fn right_to_left(ch: char) -> bool {
+    matches!(u32::from(ch),
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x1_0800..=0x1_0FFF | 0x1_E800..=0x1_EFFF)
 }
 
 /// Text whose words are not known: where it starts, and the unit direction it runs in.
@@ -796,7 +813,10 @@ struct PageGlyphs {
     /// Sorted by `cy`.
     glyphs: Vec<Glyph>,
     unread: Vec<Unread>,
-    /// Some of the page's words were not read, so none of its quads can claim all of theirs.
+    /// Boxes inside which a form drew that was not read. A mark touching one states no words;
+    /// the rest of the page is read as it stands.
+    skipped: Vec<[f64; 4]>,
+    /// Words anywhere on the page may be missing, so none of its quads can claim all of theirs.
     broken: bool,
 }
 
@@ -804,6 +824,7 @@ impl PageGlyphs {
     const BROKEN: PageGlyphs = PageGlyphs {
         glyphs: Vec::new(),
         unread: Vec::new(),
+        skipped: Vec::new(),
         broken: true,
     };
 }
@@ -880,9 +901,11 @@ pub(crate) enum Widths {
         widths: Vec<f64>,
         missing: f64,
     },
-    /// A composite font's widths by glyph number.
+    /// A composite font's widths by glyph number: those listed one by one, and the runs of
+    /// glyphs given one width, sorted and apart from one another.
     ByGlyph {
-        widths: HashMap<u32, f64>,
+        listed: HashMap<u32, f64>,
+        ranges: Vec<(u32, u32, f64)>,
         missing: f64,
     },
 }
@@ -896,13 +919,34 @@ impl Widths {
                 widths,
                 missing,
             } => {
-                let i = i64::from(code) - first;
-                usize::try_from(i)
-                    .ok()
+                // `/FirstChar` is whatever the file says, as far from the code as it likes.
+                i64::from(code)
+                    .checked_sub(*first)
+                    .and_then(|i| usize::try_from(i).ok())
                     .and_then(|i| widths.get(i).copied())
                     .unwrap_or(*missing)
             }
-            Widths::ByGlyph { widths, missing } => widths.get(&code).copied().unwrap_or(*missing),
+            Widths::ByGlyph {
+                listed,
+                ranges,
+                missing,
+            } => listed.get(&code).copied().unwrap_or_else(|| {
+                let after = ranges.partition_point(|r| r.0 <= code);
+                match after.checked_sub(1).map(|i| ranges[i]) {
+                    Some((_, last, w)) if code <= last => w,
+                    _ => *missing,
+                }
+            }),
+        }
+    }
+
+    /// Widths held, however many glyphs they cover.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        match self {
+            Widths::Fixed(_) => 1,
+            Widths::Table { widths, .. } => widths.len(),
+            Widths::ByGlyph { listed, ranges, .. } => listed.len() + ranges.len(),
         }
     }
 }
@@ -948,37 +992,185 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
     let Some(widths) = widths else {
         return FontInfo::UNMEASURED;
     };
-    // A font that names no encoding and no map to Unicode reads as its program says, and a
-    // program that cannot be read says nothing: its codes are not guessed.
-    if !wide && !dict.has(b"Encoding") && !dict.has(b"ToUnicode") {
-        match crate::type1::built_in_encoding(doc, dict, budget) {
-            crate::type1::BuiltIn::Table(table) => {
-                return FontInfo {
-                    reads: Some(Reads::Table(table)),
-                    widths: Some(widths),
-                    wide,
-                };
+    let reads = if wide {
+        match probed_encoding(doc, dict, budget) {
+            Ok(Some(e @ lopdf::Encoding::UnicodeMapEncoding(_))) => Some(Reads::Encoding(e)),
+            _ => None,
+        }
+    } else {
+        simple_reads(doc, dict, budget)
+    };
+    match reads {
+        Some(reads) => FontInfo {
+            reads: Some(reads),
+            widths: Some(widths),
+            wide,
+        },
+        None => FontInfo::UNMEASURED,
+    }
+}
+
+/// Entries read of an encoding's `/Differences`: 256 codes, each with a number before it.
+const MAX_DIFFERENCES: usize = 512;
+
+type CodeTable = Box<[Option<char>; 256]>;
+
+/// The table lopdf keeps for a named encoding, read out through a font that names only it.
+fn named_table(name: &[u8]) -> Option<CodeTable> {
+    if !matches!(
+        name,
+        b"StandardEncoding" | b"WinAnsiEncoding" | b"MacRomanEncoding" | b"MacExpertEncoding"
+    ) {
+        return None;
+    }
+    let doc = Document::new();
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Encoding", Object::Name(name.to_vec()));
+    let Ok(encoding @ lopdf::Encoding::OneByteEncoding(_)) = font.get_font_encoding(&doc) else {
+        return None;
+    };
+    let mut table: CodeTable = Box::new([None; 256]);
+    let mut one = String::new();
+    for code in 0..=255u8 {
+        one.clear();
+        if encoding.write_to_string(&[code], &mut one).is_ok() {
+            let mut chars = one.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                table[usize::from(code)] = Some(ch);
             }
-            crate::type1::BuiltIn::Unread => return FontInfo::UNMEASURED,
-            crate::type1::BuiltIn::Standard => {}
         }
     }
-    match probed_encoding(doc, dict, budget) {
-        Ok(Some(encoding))
-            if !wide || matches!(encoding, lopdf::Encoding::UnicodeMapEncoding(_)) =>
-        {
-            FontInfo {
-                reads: Some(Reads::Encoding(encoding)),
-                widths: Some(widths),
-                wide,
+    Some(table)
+}
+
+/// The character a glyph name stands for, from this crate's names and then from lopdf's list,
+/// asked through an encoding that names only that glyph. `None` for a name neither knows.
+fn named_glyph(name: &[u8]) -> Option<char> {
+    if let Some(ch) = crate::type1::glyph_char(name) {
+        return Some(ch);
+    }
+    let doc = Document::new();
+    let mut encoding = Dictionary::new();
+    encoding.set("Type", Object::Name(b"Encoding".to_vec()));
+    encoding.set(
+        "Differences",
+        Object::Array(vec![Object::Integer(0), Object::Name(name.to_vec())]),
+    );
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Encoding", Object::Dictionary(encoding));
+    // lopdf answers a name it does not know with the standard encoding, which is not this.
+    let Ok(read @ lopdf::Encoding::Differences(_)) = font.get_font_encoding(&doc) else {
+        return None;
+    };
+    let mut one = String::new();
+    read.write_to_string(&[0], &mut one).ok()?;
+    let mut chars = one.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
+/// Whether the font's own codes are not letters in the standard order: its descriptor says it
+/// is symbolic, or it is one of the two standard symbol fonts.
+fn symbolic(doc: &Document, dict: &Dictionary) -> bool {
+    let flags = dict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Flags").ok())
+        .and_then(|o| number(doc, o))
+        .map_or(0, |n| n as i64);
+    let base = dict
+        .get(b"BaseFont")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_name().ok())
+        .unwrap_or(b"");
+    // A subset's name carries six letters and a plus before it.
+    let base = match base.iter().position(|b| *b == b'+') {
+        Some(6) => &base[7..],
+        _ => base,
+    };
+    flags & 4 != 0 || base == b"Symbol" || base == b"ZapfDingbats"
+}
+
+/// What a simple font's codes read as, where the file says so exactly. A code it does not say
+/// is left unread rather than taken from the standard encoding; `None` where nothing is said.
+fn simple_reads<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    budget: &mut Budget,
+) -> Option<Reads<'a>> {
+    use crate::type1::BuiltIn;
+    let declared = match dict.get(b"Encoding").ok() {
+        // An entry that points nowhere is not an absent one.
+        Some(o) => Some(deref(doc, o)?),
+        None => None,
+    };
+    match declared {
+        None if dict.has(b"ToUnicode") => match probed_encoding(doc, dict, budget) {
+            Ok(Some(e @ lopdf::Encoding::UnicodeMapEncoding(_))) => Some(Reads::Encoding(e)),
+            _ => None,
+        },
+        // A font that names no encoding and no map to Unicode reads as its program says, and
+        // a program that cannot be read says nothing.
+        None => match crate::type1::built_in_encoding(doc, dict, budget) {
+            BuiltIn::Table(table) => Some(Reads::Table(table)),
+            BuiltIn::Standard => named_table(b"StandardEncoding").map(Reads::Table),
+            BuiltIn::Absent if !symbolic(doc, dict) => {
+                named_table(b"StandardEncoding").map(Reads::Table)
             }
+            BuiltIn::Absent | BuiltIn::Unread => None,
+        },
+        Some(Object::Name(name)) => named_table(name).map(Reads::Table),
+        Some(Object::Dictionary(encoding)) => {
+            let base = encoding
+                .get(b"BaseEncoding")
+                .ok()
+                .map(|o| deref(doc, o).and_then(|o| o.as_name().ok()));
+            let mut table = match base {
+                Some(name) => named_table(name?)?,
+                // With no base named, the base is what the font's own program says.
+                None => match crate::type1::built_in_encoding(doc, dict, budget) {
+                    BuiltIn::Table(table) => table,
+                    BuiltIn::Standard => named_table(b"StandardEncoding")?,
+                    BuiltIn::Absent | BuiltIn::Unread if !symbolic(doc, dict) => {
+                        named_table(b"StandardEncoding")?
+                    }
+                    BuiltIn::Absent | BuiltIn::Unread => Box::new([None; 256]),
+                },
+            };
+            if let Ok(differences) = encoding.get(b"Differences") {
+                let differences = deref(doc, differences)?.as_array().ok()?;
+                if differences.len() > MAX_DIFFERENCES {
+                    return None;
+                }
+                let mut code = 0usize;
+                for item in differences {
+                    match deref(doc, item)? {
+                        Object::Integer(n) => {
+                            code = usize::try_from(*n).ok().filter(|n| *n < 256)?
+                        }
+                        Object::Name(name) => {
+                            *table.get_mut(code)? = named_glyph(name);
+                            code += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(Reads::Table(table))
         }
-        _ => FontInfo::UNMEASURED,
+        Some(_) => None,
     }
 }
 
 /// A composite font's advance widths, from its descendant's `/W` and `/DW`; `None` when it has
-/// no descendant or more widths than this module reads.
+/// no descendant, more widths than this module reads, or runs that give one glyph two widths.
 fn glyph_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
     let descendant = dict
         .get(b"DescendantFonts")
@@ -994,9 +1186,14 @@ fn glyph_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
         .and_then(|o| number(doc, o))
         .filter(|n| n.is_finite())
         .unwrap_or(1000.0);
-    let mut widths: HashMap<u32, f64> = HashMap::new();
+    let mut listed: HashMap<u32, f64> = HashMap::new();
+    let mut ranges: Vec<(u32, u32, f64)> = Vec::new();
     let Some(Object::Array(w)) = descendant.get(b"W").ok().and_then(|o| deref(doc, o)) else {
-        return Some(Widths::ByGlyph { widths, missing });
+        return Some(Widths::ByGlyph {
+            listed,
+            ranges,
+            missing,
+        });
     };
     let glyph = |o: &Object| {
         number(doc, o)
@@ -1004,14 +1201,23 @@ fn glyph_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
             .map(|n| n as u32)
     };
     let mut i = 0;
-    // `first [w w ...]` or `first last w`.
+    let mut entries = 0usize;
+    // `first [w w ...]` or `first last w`. A run is kept as a run: one entry may cover every
+    // glyph there is, and a file may hold as many entries as it has room for.
     while i + 1 < w.len() {
+        entries += 1;
+        if entries > MAX_WIDTH_ENTRIES {
+            return None;
+        }
         let first = glyph(&w[i])?;
         match deref(doc, &w[i + 1])? {
             Object::Array(run) => {
+                if run.len() > MAX_GLYPH_WIDTHS - listed.len().min(MAX_GLYPH_WIDTHS) {
+                    return None;
+                }
                 for (k, o) in run.iter().enumerate() {
                     let wd = number(doc, o).filter(|n| n.is_finite())?;
-                    widths.insert(first.checked_add(u32::try_from(k).ok()?)?, wd);
+                    listed.insert(first.checked_add(u32::try_from(k).ok()?)?, wd);
                 }
                 i += 2;
             }
@@ -1021,17 +1227,22 @@ fn glyph_widths(doc: &Document, dict: &Dictionary) -> Option<Widths> {
                     .get(i + 2)
                     .and_then(|o| number(doc, o))
                     .filter(|n| n.is_finite())?;
-                for g in first..=last {
-                    widths.insert(g, wd);
+                if first <= last {
+                    ranges.push((first, last, wd));
                 }
                 i += 3;
             }
         }
-        if widths.len() > MAX_GLYPH_WIDTHS {
-            return None;
-        }
     }
-    Some(Widths::ByGlyph { widths, missing })
+    ranges.sort_by_key(|r| r.0);
+    if ranges.windows(2).any(|p| p[1].0 <= p[0].1) {
+        return None;
+    }
+    Some(Widths::ByGlyph {
+        listed,
+        ranges,
+        missing,
+    })
 }
 
 /// A simple font's advance widths, from `/Widths` or, for Courier, its one fixed width; `None`
@@ -1109,12 +1320,14 @@ pub(crate) fn probed_encoding<'a>(
         streams.push(s);
     }
     let mut largest = 0usize;
+    let mut unsafe_map = false;
     for s in streams {
         let limit = MAX_FONT_BYTES.min(budget.font_bytes);
         match s.decompressed_content_with_limit(limit) {
             Ok(bytes) => {
                 budget.font_bytes -= bytes.len().min(budget.font_bytes);
                 largest = largest.max(bytes.len());
+                unsafe_map |= !cmap_ranges_are_sound(&bytes);
             }
             Err(_) => {
                 budget.font_bytes -= limit;
@@ -1129,7 +1342,109 @@ pub(crate) fn probed_encoding<'a>(
         return Err(Refused);
     }
     budget.font_bytes -= largest;
-    Ok(dict.get_font_encoding_with_limit(doc, largest).ok())
+    if unsafe_map {
+        return Ok(None);
+    }
+    let encoding = dict.get_font_encoding_with_limit(doc, largest).ok();
+    // lopdf answers a map to Unicode it cannot read with the standard encoding, which the font
+    // never claimed.
+    if to_unicode_decodable
+        && dict.has(b"ToUnicode")
+        && !matches!(encoding, Some(lopdf::Encoding::UnicodeMapEncoding(_)))
+    {
+        return Ok(None);
+    }
+    Ok(encoding)
+}
+
+/// Codes all the ranges of one map to Unicode may cover; lopdf visits every one of them.
+const MAX_CMAP_CODES: u64 = 1 << 20;
+
+/// Whether lopdf can be handed this map to Unicode: its ranges cover no more codes than
+/// [`MAX_CMAP_CODES`], and none counts a string of several units up past `FFFF`, which lopdf
+/// adds without a check. Text that is not a map at all is sound: lopdf refuses it.
+fn cmap_ranges_are_sound(text: &[u8]) -> bool {
+    fn value(digits: &[u8]) -> Option<u64> {
+        if digits.is_empty() || digits.len() > 8 {
+            return None;
+        }
+        u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    }
+    let mut covered = 0u64;
+    let mut rest = text;
+    while let Some(from) = find(rest, b"beginbfrange") {
+        let body = &rest[from + 12..];
+        let to = find(body, b"endbfrange").unwrap_or(body.len());
+        let (section, after) = body.split_at(to);
+        rest = after;
+        let mut at = 0;
+        loop {
+            while section.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            if at >= section.len() {
+                break;
+            }
+            // Anything in a section that is not a range is refused, not skipped: what follows
+            // it would go unchecked.
+            let (Some(lo), Some(hi)) = (hex_token(section, &mut at), hex_token(section, &mut at))
+            else {
+                return false;
+            };
+            let (Some(lo), Some(hi)) = (value(&lo), value(&hi)) else {
+                return false;
+            };
+            let span = hi.saturating_sub(lo);
+            covered = covered.saturating_add(span + 1);
+            if covered > MAX_CMAP_CODES {
+                return false;
+            }
+            while section.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            if section.get(at) == Some(&b'[') {
+                match section[at..].iter().position(|b| *b == b']') {
+                    Some(end) => at += end + 1,
+                    None => return false,
+                }
+                continue;
+            }
+            let Some(target) = hex_token(section, &mut at) else {
+                return false;
+            };
+            if target.len() > 4 {
+                let Some(last) = value(&target[target.len() - 4..]) else {
+                    return false;
+                };
+                if last + span > 0xFFFF {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The hex digits of the `<...>` string starting at or after `at`, which moves past it.
+fn hex_token(text: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+    while text.get(*at).is_some_and(u8::is_ascii_whitespace) {
+        *at += 1;
+    }
+    if text.get(*at) != Some(&b'<') {
+        return None;
+    }
+    let end = *at + text[*at..].iter().position(|b| *b == b'>')?;
+    let digits: Vec<u8> = text[*at + 1..end]
+        .iter()
+        .filter(|b| b.is_ascii_hexdigit())
+        .copied()
+        .collect();
+    *at = end + 1;
+    Some(digits)
+}
+
+fn find(text: &[u8], word: &[u8]) -> Option<usize> {
+    text.windows(word.len()).position(|w| w == word)
 }
 
 pub(crate) fn operand(doc_ops: &[Object], i: usize) -> f64 {
@@ -1179,12 +1494,14 @@ pub(crate) trait TextSink<'a> {
             }
         }
     }
-    /// A form the page draws could not be read within the caps.
-    fn form_unread(&mut self) {}
-    /// A `q` past the depth this module keeps.
-    fn stack_full(&mut self) {}
+    /// A form the page draws was not read: `area` is the box it draws inside, in page space,
+    /// or `None` where that is not known.
+    fn form_unread(&mut self, _area: Option<[f64; 4]>) {}
+    /// What the page shows from here on cannot be placed or is not all here: a `q` past the
+    /// depth this module keeps, or an operand cut at a cap.
+    fn lost(&mut self) {}
     /// Whether to stop, after `operations` of the page's operations.
-    fn done(&self, operations: usize) -> bool;
+    fn done(&mut self, operations: usize) -> bool;
 }
 
 /// Where a content stream finds what it names: its fonts, and the dictionaries its forms are in.
@@ -1253,10 +1570,6 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
         return false;
     };
     budget.content_bytes -= bytes.len().min(budget.content_bytes);
-    let Ok(content) = Content::decode(&bytes) else {
-        return false;
-    };
-    drop(bytes);
     let res = Resources::of_page(doc, page_id);
     let mut reader = ContentReader {
         doc,
@@ -1264,6 +1577,7 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
         sink,
         operations: 0,
         forms: 0,
+        page_bytes: MAX_PAGE_TOTAL_CONTENT_BYTES.saturating_sub(bytes.len()),
         gs: Gs {
             ctm: Mat::ID,
             font: None,
@@ -1277,7 +1591,7 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
         tm: Mat::ID,
         tlm: Mat::ID,
     };
-    reader.run(&content, &res, 0);
+    reader.run(&bytes, &res, 0);
     true
 }
 
@@ -1288,10 +1602,28 @@ struct ContentReader<'a, 'c, S> {
     /// Operations read on this page, across its forms.
     operations: usize,
     forms: usize,
+    /// What the page may still inflate for its forms.
+    page_bytes: usize,
     gs: Gs,
     stack: Vec<Gs>,
     tm: Mat,
     tlm: Mat,
+}
+
+/// The box a form draws inside, in page space: its `/BBox` through its matrix and the matrix in
+/// force where it is drawn. A form draws nothing outside it.
+fn form_area(doc: &Document, stream: &lopdf::Stream, placed: Mat) -> Option<[f64; 4]> {
+    let b = stream
+        .dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|o| number_array(doc, o, 4))?;
+    let corners =
+        [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| placed.apply(x, y));
+    let xs = corners.map(|c| c.0);
+    let ys = corners.map(|c| c.1);
+    let area = [min_of(&xs), min_of(&ys), max_of(&xs), max_of(&ys)];
+    area.iter().all(|n| n.is_finite()).then_some(area)
 }
 
 impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
@@ -1301,28 +1633,35 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
     }
 
     /// Draws the form `name` where the content stream asked for it, as a paper whose pages were
-    /// wrapped after it was made draws its whole page.
+    /// wrapped after it was made draws its whole page. A form past a cap is not drawn, and the
+    /// sink is told where it would have drawn.
     fn form(&mut self, res: &Resources<'a>, name: &[u8], depth: usize) {
         let Some(stream) = res.form(self.doc, name) else {
             return;
         };
+        let matrix = stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|o| number_array(self.doc, o, 6))
+            .map_or(Mat::ID, |m| Mat([m[0], m[1], m[2], m[3], m[4], m[5]]));
+        let placed = matrix.then(self.gs.ctm);
         self.forms += 1;
-        if depth >= MAX_FORM_DEPTH || self.forms > MAX_PAGE_FORMS {
-            self.sink.form_unread();
+        let limit = MAX_PAGE_CONTENT_BYTES
+            .min(self.budget.content_bytes)
+            .min(self.page_bytes);
+        if depth >= MAX_FORM_DEPTH || self.forms > MAX_PAGE_FORMS || limit == 0 {
+            self.sink.form_unread(form_area(self.doc, stream, placed));
             return;
         }
-        let limit = MAX_PAGE_CONTENT_BYTES.min(self.budget.content_bytes);
         let Ok(bytes) = stream.get_plain_content_with_limit(limit) else {
             self.budget.content_bytes -= limit;
-            self.sink.form_unread();
+            self.page_bytes -= limit;
+            self.sink.form_unread(form_area(self.doc, stream, placed));
             return;
         };
         self.budget.content_bytes -= bytes.len().min(self.budget.content_bytes);
-        let Ok(content) = Content::decode(&bytes) else {
-            self.sink.form_unread();
-            return;
-        };
-        drop(bytes);
+        self.page_bytes -= bytes.len().min(self.page_bytes);
         let own = stream
             .dict
             .get(b"Resources")
@@ -1330,36 +1669,42 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
             .and_then(|o| deref(self.doc, o))
             .and_then(|o| o.as_dict().ok())
             .map(|d| Resources::of_form(self.doc, d));
-        let matrix = stream
-            .dict
-            .get(b"Matrix")
-            .ok()
-            .and_then(|o| number_array(self.doc, o, 6))
-            .map_or(Mat::ID, |m| Mat([m[0], m[1], m[2], m[3], m[4], m[5]]));
         let (gs, tm, tlm, held) = (self.gs, self.tm, self.tlm, self.stack.len());
-        self.gs.ctm = matrix.then(self.gs.ctm);
-        self.run(&content, own.as_ref().unwrap_or(res), depth + 1);
+        self.gs.ctm = placed;
+        self.run(&bytes, own.as_ref().unwrap_or(res), depth + 1);
         self.stack.truncate(held);
         (self.gs, self.tm, self.tlm) = (gs, tm, tlm);
     }
 
-    fn run(&mut self, content: &Content, res: &Resources<'a>, depth: usize) {
-        for op in &content.operations {
+    fn run(&mut self, bytes: &[u8], res: &Resources<'a>, depth: usize) {
+        // A stream's `Q` restores only what the stream itself saved.
+        let floor = self.stack.len();
+        let mut ops = ContentOps::new(bytes);
+        while ops.advance() {
             self.operations += 1;
             if self.sink.done(self.operations) {
                 break;
             }
-            let a = &op.operands;
-            match op.operator.as_str() {
-                "q" => {
+            if ops.cut {
+                self.sink.lost();
+            }
+            let a = ops.operands.as_slice();
+            match ops.operator {
+                b"q" => {
                     if self.stack.len() >= MAX_GSTATE_DEPTH {
-                        self.sink.stack_full();
+                        self.sink.lost();
                     } else {
                         self.stack.push(self.gs);
                     }
                 }
-                "Q" => self.gs = self.stack.pop().unwrap_or(self.gs),
-                "cm" if a.len() == 6 => {
+                b"Q" => {
+                    if self.stack.len() > floor
+                        && let Some(gs) = self.stack.pop()
+                    {
+                        self.gs = gs;
+                    }
+                }
+                b"cm" if a.len() == 6 => {
                     self.gs.ctm = Mat([
                         operand(a, 0),
                         operand(a, 1),
@@ -1370,11 +1715,11 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                     ])
                     .then(self.gs.ctm);
                 }
-                "BT" => {
+                b"BT" => {
                     self.tm = Mat::ID;
                     self.tlm = Mat::ID;
                 }
-                "Tf" if a.len() == 2 => {
+                b"Tf" if a.len() == 2 => {
                     self.gs.font = a[0]
                         .as_name()
                         .ok()
@@ -1382,18 +1727,18 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                         .map(|d| self.sink.font(self.doc, d, self.budget));
                     self.gs.size = operand(a, 1);
                 }
-                "TL" => self.gs.leading = operand(a, 0),
-                "Tc" => self.gs.char_space = operand(a, 0),
-                "Tw" => self.gs.word_space = operand(a, 0),
-                "Tz" => self.gs.stretch = operand(a, 0) / 100.0,
-                "Td" | "TD" if a.len() == 2 => {
-                    if op.operator == "TD" {
+                b"TL" => self.gs.leading = operand(a, 0),
+                b"Tc" => self.gs.char_space = operand(a, 0),
+                b"Tw" => self.gs.word_space = operand(a, 0),
+                b"Tz" => self.gs.stretch = operand(a, 0) / 100.0,
+                b"Td" | b"TD" if a.len() == 2 => {
+                    if ops.operator == b"TD" {
                         self.gs.leading = -operand(a, 1);
                     }
                     self.tlm = Mat::translate(operand(a, 0), operand(a, 1)).then(self.tlm);
                     self.tm = self.tlm;
                 }
-                "Tm" if a.len() == 6 => {
+                b"Tm" if a.len() == 6 => {
                     self.tlm = Mat([
                         operand(a, 0),
                         operand(a, 1),
@@ -1404,19 +1749,19 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                     ]);
                     self.tm = self.tlm;
                 }
-                "T*" => self.next_line(),
-                "Tj" => {
+                b"T*" => self.next_line(),
+                b"Tj" => {
                     if let Some(Object::String(b, _)) = a.first() {
                         self.sink.show(b, &self.gs, &mut self.tm);
                     }
                 }
-                "'" => {
+                b"'" => {
                     self.next_line();
                     if let Some(Object::String(b, _)) = a.last() {
                         self.sink.show(b, &self.gs, &mut self.tm);
                     }
                 }
-                "\"" => {
+                b"\"" => {
                     if a.len() == 3 {
                         self.gs.word_space = operand(a, 0);
                         self.gs.char_space = operand(a, 1);
@@ -1426,12 +1771,12 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                         self.sink.show(b, &self.gs, &mut self.tm);
                     }
                 }
-                "TJ" => {
+                b"TJ" => {
                     if let Some(Object::Array(items)) = a.first() {
                         self.sink.show_array(items, &self.gs, &mut self.tm);
                     }
                 }
-                "Do" => {
+                b"Do" => {
                     if let Some(Object::Name(name)) = a.first() {
                         self.form(res, name, depth);
                     }
@@ -1504,6 +1849,21 @@ impl<'a> TextSink<'a> for GlyphSink<'a, '_> {
         }
         let sy = (render.0[2].powi(2) + render.0[3].powi(2)).sqrt();
         let em = (gs.size * sy).abs();
+        let along = (render.0[0].powi(2) + render.0[1].powi(2)).sqrt();
+        if !(along > 0.0 && along.is_finite()) {
+            self.out.unread(render, gs.size, 0.0);
+            return;
+        }
+        // A negative size or stretch moves the pen the other way.
+        let way = if gs.size * gs.stretch < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let dir = (
+            (way * render.0[0] / along) as f32,
+            (way * render.0[1] / along) as f32,
+        );
         let mut dx = 0.0;
         let mut word = String::new();
         for code in bytes.chunks(step) {
@@ -1515,19 +1875,24 @@ impl<'a> TextSink<'a> for GlyphSink<'a, '_> {
             adv *= gs.stretch;
             word.clear();
             if code.len() == step && reads.write(code, &mut word) {
-                let (x0, y0) = render.apply(dx, 0.0);
-                let (x1, _) = render.apply(dx + adv, 0.0);
-                let cy = y0 + 0.3 * gs.size * sy;
                 let parts = word.chars().count() as f64;
                 for (i, ch) in word.chars().enumerate() {
                     // A code that reads as several letters shares its advance among them.
-                    let from = x0 + (x1 - x0) * (i as f64 / parts);
-                    let to = x0 + (x1 - x0) * ((i + 1) as f64 / parts);
-                    if from.is_finite() && to.is_finite() && cy.is_finite() {
+                    let from = dx + adv * (i as f64 / parts);
+                    let to = dx + adv * ((i + 1) as f64 / parts);
+                    let start = render.apply(from, 0.0);
+                    let end = render.apply(to, 0.0);
+                    let (cx, cy) = render.apply(f64::midpoint(from, to), 0.3 * gs.size);
+                    if [cx, cy, start.0, start.1, end.0, end.1]
+                        .iter()
+                        .all(|n| n.is_finite())
+                    {
                         self.out.glyphs.push(Glyph {
-                            x0: from,
-                            x1: to,
+                            cx,
                             cy,
+                            start,
+                            end,
+                            dir,
                             em,
                             seq: self.seq,
                             ch,
@@ -1551,16 +1916,20 @@ impl<'a> TextSink<'a> for GlyphSink<'a, '_> {
         *tm = Mat::translate(dx, 0.0).then(*tm);
     }
 
-    // A form or a saved state that was not read leaves words missing from their lines.
-    fn form_unread(&mut self) {
+    fn form_unread(&mut self, area: Option<[f64; 4]>) {
+        match area {
+            Some(area) if self.out.skipped.len() < MAX_SKIPPED_FORMS => self.out.skipped.push(area),
+            // Where it drew is not known, so it may have drawn anywhere.
+            _ => self.out.broken = true,
+        }
+    }
+
+    fn lost(&mut self) {
         self.out.broken = true;
     }
 
-    fn stack_full(&mut self) {
-        self.out.broken = true;
-    }
-
-    fn done(&self, _operations: usize) -> bool {
+    fn done(&mut self, operations: usize) -> bool {
+        self.out.broken |= operations > MAX_MARK_PAGE_OPERATIONS;
         self.out.broken
     }
 }
@@ -1614,7 +1983,7 @@ fn text_under(page: &PageGlyphs, quads: &[[f64; 8]], work: &mut usize) -> Option
             let to = page.glyphs.partition_point(|g| g.cy <= maxy);
             &page.glyphs[from..to.max(from)]
         };
-        let cost = page.unread.len() + line.len();
+        let cost = page.unread.len() + page.skipped.len() + line.len();
         if cost > *work {
             *work = 0;
             return None;
@@ -1628,10 +1997,21 @@ fn text_under(page: &PageGlyphs, quads: &[[f64; 8]], work: &mut usize) -> Option
         {
             return None;
         }
+        // A form that was not read may have drawn words here.
+        if page
+            .skipped
+            .iter()
+            .any(|a| a[0] <= maxx && a[2] >= minx && a[1] <= maxy + 1.0 && a[3] >= miny - 1.0)
+        {
+            return None;
+        }
         let mut hit: Vec<&Glyph> = line
             .iter()
-            .filter(|g| (minx..=maxx).contains(&g.cx()))
+            .filter(|g| (minx..=maxx).contains(&g.cx))
             .collect();
+        if hit.iter().any(|g| right_to_left(g.ch)) {
+            return None;
+        }
         hit.sort_by_key(|g| g.seq);
         out.push(' ');
         let mut last: Option<&Glyph> = None;
@@ -1639,8 +2019,10 @@ fn text_under(page: &PageGlyphs, quads: &[[f64; 8]], work: &mut usize) -> Option
             // Typesetters move the pen between words instead of drawing a space.
             if let Some(p) = last {
                 let em = p.em.min(g.em).max(1.0);
-                let gap = g.x0 - p.x1;
-                if gap > WORD_GAP_EMS * em || gap < -LINE_BACK_EMS * em {
+                let (ux, uy) = (f64::from(p.dir.0), f64::from(p.dir.1));
+                let turned = ux * f64::from(g.dir.0) + uy * f64::from(g.dir.1) < 0.99;
+                let gap = (g.start.0 - p.end.0) * ux + (g.start.1 - p.end.1) * uy;
+                if turned || gap > WORD_GAP_EMS * em || gap < -LINE_BACK_EMS * em {
                     out.push(' ');
                 }
             }
@@ -2382,23 +2764,26 @@ mod tests {
         const N: usize = 10_000;
         let mut doc = Document::with_version("1.4");
         let to_unicode = doc.add_object(Stream::new(Dictionary::new(), vec![b' '; N]));
-        let font = |encoding: &[u8]| {
+        let font = |encoding: Option<&[u8]>| {
             let mut f = Dictionary::new();
             f.set("Type", Object::Name(b"Font".to_vec()));
             f.set("Subtype", Object::Name(b"Type1".to_vec()));
             f.set("BaseFont", Object::Name(b"Courier".to_vec()));
-            f.set("Encoding", Object::Name(encoding.to_vec()));
+            if let Some(encoding) = encoding {
+                f.set("Encoding", Object::Name(encoding.to_vec()));
+            }
             f.set("ToUnicode", Object::Reference(to_unicode));
             f
         };
 
-        let identity = font(b"Identity-H");
+        // With no encoding named, the map to Unicode is what lopdf inflates.
+        let identity = font(None);
         let mut budget = Budget::new();
         let _ = font_info(&doc, &identity, &mut budget);
         assert_eq!(MAX_FILE_FONT_BYTES - budget.font_bytes, 2 * N);
 
         let mut budget = Budget::new();
-        let _ = font_info(&doc, &font(b"WinAnsiEncoding"), &mut budget);
+        let _ = font_info(&doc, &font(Some(b"WinAnsiEncoding")), &mut budget);
         assert_eq!(budget.font_bytes, MAX_FILE_FONT_BYTES);
 
         let mut budget = Budget::new();
@@ -2412,6 +2797,188 @@ mod tests {
         let info = font_info(&doc, &identity, &mut budget);
         assert!(info.reads.is_none());
         assert_eq!(budget.font_bytes, 0);
+    }
+
+    fn composite_with_widths(w: Vec<Object>) -> (Document, Dictionary) {
+        let mut doc = Document::with_version("1.4");
+        let mut descendant = Dictionary::new();
+        descendant.set("W", Object::Array(w));
+        let descendant = doc.add_object(Object::Dictionary(descendant));
+        let mut font = Dictionary::new();
+        font.set(
+            "DescendantFonts",
+            Object::Array(vec![Object::Reference(descendant)]),
+        );
+        (doc, font)
+    }
+
+    /// One entry of `/W` may give every glyph a width, and a file may repeat it as often as it
+    /// has room: what is held grows with the entries kept, never with the glyphs they cover.
+    #[test]
+    fn a_run_of_glyph_widths_is_held_as_one_run() {
+        let whole = [0, 65535, 500].map(Object::Integer);
+        let (doc, font) = composite_with_widths(whole.to_vec());
+        let widths = glyph_widths(&doc, &font).unwrap();
+        assert_eq!(widths.held(), 1);
+        assert_eq!(widths.of(0), 500.0);
+        assert_eq!(widths.of(40_000), 500.0);
+
+        // Twenty thousand runs side by side are twenty thousand entries.
+        let mut apart = Vec::new();
+        for g in 0..20_000 {
+            apart.extend([g * 3, g * 3 + 1, 400 + g % 7].map(Object::Integer));
+        }
+        let (doc, font) = composite_with_widths(apart);
+        let widths = glyph_widths(&doc, &font).unwrap();
+        assert_eq!(widths.held(), 20_000);
+        assert_eq!(widths.of(30), 403.0);
+        assert_eq!(widths.of(31), 403.0);
+        assert_eq!(widths.of(32), 1000.0);
+
+        // Twenty thousand runs over the same glyphs say nothing one can hold to.
+        let mut over = Vec::new();
+        for _ in 0..20_000 {
+            over.extend(whole.clone());
+        }
+        let (doc, font) = composite_with_widths(over);
+        assert!(glyph_widths(&doc, &font).is_none());
+
+        let mut many = Vec::new();
+        for g in 0..=MAX_WIDTH_ENTRIES as i64 {
+            many.extend([Object::Integer(g % 60_000), Object::Array(vec![])]);
+        }
+        let (doc, font) = composite_with_widths(many);
+        assert!(glyph_widths(&doc, &font).is_none());
+
+        let listed = vec![Object::Integer(500); MAX_GLYPH_WIDTHS + 1];
+        let (doc, font) = composite_with_widths(vec![Object::Integer(0), Object::Array(listed)]);
+        assert!(glyph_widths(&doc, &font).is_none());
+    }
+
+    #[test]
+    fn a_first_code_as_far_off_as_a_number_goes_is_no_width_and_no_overflow() {
+        let widths = Widths::Table {
+            first: i64::MIN,
+            widths: vec![600.0; 256],
+            missing: 250.0,
+        };
+        assert_eq!(widths.of(65), 250.0);
+        assert_eq!(widths.of(u32::MAX), 250.0);
+    }
+
+    /// lopdf visits every code a range covers and adds to a string's last unit unchecked, so a
+    /// map is handed to it only when its ranges are few codes and count within `FFFF`.
+    #[test]
+    fn a_map_to_unicode_is_checked_before_lopdf_reads_it() {
+        let map = |ranges: &str| {
+            format!(
+                "begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange {ranges} endcmap"
+            )
+        };
+        let sound = |ranges: &str| cmap_ranges_are_sound(map(ranges).as_bytes());
+        assert!(sound("1 beginbfrange <0000> <FFFF> <0000> endbfrange"));
+        assert!(sound(
+            "2 beginbfrange <0041><005A><0061>\n<0001> <0003> [<0066> <00660069> <0069>] endbfrange"
+        ));
+        assert!(sound("1 beginbfrange <0000> <000F> <FFFFFFF0> endbfrange"));
+        assert!(!sound("1 beginbfrange <0000> <FFFF> <FFFFFFF0> endbfrange"));
+        assert!(!sound("1 beginbfrange <0000> <0010> <FFFFFFF0> endbfrange"));
+        assert!(!sound(
+            "1 beginbfrange <00000000> <FFFFFFFF> <0041> endbfrange"
+        ));
+        let many = "<0000> <FFFF> <0000> ".repeat(17);
+        assert!(!sound(&format!("17 beginbfrange {many} endbfrange")));
+        assert!(!sound("1 beginbfrange <0000> junk <0041> endbfrange"));
+        assert!(cmap_ranges_are_sound(b"not a map at all"));
+    }
+
+    /// A sink that counts what it is shown and keeps where unread forms would have drawn.
+    #[derive(Default)]
+    struct Counted {
+        shown: Vec<Vec<u8>>,
+        unread: Vec<Option<[f64; 4]>>,
+    }
+
+    impl<'a> TextSink<'a> for Counted {
+        fn font(&mut self, _: &'a Document, _: &'a Dictionary, _: &mut Budget) -> usize {
+            0
+        }
+        fn show(&mut self, bytes: &[u8], _: &Gs, _: &mut Mat) {
+            self.shown.push(bytes[..bytes.len().min(8)].to_vec());
+        }
+        fn form_unread(&mut self, area: Option<[f64; 4]>) {
+            self.unread.push(area);
+        }
+        fn done(&mut self, _: usize) -> bool {
+            false
+        }
+    }
+
+    /// A page drawing `forms` forms one inside the next, each `bytes` long, and then a word.
+    fn nested_forms(forms: usize, bytes: usize) -> (Document, ObjectId) {
+        use lopdf::Stream;
+        let mut doc = Document::with_version("1.4");
+        let mut inner: Option<ObjectId> = None;
+        for _ in 0..forms {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"XObject".to_vec()));
+            dict.set("Subtype", Object::Name(b"Form".to_vec()));
+            dict.set(
+                "BBox",
+                Object::Array([0, 0, 10, 10].map(Object::Integer).to_vec()),
+            );
+            let mut content = b"(form) Tj (".to_vec();
+            content.resize(bytes, b'x');
+            content.extend_from_slice(b") Tj");
+            if let Some(inner) = inner {
+                let mut forms = Dictionary::new();
+                forms.set("Fm", Object::Reference(inner));
+                let mut resources = Dictionary::new();
+                resources.set("XObject", Object::Dictionary(forms));
+                dict.set("Resources", Object::Dictionary(resources));
+                content.extend_from_slice(b" /Fm Do");
+            }
+            inner = Some(doc.add_object(Stream::new(dict, content)));
+        }
+        let contents = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"1 0 0 1 100 200 cm /Fm Do (after) Tj".to_vec(),
+        ));
+        let mut forms = Dictionary::new();
+        forms.set("Fm", Object::Reference(inner.unwrap()));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(forms));
+        let pages = doc.new_object_id();
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages));
+        page.set("Contents", Object::Reference(contents));
+        page.set("Resources", Object::Dictionary(resources));
+        let page = doc.add_object(Object::Dictionary(page));
+        let mut tree = Dictionary::new();
+        tree.set("Type", Object::Name(b"Pages".to_vec()));
+        tree.set("Kids", Object::Array(vec![Object::Reference(page)]));
+        tree.set("Count", Object::Integer(1));
+        doc.objects.insert(pages, Object::Dictionary(tree));
+        (doc, page)
+    }
+
+    /// Forms inside forms are all held while the innermost is read, so what one page may
+    /// inflate for its forms is bounded in all, not form by form: past it a form is left
+    /// unread, its box is told, and the page goes on.
+    #[test]
+    fn the_forms_of_one_page_inflate_no_more_than_the_page_may() {
+        const EACH: usize = 7 * 1024 * 1024;
+        let (doc, page) = nested_forms(7, EACH);
+        let mut budget = Budget::new();
+        let mut sink = Counted::default();
+        assert!(read_page_text(&doc, page, &mut budget, &mut sink));
+        let inflated = MAX_FILE_CONTENT_BYTES - budget.content_bytes;
+        assert!(inflated <= MAX_PAGE_TOTAL_CONTENT_BYTES, "{inflated}");
+        let read = sink.shown.iter().filter(|s| *s == b"form").count();
+        assert_eq!(read, MAX_PAGE_TOTAL_CONTENT_BYTES / (EACH + 64));
+        assert_eq!(sink.unread, [Some([100.0, 200.0, 110.0, 210.0])]);
+        assert_eq!(sink.shown.last().unwrap(), b"after");
     }
 
     #[test]

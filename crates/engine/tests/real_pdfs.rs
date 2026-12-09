@@ -128,12 +128,20 @@ fn plain(text: &str) -> String {
         .join(" ")
 }
 
+/// How far past a side of a quad a word may reach and still be wholly the mark's, in points.
+const EDGE_TOLERANCE: f64 = 1.0;
+
 /// A second reading of the same marks, by poppler: for every highlight, underline and
 /// strike-out in the PDFs dropped into `tests/fixtures/pdf/real/`, whether the words this
-/// engine reads under its quads are the words `pdftotext -bbox` places there. Poppler's words
-/// are whole, so a mark that starts or ends inside a word agrees where the engine's words are
-/// found within poppler's. Prints the count and each difference; asserts nothing, since
-/// neither reader is the truth (poppler drops symbols this engine keeps). Needs poppler-utils:
+/// engine reads under its quads are the words `pdftotext -bbox` places there. The two are
+/// compared both ways. Every word poppler places inside a quad, to within
+/// [`EDGE_TOLERANCE`] of its sides, must be among the engine's words, quad after quad in
+/// order, so a reading that stops short disagrees. And the engine's words must be found
+/// within all the words poppler has touching the quads: poppler's words are whole, so a word
+/// a quad's side cuts may be read in part or left out, and nothing else may be added.
+/// Prints the counts, those of marks of three quads or more apart, and each difference;
+/// asserts nothing, since neither reader is the truth (poppler drops symbols this engine
+/// keeps). Needs poppler-utils:
 /// `cargo test -p bookmole --test real_pdfs -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement against poppler and PDFs that are not in the repository"]
@@ -166,7 +174,7 @@ fn real_pdfs_read_as_poppler_reads_them() {
         );
         return;
     }
-    let (mut marks, mut agree) = (0, 0);
+    let (mut marks, mut agree, mut long_marks, mut long_agree, mut short) = (0, 0, 0, 0, 0);
     for path in files {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         let Ok(scan) = bookmole::preview::scan_pdf_annotations(&path) else {
@@ -184,6 +192,8 @@ fn real_pdfs_read_as_poppler_reads_them() {
                 continue;
             };
             let mut theirs = String::new();
+            // The words wholly inside each quad, which the engine must have read.
+            let mut inside: Vec<String> = Vec::new();
             for q in &a.quads {
                 let xs = [q[0], q[2], q[4], q[6]];
                 let ys = [q[1], q[3], q[5], q[7]];
@@ -195,25 +205,53 @@ fn real_pdfs_read_as_poppler_reads_them() {
                     ys.iter().copied().fold(f64::INFINITY, f64::min),
                     ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                 );
+                let mut whole = String::new();
                 for w in words
                     .iter()
                     .filter(|w| w.x1 > x0 && w.x0 < x1 && (y0..=y1).contains(&w.mid_y))
                 {
                     theirs.push_str(&w.text);
                     theirs.push(' ');
+                    if w.x0 >= x0 - EDGE_TOLERANCE && w.x1 <= x1 + EDGE_TOLERANCE {
+                        whole.push_str(&w.text);
+                        whole.push(' ');
+                    }
                 }
+                inside.push(plain(&whole));
             }
             let (ours, theirs) = (plain(a.text.as_deref().unwrap_or("")), plain(&theirs));
+            let mut from = 0;
+            let all_read = inside.iter().all(|whole| {
+                ours[from..].find(whole.as_str()).is_some_and(|at| {
+                    from += at + whole.len();
+                    true
+                })
+            });
+            let nothing_added = theirs.contains(&ours);
+            let long = a.quads.len() >= 3;
             marks += 1;
-            if !ours.is_empty() && theirs.contains(&ours) {
+            long_marks += usize::from(long);
+            if !ours.is_empty() && all_read && nothing_added {
                 agree += 1;
+                long_agree += usize::from(long);
             } else {
+                short += usize::from(!all_read && nothing_added && !ours.is_empty());
                 println!(
-                    "{file} p{}:\n   here   : {ours}\n   poppler: {theirs}",
-                    a.page
+                    "{file} p{} ({} quads{}):\n   here   : {ours}\n   poppler: {theirs}",
+                    a.page,
+                    a.quads.len(),
+                    if all_read {
+                        ""
+                    } else {
+                        ", words inside a quad not read"
+                    }
                 );
             }
         }
     }
-    println!("{agree} of {marks} marks read as poppler reads them");
+    println!(
+        "{agree} of {marks} marks read as poppler reads them, both ways, to {EDGE_TOLERANCE} pt \
+         at a quad's sides; {long_agree} of the {long_marks} marks of three quads or more; \
+         {short} differ only by words inside a quad that were not read"
+    );
 }

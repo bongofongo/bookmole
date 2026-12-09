@@ -13,8 +13,10 @@ const MAX_GLYPH_NAME_BYTES: usize = 64;
 /// What a font's own program says its codes are.
 pub(crate) enum BuiltIn {
     Table(Box<[Option<char>; 256]>),
-    /// The standard encoding: the program says so, or no program is in the file.
+    /// The standard encoding, because the program says so.
     Standard,
+    /// No program is in the file.
+    Absent,
     /// A program is in the file and could not be read; its codes are not known.
     Unread,
 }
@@ -27,20 +29,22 @@ pub(crate) fn built_in_encoding(doc: &Document, dict: &Dictionary, budget: &mut 
         .and_then(|o| deref(doc, o))
         .and_then(|o| o.as_dict().ok())
     else {
-        return BuiltIn::Standard;
+        return BuiltIn::Absent;
     };
     // A TrueType or compact program keeps its encoding in tables this module does not read.
     if descriptor.has(b"FontFile2") || descriptor.has(b"FontFile3") {
         return BuiltIn::Unread;
     }
     let Some(file) = descriptor.get(b"FontFile").ok() else {
-        return BuiltIn::Standard;
+        return BuiltIn::Absent;
     };
     let Some(file) = deref(doc, file).and_then(|o| o.as_stream().ok()) else {
         return BuiltIn::Unread;
     };
+    // The encoding is near the start of the program, so only that much is inflated: a whole
+    // program may be megabytes of outlines.
     let limit = MAX_FONT_BYTES.min(budget.font_bytes);
-    let Ok(bytes) = file.get_plain_content_with_limit(limit) else {
+    let Some(bytes) = start_of(doc, file, limit) else {
         budget.font_bytes -= limit;
         return BuiltIn::Unread;
     };
@@ -54,6 +58,31 @@ pub(crate) fn built_in_encoding(doc: &Document, dict: &Dictionary, budget: &mut 
         .filter(|n| n.is_finite() && *n >= 0.0)
         .map_or(bytes.len(), |n| (n as usize).min(bytes.len()));
     parse(&bytes[..clear])
+}
+
+/// The first `limit` bytes of a stream as written before its filter, or all of it when it is
+/// shorter. `None` where the filter is not one this module inflates part of and the whole is
+/// over the limit.
+fn start_of(doc: &Document, stream: &lopdf::Stream, limit: usize) -> Option<Vec<u8>> {
+    let filter = stream.dict.get(b"Filter").ok().and_then(|o| deref(doc, o));
+    let filter = match filter {
+        Some(lopdf::Object::Array(a)) if a.len() == 1 => deref(doc, &a[0]),
+        other => other,
+    };
+    let plain = !stream.dict.has(b"DecodeParms") && !stream.dict.has(b"DP");
+    match filter {
+        None => Some(stream.content[..stream.content.len().min(limit)].to_vec()),
+        Some(lopdf::Object::Name(n)) if n == b"FlateDecode" && plain => {
+            use std::io::Read;
+            let mut out = Vec::new();
+            // What inflates before a fault is still the start of the program.
+            let _ = flate2::read::ZlibDecoder::new(stream.content.as_slice())
+                .take(limit as u64)
+                .read_to_end(&mut out);
+            (!out.is_empty()).then_some(out)
+        }
+        _ => stream.get_plain_content_with_limit(limit).ok(),
+    }
 }
 
 /// One token of the program's clear text: a name (with its `/`) or a run of anything else.
@@ -118,7 +147,7 @@ fn parse(clear: &[u8]) -> BuiltIn {
 
 /// The character a glyph name stands for; `None` where this module does not know the name, so
 /// its line is refused rather than read wrongly.
-fn glyph_char(name: &[u8]) -> Option<char> {
+pub(crate) fn glyph_char(name: &[u8]) -> Option<char> {
     if name.len() > MAX_GLYPH_NAME_BYTES {
         return None;
     }

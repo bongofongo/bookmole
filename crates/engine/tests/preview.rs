@@ -1578,3 +1578,296 @@ fn a_font_with_no_encoding_reads_as_its_own_program_says() {
     let got = words_under(content, "/Font << /F1 5 0 R >>", &unread, &marks);
     assert_eq!(got, [None, None]);
 }
+
+/// A highlight over the box from `(x0, y0)` to `(x1, y1)`.
+fn boxed(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!(
+        "/Subtype /Highlight /Rect [{x0} {y0} {x1} {y1}] \
+         /QuadPoints [{x0} {y1} {x1} {y1} {x0} {y0} {x1} {y0}]"
+    )
+}
+
+/// Text runs whichever way its matrix turns it: up a rotated page, down it, or upside down.
+/// The gap between two words is measured along the way the text runs, so the words come
+/// apart there as they do on a line that runs to the right.
+#[test]
+fn text_turned_on_the_page_reads_as_its_words() {
+    const WORDS: &str = "[(Middlemarch) -400 (is) -400 (a) -400 (novel)] TJ";
+    let read = |matrix: &str, marks: &[String]| {
+        words_under(
+            &format!("BT /F1 12 Tf {matrix} Tm {WORDS} ET"),
+            "/Font << /F1 5 0 R >>",
+            &[COURIER.into()],
+            marks,
+        )
+    };
+    let all = Some("Middlemarch is a novel".to_string());
+    let last = Some("novel".to_string());
+    // Up the page from (300, 100): the last word starts 115.2 along.
+    assert_eq!(
+        read(
+            "0 1 -1 0 300 100",
+            &[
+                boxed(288.0, 98.0, 304.0, 254.0),
+                boxed(288.0, 214.0, 304.0, 254.0)
+            ]
+        ),
+        [all.clone(), last.clone()]
+    );
+    // Down the page from (300, 700).
+    assert_eq!(
+        read(
+            "0 -1 1 0 300 700",
+            &[
+                boxed(296.0, 546.0, 312.0, 702.0),
+                boxed(296.0, 546.0, 312.0, 586.0)
+            ]
+        ),
+        [all.clone(), last.clone()]
+    );
+    // Upside down, leftwards from (300, 700).
+    assert_eq!(
+        read(
+            "-1 0 0 -1 300 700",
+            &[
+                boxed(146.0, 688.0, 302.0, 704.0),
+                boxed(146.0, 688.0, 186.0, 704.0)
+            ]
+        ),
+        [all, last]
+    );
+}
+
+/// A script written right to left is drawn in an order that is not its reading order, so a
+/// mark over it states no words; a line of the same font beside it is read.
+#[test]
+fn text_written_right_to_left_states_no_words() {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Body /Encoding /Identity-H \
+                /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>";
+    let descendant = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Body /DW 600 >>";
+    let map = synthetic_stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         /CMapName /Body def /CMapType 2 def \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         5 beginbfchar <0001> <05D0> <0002> <05D1> <0003> <05D2> <0004> <0061> <0005> <0062> \
+         endbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+    );
+    let got = words_under(
+        "BT /F1 12 Tf 72 700 Td <000300020001> Tj 0 -40 Td <00040005> Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[font.into(), descendant.into(), map],
+        &[over(60.0, 300.0, 700.0), over(60.0, 300.0, 660.0)],
+    );
+    assert_eq!(got, [None, Some("ab".to_string())]);
+}
+
+/// A simple font, every code 600 wide, with `rest` in its dictionary.
+fn simple_font(rest: &str) -> String {
+    let widths = "600 ".repeat(256);
+    format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Body /FirstChar 0 /LastChar 255 \
+         /Widths [{widths}] {rest} >>"
+    )
+}
+
+/// What `(ABCD fg)` and, a line below, `(CD fg)` read as in a font.
+fn two_lines_in(objects: &[String]) -> Vec<Option<String>> {
+    words_under(
+        "BT /F1 12 Tf 72 700 Td (ABCD fg) Tj 0 -40 Td (CD fg) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        objects,
+        &[over(60.0, 300.0, 700.0), over(60.0, 300.0, 660.0)],
+    )
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+/// An encoding is read where the file states it exactly, code by code, and a code it does not
+/// state leaves its line without words: nothing falls back to the standard encoding unasked.
+#[test]
+fn an_encoding_is_read_exactly_or_its_codes_are_left_unread() {
+    let read = |rest: &str| two_lines_in(&[simple_font(rest)]);
+    assert_eq!(
+        read("/Encoding /WinAnsiEncoding"),
+        [some("ABCD fg"), some("CD fg")]
+    );
+    // A dictionary that does not say it is an encoding is one all the same.
+    assert_eq!(
+        read("/Encoding << /Differences [65 /B] >>"),
+        [some("BBCD fg"), some("CD fg")]
+    );
+    assert_eq!(
+        read(
+            "/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /uni0414 /uni0430 /Dcroat] >>"
+        ),
+        [some("ДаĐD fg"), some("ĐD fg")]
+    );
+    // Glyphs named by a number say nothing; the codes around them are still read.
+    assert_eq!(
+        read("/Encoding << /Type /Encoding /Differences [65 /g1 /g2] >>"),
+        [None, some("CD fg")]
+    );
+    assert_eq!(read("/Encoding /FooEncoding"), [None, None]);
+    assert_eq!(read("/Encoding [1 2 3]"), [None, None]);
+    assert_eq!(read("/Encoding 99 0 R"), [None, None]);
+    assert_eq!(
+        read("/Encoding << /BaseEncoding /FooEncoding /Differences [65 /B] >>"),
+        [None, None]
+    );
+    assert_eq!(read("/Encoding << /Differences [300 /B] >>"), [None, None]);
+    let long = "/B ".repeat(600);
+    assert_eq!(
+        read(&format!("/Encoding << /Differences [0 {long}] >>")),
+        [None, None]
+    );
+
+    // A map to Unicode that cannot be read is not the standard encoding.
+    let garbage = synthetic_stream("", "garbage, not a map");
+    assert_eq!(
+        two_lines_in(&[simple_font("/ToUnicode 6 0 R"), garbage]),
+        [None, None]
+    );
+}
+
+/// A font whose own codes are symbols says nothing by having no encoding, and its
+/// `/Differences` say only what they name.
+#[test]
+fn a_symbol_font_s_own_codes_are_not_taken_for_letters() {
+    let symbol = "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /FirstChar 0 /LastChar 255 \
+                  /Widths [600 600] >>";
+    assert_eq!(two_lines_in(&[symbol.to_string()]), [None, None]);
+    let flagged = [
+        simple_font(
+            "/FontDescriptor 6 0 R /Encoding << /Differences [67 /C /D 32 /space 102 /f /g] >>",
+        ),
+        "<< /Type /FontDescriptor /FontName /Body /Flags 4 >>".to_string(),
+    ];
+    assert_eq!(two_lines_in(&flagged), [None, some("CD fg")]);
+}
+
+/// `/Differences` with no base named change the font's own table, which for a font whose
+/// program is in the file is the program's and not the standard one.
+#[test]
+fn differences_are_laid_over_the_font_s_own_program() {
+    let mut own = font_with_its_own_table(
+        "dup 102 /braceleft put dup 103 /braceright put dup 67 /C put dup 68 /D put \
+         dup 32 /space put",
+    );
+    own[0] = own[0].replace(
+        "/FontDescriptor",
+        "/Encoding << /Type /Encoding /Differences [65 /A] >> /FontDescriptor",
+    );
+    // `B` is a code neither the differences nor the program name.
+    assert_eq!(two_lines_in(&own), [None, some("CD {}")]);
+}
+
+/// A program names its encoding near its start, so one far larger than this reader inflates
+/// is still read for it.
+#[test]
+fn a_large_program_that_names_the_standard_encoding_is_read() {
+    let clear = "%!PS-AdobeFont-1.0: Body\n/FontName /Body def\n\
+                 /Encoding StandardEncoding def\ncurrentfile eexec\n";
+    let program = format!("{clear}{}", "x".repeat(1024 * 1024));
+    let objects = [
+        simple_font("/FontDescriptor 6 0 R"),
+        "<< /Type /FontDescriptor /FontName /Body /Flags 32 /FontFile 7 0 R >>".to_string(),
+        synthetic_stream(&format!("/Length1 {}", clear.len()), &program),
+    ];
+    assert_eq!(two_lines_in(&objects), [some("ABCD fg"), some("CD fg")]);
+}
+
+/// Numbers a file may write that once overflowed: a first code at the far end of the
+/// integers, and a range in a map to Unicode that counts past `FFFF`. The first is a font
+/// with no widths to give; the second is a font whose codes are not read.
+#[test]
+fn numbers_at_the_edge_of_their_range_are_refused_and_not_added() {
+    let far = simple_font("/Encoding /WinAnsiEncoding")
+        .replace("/FirstChar 0", "/FirstChar -9223372036854775808");
+    assert_eq!(two_lines_in(&[far]), [some("ABCD fg"), some("CD fg")]);
+
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Body /Encoding /Identity-H \
+                /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>";
+    let descendant = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Body /DW 600 >>";
+    let map = synthetic_stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         /CMapName /Body def /CMapType 2 def \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         1 beginbfrange <0000> <FFFF> <FFFFFFF0> endbfrange \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+    );
+    let got = words_under(
+        "BT /F1 12 Tf 72 700 Td <00410042> Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[font.into(), descendant.into(), map],
+        &[over(60.0, 300.0, 700.0)],
+    );
+    assert_eq!(got, [None]);
+}
+
+/// A form restores only what it saved: one that restores more leaves the page's saved states
+/// as they were, so what the page draws after it is where the page put it.
+#[test]
+fn a_form_that_restores_more_than_it_saved_leaves_the_page_s_states() {
+    let form = synthetic_stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", "Q Q Q");
+    let got = words_under(
+        "q 1 0 0 1 100 0 cm /Fm1 Do Q BT /F1 12 Tf 72 700 Td (Dorothea) Tj ET",
+        "/XObject << /Fm1 5 0 R >> /Font << /F1 6 0 R >>",
+        &[form, COURIER.into()],
+        &[over(60.0, 140.0, 700.0), over(160.0, 240.0, 700.0)],
+    );
+    assert_eq!(got, [some("Dorothea"), None]);
+}
+
+/// A page may draw more forms than this reader enters. Those past the cap are not drawn, and
+/// only a mark that touches where one would have drawn is left without words: the rest of the
+/// page reads, and the list of marks is still whole.
+#[test]
+fn forms_past_the_cap_are_skipped_and_the_page_is_still_read() {
+    const DRAWN: usize = 16_384 + 16;
+    let form = synthetic_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+         /Resources << /Font << /F1 6 0 R >> >>",
+        "BT /F1 12 Tf 10 50 Td (x) Tj ET",
+    );
+    let content = format!(
+        "{}BT /F1 12 Tf 72 700 Td (Dorothea Brooke) Tj ET",
+        "/Fm1 Do ".repeat(DRAWN)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = write(
+        dir.path(),
+        "forms.pdf",
+        &synthetic_typeset_pdf(
+            &content,
+            "/XObject << /Fm1 5 0 R >> /Font << /F1 6 0 R >>",
+            &[form, COURIER.into()],
+            &[over(60.0, 300.0, 700.0), boxed(5.0, 40.0, 95.0, 70.0)],
+        ),
+    );
+    let scan = scan_pdf_annotations(&pdf).unwrap();
+    assert!(scan.is_complete());
+    let words: Vec<_> = scan.annotations.into_iter().map(|a| a.text).collect();
+    assert_eq!(words, [some("Dorothea Brooke"), None]);
+
+    // One draw fewer than the cap and the form's own words are read, every time it drew them.
+    let content = "/Fm1 Do ".repeat(40);
+    let got = words_under(
+        &content,
+        "/XObject << /Fm1 5 0 R >>",
+        &[
+            synthetic_stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /Font << /F1 6 0 R >> >>",
+                "BT /F1 12 Tf 10 50 Td (x) Tj ET",
+            ),
+            COURIER.into(),
+        ],
+        &[boxed(5.0, 40.0, 95.0, 70.0)],
+    );
+    assert_eq!(got[0].as_ref().map(|t| t.matches('x').count()), Some(40));
+}
