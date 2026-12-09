@@ -235,6 +235,7 @@ StartHostedLink device_label site server
 PollHostedLink
 RenewHostedLibrary
 AbandonHostedLink
+HostedLinkDeviceLabel
 SyncRowsTooLarge
 SetBookCover book_id path
 ClearBookCover book_id

@@ -1472,6 +1472,11 @@ impl Api {
         Ok(Box::pin(self.engine.abandon_hosted_link()).await?.into())
     }
 
+    /// The name this device gave when its hosted link was started.
+    pub fn hosted_label(&self) -> ApiResult<Option<String>> {
+        Ok(self.engine.hosted_link_device_label()?)
+    }
+
     pub async fn sync_devices(&self) -> ApiResult<SyncDevicesDto> {
         Ok(self.engine.sync_devices().await?.into())
     }
@@ -2457,6 +2462,7 @@ impl Api {
             R::AbandonHostedLink => {
                 Response::HostedLinkAbandoned(self.abandon_hosted_link().await?)
             }
+            R::HostedLinkDeviceLabel => Response::HostedLinkDeviceLabel(self.hosted_label()?),
             R::SyncDevices => Response::SyncDevices(self.sync_devices().await?),
             R::SyncRowsTooLarge => Response::SyncRowsTooLarge(self.sync_rows_too_large().await?),
             R::NoteFileNotices => Response::NoteFileNotices(self.note_file_notices().await?),
@@ -3525,6 +3531,7 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::PollHostedLink
         | R::RenewHostedLibrary
         | R::AbandonHostedLink
+        | R::HostedLinkDeviceLabel
         | R::SyncDevices
         | R::SyncRowsTooLarge
         | R::NoteFileNotices

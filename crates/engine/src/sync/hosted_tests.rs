@@ -320,13 +320,22 @@ async fn a_denied_link_stops() {
 #[tokio::test]
 async fn a_revoked_link_is_linked_again() {
     let h = Hosting::new();
-    let (d, _) = keyed().await;
+    let (d, keychain) = keyed().await;
     linked(&d, &h).await;
     let code = d.engine.sync_recovery_code().await.unwrap();
     h.site.revoke();
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
     let revoked = sync_error(renew(&d, &h).await);
     assert_eq!(revoked, SyncError::LinkRevoked);
     assert!(revoked.to_string().contains("link this device again"));
+    // The library goes on syncing, and the status stops saying it is linked, also after a
+    // restart; a renewal has no grant to try.
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Unfinished));
+    let d = super::engine_tests::reopen(d).await;
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Unfinished));
+    *d.engine.sync.keychain.write().unwrap() = Some(keychain);
+    assert!(d.engine.sync_installed().await.unwrap());
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::NotLinked);
 
     assert_eq!(
         sync_error(
@@ -744,6 +753,50 @@ async fn abandoning_a_link_forgets_it_and_says_whether_it_was_confirmed() {
     assert_eq!(started.len(), 3);
     assert_ne!(started[0].0, started[1].0);
     assert_ne!(started[1].0, started[2].0);
+}
+
+/// Abandoning names the account page whenever this device has a link: with nothing under way
+/// and the library linked, it drops nothing and still says where the link is undone.
+#[tokio::test]
+async fn abandoning_with_the_library_linked_names_the_account_page_and_keeps_the_link() {
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    linked(&d, &h).await;
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!abandoned.was_confirmed);
+    assert_eq!(abandoned.account_page, Some(format!("{}/account", h.url())));
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+    assert!(renew(&d, &h).await.unwrap().entitled);
+}
+
+/// The name given when a link is started is known while sync is off, before the library has a
+/// device, and after a restart; a device with no link has none.
+#[tokio::test]
+async fn the_device_label_of_a_link_is_known_before_sync_is_on() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    assert_eq!(d.engine.hosted_link_device_label().unwrap(), None);
+    start(&d, &h).await.unwrap();
+    assert!(!d.engine.sync_installed().await.unwrap());
+    assert_eq!(
+        d.engine.hosted_link_device_label().unwrap().as_deref(),
+        Some("Study")
+    );
+    let d = super::engine_tests::reopen(d).await;
+    assert_eq!(
+        d.engine.hosted_link_device_label().unwrap().as_deref(),
+        Some("Study")
+    );
+    *d.engine.sync.keychain.write().unwrap() = Some(keychain);
+    d.engine.abandon_hosted_link().await.unwrap();
+    assert_eq!(d.engine.hosted_link_device_label().unwrap(), None);
+
+    let free = TestServer::default();
+    d.engine
+        .create_sync_library_via(super::engine_tests::origin(), "Desk", &free)
+        .await
+        .unwrap();
+    assert_eq!(d.engine.hosted_link_device_label().unwrap(), None);
 }
 
 /// A grant held in memory because the keychain refused it cannot be thrown away by starting

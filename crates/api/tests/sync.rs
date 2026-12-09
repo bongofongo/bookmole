@@ -1658,6 +1658,10 @@ async fn the_sync_status_tells_the_hosted_link_and_a_link_is_abandoned() {
     assert_eq!(hosted.site, site_served.url());
     assert_eq!(hosted.server, http.url());
     assert_eq!(hosted.account_page, account_page);
+    assert_eq!(
+        wire(&a, Request::HostedLinkDeviceLabel).await.unwrap(),
+        Response::HostedLinkDeviceLabel(Some("Study".into()))
+    );
     assert!(matches!(
         hosted.stage,
         Some(HostedLinkStageDto::Waiting { ref user_code, .. }) if *user_code == started.user_code

@@ -108,20 +108,27 @@ pub enum HostedLinkStage {
     /// Sync is on with the server the link was made for, and this device holds the site's
     /// grant: [`Engine::renew_hosted_library`] can work.
     Linked,
-    /// A link was started here and not confirmed while this engine waited: the code expired,
-    /// was refused, or was forgotten by a restart, since the polling secret lives in memory only.
-    /// [`Engine::start_hosted_link`] starts again for the same library; a reader who confirmed
-    /// the earlier code on the site chooses the subscription already paying for this library.
+    /// This device holds no grant for the link it has: one was started here and not confirmed
+    /// while this engine waited (the code expired, was refused, or was forgotten by a restart,
+    /// since the polling secret lives in memory only), or the site answered a renewal that it no
+    /// longer accepts the grant ([`SyncError::LinkRevoked`]), which is then forgotten, also
+    /// while the library syncs. [`Engine::start_hosted_link`] starts again for the same library;
+    /// a reader who confirmed the earlier code on the site chooses the subscription already
+    /// paying for this library.
     Unfinished,
 }
 
 /// What abandoning a link left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedLinkAbandoned {
-    /// Whether the reader had confirmed the link: the site keeps listing this device's grant, and
-    /// the library stays paid for by the subscription chosen, until undone on the account page.
+    /// Whether the reader had confirmed the link, as far as this device knows: it held the
+    /// site's grant. The site keeps listing this device's grant, and the library stays paid for
+    /// by the subscription chosen, until undone on the account page. False for a link confirmed
+    /// on the site whose grant never reached this device, which the account page lists all the
+    /// same.
     pub was_confirmed: bool,
-    /// The site's account page; `None` when no link was under way.
+    /// The account page of the site the link dropped was at, or of the one this device stays
+    /// linked at; `None` when it has no link and none was under way.
     pub account_page: Option<String>,
 }
 
@@ -750,6 +757,16 @@ impl Engine {
         Ok(status(site, server, stage))
     }
 
+    /// The name this device gave the site when its link was started, for a status shown while
+    /// sync is off: the link under way knows it before the library has a device. `None` when
+    /// this device has no link and none is stored. Reads no secret.
+    pub fn hosted_link_device_label(&self) -> Result<Option<String>> {
+        Ok(match self.identities().peek()? {
+            Stored::Found(header) if header.hosted.is_some() => Some(header.device_label),
+            _ => None,
+        })
+    }
+
     /// Drops a link under way: the code waiting for the reader, and a grant held in memory.
     /// While sync is off it also forgets the credentials the link stored for the library, with
     /// any grant stored with them, so the next link is for a new library id. Nothing is sent to
@@ -764,18 +781,21 @@ impl Engine {
         let _held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
         let mut stored = None;
-        if !self.sync_installed().await? {
-            match self.identities().peek()? {
-                Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
-                Stored::Found(header)
-                    if header.registration == Registration::Pending && header.hosted.is_some() =>
-                {
-                    let grant_stored = Box::pin(self.grant_stored()).await?;
-                    self.identities().remove_whole().await?;
-                    stored = header.hosted.map(|(site, _)| (site, grant_stored));
-                }
-                _ => {}
+        let mut kept = None;
+        let installed = self.sync_installed().await?;
+        match self.identities().peek()? {
+            Stored::Newer if !installed => return Err(SyncError::SchemaMismatch.into()),
+            Stored::Found(header)
+                if !installed
+                    && header.registration == Registration::Pending
+                    && header.hosted.is_some() =>
+            {
+                let grant_stored = Box::pin(self.grant_stored()).await?;
+                self.identities().remove_whole().await?;
+                stored = header.hosted.map(|(site, _)| (site, grant_stored));
             }
+            Stored::Found(header) => kept = header.hosted.map(|(site, _)| site),
+            _ => {}
         }
         let pending = link.take();
         *self
@@ -785,21 +805,22 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let was_confirmed = pending.as_ref().is_some_and(|l| l.granted.is_some())
             || stored.as_ref().is_some_and(|(_, grant)| *grant);
-        let site = pending.map(|l| l.site).or(stored.map(|(site, _)| site));
+        let site = pending
+            .map(|l| l.site)
+            .or(stored.map(|(site, _)| site))
+            .or(kept);
         Ok(HostedLinkAbandoned {
             was_confirmed,
             account_page: site.as_ref().map(account_page),
         })
     }
 
-    /// Forgets a stored grant the site no longer accepts, while sync is off, so the reader can
-    /// link the same library again.
+    /// Forgets a stored grant the site no longer accepts, so the status stops saying the library
+    /// is linked, also after a restart, and the reader can link the same library again. The
+    /// site and the server the link was for are kept: the next link goes to them.
     async fn forget_revoked_grant(&self, revoked: &Grant) -> Result<()> {
         let _held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
-        if self.sync_installed().await? {
-            return Ok(());
-        }
         let Stored::Found(mut identity) = self.identities().read().await? else {
             return Ok(());
         };
@@ -928,7 +949,8 @@ impl Engine {
     /// grant and presents it to the sync server at once, answering the library's standing after
     /// it. The site pushes renewals to the server itself; this is for when the reader wants it
     /// now. [`SyncError::NotLinked`] when this device holds no link (renew with a token
-    /// instead, or link it); [`SyncError::LinkRevoked`] when the site no longer accepts it.
+    /// instead, or link it); [`SyncError::LinkRevoked`] when the site no longer accepts it,
+    /// after which the grant is forgotten and the status says [`HostedLinkStage::Unfinished`].
     pub async fn renew_hosted_library(&self) -> Result<SyncStanding> {
         self.renew_hosted_library_with(HttpTransport::new).await
     }
@@ -946,9 +968,16 @@ impl Engine {
         else {
             return Err(SyncError::NotLinked.into());
         };
-        let token = Site::new(site)?
+        let token = match Site::new(site)?
             .token(&grant, identity.credentials.library_id())
-            .await?;
+            .await
+        {
+            Err(EngineError::Sync(SyncError::LinkRevoked)) => {
+                self.forget_revoked_grant(&grant).await?;
+                return Err(SyncError::LinkRevoked.into());
+            }
+            token => token?,
+        };
         let transport = transport(identity.origin.clone())?;
         self.present_sync_entitlement_via(&identity, &token, &transport)
             .await

@@ -1283,6 +1283,10 @@ pub enum Request {
     /// While sync is on, the library and its earlier link are kept. Answered with
     /// `HostedLinkAbandoned`.
     AbandonHostedLink,
+    /// The name this device gave when its hosted link was started, to show beside the link while
+    /// sync is off (once it is on, the sync status has the device's label). `null` when this
+    /// device has no hosted link. Answered with `HostedLinkDeviceLabel`.
+    HostedLinkDeviceLabel,
     /// The rows written here that the last sync held back because a change to them is larger
     /// than the sync server accepts, each with the book and note it belongs to: tell the reader
     /// "this note is too long to sync; shorten it". Everything else syncs, and the next sync
@@ -1784,6 +1788,7 @@ pub enum Response {
     HostedLinkStarted(HostedLinkStartedDto),
     HostedLink(HostedLinkDto),
     HostedLinkAbandoned(HostedLinkAbandonedDto),
+    HostedLinkDeviceLabel(Option<String>),
     SyncDevices(SyncDevicesDto),
     SyncRemoval(SyncRemovalDto),
 
