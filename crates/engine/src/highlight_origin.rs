@@ -19,6 +19,21 @@ string_enum! {
         Kindle => "kindle",
         KindleApp => "kindle_app",
         User => "user",
+        /// An app this build does not know; the stored word is kept as it is and never written.
+        Other => "other",
+    }
+}
+
+string_enum! {
+    /// What kind of mark the source made. Absent where the source did not say.
+    HighlightMark {
+        Highlight => "highlight",
+        Underline => "underline",
+        Strikeout => "strikeout",
+        /// A note pinned to a place, marking no words.
+        Note => "note",
+        /// Words typed onto the page.
+        Text => "text",
     }
 }
 
@@ -69,6 +84,9 @@ pub struct ImportedHighlight {
     pub color: Option<String>,
     pub chapter: Option<String>,
     pub page: Option<i64>,
+    /// The page as the document numbers it; `None` where the source gave no label.
+    pub page_label: Option<String>,
+    pub mark: Option<HighlightMark>,
     pub pos_kind: Option<PosKind>,
     pub pos0: Option<String>,
     pub pos1: Option<String>,
@@ -94,6 +112,8 @@ impl ImportedHighlight {
             color: None,
             chapter: None,
             page: None,
+            page_label: None,
+            mark: None,
             pos_kind: None,
             pos0: None,
             pos1: None,

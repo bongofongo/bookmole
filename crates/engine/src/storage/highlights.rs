@@ -4,7 +4,7 @@ use sqlx::{Row, SqliteConnection};
 use super::annotation_alternatives::{fold_annotations, is_blank};
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
-use crate::highlight_origin::{HighlightOrigin, PosKind};
+use crate::highlight_origin::{HighlightMark, HighlightOrigin, PosKind};
 
 #[derive(Debug, Clone)]
 pub struct NewHighlight {
@@ -261,6 +261,12 @@ pub struct Highlight {
     pub text_unavailable: bool,
     /// Unix seconds when first stored; a refresh never moves it.
     pub created_at: i64,
+    /// The page as the document numbers it, which a citation gives; `page` is its position in
+    /// the file. `None` where the source gave no label.
+    pub page_label: Option<String>,
+    /// What kind of mark it is; `None` where the source did not say, or wrote a word this build
+    /// does not know.
+    pub mark: Option<HighlightMark>,
 }
 
 /// Where a highlight sits in its file, in the unit its source stores, never converted.
@@ -276,7 +282,7 @@ pub struct HighlightPosition {
 
 /// Shared with `citations_for`, so every query builds a highlight from one projection.
 pub(super) const HIGHLIGHT_COLUMNS: &str = "id, book_id, text, chapter, page, origin_note, annotation, ko_datetime, reading_id, \
-     source, origin, copy_id, origin_id, pos_kind, text_unavailable, created_at";
+     source, origin, copy_id, origin_id, pos_kind, text_unavailable, created_at, page_label, mark";
 
 pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight> {
     let source: String = r.try_get("source")?;
@@ -290,10 +296,10 @@ pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight>
         annotation: r.try_get("annotation")?,
         ko_datetime: r.try_get("ko_datetime")?,
         reading_id: r.try_get("reading_id")?,
-        origin: r
-            .try_get::<Option<String>, _>("origin")?
-            .and_then(|o| o.parse().ok())
-            .unwrap_or_else(|| HighlightOrigin::from_source(&source)),
+        origin: match r.try_get::<Option<String>, _>("origin")? {
+            Some(word) => word.parse().unwrap_or(HighlightOrigin::Other),
+            None => HighlightOrigin::from_source(&source),
+        },
         source,
         copy_id: r.try_get("copy_id")?,
         origin_id: r.try_get("origin_id")?,
@@ -302,6 +308,10 @@ pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight>
             .and_then(|k| k.parse().ok()),
         text_unavailable: r.try_get::<i64, _>("text_unavailable")? != 0,
         created_at: r.try_get("created_at")?,
+        page_label: r.try_get("page_label")?,
+        mark: r
+            .try_get::<Option<String>, _>("mark")?
+            .and_then(|m| m.parse().ok()),
     })
 }
 
@@ -522,7 +532,7 @@ impl Storage {
     pub async fn list_highlights(&self, book_id: i64) -> Result<Vec<Highlight>> {
         let sql = format!(
             "SELECT {HIGHLIGHT_COLUMNS} FROM highlights WHERE book_id = ?
-             ORDER BY page ASC, ko_datetime ASC"
+             ORDER BY page ASC, ko_datetime ASC, id ASC"
         );
         let rows = sqlx::query(&sql)
             .bind(book_id)
@@ -535,7 +545,7 @@ impl Storage {
     pub async fn highlight_positions(&self, book_id: i64) -> Result<Vec<HighlightPosition>> {
         let rows = sqlx::query(
             "SELECT id, page, pos_kind, pos0 FROM highlights WHERE book_id = ?
-             ORDER BY page ASC, ko_datetime ASC",
+             ORDER BY page ASC, ko_datetime ASC, id ASC",
         )
         .bind(book_id)
         .fetch_all(self.pool())
@@ -558,7 +568,7 @@ impl Storage {
     pub(crate) async fn highlights_for_reading(&self, reading_id: i64) -> Result<Vec<Highlight>> {
         let sql = format!(
             "SELECT {HIGHLIGHT_COLUMNS} FROM highlights WHERE reading_id = ?
-             ORDER BY page ASC, ko_datetime ASC"
+             ORDER BY page ASC, ko_datetime ASC, id ASC"
         );
         let rows = sqlx::query(&sql)
             .bind(reading_id)
@@ -623,7 +633,7 @@ impl Storage {
             "SELECT {HIGHLIGHT_COLUMNS} FROM highlights
               WHERE book_id = (SELECT book_id FROM readings WHERE id = ?)
                 AND (reading_id IS NULL OR reading_id = ?)
-              ORDER BY page ASC, ko_datetime ASC"
+              ORDER BY page ASC, ko_datetime ASC, id ASC"
         );
         let rows = sqlx::query(&sql)
             .bind(reading_id)

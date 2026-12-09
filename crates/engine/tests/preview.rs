@@ -7,10 +7,11 @@ use std::path::Path;
 use bookmole::preview::{
     AnnotKind, PdfAnnotation, PdfScan, RescanOutcome, SyntheticPage, highlights_of,
     import_pdf_annotations, rescan_path_place, scan_pdf_annotations, synthetic_annotated_pdf,
+    synthetic_annotated_pdf_in_catalog,
 };
 use bookmole::{
-    CopyForm, DiagnosticKind, HighlightOrigin, LearnedFrom, NewCopy, NewPlace, PlaceKind, PosKind,
-    Tenure,
+    CopyForm, DiagnosticKind, HighlightMark, HighlightOrigin, LearnedFrom, NewCopy, NewPlace,
+    PlaceKind, PosKind, Tenure,
 };
 use common::{engine, seed_book};
 
@@ -136,6 +137,132 @@ async fn one_of_each_annotation_becomes_a_preview_highlight() {
     );
     assert_eq!(b("nm-sticky").pos0.as_deref(), Some("p1:t:300,600,320,620"));
     assert_eq!(b("nm-high").pos1, None);
+
+    for (nm, mark) in [
+        ("nm-high", HighlightMark::Highlight),
+        ("nm-under", HighlightMark::Underline),
+        ("nm-strike", HighlightMark::Strikeout),
+        ("nm-sticky", HighlightMark::Note),
+        ("nm-free", HighlightMark::Text),
+    ] {
+        assert_eq!(by(nm).mark, Some(mark), "{nm}");
+        assert_eq!(by(nm).page_label, None, "the file numbers no pages");
+    }
+}
+
+fn one_mark_on_each_of(pages: usize) -> Vec<SyntheticPage> {
+    (0..pages)
+        .map(|i| SyntheticPage {
+            lines: vec![(72.0, 700.0, 1, LINE.to_string())],
+            annots: vec![markup("Highlight", 10, 19, &format!("/NM (p{})", i + 1))],
+        })
+        .collect()
+}
+
+async fn labels_by_page(catalog: &str, pages: usize) -> Vec<Option<String>> {
+    let (tmp, e) = engine().await;
+    let book = seed_book(&e, "Middlemarch").await;
+    let bytes = synthetic_annotated_pdf_in_catalog(&one_mark_on_each_of(pages), catalog);
+    let p = write(tmp.path(), "labelled.pdf", &bytes);
+    import_pdf_annotations(e.storage(), book, None, &p)
+        .await
+        .unwrap();
+    let rows = e
+        .storage()
+        .imported_highlights(book, HighlightOrigin::Preview)
+        .await
+        .unwrap();
+    (1..=pages)
+        .map(|n| {
+            let row = rows
+                .iter()
+                .find(|r| r.origin_id.as_deref() == Some(&format!("p{n}")))
+                .unwrap();
+            assert_eq!(row.page, Some(n as i64), "the position in the file stays");
+            row.page_label.clone()
+        })
+        .collect()
+}
+
+/// Front matter in roman numerals, then the journal's own page numbers, then an appendix: the
+/// label is what a citation gives, and it is not the page's position in the file.
+#[tokio::test]
+async fn a_mark_takes_the_label_the_file_gives_its_page() {
+    let labels = labels_by_page(
+        "/PageLabels << /Nums [0 << /S /r >> 2 << /S /D /St 1234 >> 4 << /S /A /P (App-) >> \
+         5 << /P (Plate) >> ] >>",
+        6,
+    )
+    .await;
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        labels,
+        [
+            some("i"),
+            some("ii"),
+            some("1234"),
+            some("1235"),
+            some("App-A"),
+            some("Plate")
+        ]
+    );
+}
+
+/// Pages before the first range, a range that is not well formed, and a number no numeral
+/// writes take no label; the pages after them are not shifted.
+#[tokio::test]
+async fn a_page_the_file_does_not_number_has_no_label() {
+    let labels = labels_by_page(
+        "/PageLabels << /Nums [1 << /S /D >> 2 << /S /Q >> 3 << /S /R /St 4000 >> \
+         4 << /S /D /St 0 >> 5 << >> ] >>",
+        6,
+    )
+    .await;
+    assert_eq!(
+        labels,
+        [None, Some("1".to_string()), None, None, None, None]
+    );
+    assert_eq!(labels_by_page("", 2).await, [None, None]);
+}
+
+/// A label tree split into kids, as larger files write it.
+#[tokio::test]
+async fn page_labels_are_read_through_a_tree_of_kids() {
+    let labels = labels_by_page(
+        "/PageLabels << /Kids [ << /Nums [0 << /S /D /St 7 >>] >> \
+         << /Kids [ << /Nums [1 << /S /a >>] >> ] >> ] >>",
+        3,
+    )
+    .await;
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(labels, [some("7"), some("a"), some("b")]);
+}
+
+/// A file that gains page labels, as when a publisher's copy replaces a preprint, refreshes
+/// the label of a mark already imported and nothing else about it.
+#[tokio::test]
+async fn a_re_import_refreshes_the_page_label() {
+    let (tmp, e) = engine().await;
+    let s = e.storage();
+    let book = seed_book(&e, "Middlemarch").await;
+    let pages = one_mark_on_each_of(1);
+    let p = write(tmp.path(), "a.pdf", &synthetic_annotated_pdf(&pages));
+    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let labelled = synthetic_annotated_pdf_in_catalog(
+        &pages,
+        "/PageLabels << /Nums [0 << /S /D /St 301 >>] >>",
+    );
+    write(tmp.path(), "a.pdf", &labelled);
+    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!((sum.inserted, sum.updated, sum.unchanged), (0, 1, 0));
+    let rows = s
+        .imported_highlights(book, HighlightOrigin::Preview)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].page_label.as_deref(), Some("301"));
+    assert_eq!(rows[0].page, Some(1));
+    let again = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!((again.inserted, again.updated, again.unchanged), (0, 0, 1));
 }
 
 #[tokio::test]
@@ -826,6 +953,7 @@ async fn non_finite_and_far_off_coordinates_never_reach_a_place() {
         annotations: vec![
             PdfAnnotation {
                 page: 1,
+                page_label: None,
                 kind: AnnotKind::Highlight,
                 name: None,
                 rect: Some([f64::NAN, 0.0, f64::INFINITY, 1.0]),
@@ -837,6 +965,7 @@ async fn non_finite_and_far_off_coordinates_never_reach_a_place() {
             },
             PdfAnnotation {
                 page: 1,
+                page_label: None,
                 kind: AnnotKind::Underline,
                 name: None,
                 rect: None,

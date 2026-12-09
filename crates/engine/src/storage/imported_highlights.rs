@@ -68,17 +68,21 @@ const ATTACHED_SQL: &str = "(EXISTS (SELECT 1 FROM notes n WHERE n.highlight_id 
         OR EXISTS (SELECT 1 FROM readings r WHERE r.card_highlight_id = h.id))";
 
 /// Parameters: ?1 row id, ?2 text, ?3 text_unavailable, ?4 origin_note, ?5 colour, ?6 chapter,
-/// ?7 page, ?8 pos_kind, ?9 pos0, ?10 pos1, ?11 stamp. Shared by the refresh and its dry run.
+/// ?7 page, ?8 pos_kind, ?9 pos0, ?10 pos1, ?11 stamp, ?12 page label, ?13 mark. Shared by the
+/// refresh and its dry run.
 const SOURCE_FIELDS_DIFFER: &str = "(text IS NOT ?2 OR text_unavailable IS NOT ?3
         OR origin_note IS NOT ?4 OR last_seen_origin_note IS NOT ?4 OR color IS NOT ?5
         OR chapter IS NOT ?6 OR page IS NOT ?7 OR pos_kind IS NOT ?8 OR pos0 IS NOT ?9
-        OR pos1 IS NOT ?10 OR ko_datetime IS NOT ?11)";
+        OR pos1 IS NOT ?10 OR ko_datetime IS NOT ?11 OR page_label IS NOT ?12
+        OR mark IS NOT ?13)";
 
 fn check_origin(origin: HighlightOrigin) -> Result<()> {
     match origin {
-        HighlightOrigin::Koreader | HighlightOrigin::User => Err(EngineError::InvalidInput(
-            format!("{origin} highlights are not written through the imported path"),
-        )),
+        HighlightOrigin::Koreader | HighlightOrigin::User | HighlightOrigin::Other => {
+            Err(EngineError::InvalidInput(format!(
+                "{origin} highlights are not written through the imported path"
+            )))
+        }
         _ => Ok(()),
     }
 }
@@ -173,8 +177,8 @@ impl Storage {
             r#"INSERT INTO highlights
                 (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
                  last_seen_origin_note, source, identity_hash, created_at,
-                 origin, copy_id, origin_id, pos_kind, text_unavailable)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin, copy_id, origin_id, pos_kind, text_unavailable, page_label, mark)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(book_id, identity_hash) DO NOTHING
                RETURNING id"#,
         )
@@ -196,6 +200,8 @@ impl Storage {
         .bind(h.origin_id.as_ref())
         .bind(h.pos_kind.map(|k: PosKind| k.as_str()))
         .bind(i64::from(h.text_unavailable))
+        .bind(h.page_label.as_ref())
+        .bind(h.mark.map(|m| m.as_str()))
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(|r| r.try_get("id")).transpose()?)
@@ -281,6 +287,8 @@ impl Storage {
             .bind(h.pos0.as_ref())
             .bind(h.pos1.as_ref())
             .bind(h.made_at.as_ref())
+            .bind(h.page_label.as_ref())
+            .bind(h.mark.map(|m| m.as_str()))
             .fetch_one(self.pool())
             .await?;
         Ok(Some(if differs {
@@ -300,7 +308,7 @@ impl Storage {
             "UPDATE highlights
                 SET text = ?2, text_unavailable = ?3, origin_note = ?4, last_seen_origin_note = ?4,
                     color = ?5, chapter = ?6, page = ?7, pos_kind = ?8, pos0 = ?9, pos1 = ?10,
-                    ko_datetime = ?11
+                    ko_datetime = ?11, page_label = ?12, mark = ?13
               WHERE id = ?1 AND {SOURCE_FIELDS_DIFFER}"
         );
         let done = sqlx::query(&sql)
@@ -315,6 +323,8 @@ impl Storage {
             .bind(h.pos0.as_ref())
             .bind(h.pos1.as_ref())
             .bind(h.made_at.as_ref())
+            .bind(h.page_label.as_ref())
+            .bind(h.mark.map(|m| m.as_str()))
             .execute(self.pool())
             .await?;
         Ok(if done.rows_affected() > 0 {

@@ -92,6 +92,31 @@ impl Storage {
         row.as_ref().map(row_to_field).transpose()
     }
 
+    /// An item's citation key, where it has one.
+    pub async fn citation_key(&self, book_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .item_field(book_id, crate::citekey::FIELD)
+            .await?
+            .map(|f| f.value))
+    }
+
+    /// The books in the library, not in Recently deleted, cited by `key`, ascending, compared
+    /// without case: more than one where two devices each gave the key before they synced.
+    pub async fn books_cited_as(&self, key: &str) -> Result<Vec<i64>> {
+        let Some(key) = crate::citekey::normalise(key) else {
+            return Ok(Vec::new());
+        };
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT f.book_id FROM item_fields f
+              WHERE f.field = 'citation-key' AND f.value = ? COLLATE NOCASE AND {}
+              ORDER BY f.book_id",
+            super::present_sql("f.book_id")
+        ))
+        .bind(key)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// Every detail of an item, by field name.
     pub async fn item_fields(&self, book_id: i64) -> Result<Vec<ItemField>> {
         let rows = sqlx::query(
@@ -225,6 +250,17 @@ pub(super) async fn set_field_in(
             "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
         )));
     }
+    let key;
+    let value = if field == crate::citekey::FIELD {
+        key = crate::citekey::normalise(value).ok_or_else(|| {
+            EngineError::InvalidInput(
+                "a citation key is letters, digits and _, with : . + - / allowed inside it".into(),
+            )
+        })?;
+        key.as_str()
+    } else {
+        value
+    };
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
         .bind(book_id)
         .fetch_optional(&mut *conn)
@@ -331,6 +367,42 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A citation key is stored as a citation reads it, refused when it could not be one key,
+    /// and found without regard to case, among the books still in the library.
+    #[tokio::test]
+    async fn a_citation_key_is_checked_stored_and_found() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        assert_eq!(s.citation_key(id).await.unwrap(), None);
+        for refused in ["eliot 1871", "eliot1871.", "{eliot}", ""] {
+            assert!(matches!(
+                s.set_item_field(id, crate::citekey::FIELD, refused, Source::User)
+                    .await,
+                Err(EngineError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(s.citation_key(id).await.unwrap(), None);
+        s.set_item_field(id, " citation-key ", " @Eliot1871 ", Source::User)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.citation_key(id).await.unwrap().as_deref(),
+            Some("Eliot1871")
+        );
+        assert_eq!(s.books_cited_as("eliot1871").await.unwrap(), [id]);
+        assert_eq!(s.books_cited_as("@ELIOT1871").await.unwrap(), [id]);
+        assert!(s.books_cited_as("eliot187").await.unwrap().is_empty());
+        assert!(s.books_cited_as("not a key").await.unwrap().is_empty());
+
+        s.set_item_field(id, "volume", "eliot1871", Source::User)
+            .await
+            .unwrap();
+        assert_eq!(s.books_cited_as("eliot1871").await.unwrap(), [id]);
+
+        assert!(s.remove_book(id, 1).await.unwrap());
+        assert!(s.books_cited_as("eliot1871").await.unwrap().is_empty());
     }
 
     #[tokio::test]

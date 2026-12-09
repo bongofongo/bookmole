@@ -125,6 +125,8 @@ mod tests {
                 pos_kind: None,
                 text_unavailable: false,
                 created_at: 0,
+                page_label: None,
+                mark: None,
             },
             snippet: "born in >>moral<< stupidity".into(),
         }

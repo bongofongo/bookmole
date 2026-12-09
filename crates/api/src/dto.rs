@@ -843,6 +843,13 @@ pub struct HighlightDto {
     pub reading_id: Option<i64>,
     pub source: String,
     pub created_at: i64,
+    /// The page as the document numbers it (`xiv`, `1234`), which a citation gives; `page` is
+    /// the page's position in the file. Absent where the source gave no label.
+    #[serde(default)]
+    pub page_label: Option<String>,
+    /// What kind of mark it is; absent where the source did not say.
+    #[serde(default)]
+    pub mark: Option<HighlightMarkDto>,
 }
 
 impl From<Highlight> for HighlightDto {
@@ -864,6 +871,8 @@ impl From<Highlight> for HighlightDto {
             pos_kind: _,
             text_unavailable: _,
             created_at,
+            page_label,
+            mark,
         } = h;
         HighlightDto {
             id,
@@ -877,6 +886,8 @@ impl From<Highlight> for HighlightDto {
             reading_id,
             source,
             created_at,
+            page_label,
+            mark: mark.map(Into::into),
         }
     }
 }
@@ -5701,7 +5712,7 @@ pub enum ReadMarkDto {
     /// `highlight.text` is the reader's private passage.
     Passage {
         at: i64,
-        highlight: HighlightDto,
+        highlight: Box<HighlightDto>,
     },
 }
 
@@ -5714,7 +5725,7 @@ impl From<bookmole::ReadMark> for ReadMarkDto {
             },
             bookmole::ReadMark::Passage { at, highlight } => ReadMarkDto::Passage {
                 at,
-                highlight: (*highlight).into(),
+                highlight: Box::new((*highlight).into()),
             },
         }
     }
@@ -6197,7 +6208,16 @@ impl CopyDto {
 wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     HighlightOriginDto <=> bookmole::HighlightOrigin {
-        Koreader, Preview, AppleBooks, Kindle, KindleApp, User
+        Koreader, Preview, AppleBooks, Kindle, KindleApp, User, Other
+    }
+}
+
+wire_enum! {
+    /// What kind of mark a highlight is: marked words, a note pinned to a place, or words typed
+    /// onto the page.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    HighlightMarkDto <=> bookmole::HighlightMark {
+        Highlight, Underline, Strikeout, Note, Text
     }
 }
 

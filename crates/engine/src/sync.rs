@@ -125,6 +125,8 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("text_unavailable")
             .field("identity_hash")
             .field("created_at")
+            .field("page_label")
+            .field("mark")
             .identity(&["book_id", "identity_hash"])
             .local_dependent("annotation_alternatives", "highlight_id"),
         Collection::minted("notes", "notes", "id")

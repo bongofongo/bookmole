@@ -959,3 +959,136 @@ async fn a_folded_book_removed_knowing_its_folds_is_removed_for_good() {
         assert_eq!(marks, 0, "its folds went with it");
     }
 }
+
+/// A mark made by an app this build does not name, with the label of its page, reaches the
+/// other device whole: the words are kept as written, read as another app's, and a later
+/// change to the reader's own annotation does not rewrite them.
+#[tokio::test]
+async fn a_mark_from_an_app_not_known_here_travels_whole() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let on_a = book(&a, "Middlemarch", None).await;
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, source, origin, origin_id, pos_kind, pos0, page,
+                                 page_label, mark, identity_hash, created_at)
+         VALUES (?, 'If we had a keen vision and feeling of all ordinary human life',
+                 'another_app', 'another_app', 'KEY12345', 'another_unit', '{\"pageIndex\":193}',
+                 194, 'xiv', 'squiggle', 'another-app-1', 0)",
+    )
+    .bind(on_a)
+    .execute(a.pool())
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+
+    type Stored = (String, String, String, i64, String, String);
+    const STORED: &str = "SELECT origin, pos_kind, pos0, page, page_label, mark FROM highlights";
+    let stored: Stored = sqlx::query_as(STORED).fetch_one(b.pool()).await.unwrap();
+    assert_eq!(
+        stored,
+        (
+            "another_app".into(),
+            "another_unit".into(),
+            "{\"pageIndex\":193}".into(),
+            194,
+            "xiv".into(),
+            "squiggle".into()
+        )
+    );
+    let on_b: i64 = sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(b.pool())
+        .await
+        .unwrap();
+    let read = b.list_highlights(on_b).await.unwrap().remove(0);
+    assert_eq!(read.origin, crate::HighlightOrigin::Other);
+    assert_eq!((read.pos_kind, read.mark), (None, None));
+    assert_eq!(read.page_label.as_deref(), Some("xiv"));
+
+    b.set_annotation(read.id, Some("the roar on the other side of silence"))
+        .await
+        .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        let after: Stored = sqlx::query_as(STORED).fetch_one(s.pool()).await.unwrap();
+        assert_eq!(after, stored);
+    }
+    let annotation: Option<String> = sqlx::query_scalar("SELECT annotation FROM highlights")
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        annotation.as_deref(),
+        Some("the roar on the other side of silence")
+    );
+}
+
+/// Two devices each give a different item the same citation key before they sync: both rows
+/// arrive, and the key then names both until the reader changes one.
+#[tokio::test]
+async fn one_citation_key_given_on_two_devices_names_both_items() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let middlemarch = book(&a, "Middlemarch", Some("9780141439549")).await;
+    let romola = book(&b, "Romola", Some("9780140434705")).await;
+    a.set_item_field(
+        middlemarch,
+        crate::citekey::FIELD,
+        "eliot1871",
+        Source::User,
+    )
+    .await
+    .unwrap();
+    b.set_item_field(romola, crate::citekey::FIELD, "@Eliot1871", Source::User)
+        .await
+        .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(s.books_cited_as("ELIOT1871").await.unwrap().len(), 2);
+    }
+    let romola_on_a: i64 = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Romola'")
+        .fetch_one(a.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.citation_key(romola_on_a).await.unwrap().as_deref(),
+        Some("Eliot1871")
+    );
+    a.set_item_field(
+        romola_on_a,
+        crate::citekey::FIELD,
+        "eliot1863",
+        Source::User,
+    )
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    assert_eq!(b.books_cited_as("eliot1871").await.unwrap().len(), 1);
+    assert_eq!(b.books_cited_as("eliot1863").await.unwrap().len(), 1);
+}
+
+/// A Zotero item's name syncs as an identifier of the item, and two items naming one Zotero
+/// item stay two.
+#[tokio::test]
+async fn a_zotero_item_travels_as_an_identifier_and_joins_nothing() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let one = book(&a, "Middlemarch", None).await;
+    let two = book(&a, "Middlemarch", None).await;
+    for id in [one, two] {
+        a.link_item_identifier(
+            id,
+            "zotero",
+            "zotero://select/library/items/abcd2345",
+            Source::User,
+        )
+        .await
+        .unwrap();
+    }
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(
+            s.books_for_identifier("zotero", "library/items/ABCD2345")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}

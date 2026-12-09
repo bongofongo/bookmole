@@ -177,3 +177,5 @@ book_folds.mark
 book_removal_knew.book_id
 book_removal_knew.removal_token
 book_removal_knew.mark
+highlights.page_label
+highlights.mark
