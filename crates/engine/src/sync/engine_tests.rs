@@ -2453,8 +2453,11 @@ async fn a_create_whose_install_fails_leaves_sync_off() {
     let rename = |from: &str, to: &str| {
         format!("ALTER TABLE dismissed_shelves RENAME COLUMN {from} TO {to}")
     };
+    // One connection renames both ways: another may still hold the table as it was before the
+    // first rename, and SQLite refuses a rename of a column that connection does not know.
+    let mut renaming = a.engine.storage().pool().acquire().await.unwrap();
     sqlx::query(&rename("dismissed_at", "dismissed_on"))
-        .execute(a.engine.storage().pool())
+        .execute(&mut *renaming)
         .await
         .unwrap();
     let refused = a
@@ -2467,9 +2470,10 @@ async fn a_create_whose_install_fails_leaves_sync_off() {
     assert_eq!(server.devices(), 1);
 
     sqlx::query(&rename("dismissed_on", "dismissed_at"))
-        .execute(a.engine.storage().pool())
+        .execute(&mut *renaming)
         .await
         .unwrap();
+    drop(renaming);
     create(&a, &server).await;
     assert!(matches!(
         a.engine.sync_status().await.unwrap(),
