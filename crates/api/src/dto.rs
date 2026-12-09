@@ -7854,10 +7854,13 @@ impl From<bookmole::HostedLinkStatus> for HostedLinkStatusDto {
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedLinkAbandonedDto {
-    /// The reader had confirmed it: the site keeps listing this device and the library stays
-    /// paid for by the subscription chosen until they undo it on `account_page`. Say so.
+    /// The reader had confirmed it, as far as this device knows (it held the site's grant): the
+    /// site keeps listing this device and the library stays paid for by the subscription chosen
+    /// until they undo it on `account_page`. Say so. `false` does not say the site lists
+    /// nothing: a link confirmed there whose grant never reached this device is still listed.
     pub was_confirmed: bool,
-    /// The site's account page; `null` when no link was under way.
+    /// The account page of the site the dropped link was at, or of the one this device stays
+    /// linked at; `null` when this device has no link and none was under way.
     pub account_page: Option<String>,
 }
 
