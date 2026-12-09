@@ -9997,6 +9997,45 @@ impl From<bookmole::ItemField> for ItemFieldDto {
     }
 }
 
+/// One end of the tie between a part and the book it is a part of: the book at the other end, and
+/// what was said of the part's place.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemPartDto {
+    /// The part where a book's parts were asked for; the whole where a part's wholes were.
+    pub book: BookDto,
+    /// The part's place among the whole's parts, where one was given. Two parts may hold the
+    /// same place; the list's order is the order to show.
+    pub position: Option<i64>,
+    /// Where in the whole the part sits, as printed: `98-118`, `xi-xiv`.
+    pub locator: Option<String>,
+    /// `user` or a provider; text, so a source a newer engine writes still parses.
+    pub source: String,
+}
+
+impl From<bookmole::RelatedItem> for ItemPartDto {
+    fn from(r: bookmole::RelatedItem) -> Self {
+        let bookmole::RelatedItem { book, tie } = r;
+        let bookmole::ItemPart {
+            book_id: _,
+            position,
+            locator,
+            source,
+            created_at: _,
+        } = tie;
+        ItemPartDto {
+            book: book.into(),
+            position,
+            locator,
+            source,
+        }
+    }
+}
+
 /// A record a provider offered for an item whose file did not bear it out, not dismissed.
 #[cfg_attr(
     feature = "ts",

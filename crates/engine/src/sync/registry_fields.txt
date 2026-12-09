@@ -179,3 +179,10 @@ book_removal_knew.removal_token
 book_removal_knew.mark
 highlights.page_label
 highlights.mark
+item_relations.book_id
+item_relations.relation
+item_relations.other_id
+item_relations.position
+item_relations.locator
+item_relations.source
+item_relations.created_at

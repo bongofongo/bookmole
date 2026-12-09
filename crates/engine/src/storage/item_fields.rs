@@ -305,6 +305,7 @@ pub(super) async fn repoint_items(
     super::removals::repoint_folds(&mut *conn, goes, stays).await?;
     repoint_fields(&mut *conn, goes, stays, keep).await?;
     repoint_suggestions(&mut *conn, goes, stays).await?;
+    super::item_relations::repoint(&mut *conn, goes, stays).await?;
     super::identifiers::repoint_candidates(conn, goes, stays).await
 }
 

@@ -1571,6 +1571,36 @@ pub enum Request {
     BooksCitedAs {
         key: String,
     },
+    /// The parts of a book that are items of their own (the chapters of an edited volume, the
+    /// papers of an issue, the poems of a collection), in order: by the position given, then by
+    /// where each sits, then by title. Parts in Recently deleted are left out. Answered with
+    /// `ItemParts`.
+    ItemParts {
+        book_id: i64,
+    },
+    /// The books a book is a part of, by title; those in Recently deleted are left out. Answered
+    /// with `ItemParts`.
+    ItemWholes {
+        book_id: i64,
+    },
+    /// The reader says one book is a part of another, at `position` among its parts and at
+    /// `locator` in it (its pages, as printed) where known; said again, it replaces what was
+    /// said. A book as a part of itself, or of one of its own parts however far down, is
+    /// `invalid_input`. Answered with `Unit`.
+    SetItemPartOf {
+        part_id: i64,
+        whole_id: i64,
+        #[serde(default)]
+        position: Option<i64>,
+        #[serde(default)]
+        locator: Option<String>,
+    },
+    /// One book is no longer a part of another; both stay. Answered with `Bool`: whether it was
+    /// one until now.
+    RemoveItemPartOf {
+        part_id: i64,
+        whole_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1779,6 +1809,7 @@ pub enum Response {
     HighlightPositions(Vec<HighlightPositionDto>),
     /// `null` where the book has no citation key.
     CitationKey(Option<String>),
+    ItemParts(Vec<ItemPartDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

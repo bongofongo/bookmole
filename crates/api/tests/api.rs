@@ -5517,6 +5517,92 @@ async fn highlight_positions_say_where_each_mark_sits() {
     assert_eq!(err.code, ErrorCode::NotFound);
 }
 
+/// A chapter said to be a part of a volume is listed among the volume's parts, in order, and the
+/// volume among what the chapter is a part of; a ring is refused; unsaid, both books stay. The
+/// typed methods and `dispatch` agree.
+#[tokio::test]
+async fn a_part_and_its_whole_list_each_other() {
+    let (api, _tmp) = api().await;
+    let titled = |title: &'static str| {
+        let api = &api;
+        async move {
+            api.save_book(BookDto {
+                title: Some(title.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap()
+        }
+    };
+    let volume = titled("The Cambridge Companion to George Eliot").await;
+    let late = titled("George Eliot and Politics").await;
+    let early = titled("George Eliot and Science").await;
+
+    ok(api
+        .dispatch(Request::SetItemPartOf {
+            part_id: late,
+            whole_id: volume,
+            position: None,
+            locator: Some("138-158".into()),
+        })
+        .await);
+    api.set_item_part_of(early, volume, None, Some("98-118"))
+        .await
+        .unwrap();
+
+    match ok(api.dispatch(Request::ItemParts { book_id: volume }).await) {
+        Response::ItemParts(parts) => {
+            assert_eq!(parts, api.item_parts(volume).await.unwrap());
+            assert_eq!(
+                parts.iter().map(|p| p.book.id).collect::<Vec<_>>(),
+                [Some(early), Some(late)]
+            );
+            assert_eq!(parts[0].locator.as_deref(), Some("98-118"));
+            assert_eq!(parts[0].position, None);
+            assert_eq!(parts[0].source, "user");
+        }
+        other => panic!("{other:?}"),
+    }
+    match ok(api.dispatch(Request::ItemWholes { book_id: early }).await) {
+        Response::ItemParts(wholes) => {
+            assert_eq!(wholes, api.item_wholes(early).await.unwrap());
+            assert_eq!(wholes.len(), 1);
+            assert_eq!(wholes[0].book.id, Some(volume));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    for (part_id, whole_id) in [(volume, early), (volume, volume)] {
+        let err = api
+            .set_item_part_of(part_id, whole_id, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{part_id} of {whole_id}");
+    }
+    let err = api
+        .set_item_part_of(early, 9999, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    let unsaid = Request::RemoveItemPartOf {
+        part_id: early,
+        whole_id: volume,
+    };
+    assert!(matches!(
+        ok(api.dispatch(unsaid.clone()).await),
+        Response::Bool(true)
+    ));
+    assert!(matches!(
+        ok(api.dispatch(unsaid).await),
+        Response::Bool(false)
+    ));
+    assert_eq!(api.item_parts(volume).await.unwrap().len(), 1);
+    assert!(api.get_book(early).await.unwrap().is_some());
+}
+
 /// A citation key is given as a detail, read back by itself, and finds its book, with or
 /// without the `@` and whatever its case; a key no book holds, or text that could not be a key,
 /// finds none. The typed methods and `dispatch` agree.

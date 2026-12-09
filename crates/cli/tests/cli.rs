@@ -213,6 +213,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "merge",
         "note",
         "notes",
+        "part",
         "progress",
         "rating",
         "reflect",
@@ -1046,6 +1047,38 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
 
     cli.run(&["import", path.to_str().unwrap()])
         .has("already in the library");
+}
+
+#[test]
+fn a_chapter_is_said_to_be_a_part_of_a_volume_and_show_lists_both_ways() {
+    let cli = Cli::new().offline();
+    let add = |name: &str, title: &str| {
+        let path = cli.pdf(name, title, None);
+        cli.run(&["import", path.to_str().unwrap(), "--new"])
+            .book_id()
+    };
+    let volume = add("volume.pdf", "The Cambridge Companion to George Eliot");
+    let chapter = add("chapter.pdf", "George Eliot and Science");
+
+    cli.run(&["part", &chapter, "--of", &volume, "--pages", "98-118"])
+        .has("is a part of");
+    cli.run(&["show", &chapter])
+        .has("part of")
+        .has("The Cambridge Companion to George Eliot, 98-118");
+    cli.run(&["show", &volume])
+        .has("parts")
+        .has("George Eliot and Science, 98-118");
+
+    let ring = cli.try_run(&["part", &volume, "--of", &chapter]);
+    assert!(!ring.ok);
+    ring.has("a part of the other");
+
+    cli.run(&["part", &chapter, "--of", &volume, "--remove"])
+        .has("no longer a part of");
+    cli.run(&["part", &chapter, "--of", &volume, "--remove"])
+        .has("was not a part of");
+    cli.run(&["show", &volume])
+        .lacks("George Eliot and Science");
 }
 
 #[test]
