@@ -144,6 +144,51 @@ async fn the_same_when_the_restore_and_the_new_removal_arrive_in_separate_syncs(
     restored_and_removed_elsewhere(true).await;
 }
 
+/// As [`restored_and_removed_elsewhere`], with B's second removal stamped with the very second
+/// of the first: A sees no time change, only another removal's token.
+async fn restored_and_removed_elsewhere_in_the_same_second(synced_between: bool) {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    shared(&server, &devices).await;
+    removed_everywhere(&server, &devices).await;
+    asked_without_a_sync(a).await;
+    let first: i64 = scalar(a, "SELECT removed_at FROM books").await;
+
+    let on_b = book_on(b).await.unwrap();
+    assert!(b.engine.restore_book(on_b).await.unwrap());
+    if synced_between {
+        sync(b, &server).await;
+    }
+    b.engine.remove_book(on_b).await.unwrap();
+    sqlx::query("UPDATE books SET removed_at = ? WHERE id = ?")
+        .bind(first)
+        .bind(on_b)
+        .execute(b.engine.storage().pool())
+        .await
+        .unwrap();
+    sync(b, &server).await;
+
+    let outcome = sync(a, &server).await;
+    assert!(outcome.removed_for_good.is_empty(), "{outcome:?}");
+    assert_eq!(scalar(a, "SELECT removed_at FROM books").await, first);
+    waits_thirty_days(a).await;
+    pass(a, 29);
+    assert!(sync(a, &server).await.removed_for_good.is_empty());
+    assert!(book_on(a).await.is_some());
+    sync(b, &server).await;
+    assert!(book_on(b).await.is_some());
+}
+
+#[tokio::test]
+async fn a_new_removal_in_the_same_second_as_the_first_ends_the_ask_made_here() {
+    restored_and_removed_elsewhere_in_the_same_second(false).await;
+}
+
+#[tokio::test]
+async fn the_same_when_the_restore_was_synced_before_the_removal_in_that_second() {
+    restored_and_removed_elsewhere_in_the_same_second(true).await;
+}
+
 #[tokio::test]
 async fn an_ask_made_on_another_device_ends_with_a_restore_made_here() {
     let (server, devices) = library(2).await;
