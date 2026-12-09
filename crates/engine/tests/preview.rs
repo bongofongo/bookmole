@@ -1435,3 +1435,146 @@ fn unreadable_text_up_the_margin_leaves_the_lines_readable() {
     );
     assert_eq!(got, [Some("Dorothea Brooke".to_string()), None]);
 }
+
+/// Three lines set solid, the middle one marked: each line's baseline, 12 points apart, in
+/// 12-point Courier, whose letters reach about 9.5 points above the baseline and 2.6 below.
+const SOLID: &str = "BT /F1 12 Tf 72 712 Td (Miss Brooke had that kind) Tj \
+                     0 -12 Td (of beauty which seems to be) Tj \
+                     0 -12 Td (thrown into relief by poor dress) Tj ET";
+const MIDDLE: &str = "of beauty which seems to be";
+
+/// A highlight whose one quad has these corners, in this order.
+fn quad_of(corners: [(f64, f64); 4]) -> String {
+    let points: String = corners.iter().map(|(x, y)| format!("{x} {y} ")).collect();
+    format!("/Subtype /Highlight /Rect [72 690 300 715] /QuadPoints [{points}]")
+}
+
+/// Apps disagree on the order a quad's corners are written in: the standard says anticlockwise
+/// from the bottom left, most apps write the top edge first, and some the bottom edge first.
+/// The same line is read whichever it is.
+#[test]
+fn a_quad_reads_the_same_line_in_whatever_order_its_corners_are_written() {
+    let (x0, x1, lo, hi) = (72.0, 72.0 + 27.0 * 7.2, 697.4, 709.5);
+    let (tl, tr, bl, br) = ((x0, hi), (x1, hi), (x0, lo), (x1, lo));
+    let marks = [
+        quad_of([tl, tr, bl, br]),
+        quad_of([bl, br, tr, tl]),
+        quad_of([bl, br, tl, tr]),
+        quad_of([tr, tl, br, bl]),
+    ];
+    let got = words_under(SOLID, "/Font << /F1 5 0 R >>", &[COURIER.into()], &marks);
+    assert_eq!(got, vec![Some(MIDDLE.to_string()); marks.len()]);
+}
+
+/// Apps disagree on how tall a quad is: the letters' own box, the whole line from one baseline
+/// gap to the next, or that with a margin, and an underline may be drawn as a thin box at the
+/// baseline's foot. On lines set solid, each still reads its own line and no neighbour's.
+#[test]
+fn a_quad_reads_its_own_line_however_tall_its_app_draws_it() {
+    let (x0, x1) = (72.0, 72.0 + 27.0 * 7.2);
+    let boxed = |lo: f64, hi: f64| quad_of([(x0, hi), (x1, hi), (x0, lo), (x1, lo)]);
+    let marks = [
+        // The letters: descender to ascender.
+        boxed(700.0 - 2.6, 700.0 + 9.5),
+        // The line: a whole leading, hung from the ascender.
+        boxed(700.0 + 9.5 - 12.0, 700.0 + 9.5),
+        // The line with two points of margin above and below.
+        boxed(700.0 - 2.6 - 2.0, 700.0 + 9.5 + 2.0),
+        // The x-height only, as a tight highlighter draws.
+        boxed(700.0, 700.0 + 6.0),
+    ];
+    let got = words_under(SOLID, "/Font << /F1 5 0 R >>", &[COURIER.into()], &marks);
+    assert_eq!(got, vec![Some(MIDDLE.to_string()); marks.len()]);
+
+    // An underline drawn as a sliver under the baseline holds no letter's middle: it has a
+    // place and no words, and never a neighbour's.
+    let sliver = [boxed(700.0 - 2.0, 700.0 - 1.0)];
+    let got = words_under(SOLID, "/Font << /F1 5 0 R >>", &[COURIER.into()], &sliver);
+    assert_eq!(got, [None]);
+}
+
+/// A quad's sides overhang its first and last letters by an app's margin, or stop a little
+/// inside them; the words are the same.
+#[test]
+fn a_quad_reads_whole_words_whether_its_sides_overhang_or_fall_short() {
+    // "beauty": letters 3 to 9 of the middle line.
+    let (from, to) = (72.0 + 3.0 * 7.2, 72.0 + 9.0 * 7.2);
+    let boxed = |x0: f64, x1: f64| quad_of([(x0, 709.5), (x1, 709.5), (x0, 697.4), (x1, 697.4)]);
+    let marks = [
+        boxed(from, to),
+        boxed(from - 2.0, to + 2.0),
+        boxed(from + 1.5, to - 1.5),
+    ];
+    let got = words_under(SOLID, "/Font << /F1 5 0 R >>", &[COURIER.into()], &marks);
+    assert_eq!(got, vec![Some("beauty".to_string()); marks.len()]);
+}
+
+/// A paper whose first page is drawn by a form still states its title: the first-page reader
+/// enters the form as the reader of marks does.
+#[test]
+fn a_title_drawn_by_a_form_is_read_from_the_first_page() {
+    let form = synthetic_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Resources << /Font << /F1 6 0 R >> >>",
+        "BT /F1 24 Tf 72 700 Td (A Study of Provincial Life) Tj ET \
+         BT /F1 10 Tf 72 660 Td (Miss Brooke had that kind of beauty which seems to be) Tj \
+         0 -12 Td (thrown into relief by poor dress, and her hand and wrist were) Tj \
+         0 -12 Td (so finely formed that she could wear sleeves not less bare) Tj ET",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = write(
+        dir.path(),
+        "wrapped.pdf",
+        &synthetic_typeset_pdf(
+            "q /Fm1 Do Q",
+            "/XObject << /Fm1 5 0 R >>",
+            &[form, COURIER.into()],
+            &[],
+        ),
+    );
+    let evidence = bookmole::pdf::pdf_evidence(&pdf).unwrap();
+    assert!(
+        format!("{:?}", evidence.titles).contains("A Study of Provincial Life"),
+        "{:?}",
+        evidence.titles
+    );
+}
+
+/// A Type 1 font the page names no encoding for, its program in the file: `entries` are the
+/// program's own table, and every code is 600 wide.
+fn font_with_its_own_table(entries: &str) -> [String; 3] {
+    let program = format!(
+        "%!PS-AdobeFont-1.0: Symbols\n/FontName /Symbols def\n/Encoding 256 array\n\
+         0 1 255 {{1 index exch /.notdef put}} for\n{entries}\nreadonly def\n\
+         currentdict end\ncurrentfile eexec\n"
+    );
+    let widths = "600 ".repeat(256);
+    [
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbols /FirstChar 0 /LastChar 255 \
+             /Widths [{widths}] /FontDescriptor 6 0 R >>"
+        ),
+        "<< /Type /FontDescriptor /FontName /Symbols /Flags 4 /FontFile 7 0 R >>".to_string(),
+        synthetic_stream(&format!("/Length1 {}", program.len()), &program),
+    ]
+}
+
+/// A font that names no encoding reads as its own program says: in TeX's symbol font the
+/// codes of `f` and `g` are the two braces. A code the program names with a glyph this reader
+/// does not know leaves its line without words, as does a program that cannot be read.
+#[test]
+fn a_font_with_no_encoding_reads_as_its_own_program_says() {
+    let own = font_with_its_own_table(
+        "dup 102 /braceleft put dup 103 /braceright put dup 114 /r put dup 97 /a put \
+         dup 99 /c put dup 101 /e put dup 120 /summationdisplay put",
+    );
+    let content = "BT /F1 12 Tf 72 700 Td (fraceg) Tj 0 -40 Td (racex) Tj ET";
+    let marks = [over(60.0, 300.0, 700.0), over(60.0, 300.0, 660.0)];
+    let got = words_under(content, "/Font << /F1 5 0 R >>", &own, &marks);
+    assert_eq!(got, [Some("{race}".to_string()), None]);
+
+    let mut unread = own;
+    unread[2] = synthetic_stream("/Length1 9", "%!PS-junk");
+    let got = words_under(content, "/Font << /F1 5 0 R >>", &unread, &marks);
+    assert_eq!(got, [None, None]);
+}

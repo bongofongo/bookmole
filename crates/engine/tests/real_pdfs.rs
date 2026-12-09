@@ -68,3 +68,152 @@ fn real_pdfs_say_what_they_are() {
         }
     }
 }
+
+/// One word as `pdftotext -bbox` reports it, in PDF points from the page's bottom left.
+struct Word {
+    x0: f64,
+    x1: f64,
+    mid_y: f64,
+    text: String,
+}
+
+fn attr(tag: &str, name: &str) -> Option<f64> {
+    let from = tag.find(&format!("{name}=\""))? + name.len() + 2;
+    tag[from..].split('"').next()?.parse().ok()
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The words poppler reads on one page; `None` where it could not be run or read.
+fn poppler_words(path: &Path, page: u32) -> Option<Vec<Word>> {
+    let out = std::process::Command::new("pdftotext")
+        .args(["-bbox", "-f", &page.to_string(), "-l", &page.to_string()])
+        .arg(path)
+        .arg("-")
+        .output()
+        .ok()?;
+    let xml = String::from_utf8_lossy(&out.stdout).into_owned();
+    let height = attr(&xml[xml.find("<page ")?..], "height")?;
+    let mut words = Vec::new();
+    for part in xml.split("<word ").skip(1) {
+        let (tag, rest) = part.split_once('>')?;
+        let text = rest.split("</word>").next()?;
+        let (y0, y1) = (attr(tag, "yMin")?, attr(tag, "yMax")?);
+        words.push(Word {
+            x0: attr(tag, "xMin")?,
+            x1: attr(tag, "xMax")?,
+            mid_y: height - f64::midpoint(y0, y1),
+            text: unescaped(text),
+        });
+    }
+    Some(words)
+}
+
+/// Letters joined in print are compared written apart, as both readers may write them.
+fn plain(text: &str) -> String {
+    text.replace('\u{FB00}', "ff")
+        .replace('\u{FB01}', "fi")
+        .replace('\u{FB02}', "fl")
+        .replace('\u{FB03}', "ffi")
+        .replace('\u{FB04}', "ffl")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A second reading of the same marks, by poppler: for every highlight, underline and
+/// strike-out in the PDFs dropped into `tests/fixtures/pdf/real/`, whether the words this
+/// engine reads under its quads are the words `pdftotext -bbox` places there. Poppler's words
+/// are whole, so a mark that starts or ends inside a word agrees where the engine's words are
+/// found within poppler's. Prints the count and each difference; asserts nothing, since
+/// neither reader is the truth (poppler drops symbols this engine keeps). Needs poppler-utils:
+/// `cargo test -p bookmole --test real_pdfs -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement against poppler and PDFs that are not in the repository"]
+fn real_pdfs_read_as_poppler_reads_them() {
+    let name = "real_pdfs_read_as_poppler_reads_them";
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/real");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        common::skipped(
+            &format!("{name}: no .pdf in {}", dir.display()),
+            "drop an annotated PDF there to measure it",
+        );
+        return;
+    }
+    if std::process::Command::new("pdftotext")
+        .arg("-v")
+        .output()
+        .is_err()
+    {
+        common::skipped(
+            &format!("{name}: pdftotext is not installed"),
+            "install poppler-utils",
+        );
+        return;
+    }
+    let (mut marks, mut agree) = (0, 0);
+    for path in files {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let Ok(scan) = bookmole::preview::scan_pdf_annotations(&path) else {
+            println!("{file}: annotations not read");
+            continue;
+        };
+        let mut pages: std::collections::HashMap<u32, Option<Vec<Word>>> =
+            std::collections::HashMap::new();
+        for a in scan.annotations.iter().filter(|a| !a.quads.is_empty()) {
+            let Some(words) = pages
+                .entry(a.page)
+                .or_insert_with(|| poppler_words(&path, a.page))
+            else {
+                println!("{file} p{}: poppler read no words", a.page);
+                continue;
+            };
+            let mut theirs = String::new();
+            for q in &a.quads {
+                let xs = [q[0], q[2], q[4], q[6]];
+                let ys = [q[1], q[3], q[5], q[7]];
+                let (x0, x1) = (
+                    xs.iter().copied().fold(f64::INFINITY, f64::min),
+                    xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                );
+                let (y0, y1) = (
+                    ys.iter().copied().fold(f64::INFINITY, f64::min),
+                    ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                );
+                for w in words
+                    .iter()
+                    .filter(|w| w.x1 > x0 && w.x0 < x1 && (y0..=y1).contains(&w.mid_y))
+                {
+                    theirs.push_str(&w.text);
+                    theirs.push(' ');
+                }
+            }
+            let (ours, theirs) = (plain(a.text.as_deref().unwrap_or("")), plain(&theirs));
+            marks += 1;
+            if !ours.is_empty() && theirs.contains(&ours) {
+                agree += 1;
+            } else {
+                println!(
+                    "{file} p{}:\n   here   : {ours}\n   poppler: {theirs}",
+                    a.page
+                );
+            }
+        }
+    }
+    println!("{agree} of {marks} marks read as poppler reads them");
+}
