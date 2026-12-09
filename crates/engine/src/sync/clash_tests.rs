@@ -15,6 +15,8 @@ use sqlx::SqliteConnection;
 use super::{Received, receive, replica, settle_clashes};
 use crate::storage::{NewNoteMeta, Storage};
 
+mod files_of_no_book;
+
 struct Device {
     replica: Replica,
     storage: Storage,
