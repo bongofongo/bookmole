@@ -16,8 +16,15 @@
 --   devices each gave it); reads break the tie, nothing renumbers.
 -- * `locator`: where in the other it sits, as printed (`123-145`,
 --   `xi-xxiv`).
--- * `source`: who said so (`user`, a provider), as in `item_fields`.
--- * `created_at`: unix seconds.
+-- * `source`: who said so (`user`, a provider). In the key, as in
+--   `book_tags`: each source states its own row for a pair, so one source's
+--   statement never overwrites another's, on this device or through sync.
+--   Reads show the user's row, and a provider's only where the user has none.
+-- * `created_at`: unix seconds, when the source first said so.
+--
+-- `not-part-of`, from `user`: the reader says `book_id` is not a part of
+-- `other_id`. It hides what providers state of the pair; their rows stay, so
+-- a provider saying it again changes nothing.
 --
 -- Nothing here stops an item being a part of itself, or two items being
 -- parts of each other: two devices can each write half of that before they
@@ -31,7 +38,7 @@ CREATE TABLE item_relations (
     locator    TEXT,
     source     TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (book_id, relation, other_id)
+    PRIMARY KEY (book_id, relation, other_id, source)
 );
 
 CREATE INDEX idx_item_relations_other ON item_relations(other_id, relation);

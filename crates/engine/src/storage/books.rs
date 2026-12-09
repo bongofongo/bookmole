@@ -944,6 +944,19 @@ impl Storage {
         row.as_ref().map(row_to_book).transpose()
     }
 
+    /// The books among `ids` that exist, in one read and in no order.
+    pub(crate) async fn books_by_ids(&self, ids: &[i64]) -> Result<Vec<Book>> {
+        let sql = format!(
+            "SELECT {BOOK_COLUMNS} {BOOK_FROM}
+              WHERE books.id IN (SELECT value FROM json_each(?))"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(serde_json::to_string(ids).map_err(|e| EngineError::Other(e.to_string()))?)
+            .fetch_all(self.pool())
+            .await?;
+        rows.iter().map(row_to_book).collect()
+    }
+
     pub async fn find_book_by_isbn(&self, isbn: &str) -> Result<Option<Book>> {
         let sql = format!(
             "SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.isbn_10 = ?1 OR books.isbn_13 = ?1"

@@ -1060,18 +1060,65 @@ fn a_chapter_is_said_to_be_a_part_of_a_volume_and_show_lists_both_ways() {
     let volume = add("volume.pdf", "The Cambridge Companion to George Eliot");
     let chapter = add("chapter.pdf", "George Eliot and Science");
 
-    cli.run(&["part", &chapter, "--of", &volume, "--pages", "98-118"])
-        .has("is a part of");
+    cli.run(&[
+        "part",
+        &chapter,
+        "--of",
+        &volume,
+        "--pages",
+        "98-118",
+        "--position",
+        "6",
+    ])
+    .has("is a part of")
+    .lacks("no longer recorded");
     cli.run(&["show", &chapter])
         .has("part of")
-        .has("The Cambridge Companion to George Eliot, 98-118");
+        .has("The Cambridge Companion to George Eliot, 98-118, place 6");
     cli.run(&["show", &volume])
         .has("parts")
-        .has("George Eliot and Science, 98-118");
+        .has("George Eliot and Science, 98-118, place 6");
+
+    // Said again with less, what was left out is cleared, and the output says so.
+    cli.run(&["part", &chapter, "--of", &volume, "--position", "6"])
+        .has("its pages there (98-118) are no longer recorded")
+        .lacks("its place");
+    cli.run(&["show", &volume])
+        .has("George Eliot and Science, place 6");
+    cli.run(&["part", &chapter, "--of", &volume, "--pages", "98-118"])
+        .has("its place (6) is no longer recorded");
 
     let ring = cli.try_run(&["part", &volume, "--of", &chapter]);
     assert!(!ring.ok);
-    ring.has("a part of the other");
+    ring.has("a part of the other").has("--remove");
+    for refused in [
+        cli.try_run(&["part", &chapter, "--of", &chapter]),
+        cli.try_run(&[
+            "part",
+            &chapter,
+            "--of",
+            &volume,
+            "--pages",
+            &"9".repeat(129),
+        ]),
+        cli.try_run(&["part", &chapter, "--of", &volume, "--position=-1"]),
+    ] {
+        assert!(!refused.ok);
+        refused.has("--");
+    }
+
+    // A tie to a book in Recently deleted can be taken back, and is gone when the book returns.
+    cli.run(&["rm", &volume, "--yes"]);
+    let removed = cli.try_run(&["part", &chapter, "--of", &volume, "--pages", "1"]);
+    assert!(!removed.ok);
+    removed.has("restore");
+    cli.run(&["part", &chapter, "--of", &volume, "--remove"])
+        .has("no longer a part of");
+    cli.run(&["restore", &volume]);
+    cli.run(&["show", &volume])
+        .lacks("George Eliot and Science");
+    cli.run(&["part", &chapter, "--of", &volume, "--pages", "98-118"])
+        .has("is a part of");
 
     cli.run(&["part", &chapter, "--of", &volume, "--remove"])
         .has("no longer a part of");

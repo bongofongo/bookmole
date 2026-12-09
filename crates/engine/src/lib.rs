@@ -168,13 +168,13 @@ pub use storage::{
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
     DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, HighlightPosition,
     ItemCandidate, ItemField, ItemIdentifier, ItemPart, ItemSuggestion, KindFilter, LibraryScope,
-    MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
-    NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS,
-    RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
-    ReadingDuplicates, ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow, ReadingSort,
-    ReadingYears, ReadingsAlike, RefillReport, RemovedBook, ResurfaceReason, Resurfaced,
-    ResurfacedPassage, SearchHit, SearchSource, Setting, Source, StatusFilter, Storage,
-    parse_local_date,
+    MAX_LOCATOR_LEN, MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent,
+    NoteCitations, NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates,
+    REMOVAL_WAIT_SECS, RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount,
+    ReadNumbering, Reading, ReadingDuplicates, ReadingEvent, ReadingFilter, ReadingQuery,
+    ReadingRow, ReadingSort, ReadingYears, ReadingsAlike, RefillReport, RemovedBook,
+    ResurfaceReason, Resurfaced, ResurfacedPassage, SearchHit, SearchSource, Setting, Source,
+    StatusFilter, Storage, parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 
@@ -2768,16 +2768,25 @@ impl Engine {
     }
 
     async fn related(&self, ties: Vec<ItemPart>) -> Result<Vec<RelatedItem>> {
-        let mut out = Vec::with_capacity(ties.len());
-        for tie in ties {
-            if let Some(book) = self.storage.get_book(tie.book_id).await? {
-                out.push(RelatedItem { book, tie });
-            }
-        }
-        Ok(out)
+        let ids: Vec<i64> = ties.iter().map(|t| t.book_id).collect();
+        let mut books: HashMap<i64, Book> = self
+            .storage
+            .books_by_ids(&ids)
+            .await?
+            .into_iter()
+            .filter_map(|b| Some((b.id?, b)))
+            .collect();
+        Ok(ties
+            .into_iter()
+            .filter_map(|tie| {
+                let book = books.remove(&tie.book_id)?;
+                Some(RelatedItem { book, tie })
+            })
+            .collect())
     }
 
-    /// The reader says `part` is a part of `whole`, replacing what was said of the two before.
+    /// The reader says `part` is a part of `whole`, replacing what the reader said of the two
+    /// before; what a provider says of them stays its own.
     /// Refused for a book in Recently deleted, for a book as a part of itself, and where `whole`
     /// is already a part, however far down, of `part`.
     pub async fn set_part_of(
@@ -2795,7 +2804,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether `part` was said to be a part of `whole`, which it no longer is. Both stay.
+    /// The reader says `part` is not a part of `whole`; returns whether it was shown as one.
+    /// Both stay. Allowed for a book in Recently deleted, so a tie to one can be taken back.
     pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
         self.storage.remove_part_of(part, whole).await
     }

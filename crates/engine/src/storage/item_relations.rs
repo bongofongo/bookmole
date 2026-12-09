@@ -1,10 +1,17 @@
-//! Ties between two items (`item_relations`). The one written is `part-of`: a chapter of an
-//! edited volume, a paper of an issue or proceedings, a poem of a collection.
+//! Ties between two items (`item_relations`). The one read is `part-of`: a chapter of an edited
+//! volume, a paper of an issue or proceedings, a poem of a collection.
+//!
+//! Each source states its own row for a pair, so no source's statement overwrites another's on
+//! any device. What is shown of a pair is the reader's row; where the reader has said nothing,
+//! the row of the provider whose name sorts first. The reader takes back what a provider states
+//! with a row of their own under `not-part-of`, which hides every provider's row for the pair
+//! and never the reader's own.
 //!
 //! The table cannot hold what the engine promises of parts, since two devices write it apart: no
 //! item is a part of itself, and no walk from a part to its wholes comes back round. Writes
 //! refuse both; reads never follow a tie twice.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use sqlx::{Row, SqliteConnection};
@@ -15,6 +22,8 @@ use crate::error::{EngineError, Result};
 
 /// `book_id` is a part of `other_id`.
 pub const PART_OF: &str = "part-of";
+/// The reader says `book_id` is not a part of `other_id`, whatever a provider states.
+pub const NOT_PART_OF: &str = "not-part-of";
 /// The longest locator accepted, in bytes.
 pub const MAX_LOCATOR_LEN: usize = 128;
 /// The most items a walk up from a part visits before it gives up.
@@ -31,18 +40,8 @@ pub struct ItemPart {
     pub locator: Option<String>,
     /// Who said so. Text, since a newer build may write a source this one does not name.
     pub source: String,
-    /// Unix seconds.
+    /// Unix seconds, when this source first said so.
     pub created_at: i64,
-}
-
-fn row_to_part(r: &sqlx::sqlite::SqliteRow) -> Result<ItemPart> {
-    Ok(ItemPart {
-        book_id: r.try_get("end")?,
-        position: r.try_get("position")?,
-        locator: r.try_get("locator")?,
-        source: r.try_get("source")?,
-        created_at: r.try_get("created_at")?,
-    })
 }
 
 fn clean_locator(locator: Option<&str>) -> Result<Option<&str>> {
@@ -62,19 +61,201 @@ fn clean_locator(locator: Option<&str>) -> Result<Option<&str>> {
     Ok(Some(locator))
 }
 
-/// The order of the ends of ties `r`, over `books b`: by position where one was given, then by
-/// the number a locator starts with, then by columns every device holds alike. The local `b.id`
-/// only makes it total.
-const PART_ORDER: &str = "r.position IS NULL, r.position, r.locator IS NULL, \
-     CAST(r.locator AS INTEGER), b.title COLLATE NOCASE, b.created_at, b.id";
+/// Whether the row `r` says its pair is tied: a `part-of` row of the reader's, or of a provider
+/// the reader has not taken back.
+const STANDS: &str = "r.relation = 'part-of'
+    AND (r.source = 'user' OR NOT EXISTS (
+        SELECT 1 FROM item_relations d
+         WHERE d.book_id = r.book_id AND d.other_id = r.other_id
+           AND d.relation = 'not-part-of' AND d.source = 'user'))";
+
+/// Whether the row `r` is the one shown of its pair: it stands, ties two items, and is the
+/// reader's, or a provider's where the reader states nothing and no provider of an earlier name
+/// does.
+fn shown() -> String {
+    format!(
+        "{STANDS} AND r.book_id != r.other_id
+         AND NOT EXISTS (
+            SELECT 1 FROM item_relations o
+             WHERE o.book_id = r.book_id AND o.other_id = r.other_id AND o.relation = r.relation
+               AND o.source != r.source
+               AND (o.source = 'user' OR (r.source != 'user' AND o.source < r.source)))"
+    )
+}
+
+/// The value of a lower-case roman numeral written the usual way, as front matter is numbered.
+fn roman(text: &str) -> Option<u32> {
+    let digit = |c| {
+        Some(match c {
+            'i' => 1,
+            'v' => 5,
+            'x' => 10,
+            'l' => 50,
+            'c' => 100,
+            'd' => 500,
+            'm' => 1000,
+            _ => return None,
+        })
+    };
+    let values: Vec<u32> = text.chars().map(digit).collect::<Option<_>>()?;
+    let mut total = 0;
+    for (i, v) in values.iter().enumerate() {
+        if values.get(i + 1).is_some_and(|next| next > v) {
+            total -= *v as i64;
+        } else {
+            total += *v as i64;
+        }
+    }
+    let total = u32::try_from(total).ok().filter(|t| *t > 0)?;
+    // Only the usual spelling counts: `iiii` and `vx` are words, not numbers.
+    let mut usual = String::new();
+    let mut left = total;
+    for (value, letters) in [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ] {
+        while left >= value {
+            usual.push_str(letters);
+            left -= value;
+        }
+    }
+    (usual == text).then_some(total)
+}
+
+/// Where a locator sorts: roman front matter by its number, then pages by theirs, then any other
+/// text (an article number, a section letter) as text. Only what stands before a range's dash is
+/// read.
+fn locator_key(locator: &str) -> (u8, u64, String) {
+    let first = locator
+        .split(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    if let Some(n) = roman(first) {
+        return (0, u64::from(n), String::new());
+    }
+    if !first.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = first.parse::<u64>()
+    {
+        return (1, n, String::new());
+    }
+    (2, 0, locator.to_lowercase())
+}
+
+/// A tie as read, with what orders it. Every value here is the same on every device.
+struct Listed {
+    part: ItemPart,
+    title: String,
+    /// The end's id in sync, looked up only where everything else is equal.
+    gid: Option<String>,
+}
+
+impl Listed {
+    fn read(r: &sqlx::sqlite::SqliteRow) -> Result<Listed> {
+        Ok(Listed {
+            part: ItemPart {
+                book_id: r.try_get("end")?,
+                position: r.try_get("position")?,
+                locator: r.try_get("locator")?,
+                source: r.try_get("source")?,
+                created_at: r.try_get("created_at")?,
+            },
+            title: r
+                .try_get::<Option<String>, _>("title")?
+                .unwrap_or_default()
+                .to_lowercase(),
+            gid: None,
+        })
+    }
+
+    /// By position where one was given, then by where the locator sorts, then by title and by
+    /// when the tie was first said.
+    fn by_place(&self, other: &Listed) -> Ordering {
+        let place = |l: &Listed| {
+            (
+                l.part.position.is_none(),
+                l.part.position,
+                l.part.locator.is_none(),
+                l.part.locator.as_deref().map(locator_key),
+            )
+        };
+        place(self)
+            .cmp(&place(other))
+            .then_with(|| self.by_title(other))
+    }
+
+    fn by_title(&self, other: &Listed) -> Ordering {
+        self.title
+            .cmp(&other.title)
+            .then(self.part.created_at.cmp(&other.part.created_at))
+    }
+}
+
+/// Sorts `rows` by `order`, and those it leaves equal by their ids in sync, which every device
+/// holds alike. A library that does not sync has one device to agree with.
+async fn in_order(
+    conn: &mut SqliteConnection,
+    mut rows: Vec<Listed>,
+    order: fn(&Listed, &Listed) -> Ordering,
+) -> Result<Vec<ItemPart>> {
+    rows.sort_by(order);
+    let mut groups = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let mut end = at + 1;
+        while end < rows.len() && order(&rows[at], &rows[end]) == Ordering::Equal {
+            end += 1;
+        }
+        if end - at > 1 {
+            groups.push(at..end);
+        }
+        at = end;
+    }
+    if groups.is_empty() {
+        return Ok(rows.into_iter().map(|l| l.part).collect());
+    }
+    let ids: Vec<i64> = groups
+        .iter()
+        .flat_map(|g| rows[g.clone()].iter().map(|l| l.part.book_id))
+        .collect();
+    let mut gids = crate::sync::book_gids(&mut *conn, &ids).await?;
+    for group in groups {
+        for row in &mut rows[group.clone()] {
+            row.gid = gids.remove(&row.part.book_id);
+        }
+        rows[group].sort_by(|a, b| a.gid.cmp(&b.gid));
+    }
+    Ok(rows.into_iter().map(|l| l.part).collect())
+}
+
+/// What a walk up from a part found.
+enum Walk {
+    Reaches,
+    Apart,
+    /// More than [`MAX_WALK`] items were met, so nothing is known.
+    TooFar,
+}
 
 impl Storage {
-    /// Says `part` is a part of `whole`, at `position` among its parts and at `locator` in it,
-    /// where known. A tie the user made is never replaced by another source's: returns whether
-    /// the tie was written.
+    /// `source` says `part` is a part of `whole`, at `position` among its parts and at `locator`
+    /// in it, where known: its own statement, beside any other source's. Said by the reader, it
+    /// also ends the reader's taking back of the tie. Returns whether anything was written;
+    /// saying again what the source already says writes nothing.
     ///
-    /// Refuses an item as a part of itself, and a tie that would make `whole` a part, however
-    /// far down, of `part`.
+    /// Refuses an item as a part of itself, and a new tie that would make `whole` a part,
+    /// however far down, of `part`. A pair already tied is not walked, so what is said of it
+    /// can be changed even inside a ring that arrived from two devices.
     pub async fn set_part_of(
         &self,
         part: i64,
@@ -102,19 +283,51 @@ impl Storage {
                 return Err(EngineError::NotFound(format!("book id {id}")));
             }
         }
-        if reaches(&mut tx, whole, part).await? {
-            return Err(EngineError::InvalidInput(
-                "that would make each of the two a part of the other".into(),
-            ));
+        let tied: Option<i64> = sqlx::query_scalar(&format!(
+            "SELECT 1 FROM item_relations r WHERE r.book_id = ? AND r.other_id = ? AND {STANDS}"
+        ))
+        .bind(part)
+        .bind(whole)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if tied.is_none() {
+            match reaches(&mut tx, whole, part).await? {
+                Walk::Apart => {}
+                Walk::Reaches => {
+                    return Err(EngineError::InvalidInput(
+                        "that would make each of the two a part of the other".into(),
+                    ));
+                }
+                Walk::TooFar => {
+                    return Err(EngineError::InvalidInput(format!(
+                        "the second item is a part of more than {MAX_WALK} items, one inside \
+                         another, which is further than a new part is checked"
+                    )));
+                }
+            }
         }
-        let done = sqlx::query(
+        let mut written = 0;
+        if source.as_str() == USER {
+            written += sqlx::query(
+                "DELETE FROM item_relations
+                  WHERE book_id = ? AND relation = ? AND other_id = ? AND source = ?",
+            )
+            .bind(part)
+            .bind(NOT_PART_OF)
+            .bind(whole)
+            .bind(USER)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        written += sqlx::query(
             "INSERT INTO item_relations
                  (book_id, relation, other_id, position, locator, source, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (book_id, relation, other_id) DO UPDATE
-                SET position = excluded.position, locator = excluded.locator,
-                    source = excluded.source, created_at = excluded.created_at
-              WHERE item_relations.source != ?8 OR excluded.source = ?8",
+             ON CONFLICT (book_id, relation, other_id, source) DO UPDATE
+                SET position = excluded.position, locator = excluded.locator
+              WHERE item_relations.position IS NOT excluded.position
+                 OR item_relations.locator IS NOT excluded.locator",
         )
         .bind(part)
         .bind(PART_OF)
@@ -123,113 +336,137 @@ impl Storage {
         .bind(locator)
         .bind(source.as_str())
         .bind(now_unix())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(written > 0)
+    }
+
+    /// The reader says `part` is not a part of `whole`. Their own tie is removed; a tie a
+    /// provider states stays as that provider's and is hidden by a row of the reader's, so the
+    /// provider saying it again changes nothing. Returns whether `part` was shown as a part of
+    /// `whole`.
+    pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        let shown: Option<i64> = sqlx::query_scalar(&format!(
+            "SELECT 1 FROM item_relations r WHERE r.book_id = ? AND r.other_id = ? AND {}",
+            shown()
+        ))
+        .bind(part)
+        .bind(whole)
+        .fetch_optional(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM item_relations
+              WHERE book_id = ? AND relation = ? AND other_id = ? AND source = ?",
+        )
+        .bind(part)
+        .bind(PART_OF)
+        .bind(whole)
         .bind(USER)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        Ok(done.rows_affected() > 0)
-    }
-
-    /// Whether `part` was said to be a part of `whole`, which it no longer is.
-    pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
-        let done = sqlx::query(
-            "DELETE FROM item_relations WHERE book_id = ? AND relation = ? AND other_id = ?",
+        sqlx::query(
+            "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5
+              WHERE EXISTS (SELECT 1 FROM item_relations
+                             WHERE book_id = ?1 AND relation = ?6 AND other_id = ?3)
+             ON CONFLICT (book_id, relation, other_id, source) DO NOTHING",
         )
         .bind(part)
-        .bind(PART_OF)
+        .bind(NOT_PART_OF)
         .bind(whole)
-        .execute(self.pool())
+        .bind(USER)
+        .bind(now_unix())
+        .bind(PART_OF)
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() > 0)
+        tx.commit().await?;
+        Ok(shown.is_some())
     }
 
-    /// The parts of `whole` not in Recently deleted, in order.
+    /// The parts of `whole` not in Recently deleted, in an order every device agrees on: by
+    /// position where one was given, then by locator (roman front matter, then pages by number,
+    /// then other text), then by title.
     pub async fn parts_of(&self, whole: i64) -> Result<Vec<ItemPart>> {
+        let mut conn = self.pool().acquire().await?;
         let rows = sqlx::query(&format!(
-            "SELECT r.book_id AS end, r.position, r.locator, r.source, r.created_at
+            "SELECT r.book_id AS end, r.position, r.locator, r.source, r.created_at, b.title
                FROM item_relations r JOIN books b ON b.id = r.book_id
-              WHERE r.other_id = ? AND r.relation = ? AND r.book_id != r.other_id AND {}
-              ORDER BY {PART_ORDER}",
+              WHERE r.other_id = ? AND {} AND {}",
+            shown(),
             present_sql("b.id")
         ))
         .bind(whole)
-        .bind(PART_OF)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
-        rows.iter().map(row_to_part).collect()
+        let rows = rows.iter().map(Listed::read).collect::<Result<_>>()?;
+        in_order(&mut conn, rows, Listed::by_place).await
     }
 
-    /// The items `part` is a part of, not in Recently deleted, in the order parts are listed in.
+    /// The items `part` is a part of, not in Recently deleted, by title.
     pub async fn wholes_of(&self, part: i64) -> Result<Vec<ItemPart>> {
+        let mut conn = self.pool().acquire().await?;
         let rows = sqlx::query(&format!(
-            "SELECT r.other_id AS end, r.position, r.locator, r.source, r.created_at
+            "SELECT r.other_id AS end, r.position, r.locator, r.source, r.created_at, b.title
                FROM item_relations r JOIN books b ON b.id = r.other_id
-              WHERE r.book_id = ? AND r.relation = ? AND r.book_id != r.other_id AND {}
-              ORDER BY b.title COLLATE NOCASE, b.created_at, b.id",
+              WHERE r.book_id = ? AND {} AND {}",
+            shown(),
             present_sql("b.id")
         ))
         .bind(part)
-        .bind(PART_OF)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *conn)
         .await?;
-        rows.iter().map(row_to_part).collect()
+        let rows = rows.iter().map(Listed::read).collect::<Result<_>>()?;
+        in_order(&mut conn, rows, Listed::by_title).await
     }
 }
 
-/// Whether a walk from `from` up through the items it is a part of comes to `to`. A walk that
-/// meets more than [`MAX_WALK`] items says it does, so the tie being checked is refused rather
-/// than written unchecked.
-async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<bool> {
+/// Whether a walk from `from` up through the items it is a part of comes to `to`. Ties the
+/// reader took back are not walked.
+async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<Walk> {
     let mut seen = HashSet::from([from]);
     let mut next = vec![from];
     while let Some(at) = next.pop() {
-        let wholes: Vec<i64> = sqlx::query_scalar(
-            "SELECT other_id FROM item_relations WHERE book_id = ? AND relation = ?",
-        )
+        let wholes: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT r.other_id FROM item_relations r WHERE r.book_id = ? AND {STANDS}"
+        ))
         .bind(at)
-        .bind(PART_OF)
         .fetch_all(&mut *conn)
         .await?;
         for whole in wholes {
             if whole == to {
-                return Ok(true);
+                return Ok(Walk::Reaches);
             }
             if seen.insert(whole) {
                 if seen.len() > MAX_WALK {
-                    return Ok(true);
+                    return Ok(Walk::TooFar);
                 }
                 next.push(whole);
             }
         }
     }
-    Ok(false)
+    Ok(Walk::Apart)
+}
+
+/// Removes every tie of an item to itself. A fold makes one of a tie between the two items it
+/// joins, here or where the fold arrives while another device was writing the tie.
+pub(crate) async fn drop_self_ties(conn: &mut SqliteConnection) -> Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM item_relations WHERE book_id = other_id")
+            .execute(conn)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// A fold of `goes` into `stays` moves the ties of `goes`, before `goes` is deleted. A tie
-/// between the two is dropped: it would tie `stays` to itself. Where both held the same tie to a
-/// third item, the user's stays over another source's, and otherwise the one `stays` held.
+/// between the two is dropped: it would tie `stays` to itself. Where both held a tie to a third
+/// item from one source, the one `stays` held is kept; ties from different sources stay side by
+/// side.
 pub(super) async fn repoint(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM item_relations
-          WHERE (book_id = ?1 AND other_id = ?2) OR (book_id = ?2 AND other_id = ?1)",
-    )
-    .bind(goes)
-    .bind(stays)
-    .execute(&mut *conn)
-    .await?;
-    for (mine, theirs) in [("book_id", "other_id"), ("other_id", "book_id")] {
-        sqlx::query(&format!(
-            "DELETE FROM item_relations AS s
-              WHERE s.{mine} = ?1 AND s.source != ?3
-                AND EXISTS (SELECT 1 FROM item_relations g
-                             WHERE g.{mine} = ?2 AND g.relation = s.relation
-                               AND g.{theirs} = s.{theirs} AND g.source = ?3)"
-        ))
-        .bind(stays)
-        .bind(goes)
-        .bind(USER)
-        .execute(&mut *conn)
-        .await?;
+    for mine in ["book_id", "other_id"] {
         sqlx::query(&format!(
             "UPDATE OR IGNORE item_relations SET {mine} = ? WHERE {mine} = ?"
         ))
@@ -242,6 +479,7 @@ pub(super) async fn repoint(conn: &mut SqliteConnection, goes: i64, stays: i64) 
             .execute(&mut *conn)
             .await?;
     }
+    drop_self_ties(conn).await?;
     Ok(())
 }
 
@@ -357,8 +595,8 @@ mod tests {
                 "{p} part of {w}"
             );
         }
-        // Saying again what is already so is no ring.
-        part(&s, c, b).await;
+        // Saying again what is already so is no ring, and writes nothing.
+        assert!(!s.set_part_of(c, b, None, None, Source::User).await.unwrap());
         assert!(matches!(
             s.set_part_of(c, 999, None, None, Source::User).await,
             Err(EngineError::NotFound(_))
@@ -388,34 +626,249 @@ mod tests {
         assert_eq!(ids(&s.wholes_of(a).await.unwrap()), [b]);
         part(&s, c, a).await;
         assert!(s.set_part_of(a, c, None, None, Source::User).await.is_err());
+
+        // What is said of a tie in the ring can still be changed, and the tie taken back.
+        assert!(
+            s.set_part_of(b, a, Some(2), Some("45-90"), Source::User)
+                .await
+                .unwrap()
+        );
+        assert_eq!(s.parts_of(a).await.unwrap()[0].position, Some(2));
+        assert!(s.remove_part_of(a, b).await.unwrap());
+        assert!(s.wholes_of(a).await.unwrap().is_empty());
     }
 
+    /// A chain deeper than a walk goes is refused as too deep, not as a ring.
     #[tokio::test]
-    async fn the_readers_tie_is_not_replaced_by_a_providers() {
+    async fn a_chain_deeper_than_the_walk_is_refused_in_its_own_words() {
+        let s = library().await;
+        let mut tx = s.pool().begin().await.unwrap();
+        let mut ids = Vec::new();
+        for n in 0..MAX_WALK + 3 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, created_at, last_modified) VALUES (?, 0, 0)
+                 RETURNING id",
+            )
+            .bind(format!("Level {n}"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            if let Some(&inner) = ids.last() {
+                sqlx::query(
+                    "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+                     VALUES (?, 'part-of', ?, 'user', 0)",
+                )
+                .bind(inner)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            ids.push(id);
+        }
+        tx.commit().await.unwrap();
+        let apart = item(&s, "Apart").await;
+        let Err(EngineError::InvalidInput(said)) =
+            s.set_part_of(apart, ids[0], None, None, Source::User).await
+        else {
+            panic!("a walk past the cap must refuse");
+        };
+        assert!(said.contains("further than"), "{said}");
+        assert!(!said.contains("each of the two"), "{said}");
+        // The innermost is a part of nothing through `apart`, and a short walk still answers.
+        part(&s, apart, *ids.last().unwrap()).await;
+    }
+
+    /// Saying what a source already says writes nothing, and a change keeps when it was first
+    /// said.
+    #[tokio::test]
+    async fn saying_a_tie_again_writes_nothing() {
         let s = library().await;
         let chapter = item(&s, "Eliot and science").await;
         let volume = item(&s, "The Cambridge Companion to George Eliot").await;
+        let said =
+            |position| s.set_part_of(chapter, volume, position, Some("98-118"), Source::Crossref);
+        assert!(said(Some(6)).await.unwrap());
+        sqlx::query("UPDATE item_relations SET created_at = 7")
+            .execute(s.pool())
+            .await
+            .unwrap();
+        let changes: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert!(!said(Some(6)).await.unwrap());
+        let after: i64 = sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(after, changes);
+        assert!(said(Some(7)).await.unwrap());
+        let part = &s.parts_of(volume).await.unwrap()[0];
+        assert_eq!((part.position, part.created_at), (Some(7), 7));
+    }
+
+    #[test]
+    fn a_locator_sorts_as_the_page_it_names() {
+        assert_eq!(roman("xiv"), Some(14));
+        assert_eq!(roman("mcmxciv"), Some(1994));
+        for word in ["", "iiii", "vx", "mix-up", "XI", "civic"] {
+            assert_eq!(roman(word), None, "{word}");
+        }
+        let mut locators = vec![
+            "e0123456",
+            "138-158",
+            "xi-xiv",
+            "98",
+            "ix",
+            "9\u{2013}12",
+            "Appendix B",
+            "xl",
+            "appendix a",
+        ];
+        locators.sort_by_key(|l| locator_key(l));
+        assert_eq!(
+            locators,
+            [
+                "ix",
+                "xi-xiv",
+                "xl",
+                "9\u{2013}12",
+                "98",
+                "138-158",
+                "appendix a",
+                "Appendix B",
+                "e0123456"
+            ]
+        );
+    }
+
+    /// Parts that nothing else tells apart are listed in one order however they are numbered
+    /// here: a device that does not sync has no other to differ from, and one that does orders
+    /// them by their ids in sync.
+    #[tokio::test]
+    async fn parts_alike_in_everything_are_listed_the_same_whatever_their_local_ids() {
+        let s = library().await;
+        let replica = crate::sync::replica().unwrap();
+        replica
+            .install(&mut s.pool().acquire().await.unwrap())
+            .await
+            .unwrap();
+        let volume = item(&s, "Poems").await;
+        let mut parts = Vec::new();
+        for _ in 0..6 {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, created_at, last_modified) VALUES ('Song', 0, 0)
+                 RETURNING id",
+            )
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+            part(&s, id, volume).await;
+            parts.push(id);
+        }
+        sqlx::query("UPDATE item_relations SET created_at = 0")
+            .execute(s.pool())
+            .await
+            .unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let mut by_gid = Vec::new();
+        for &id in &parts {
+            by_gid.push((
+                crate::sync::book_gid(&mut conn, id).await.unwrap().unwrap(),
+                id,
+            ));
+        }
+        drop(conn);
+        by_gid.sort();
+        let expected: Vec<i64> = by_gid.into_iter().map(|(_, id)| id).collect();
+        assert_ne!(
+            expected, parts,
+            "ids in sync are not in the order of local ids"
+        );
+        assert_eq!(ids(&s.parts_of(volume).await.unwrap()), expected);
+    }
+
+    /// Each source's statement is its own row. The reader's is the one shown; taken back, it
+    /// hides what a provider states, however often the provider says it again.
+    #[tokio::test]
+    async fn the_readers_word_on_a_tie_stands_beside_a_providers_and_over_it() {
+        let s = library().await;
+        let chapter = item(&s, "Eliot and science").await;
+        let volume = item(&s, "The Cambridge Companion to George Eliot").await;
+        let shown = || async { s.parts_of(volume).await.unwrap() };
+        let provider = |position| {
+            s.set_part_of(
+                chapter,
+                volume,
+                Some(position),
+                Some("99"),
+                Source::Crossref,
+            )
+        };
         assert!(
             s.set_part_of(chapter, volume, Some(6), Some("98-118"), Source::User)
                 .await
                 .unwrap()
         );
-        assert!(
-            !s.set_part_of(chapter, volume, Some(7), Some("99"), Source::Crossref)
-                .await
-                .unwrap()
-        );
-        let parts = s.parts_of(volume).await.unwrap();
-        assert_eq!(parts[0].position, Some(6));
-        assert_eq!(parts[0].locator.as_deref(), Some("98-118"));
+        assert!(provider(7).await.unwrap());
+        assert_eq!(shown().await[0].position, Some(6));
+        assert_eq!(shown().await[0].source, "user");
         assert!(
             s.set_part_of(chapter, volume, None, Some("98-119"), Source::User)
                 .await
                 .unwrap()
         );
-        let parts = s.parts_of(volume).await.unwrap();
-        assert_eq!(parts[0].position, None);
-        assert_eq!(parts[0].locator.as_deref(), Some("98-119"));
+        assert_eq!(shown().await[0].position, None);
+        assert_eq!(shown().await[0].locator.as_deref(), Some("98-119"));
+
+        // Two providers: the one whose name sorts first is shown, on every device.
+        s.set_part_of(chapter, volume, Some(8), None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        assert!(s.remove_part_of(chapter, volume).await.unwrap());
+        assert!(shown().await.is_empty());
+        assert!(s.wholes_of(chapter).await.unwrap().is_empty());
+        assert!(!s.remove_part_of(chapter, volume).await.unwrap());
+        assert!(!provider(7).await.unwrap());
+        assert!(provider(9).await.unwrap());
+        assert!(
+            shown().await.is_empty(),
+            "taken back, whatever a provider says"
+        );
+        // Taken back, the tie closes no ring either; so stating it again is checked as new.
+        assert!(
+            s.set_part_of(volume, chapter, None, None, Source::User)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            s.set_part_of(chapter, volume, Some(1), None, Source::User)
+                .await,
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(s.remove_part_of(volume, chapter).await.unwrap());
+
+        assert!(
+            s.set_part_of(chapter, volume, Some(1), None, Source::User)
+                .await
+                .unwrap()
+        );
+        assert_eq!(shown().await[0].source, "user");
+        assert!(s.remove_part_of(chapter, volume).await.unwrap());
+
+        // With no reader's word, a provider's shows.
+        let other = item(&s, "Eliot and politics").await;
+        s.set_part_of(other, volume, Some(2), None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        s.set_part_of(other, volume, Some(3), None, Source::Crossref)
+            .await
+            .unwrap();
+        let parts = shown().await;
+        assert_eq!(ids(&parts), [other]);
+        assert_eq!(parts[0].source, "crossref");
     }
 
     #[tokio::test]
@@ -495,12 +948,49 @@ mod tests {
         // A part folded into its whole is tied to nothing.
         let whole = report.remains;
         let report = s.merge_books(other, whole).await.unwrap();
-        let rows: Vec<(i64, i64)> =
-            sqlx::query_as("SELECT book_id, other_id FROM item_relations ORDER BY book_id")
+        let rows: Vec<(i64, i64, String)> =
+            sqlx::query_as("SELECT book_id, other_id, source FROM item_relations ORDER BY source")
                 .fetch_all(s.pool())
                 .await
                 .unwrap();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].1, report.remains);
+        // The chapter's two statements, the provider's and the reader's, and nothing else.
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r.1 == report.remains && r.0 != r.1));
+        assert_eq!(s.parts_of(report.remains).await.unwrap().len(), 1);
+    }
+
+    /// A tie of an item to itself, as a fold that arrived can leave, does not outlive the next
+    /// fold of that item; and what the reader took back goes with the item it was said of.
+    #[tokio::test]
+    async fn a_fold_drops_a_tie_of_an_item_to_itself_and_moves_what_was_taken_back() {
+        let s = library().await;
+        let volume = item(&s, "The Cambridge Companion to George Eliot").await;
+        let chapter = item(&s, "Eliot and science").await;
+        let again = item(&s, "Eliot and science (chapter)").await;
+        sqlx::query(
+            "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+             VALUES (?1, 'part-of', ?1, 'user', 0)",
+        )
+        .bind(again)
+        .execute(s.pool())
+        .await
+        .unwrap();
+        s.set_part_of(again, volume, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        assert!(s.remove_part_of(again, volume).await.unwrap());
+        s.set_part_of(chapter, volume, None, None, Source::Crossref)
+            .await
+            .unwrap();
+
+        let report = s.merge_books(again, chapter).await.unwrap();
+        let selves: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM item_relations WHERE book_id = other_id")
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(selves, 0);
+        assert!(s.parts_of(volume).await.unwrap().is_empty());
+        assert!(s.wholes_of(report.remains).await.unwrap().is_empty());
     }
 }

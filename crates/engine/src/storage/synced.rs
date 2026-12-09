@@ -323,6 +323,13 @@ pub(crate) async fn repair(
     touched: &[Touched],
     vault: Option<&Path>,
 ) -> Result<Repaired> {
+    // A fold that arrived may have joined the two ends of a tie another device was writing.
+    if touched
+        .iter()
+        .any(|t| t.collection == "item_relations" || t.collection == "books")
+    {
+        super::item_relations::drop_self_ties(conn).await?;
+    }
     let before = covers_before(conn).await?;
     let files_before = cover_files_before(conn).await?;
     let books: BTreeSet<i64> = keys_of(touched, &["books"])
