@@ -178,6 +178,7 @@ pub use storage::{
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
 pub use storage::{GoneBook, LeftBookFile, RemovalNotice, RemovalNoticeKind};
+pub use sync::SyncArrivals;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sync::test_server;

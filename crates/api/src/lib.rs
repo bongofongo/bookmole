@@ -1484,6 +1484,10 @@ impl Api {
         Ok(self.engine.sync_schedule().await?.into())
     }
 
+    pub fn sync_arrivals(&self) -> SyncArrivalsDto {
+        self.engine.sync_arrivals().into()
+    }
+
     pub async fn set_automatic_sync(&self, on: bool) -> ApiResult<()> {
         Ok(self.engine.set_automatic_sync(on).await?)
     }
@@ -2496,6 +2500,7 @@ impl Api {
             }
             R::SyncIfDue => Response::SyncIfDue(self.sync_if_due().await?),
             R::SyncSchedule => Response::SyncSchedule(self.sync_schedule().await?),
+            R::SyncArrivals => Response::SyncArrivals(self.sync_arrivals()),
             R::SetAutomaticSync { on } => {
                 self.set_automatic_sync(on).await?;
                 Response::Unit
@@ -3479,6 +3484,7 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::DismissNoteFileNotice { .. }
         | R::SyncIfDue
         | R::SyncSchedule
+        | R::SyncArrivals
         | R::SetAutomaticSync { .. }
         | R::RenameSyncDevice { .. }
         | R::RemoveSyncDevice { .. }

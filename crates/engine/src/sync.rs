@@ -395,6 +395,9 @@ pub(crate) struct Receiver {
     /// Seconds this device's clock for removals runs ahead of the wall clock: the engine's own,
     /// which tests move.
     pub(crate) clock_ahead: i64,
+    /// An apply wrote rows here. Only ever set: an apply that failed after its writes, or was
+    /// repeated after a rollback, may have left them.
+    pub(crate) wrote: bool,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -471,6 +474,7 @@ impl Apply for Receiver {
         let vault = self.vault.as_deref();
         let (applied, timing, here) =
             apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
+        self.wrote |= applied.accepted > 0 || !applied.touched.is_empty();
         self.arrived.extend(here.arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
@@ -534,6 +538,7 @@ impl Apply for Receiver {
         }
         let (applied, _, here) =
             apply_and_repair(conn, replica, &[], true, self.vault.as_deref(), self.now()).await?;
+        self.wrote |= applied.accepted > 0 || !applied.touched.is_empty();
         self.arrived.extend(here.arrived);
         self.joined.extend(here.joined.remains);
         self.orphaned_covers.extend(here.joined.orphaned_covers);
@@ -996,13 +1001,15 @@ pub use hosted::{
 pub use notices::{
     KEPT_PER_KIND as SYNC_NOTICES_PER_KIND, SyncNotice, SyncNoticeMark, SyncStops, SyncTold,
 };
-pub use report::{SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
+pub use report::{SyncArrivals, SyncEnded, SyncRowPlace, SyncRowTooLarge, SyncTitled};
 pub(crate) use session::Slot;
 pub use session::{
     MovedWork, RecoveryCode, SecretsKept, SyncConflict, SyncError, SyncFeature, SyncOutcome,
     SyncRow, SyncState, SyncStatus,
 };
 
+#[cfg(test)]
+mod arrivals_tests;
 #[cfg(test)]
 mod book_fold_tests;
 #[cfg(test)]

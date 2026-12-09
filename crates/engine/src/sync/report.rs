@@ -13,6 +13,54 @@ use crate::error::Result;
 
 pub(crate) const FILE_NAME: &str = "sync-report.json";
 const TEMPORARY: &str = ".sync-report-";
+const ARRIVED_FILE_NAME: &str = "sync-arrived.json";
+
+/// The last time a sync wrote here something a page shows, by any process that opened this
+/// data directory: rows from other devices, rows a sync could write or join only now, books
+/// removed for good, and files that arrived (covers, notes' files, book files).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncArrivals {
+    /// Differs from every mark before it. `None` when no sync has written anything here, or the
+    /// library does not sync.
+    pub mark: Option<String>,
+    /// Unix seconds.
+    pub at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptArrival {
+    mark: String,
+    at: i64,
+}
+
+pub(super) fn arrivals(dir: &Path) -> SyncArrivals {
+    std::fs::read(dir.join(ARRIVED_FILE_NAME))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<KeptArrival>(&bytes).ok())
+        .map_or_else(SyncArrivals::default, |kept| SyncArrivals {
+            mark: Some(kept.mark),
+            at: Some(kept.at),
+        })
+}
+
+/// Records that a sync wrote here something a page shows. A failure to record is logged.
+// Its own file, written whole under no lock: the file pass of one sync and the rows of the next
+// may both write, and either mark is new to every reader, where a count could lose a step.
+pub(super) fn arrived(dir: &Path) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let kept = KeptArrival {
+        mark: format!("{:x}-{:x}", now.as_nanos(), std::process::id()),
+        at: i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+    };
+    let written = serde_json::to_vec(&kept)
+        .map_err(crate::error::EngineError::from)
+        .and_then(|bytes| write_whole(dir, ARRIVED_FILE_NAME, &bytes));
+    if let Err(error) = written {
+        tracing::warn!(%error, "could not record that a sync brought something in");
+    }
+}
 
 /// A book or a note, by id, with its title.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,22 +144,28 @@ pub(super) fn read(dir: &Path) -> Kept {
 }
 
 pub(super) fn write(dir: &Path, kept: &Kept) -> Result<()> {
-    let bytes = serde_json::to_vec(kept)?;
+    write_whole(dir, FILE_NAME, &serde_json::to_vec(kept)?)
+}
+
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::Builder::new()
         .prefix(TEMPORARY)
         .tempfile_in(dir)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(dir.join(FILE_NAME)).map_err(|e| e.error)?;
+    file.persist(dir.join(name)).map_err(|e| e.error)?;
     Ok(())
 }
 
 pub(super) fn remove(dir: &Path) -> Result<()> {
-    match std::fs::remove_file(dir.join(FILE_NAME)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    for name in [FILE_NAME, ARRIVED_FILE_NAME] {
+        match std::fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// The book and note the row at `key` of `collection` belongs to, read as the row stands now:

@@ -9419,6 +9419,28 @@ impl From<SyncSchedule> for SyncScheduleDto {
     }
 }
 
+/// The last time a sync wrote here something a page shows.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncArrivalsDto {
+    /// Differs from every mark before it; compare for equality only. `null` when no sync has
+    /// written anything here, or the library does not sync.
+    pub mark: Option<String>,
+    /// Unix seconds.
+    pub at: Option<i64>,
+}
+
+impl From<bookmole::SyncArrivals> for SyncArrivalsDto {
+    fn from(a: bookmole::SyncArrivals) -> Self {
+        let bookmole::SyncArrivals { mark, at } = a;
+        SyncArrivalsDto { mark, at }
+    }
+}
+
 /// What `SyncIfDue` did.
 #[allow(clippy::large_enum_variant)]
 #[cfg_attr(

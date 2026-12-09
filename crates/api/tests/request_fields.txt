@@ -244,6 +244,7 @@ AllStoredFiles limit offset
 CheckStoreLocation path
 SyncIfDue
 SyncSchedule
+SyncArrivals
 SetAutomaticSync on
 RemoveBook id
 RestoreBook id
