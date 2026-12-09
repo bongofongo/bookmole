@@ -51,7 +51,17 @@ fn built() -> Option<&'static Built> {
     }
 }
 
-fn build() -> Result<Built, String> {
+/// What a build needs to know, worked out the same way by the test that wants the library and by
+/// the process that builds it.
+struct Plan {
+    name: String,
+    recipe: Recipe,
+    inputs_before: BTreeMap<String, (u64, u128)>,
+    cache: PathBuf,
+    dir: PathBuf,
+}
+
+fn plan() -> Result<Plan, String> {
     let name = recipe_name();
     if !recipe::repo_root().join("corpus/generated").is_dir() {
         return Err("corpus/generated is absent — `make corpus-layers`".into());
@@ -64,15 +74,53 @@ fn build() -> Result<Built, String> {
     let inputs_before = digest_inputs(&recipe);
     let cache = cache_dir(&name, &recipe_path, &inputs_before);
     let dir = cache.join("data");
-    if let Some(b) = Manifest::read(&cache, &recipe, &dir) {
+    Ok(Plan {
+        name,
+        recipe,
+        inputs_before,
+        cache,
+        dir,
+    })
+}
+
+fn build() -> Result<Built, String> {
+    let plan = plan()?;
+    if let Some(b) = Manifest::read(&plan.cache, &plan.recipe, &plan.dir) {
         return Ok(b);
+    }
+    #[cfg(unix)]
+    apart::build(&plan.cache)?;
+    #[cfg(not(unix))]
+    build_here(&plan)?;
+    Manifest::read(&plan.cache, &plan.recipe, &plan.dir).ok_or_else(|| {
+        format!(
+            "{}: built, but the manifest does not read back",
+            plan.cache.display()
+        )
+    })
+}
+
+/// Builds the library into the cache: the whole recipe, run twice.
+fn build_here(plan: &Plan) -> Result<(), String> {
+    let Plan {
+        name,
+        recipe,
+        inputs_before,
+        cache,
+        ..
+    } = plan;
+    if Manifest::read(cache, recipe, &plan.dir).is_some() {
+        return Ok(());
     }
     if let Some(parent) = cache.parent()
         && let Ok(rd) = std::fs::read_dir(parent)
     {
         for e in rd.flatten() {
             let n = e.file_name();
-            if n.to_string_lossy().starts_with(&format!("{name}-")) && e.path() != cache {
+            if n.to_string_lossy().starts_with(&format!("{name}-"))
+                && e.path() != *cache
+                && e.path().is_dir()
+            {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -81,35 +129,245 @@ fn build() -> Result<Built, String> {
     let _ = std::fs::remove_dir_all(&building);
     let dir_building = building.join("data");
     let bin = Path::new(BIN);
-    let runs = recipe::run(&recipe, &dir_building, bin, false).map_err(|e| e.to_string())?;
+    let runs = recipe::run(recipe, &dir_building, bin, false).map_err(|e| e.to_string())?;
     let lock_first =
-        recipe::semantic_lock(&dir_building, &recipe, &runs).map_err(|e| e.to_string())?;
-    let reapplied = recipe::run(&recipe, &dir_building, bin, true).map_err(|e| e.to_string())?;
+        recipe::semantic_lock(&dir_building, recipe, &runs).map_err(|e| e.to_string())?;
+    let reapplied = recipe::run(recipe, &dir_building, bin, true).map_err(|e| e.to_string())?;
     // The second lock is computed against the first run's invocations, so only counts and titles are
     // compared.
     let lock_second =
-        recipe::semantic_lock(&dir_building, &recipe, &runs).map_err(|e| e.to_string())?;
-    let inputs_after = digest_inputs(&recipe);
+        recipe::semantic_lock(&dir_building, recipe, &runs).map_err(|e| e.to_string())?;
+    let inputs_after = digest_inputs(recipe);
     let manifest = Manifest {
         runs: runs.iter().map(Inv::from).collect(),
         lock_first,
         lock_second,
         reapplied: reapplied.iter().map(Inv::from).collect(),
-        inputs_before: Input::list(&inputs_before),
+        inputs_before: Input::list(inputs_before),
         inputs_after: Input::list(&inputs_after),
     };
     let text = toml::to_string(&manifest).map_err(|e| format!("manifest: {e}"))?;
     std::fs::write(building.join("built.toml"), text).map_err(|e| e.to_string())?;
     // The manifest is written before the rename; a process that loses the race reads the winner's tree.
-    if std::fs::rename(&building, &cache).is_err() {
+    if std::fs::rename(&building, cache).is_err() {
         let _ = std::fs::remove_dir_all(&building);
     }
-    Manifest::read(&cache, &recipe, &dir).ok_or_else(|| {
-        format!(
-            "{}: built, but the manifest does not read back",
-            cache.display()
-        )
-    })
+    Ok(())
+}
+
+/// The build as a process of its own. The first recipe test to run used to build the library
+/// itself, and a test that ran out of time took the unfinished build with it, for the next test
+/// to start again from nothing. The build now runs apart from the test that started it, one at
+/// a time behind a lock, and every test waits for the library it leaves: a test stopped while
+/// waiting loses nothing.
+#[cfg(unix)]
+mod apart {
+    use std::fs::File;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    /// Set for the process that builds; names nothing.
+    pub(super) const BUILDER: &str = "BOOKMOLE_RECIPE_BUILDER";
+
+    fn lock_path(cache: &Path) -> PathBuf {
+        cache.with_extension("lock")
+    }
+
+    fn failure_path(cache: &Path) -> PathBuf {
+        cache.with_extension("failed")
+    }
+
+    /// Runs the ignored test `test` of this binary as a process no signal to this one reaches:
+    /// in a process group of its own, with nothing of this process's to write to.
+    pub(super) fn start(test: &str, envs: &[(&str, &Path)], log: &Path) -> Result<Child, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+        let err = out.try_clone().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(exe);
+        cmd.args(["--exact", test, "--ignored", "--nocapture"])
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .process_group(0);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.spawn().map_err(|e| e.to_string())
+    }
+
+    /// Waits for the library at `cache`, starting its build when no process is at it.
+    pub(super) fn build(cache: &Path) -> Result<(), String> {
+        let built = || cache.join("built.toml").is_file();
+        let parent = cache.parent().ok_or("the cache has no parent")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let mut started: Option<Child> = None;
+        let mut starts = 0;
+        loop {
+            if built() {
+                return Ok(());
+            }
+            if let Some(child) = &mut started {
+                // Until the build this test started has ended, no other is started.
+                if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                started = None;
+                continue;
+            }
+            let lock = File::create(lock_path(cache)).map_err(|e| e.to_string())?;
+            if lock.try_lock().is_err() {
+                // Another test's build holds it.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if built() {
+                return Ok(());
+            }
+            if let Ok(why) = std::fs::read_to_string(failure_path(cache)) {
+                let _ = std::fs::remove_file(failure_path(cache));
+                return Err(why);
+            }
+            drop(lock);
+            let log = cache.with_extension("build.log");
+            if starts == 3 {
+                return Err(format!(
+                    "three builds ended without a library or a reason; see {}",
+                    log.display()
+                ));
+            }
+            starts += 1;
+            started = Some(start(
+                "the_recipe_library_is_built_apart",
+                &[(BUILDER, cache)],
+                &log,
+            )?);
+        }
+    }
+
+    /// The building process: holds the lock for the whole build, and leaves the library or why
+    /// there is none.
+    pub(super) fn run(cache: &Path, build: impl FnOnce() -> Result<(), String>) {
+        let Ok(lock) = File::create(lock_path(cache)) else {
+            return;
+        };
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let _ = std::fs::remove_file(failure_path(cache));
+        if let Err(why) = build() {
+            let _ = std::fs::write(failure_path(cache), why);
+        }
+    }
+}
+
+/// The process [`apart::build`] starts; run by hand it does nothing.
+#[cfg(unix)]
+#[test]
+#[ignore = "started by the first recipe test that needs the library"]
+fn the_recipe_library_is_built_apart() {
+    let Some(wanted) = std::env::var_os(apart::BUILDER) else {
+        return;
+    };
+    let plan = match plan() {
+        Ok(plan) if plan.cache == Path::new(&wanted) => plan,
+        // The test that asked reads why from the cache it named.
+        Ok(_) => {
+            apart::run(Path::new(&wanted), || {
+                Err("the build was planned for another cache".into())
+            });
+            return;
+        }
+        Err(why) => {
+            apart::run(Path::new(&wanted), || Err(why));
+            return;
+        }
+    };
+    apart::run(&plan.cache, || build_here(&plan));
+}
+
+/// Stands in for a build: says it began, and leaves its work once told its test was stopped.
+#[cfg(unix)]
+#[test]
+#[ignore = "started by a_build_outlives_the_test_that_started_it"]
+fn a_stand_in_build_ends_after_its_test() {
+    let Some(dir) = std::env::var_os("BOOKMOLE_STAND_IN_BUILD") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    std::fs::write(dir.join("began"), "").unwrap();
+    // Its work is done only once its test is known to be gone.
+    for _ in 0..600 {
+        if dir.join("stopped").is_file() {
+            std::fs::write(dir.join("done"), "").unwrap();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Stands in for a recipe test that starts a build and is then stopped while waiting for it.
+#[cfg(unix)]
+#[test]
+#[ignore = "started by a_build_outlives_the_test_that_started_it"]
+#[expect(
+    clippy::zombie_processes,
+    reason = "the build it starts is to outlive it"
+)]
+fn a_stand_in_test_starts_a_build_and_waits() {
+    let Some(dir) = std::env::var_os("BOOKMOLE_STAND_IN_TEST") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    apart::start(
+        "a_stand_in_build_ends_after_its_test",
+        &[("BOOKMOLE_STAND_IN_BUILD", dir)],
+        &dir.join("build.log"),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
+/// A test that started the build and is then stopped, with every process of its group as a test
+/// that ran out of time is, does not take the build with it: the build finishes its work.
+#[cfg(unix)]
+#[test]
+fn a_build_outlives_the_test_that_started_it() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rb-recipe-apart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let wait_for = |file: &str| {
+        for _ in 0..300 {
+            if tmp.join(file).is_file() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    };
+    let mut test = apart::start(
+        "a_stand_in_test_starts_a_build_and_waits",
+        &[("BOOKMOLE_STAND_IN_TEST", &tmp)],
+        &tmp.join("test.log"),
+    )
+    .unwrap();
+    assert!(wait_for("began"), "the build never began");
+    // Every process of the test's group, as a test out of time is stopped.
+    let stopped = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", test.id())])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    test.wait().unwrap();
+    std::fs::write(tmp.join("stopped"), "").unwrap();
+    assert!(wait_for("done"), "the build was stopped with its test");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// `$CARGO_TARGET_TMPDIR/rb-recipe-cache/<recipe>-<key>/`; the key hashes the binary, the recipe file and the
