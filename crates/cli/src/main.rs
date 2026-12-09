@@ -84,6 +84,24 @@ enum Cmd {
         #[arg(long, conflicts_with = "book")]
         dismiss: Option<i64>,
     },
+    /// Say one item is a part of another: a chapter of an edited volume, a paper of an issue,
+    /// a poem of a collection
+    Part {
+        /// The part (id, ISBN, @citation-key, or title fragment)
+        book: String,
+        /// What it is a part of
+        #[arg(long)]
+        of: String,
+        /// Its pages there, as printed: 98-118
+        #[arg(long, conflicts_with = "remove")]
+        pages: Option<String>,
+        /// Its place among the parts
+        #[arg(long, conflicts_with = "remove")]
+        position: Option<i64>,
+        /// It is not a part of it after all; both items stay
+        #[arg(long)]
+        remove: bool,
+    },
     /// List the library
     List {
         #[arg(long, default_value_t = 20)]
@@ -637,6 +655,13 @@ async fn main() -> Result<()> {
             accept,
             dismiss,
         } => commands::items::identify(&engine, book.as_deref(), accept, dismiss).await?,
+        Cmd::Part {
+            book,
+            of,
+            pages,
+            position,
+            remove,
+        } => commands::items::part(&engine, &book, &of, pages.as_deref(), position, remove).await?,
         Cmd::List { limit, sort } => commands::book::list(&engine, limit, &sort).await?,
         Cmd::Show { book } => commands::book::show(&engine, &book).await?,
         Cmd::Toc { book } => commands::book::toc(&engine, &book).await?,

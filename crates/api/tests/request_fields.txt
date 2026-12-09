@@ -279,3 +279,7 @@ HighlightPositions book_id
 CountBooksOfKind kind
 CitationKey book_id
 BooksCitedAs key
+ItemParts book_id
+ItemWholes book_id
+SetItemPartOf part_id whole_id position locator
+RemoveItemPartOf part_id whole_id

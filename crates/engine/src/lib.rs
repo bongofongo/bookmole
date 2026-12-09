@@ -167,7 +167,7 @@ pub use storage::{
     ActivitySummary, AnnotationAlternative, BookDuplicates, BookFile, BookFilter, BookMatch,
     BookQuery, BookSort, BookSummary, BookTag, BooksAlike, Confidence, CopyDuplicates, DayActivity,
     DayRange, DuplicateKind, FieldSource, FillStats, FlashcardRow, Highlight, HighlightPosition,
-    ItemCandidate, ItemField, ItemIdentifier, ItemSuggestion, KindFilter, LibraryScope,
+    ItemCandidate, ItemField, ItemIdentifier, ItemPart, ItemSuggestion, KindFilter, LibraryScope,
     MergeReport, Moment, MomentKind, MonthActivity, NewHighlight, NewReadingEvent, NoteCitations,
     NoteRecord, NoteScope, OutgoingLink, PairedDevice, PossibleDuplicates, REMOVAL_WAIT_SECS,
     RESURFACE_REST_DAYS, RUN_MIN_DAYS, Rating, RatingScale, ReadCount, ReadNumbering, Reading,
@@ -177,6 +177,13 @@ pub use storage::{
     parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
+
+/// A book tied to another as its part or its whole, and what the tie says.
+#[derive(Debug, Clone)]
+pub struct RelatedItem {
+    pub book: Book,
+    pub tie: ItemPart,
+}
 pub use storage::{GoneBook, LeftBookFile, RemovalNotice, RemovalNoticeKind};
 pub use sync::SyncArrivals;
 #[cfg(feature = "internals")]
@@ -2745,6 +2752,52 @@ impl Engine {
             books.extend(self.storage.get_book(id).await?);
         }
         Ok(books)
+    }
+
+    /// The parts of a book that are items of their own, in order; those in Recently deleted are
+    /// left out.
+    pub async fn parts_of(&self, book_id: i64) -> Result<Vec<RelatedItem>> {
+        let ties = self.storage.parts_of(book_id).await?;
+        self.related(ties).await
+    }
+
+    /// The books a book is a part of, by title; those in Recently deleted are left out.
+    pub async fn wholes_of(&self, book_id: i64) -> Result<Vec<RelatedItem>> {
+        let ties = self.storage.wholes_of(book_id).await?;
+        self.related(ties).await
+    }
+
+    async fn related(&self, ties: Vec<ItemPart>) -> Result<Vec<RelatedItem>> {
+        let mut out = Vec::with_capacity(ties.len());
+        for tie in ties {
+            if let Some(book) = self.storage.get_book(tie.book_id).await? {
+                out.push(RelatedItem { book, tie });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The reader says `part` is a part of `whole`, replacing what was said of the two before.
+    /// Refused for a book in Recently deleted, for a book as a part of itself, and where `whole`
+    /// is already a part, however far down, of `part`.
+    pub async fn set_part_of(
+        &self,
+        part: i64,
+        whole: i64,
+        position: Option<i64>,
+        locator: Option<&str>,
+    ) -> Result<()> {
+        self.refuse_removed(part).await?;
+        self.refuse_removed(whole).await?;
+        self.storage
+            .set_part_of(part, whole, position, locator, Source::User)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `part` was said to be a part of `whole`, which it no longer is. Both stay.
+    pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
+        self.storage.remove_part_of(part, whole).await
     }
 
     /// The identifiers a book holds besides its ISBNs.

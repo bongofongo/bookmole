@@ -280,6 +280,20 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("source")
             .field("fetched_at")
             .together(&["value", "source", "fetched_at"]),
+        // Owned by both items: either one removed for good takes the tie with it.
+        Collection::natural(
+            "item_relations",
+            "item_relations",
+            &["book_id", "relation", "other_id"],
+        )
+        .owner("book_id", "books")
+        .field("relation")
+        .owner("other_id", "books")
+        .field("position")
+        .field("locator")
+        .field("source")
+        .field("created_at")
+        .together(&["position", "locator", "source", "created_at"]),
     ])
     .map_err(kernel)
 }
@@ -1034,6 +1048,8 @@ mod not_duplicates_tests;
 mod note_file_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod relation_tests;
 #[cfg(test)]
 mod removal_tests;
 #[cfg(test)]

@@ -15,6 +15,7 @@ pub(crate) mod identifiers;
 mod imported_highlights;
 mod item_fields;
 pub(crate) mod item_records;
+mod item_relations;
 mod lists;
 mod moments;
 mod note_files;
@@ -67,6 +68,7 @@ pub use imported_highlights::imported_identity_hash;
 pub use item_fields::{
     ItemField, ItemSuggestion, MAX_FIELD_NAME_LEN, MAX_FIELD_VALUE_LEN, MAX_SUGGESTION_LEN,
 };
+pub use item_relations::{ItemPart, MAX_LOCATOR_LEN, PART_OF};
 pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub(crate) use note_files::{Looked, NoteFileRecord, NoteToWrite, note_bodies_contested};
@@ -1167,6 +1169,93 @@ mod tests {
             .collect();
         fields.sort_unstable();
         assert_eq!(fields, ["mark", "origin", "page_label", "pos_kind"]);
+    }
+
+    /// A synced library's update to the build that ties parts to wholes sends nothing by
+    /// itself, keeps every book the row it was to sync, and from then on sends a tie as any
+    /// other write, with both of its books named as the other device knows them.
+    #[tokio::test]
+    async fn an_update_adds_ties_between_items_to_a_synced_library() {
+        use sqlx::Connection;
+        use sqlx::migrate::Migrate;
+
+        const FIRST_LATER: i64 = 51;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("app.db").display());
+        let opts = SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        conn.ensure_migrations_table().await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < FIRST_LATER) {
+            conn.apply(m).await.unwrap();
+        }
+        let mut books = Vec::new();
+        for title in [
+            "The Cambridge Companion to George Eliot",
+            "George Eliot and Science",
+        ] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, created_at, last_modified) VALUES (?, 0, 0)
+                 RETURNING id",
+            )
+            .bind(title)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            books.push(id);
+        }
+        let (volume, chapter) = (books[0], books[1]);
+        let replica = crate::sync::replica_of_tables(&mut conn).await;
+        replica.install(&mut conn).await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
+        assert!(!sent.changes.is_empty());
+        replica.acknowledge(&mut conn, sent.through).await.unwrap();
+        let mut gids = Vec::new();
+        for id in [volume, chapter] {
+            gids.push(replica.gid_of(&mut conn, "books", id).await.unwrap());
+        }
+        assert!(gids.iter().all(Option::is_some));
+        conn.close().await.unwrap();
+
+        let s = Storage::connect(&url).await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        assert!(capture_installed(&mut conn).await.unwrap());
+        while replica.install_step(&mut conn, 100).await.unwrap().more {}
+        assert_eq!(replica.collect(&mut conn).await.unwrap(), 0);
+        assert!(
+            replica
+                .outbox(&mut conn, 10)
+                .await
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        for (id, gid) in [volume, chapter].into_iter().zip(&gids) {
+            assert_eq!(&replica.gid_of(&mut conn, "books", id).await.unwrap(), gid);
+        }
+        drop(conn);
+
+        s.set_part_of(chapter, volume, Some(6), Some("98-118"), Source::User)
+            .await
+            .unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        assert!(
+            out.changes.iter().all(|c| c.collection == "item_relations"),
+            "{:?}",
+            out.changes
+        );
+        let mut fields: Vec<&str> = out.changes.iter().map(|c| c.field.as_str()).collect();
+        fields.sort_unstable();
+        fields.dedup();
+        for field in ["locator", "position", "source"] {
+            assert!(fields.contains(&field), "{fields:?}");
+        }
     }
 
     /// A library synced before book files did gets them on its update: each file of a book is

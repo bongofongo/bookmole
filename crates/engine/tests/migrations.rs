@@ -1779,3 +1779,121 @@ async fn a_citation_key_is_found_through_its_index() {
         "{binary}"
     );
 }
+
+const ITEM_RELATIONS: i64 = 51;
+
+/// The tables arrive empty and change nothing already stored. A part's ties and a whole's parts
+/// are each found through an index, and either book deleted takes the tie.
+#[tokio::test]
+async fn ties_between_items_arrive_empty_and_go_with_either_item() {
+    let mut conn = migrated_below(ITEM_RELATIONS).await;
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for title in [
+        "The Cambridge Companion to George Eliot",
+        "George Eliot and Science",
+        "George Eliot and Politics",
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO books (title, created_at, last_modified) VALUES (?, 0, 0) RETURNING id",
+        )
+        .bind(title)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    sqlx::query(
+        "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+         VALUES (?, 'container-title', 'The Cambridge Companion to George Eliot', 'crossref', 0)",
+    )
+    .bind(ids[1])
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    apply(&mut conn, ITEM_RELATIONS).await;
+    for table in ["item_relations", "zotero_libraries", "zotero_items"] {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "{table}: nothing stored says what is a part of what"
+        );
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM item_fields")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+
+    for part in [ids[1], ids[2]] {
+        sqlx::query(
+            "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+             VALUES (?, 'part-of', ?, 'user', 0)",
+        )
+        .bind(part)
+        .bind(ids[0])
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    // A word no build writes yet is stored as given.
+    sqlx::query(
+        "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
+         VALUES (?, 'a-later-word', ?, 'a-later-source', 0)",
+    )
+    .bind(ids[1])
+    .bind(ids[2])
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let wholes = plan(
+        &mut conn,
+        "SELECT other_id FROM item_relations WHERE book_id = 1 AND relation = 'part-of'",
+    )
+    .await;
+    assert!(
+        wholes.contains("USING COVERING INDEX sqlite_autoindex_item_relations_1")
+            || wholes.contains("USING PRIMARY KEY"),
+        "{wholes}"
+    );
+    let parts = plan(
+        &mut conn,
+        "SELECT book_id FROM item_relations WHERE other_id = 1 AND relation = 'part-of'",
+    )
+    .await;
+    assert!(
+        parts.contains("USING COVERING INDEX idx_item_relations_other")
+            || parts.contains("USING INDEX idx_item_relations_other"),
+        "{parts}"
+    );
+
+    sqlx::query("DELETE FROM books WHERE id = ?")
+        .bind(ids[2])
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let left: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT book_id, other_id FROM item_relations ORDER BY book_id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(left, [(ids[1], ids[0])]);
+    sqlx::query("DELETE FROM books WHERE id = ?")
+        .bind(ids[0])
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item_relations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

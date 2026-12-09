@@ -2657,6 +2657,21 @@ impl Api {
             }
             R::CitationKey { book_id } => Response::CitationKey(self.citation_key(book_id).await?),
             R::BooksCitedAs { key } => Response::Books(self.books_cited_as(&key).await?),
+            R::ItemParts { book_id } => Response::ItemParts(self.item_parts(book_id).await?),
+            R::ItemWholes { book_id } => Response::ItemParts(self.item_wholes(book_id).await?),
+            R::SetItemPartOf {
+                part_id,
+                whole_id,
+                position,
+                locator,
+            } => {
+                self.set_item_part_of(part_id, whole_id, position, locator.as_deref())
+                    .await?;
+                Response::Unit
+            }
+            R::RemoveItemPartOf { part_id, whole_id } => {
+                Response::Bool(self.remove_item_part_of(part_id, whole_id).await?)
+            }
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2726,6 +2741,31 @@ impl Api {
 
     pub async fn books_cited_as(&self, key: &str) -> ApiResult<Vec<BookDto>> {
         Ok(map(self.engine.books_cited_as(key).await?))
+    }
+
+    pub async fn item_parts(&self, book_id: i64) -> ApiResult<Vec<ItemPartDto>> {
+        Ok(map(self.engine.parts_of(book_id).await?))
+    }
+
+    pub async fn item_wholes(&self, book_id: i64) -> ApiResult<Vec<ItemPartDto>> {
+        Ok(map(self.engine.wholes_of(book_id).await?))
+    }
+
+    pub async fn set_item_part_of(
+        &self,
+        part_id: i64,
+        whole_id: i64,
+        position: Option<i64>,
+        locator: Option<&str>,
+    ) -> ApiResult<()> {
+        Ok(self
+            .engine
+            .set_part_of(part_id, whole_id, position, locator)
+            .await?)
+    }
+
+    pub async fn remove_item_part_of(&self, part_id: i64, whole_id: i64) -> ApiResult<bool> {
+        Ok(self.engine.remove_part_of(part_id, whole_id).await?)
     }
 
     pub async fn item_suggestions(&self, book_id: i64) -> ApiResult<Vec<ItemSuggestionDto>> {
@@ -3536,7 +3576,11 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::HighlightPositions { .. }
         | R::CountBooksOfKind { .. }
         | R::CitationKey { .. }
-        | R::BooksCitedAs { .. } => 8,
+        | R::BooksCitedAs { .. }
+        | R::ItemParts { .. }
+        | R::ItemWholes { .. }
+        | R::SetItemPartOf { .. }
+        | R::RemoveItemPartOf { .. } => 8,
     }
 }
 

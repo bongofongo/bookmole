@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use bookmole::{Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion};
+use bookmole::{
+    Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, RelatedItem,
+};
 
 use super::resolve_one;
 use crate::render;
@@ -264,5 +266,58 @@ pub async fn show_item(engine: &Engine, id: i64) -> Result<()> {
     for f in engine.item_fields(id).await? {
         println!("  {:<14} {}", f.field, f.value);
     }
+    for whole in engine.wholes_of(id).await? {
+        println!("  {:<14} {}", "part of", related_line(&whole));
+    }
+    let parts = engine.parts_of(id).await?;
+    if !parts.is_empty() {
+        println!("  parts");
+        for part in &parts {
+            println!("    {}", related_line(part));
+        }
+    }
+    Ok(())
+}
+
+fn related_line(r: &RelatedItem) -> String {
+    let id = r.book.id.map(|i| format!("#{i} ")).unwrap_or_default();
+    let title = r.book.title.as_deref().unwrap_or("(untitled)");
+    match &r.tie.locator {
+        Some(locator) => format!("{id}{title}, {locator}"),
+        None => format!("{id}{title}"),
+    }
+}
+
+/// `part`: one item said to be a part of another, or said not to be.
+pub async fn part(
+    engine: &Engine,
+    part: &str,
+    whole: &str,
+    pages: Option<&str>,
+    position: Option<i64>,
+    remove: bool,
+) -> Result<()> {
+    let part = resolve_one(engine, part).await?;
+    let whole = resolve_one(engine, whole).await?;
+    let (Some(part_id), Some(whole_id)) = (part.id, whole.id) else {
+        bail!("both items must be in the library");
+    };
+    let part_title = part.title.as_deref().unwrap_or("(untitled)");
+    let whole_title = whole.title.as_deref().unwrap_or("(untitled)");
+    if remove {
+        if engine.remove_part_of(part_id, whole_id).await? {
+            println!("#{part_id} {part_title} is no longer a part of #{whole_id} {whole_title}");
+        } else {
+            println!(
+                "#{part_id} {part_title} was not a part of #{whole_id} {whole_title}; \
+                 `bookmole show {part_id}` lists what it is a part of"
+            );
+        }
+        return Ok(());
+    }
+    engine
+        .set_part_of(part_id, whole_id, position, pages)
+        .await?;
+    println!("#{part_id} {part_title} is a part of #{whole_id} {whole_title}");
     Ok(())
 }
