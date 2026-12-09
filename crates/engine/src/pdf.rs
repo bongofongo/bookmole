@@ -5,14 +5,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::identifiers;
 use crate::identify::{FoundIdentifier, FoundIn};
-use crate::preview::{self, Budget, Mat, Widths, deref, head, operand, pdf_text, string_of};
+use crate::preview::{
+    self, Budget, Gs, Mat, TextSink, Widths, deref, head, operand, pdf_text, string_of,
+};
 use crate::xmlscan;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -522,150 +523,77 @@ fn show(lines: &mut Lines, tm: &mut Mat, ctm: Mat, size: f64, text: &str, adv: f
 
 /// A page's text as lines, in the order drawn. Text in a font that does not say what it reads
 /// is left out; a page past a cap stops where it reached it.
-#[expect(clippy::too_many_lines)]
 fn page_lines<'a>(
     doc: &'a Document,
     page_id: ObjectId,
     fonts: &mut TextFonts<'a>,
     budget: &mut Budget,
 ) -> Vec<TextLine> {
-    let limit = preview::MAX_PAGE_CONTENT_BYTES.min(budget.content_bytes);
-    let Ok(bytes) = doc.get_page_content_with_limit(page_id, limit) else {
-        budget.content_bytes -= limit;
-        return Vec::new();
+    let mut sink = LineSink {
+        fonts,
+        lines: Lines::default(),
     };
-    budget.content_bytes -= bytes.len().min(budget.content_bytes);
-    let Ok(content) = Content::decode(&bytes) else {
-        return Vec::new();
-    };
-    drop(bytes);
-    let names: HashMap<Vec<u8>, &Dictionary> = doc
-        .get_page_fonts(page_id)
-        .map(|f| f.into_iter().collect())
-        .unwrap_or_default();
+    preview::read_page_text(doc, page_id, budget, &mut sink);
+    sink.lines.finish()
+}
 
-    let mut lines = Lines::default();
-    let mut ctm = Mat::ID;
-    let mut stack: Vec<Mat> = Vec::new();
-    let (mut tm, mut tlm) = (Mat::ID, Mat::ID);
-    let (mut font, mut size, mut leading): (Option<usize>, f64, f64) = (None, 0.0, 0.0);
+/// Reads shown strings into lines. A form that could not be read is left out.
+struct LineSink<'a, 'c> {
+    fonts: &'c mut TextFonts<'a>,
+    lines: Lines,
+}
 
-    for op in content.operations.iter().take(MAX_PAGE_OPERATIONS) {
-        let a = &op.operands;
-        match op.operator.as_str() {
-            "q" => {
-                if stack.len() < preview::MAX_GSTATE_DEPTH {
-                    stack.push(ctm);
-                }
-            }
-            "Q" => ctm = stack.pop().unwrap_or(ctm),
-            "cm" if a.len() == 6 => {
-                ctm = Mat([
-                    operand(a, 0),
-                    operand(a, 1),
-                    operand(a, 2),
-                    operand(a, 3),
-                    operand(a, 4),
-                    operand(a, 5),
-                ])
-                .then(ctm)
-            }
-            "BT" => {
-                tm = Mat::ID;
-                tlm = Mat::ID;
-            }
-            "Tf" if a.len() == 2 => {
-                font = a[0]
-                    .as_name()
-                    .ok()
-                    .and_then(|n| names.get(n))
-                    .map(|d| fonts.index(doc, d, budget));
-                size = operand(a, 1);
-            }
-            "TL" => leading = operand(a, 0),
-            "Td" | "TD" if a.len() == 2 => {
-                if op.operator == "TD" {
-                    leading = -operand(a, 1);
-                }
-                tlm = Mat::translate(operand(a, 0), operand(a, 1)).then(tlm);
-                tm = tlm;
-            }
-            "Tm" if a.len() == 6 => {
-                tlm = Mat([
-                    operand(a, 0),
-                    operand(a, 1),
-                    operand(a, 2),
-                    operand(a, 3),
-                    operand(a, 4),
-                    operand(a, 5),
-                ]);
-                tm = tlm;
-            }
-            "T*" => {
-                tlm = Mat::translate(0.0, -leading).then(tlm);
-                tm = tlm;
-            }
-            "Tj" | "'" | "\"" => {
-                if op.operator != "Tj" {
-                    tlm = Mat::translate(0.0, -leading).then(tlm);
-                    tm = tlm;
-                }
-                let string = if op.operator == "Tj" {
-                    a.first()
-                } else {
-                    a.last()
-                };
-                if let Some(Object::String(b, _)) = string
-                    && let Some((text, adv)) = decode_run(font.map(|i| &fonts.fonts[i]), b, size)
-                {
-                    show(&mut lines, &mut tm, ctm, size, &text, adv);
-                }
-            }
-            "TJ" => {
-                let Some(Object::Array(items)) = a.first() else {
-                    continue;
-                };
-                // One run: kerning inside it is not a gap, and a wide negative adjustment is a space.
-                let mut text = String::new();
-                let mut adv = 0.0;
-                let mut readable = true;
-                for item in items.iter().take(MAX_RUN_PARTS) {
-                    match item {
-                        Object::String(b, _) => {
-                            match decode_run(font.map(|i| &fonts.fonts[i]), b, size) {
-                                Some((t, w)) => {
-                                    text.push_str(&t);
-                                    adv += w;
-                                }
-                                None => readable = false,
-                            }
-                        }
-                        Object::Integer(_) | Object::Real(_) => {
-                            let n = operand(std::slice::from_ref(item), 0);
-                            if n <= -200.0 && !text.ends_with(' ') {
-                                text.push(' ');
-                            }
-                            adv -= n / 1000.0 * size;
-                        }
-                        _ => {}
-                    }
-                    if text.len() > MAX_PAGE_TEXT_BYTES {
-                        break;
-                    }
-                }
-                if readable {
-                    show(&mut lines, &mut tm, ctm, size, &text, adv);
-                } else {
-                    tm = Mat::translate(adv, 0.0).then(tm);
-                }
-            }
-            _ => {}
-        }
-        if lines.full {
-            break;
+impl<'a> TextSink<'a> for LineSink<'a, '_> {
+    fn font(&mut self, doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -> usize {
+        self.fonts.index(doc, dict, budget)
+    }
+
+    fn show(&mut self, bytes: &[u8], gs: &Gs, tm: &mut Mat) {
+        if let Some((text, adv)) = decode_run(gs.font.map(|i| &self.fonts.fonts[i]), bytes, gs.size)
+        {
+            show(&mut self.lines, tm, gs.ctm, gs.size, &text, adv);
         }
     }
-    lines.finish()
+
+    // One run: kerning inside it is not a gap, and a wide negative adjustment is a space.
+    fn show_array(&mut self, items: &[Object], gs: &Gs, tm: &mut Mat) {
+        let mut text = String::new();
+        let mut adv = 0.0;
+        let mut readable = true;
+        for item in items.iter().take(MAX_RUN_PARTS) {
+            match item {
+                Object::String(b, _) => {
+                    match decode_run(gs.font.map(|i| &self.fonts.fonts[i]), b, gs.size) {
+                        Some((t, w)) => {
+                            text.push_str(&t);
+                            adv += w;
+                        }
+                        None => readable = false,
+                    }
+                }
+                Object::Integer(_) | Object::Real(_) => {
+                    let n = operand(std::slice::from_ref(item), 0);
+                    if n <= -200.0 && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
+                    adv -= n / 1000.0 * gs.size;
+                }
+                _ => {}
+            }
+            if text.len() > MAX_PAGE_TEXT_BYTES {
+                break;
+            }
+        }
+        if readable {
+            show(&mut self.lines, tm, gs.ctm, gs.size, &text, adv);
+        } else {
+            *tm = Mat::translate(adv, 0.0).then(*tm);
+        }
+    }
+
+    fn done(&self, operations: usize) -> bool {
+        self.lines.full || operations > MAX_PAGE_OPERATIONS
+    }
 }
 
 /// One run of text on a synthetic page: at `(x, y)`, `size` points, in `font`.

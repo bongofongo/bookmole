@@ -58,6 +58,7 @@ pub mod storage;
 mod store_fs;
 pub mod store_path;
 pub(crate) mod sync;
+mod type1;
 pub(crate) mod volumes;
 pub mod watch;
 pub mod wireless;

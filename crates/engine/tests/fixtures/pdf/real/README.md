@@ -11,6 +11,12 @@ panics.
 Anything here except this README and `.gitkeep` is **gitignored**
 — your books never get committed.
 
+With poppler-utils installed,
+`cargo test -p bookmole --test real_pdfs -- --ignored --nocapture` reads the
+same marks a second way: it prints how many highlights, underlines and
+strike-outs have the words `pdftotext -bbox` places under their quads, and each
+one that differs.
+
 ## Why this exists at all
 
 `pdf.rs` generates its own synthetic documents, and they cover *shape*: a page
