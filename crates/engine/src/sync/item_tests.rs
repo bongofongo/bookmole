@@ -719,14 +719,19 @@ async fn deliver_removal(
 
     let out = outbox((&ra, &a)).await;
     let changes = &out.changes;
-    // Inside a book's row only the removal's own fields are places: whether `last_modified`
-    // travels depends on the second the fold was made in.
+    // Inside a book's row only the removal's own fields are places, since whether
+    // `last_modified` travels depends on the second the fold was made in; and the row's alias,
+    // since which of two rows the alias is written on depends on their random ids, and so
+    // whether it begins a row of its own.
     let cuts: Vec<usize> = (0..=changes.len())
         .filter(|&c| {
             c == 0
                 || c == changes.len()
                 || (changes[c].collection == "books"
-                    && matches!(changes[c].field.as_str(), "removal_token" | "removed_at"))
+                    && matches!(
+                        changes[c].field.as_str(),
+                        "removal_token" | "removed_at" | "$alias"
+                    ))
                 || (&changes[c - 1].collection, changes[c - 1].gid)
                     != (&changes[c].collection, changes[c].gid)
         })
@@ -764,23 +769,17 @@ async fn removal_cut(how: Removal, kept_own: bool, nth: usize) -> (bool, usize) 
 
 /// A book removed knowing every fold into it, its removal cut at every place between two pulls,
 /// the other device catching up after the first part: once the rest arrives, it is removed on
-/// every device. How many places a removal has can differ by one between runs, with the second
-/// its writes fall in; every place of the most any run had is visited.
+/// every device. Every run has the same places, so each is visited once.
 async fn stays_removed_at_every_cut(how: Removal, kept_own: bool) {
     let mut shown = Vec::new();
-    let mut most = 1;
-    let mut nth = 0;
-    while nth < most {
-        let mut tries = 0;
-        let (removed, places) = loop {
-            let (removed, places) = removal_cut(how, kept_own, nth).await;
-            tries += 1;
-            if nth < places || tries == 8 {
-                break (removed, places);
-            }
-        };
-        assert!(nth < places, "{how:?}: no run reached place {nth}");
-        most = most.max(places);
+    let (mut nth, mut places) = (0, 1);
+    while nth < places {
+        let (removed, found) = removal_cut(how, kept_own, nth).await;
+        assert!(
+            nth == 0 || found == places,
+            "{how:?}: {found} places where a run before had {places}"
+        );
+        places = found;
         if !removed {
             shown.push(format!("place {nth} of {places}"));
         }
