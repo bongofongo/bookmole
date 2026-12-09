@@ -46,6 +46,7 @@ mod notebook;
 pub mod notes;
 pub mod partial_md5;
 pub mod pdf;
+mod pdf_content;
 pub mod plugin;
 pub mod preview;
 pub mod progress;
