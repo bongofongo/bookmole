@@ -2578,39 +2578,57 @@ async fn a_fold_crossing_a_restore_leaves_the_book_shown() {
 /// hears of one of the two folds only and removes Middlemarch. Middlemarch is in the library on
 /// every device, with both folded books' passages, whichever fold the third heard of and
 /// whichever was made, and so written, last: its removal did not know of the other fold.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_removal_knowing_one_of_two_concurrent_folds_never_hides_the_other() {
-    for (first_heard, d1_first) in [(true, true), (true, false), (false, true), (false, false)] {
-        let server = TestServer::default();
-        let http = server.serve().unwrap();
-        let (d1, d2, d3) = (device().await, device().await, device().await);
-        for title in ["K", "X", "Z"] {
-            paper(&d1, title, None, None).await;
-        }
-        library_of(&http, &[&d1, &d2, &d3]).await;
-        converge(&[&d1, &d2, &d3]).await;
-
-        let folds = if d1_first {
-            [(&d1, "X"), (&d3, "Z")]
-        } else {
-            [(&d3, "Z"), (&d1, "X")]
-        };
-        for (d, title) in folds {
-            merge(d, titled(d, title).await, titled(d, "K").await).await;
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        let heard = if first_heard { &d1 } else { &d3 };
-        converge(&[heard, &d2]).await;
-        d2.api.remove_book(titled(&d2, "K").await).await.unwrap();
-        converge(&[&d1, &d2, &d3]).await;
-        for d in [&d1, &d2, &d3] {
-            assert_eq!(
-                marked_texts(d).await,
-                ["Marked in K.", "Marked in X.", "Marked in Z."],
-                "heard d1's {first_heard}, d1 folded first {d1_first}"
-            );
-        }
+async fn a_removal_knowing_one_of_two_concurrent_folds(first_heard: bool, d1_first: bool) {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (d1, d2, d3) = (device().await, device().await, device().await);
+    for title in ["K", "X", "Z"] {
+        paper(&d1, title, None, None).await;
     }
+    library_of(&http, &[&d1, &d2, &d3]).await;
+    converge(&[&d1, &d2, &d3]).await;
+
+    let folds = if d1_first {
+        [(&d1, "X"), (&d3, "Z")]
+    } else {
+        [(&d3, "Z"), (&d1, "X")]
+    };
+    for (d, title) in folds {
+        merge(d, titled(d, title).await, titled(d, "K").await).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let heard = if first_heard { &d1 } else { &d3 };
+    converge(&[heard, &d2]).await;
+    d2.api.remove_book(titled(&d2, "K").await).await.unwrap();
+    converge(&[&d1, &d2, &d3]).await;
+    for d in [&d1, &d2, &d3] {
+        assert_eq!(
+            marked_texts(d).await,
+            ["Marked in K.", "Marked in X.", "Marked in Z."],
+            "heard d1's {first_heard}, d1 folded first {d1_first}"
+        );
+    }
+}
+
+// One test for each order: the four together ran past the time a test is given on a busy machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_knowing_the_first_of_two_concurrent_folds_never_hides_the_other() {
+    a_removal_knowing_one_of_two_concurrent_folds(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_knowing_the_later_of_two_concurrent_folds_never_hides_the_other() {
+    a_removal_knowing_one_of_two_concurrent_folds(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_knowing_the_other_devices_later_fold_never_hides_the_first() {
+    a_removal_knowing_one_of_two_concurrent_folds(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_knowing_the_other_devices_earlier_fold_never_hides_the_later() {
+    a_removal_knowing_one_of_two_concurrent_folds(false, false).await;
 }
 
 /// One device folds a book into Middlemarch; the other, not yet told, folds a third book into

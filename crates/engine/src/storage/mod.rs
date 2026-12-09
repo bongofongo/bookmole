@@ -162,11 +162,21 @@ impl Storage {
             .await?;
         {
             let mut conn = pool.acquire().await?;
+            #[cfg(test)]
+            let in_memory = db_url.contains(":memory:");
+            #[cfg(test)]
+            if in_memory {
+                migrated::start_from(&mut conn).await?;
+            }
             if crate::sync::installed(&mut conn).await? {
                 open_synced(&mut conn, vault).await?;
             } else {
                 migrate(&mut conn).await?;
                 rehash(&mut conn).await;
+                #[cfg(test)]
+                if in_memory {
+                    migrated::keep(&mut conn).await?;
+                }
             }
         }
         tracing::info!(max_connections = max, "storage connected and migrated");
@@ -183,6 +193,36 @@ impl Storage {
 }
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// An in-memory database is empty at every open, and this crate's tests open thousands, a
+/// property test one for each case: the first open in a test process keeps the migrated database
+/// and later opens start from a copy of it, where [`migrate`] finds every migration applied.
+#[cfg(test)]
+mod migrated {
+    use std::sync::OnceLock;
+
+    use sqlx::sqlite::{SqliteConnection, SqliteOwnedBuf};
+
+    use crate::error::Result;
+
+    static KEPT: OnceLock<Vec<u8>> = OnceLock::new();
+
+    pub(super) async fn start_from(conn: &mut SqliteConnection) -> Result<()> {
+        if let Some(kept) = KEPT.get() {
+            let copy = SqliteOwnedBuf::try_from(kept.as_slice())?;
+            conn.deserialize(None, copy, false).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn keep(conn: &mut SqliteConnection) -> Result<()> {
+        if KEPT.get().is_none() {
+            let migrated = conn.serialize(None).await?;
+            KEPT.get_or_init(|| migrated.to_vec());
+        }
+        Ok(())
+    }
+}
 
 /// Applied migrations whose comments were amended: `(version, old SHA-384, current SHA-384)`.
 /// The SQL must stay byte-identical; a new row also needs the file exempted from CI's
@@ -790,6 +830,48 @@ pub(crate) fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn applied(s: &Storage) -> Vec<(i64, i64)> {
+        sqlx::query_as("SELECT version, execution_time FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_later_in_memory_open_starts_from_the_first_ones_migrated_database() {
+        let first = Storage::connect("sqlite::memory:").await.unwrap();
+        let book = first
+            .upsert_book(&crate::Book::default(), None)
+            .await
+            .unwrap();
+        let second = Storage::connect("sqlite::memory:").await.unwrap();
+        let third = Storage::connect("sqlite::memory:").await.unwrap();
+
+        let migrations = applied(&second).await;
+        assert_eq!(migrations.len(), MIGRATOR.iter().count());
+        assert_eq!(
+            migrations,
+            applied(&third).await,
+            "each ran the migrations itself: the times they took differ"
+        );
+        assert!(first.get_book(book).await.unwrap().is_some());
+        for later in [&second, &third] {
+            assert!(
+                later.get_book(book).await.unwrap().is_none(),
+                "a copy holds nothing written after the migrations"
+            );
+        }
+        second
+            .upsert_book(&crate::Book::default(), None)
+            .await
+            .unwrap();
+        let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+            .fetch_one(third.pool())
+            .await
+            .unwrap();
+        assert_eq!(books, 0, "and each copy is its own database");
+    }
 
     // Doubles as the FTS5-availability canary: a migration creates an fts5 table.
     #[tokio::test]
