@@ -668,6 +668,7 @@ const WORK: [(&str, &str); 6] = [
 #[derive(Debug, Default)]
 pub(crate) struct BeforeApply {
     removed: Vec<i64>,
+    tokens: std::collections::HashMap<i64, Option<String>>,
     existing: std::collections::HashSet<(&'static str, i64)>,
 }
 
@@ -683,9 +684,14 @@ const NEW_ONLY: [(&str, &str); 3] = [
 ];
 
 pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<BeforeApply> {
-    let removed: Vec<i64> = sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NOT NULL")
-        .fetch_all(&mut *conn)
-        .await?;
+    let tokens: std::collections::HashMap<i64, Option<String>> =
+        sqlx::query_as("SELECT id, removal_token FROM books WHERE removed_at IS NOT NULL")
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+    let mut removed: Vec<i64> = tokens.keys().copied().collect();
+    removed.sort_unstable();
     let mut existing = std::collections::HashSet::new();
     for &book in &removed {
         for (collection, sql) in NEW_ONLY {
@@ -696,7 +702,11 @@ pub(crate) async fn before_apply(conn: &mut sqlx::SqliteConnection) -> Result<Be
             existing.extend(ids.into_iter().map(|id| (collection, id)));
         }
     }
-    Ok(BeforeApply { removed, existing })
+    Ok(BeforeApply {
+        removed,
+        tokens,
+        existing,
+    })
 }
 
 /// What another device sent: rows of work an apply wrote are newer work on their books if those
@@ -775,8 +785,38 @@ pub(crate) async fn arrived_in(
             judge(key.0, at.flatten());
         }
     }
+    another_removal_in(&mut *conn, before).await?;
     settle_in(&mut *conn, now).await?;
     newer_work_in(conn, &books, now).await
+}
+
+/// A book in Recently deleted before an apply and after it, under another removal's token, was
+/// removed again elsewhere: its 30 days begin again, as the trigger on `removed_at` has them
+/// begin when the time moved. The token is read because two removals can carry one time.
+async fn another_removal_in(conn: &mut sqlx::SqliteConnection, before: &BeforeApply) -> Result<()> {
+    if before.tokens.is_empty() {
+        return Ok(());
+    }
+    let now: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, removal_token FROM books WHERE removed_at IS NOT NULL")
+            .fetch_all(&mut *conn)
+            .await?;
+    let again: Vec<i64> = now
+        .into_iter()
+        .filter(|(id, token)| before.tokens.get(id).is_some_and(|was| was != token))
+        .map(|(id, _)| id)
+        .collect();
+    if again.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE book_removals SET restart = 1
+          WHERE book_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(&again)?)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The first value of a row's key, as the capture triggers write keys: the row id of a minted
