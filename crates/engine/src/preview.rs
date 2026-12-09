@@ -13,8 +13,8 @@ use crate::copies::PlaceKind;
 use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::highlight_origin::{
-    HighlightImportSummary, HighlightOrigin, IdentityScope, ImportedHighlight, ImportedOutcome,
-    PosKind,
+    HighlightImportSummary, HighlightMark, HighlightOrigin, IdentityScope, ImportedHighlight,
+    ImportedOutcome, PosKind,
 };
 use crate::storage::Storage;
 
@@ -46,6 +46,15 @@ const MAX_DATE_BYTES: usize = 128;
 const MAX_ABS_COORD: f64 = 100_000.0;
 /// Longest `pos0`; a guard for a hand-built [`PdfScan`], dropping whole trailing quads.
 const MAX_POS0_BYTES: usize = 24 * 1024;
+/// Ranges of page labels read from one file. A file with more gives no page a label: a range
+/// left unread would leave its pages the label of the range before it.
+const MAX_LABEL_RANGES: usize = 4096;
+/// Nodes of the page-label tree visited, which also ends a tree that points back into itself;
+/// a file with more gives no page a label.
+const MAX_LABEL_NODES: usize = 4096;
+const MAX_LABEL_PREFIX_BYTES: usize = 64;
+/// Longest run of one letter in an alphabetic label (`AAAA`); a longer one is no label.
+const MAX_LABEL_LETTERS: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotKind {
@@ -78,6 +87,16 @@ impl AnnotKind {
         }
     }
 
+    pub fn mark(self) -> HighlightMark {
+        match self {
+            AnnotKind::Highlight => HighlightMark::Highlight,
+            AnnotKind::Underline => HighlightMark::Underline,
+            AnnotKind::StrikeOut => HighlightMark::Strikeout,
+            AnnotKind::Text => HighlightMark::Note,
+            AnnotKind::FreeText => HighlightMark::Text,
+        }
+    }
+
     fn is_markup(self) -> bool {
         matches!(
             self,
@@ -90,6 +109,8 @@ impl AnnotKind {
 pub struct PdfAnnotation {
     /// 1-based.
     pub page: u32,
+    /// The page as the file's `/PageLabels` number it; `None` where the file gives no label.
+    pub page_label: Option<String>,
     pub kind: AnnotKind,
     pub name: Option<String>,
     pub rect: Option<[f64; 4]>,
@@ -189,11 +210,13 @@ fn scan_document(doc: &Document) -> PdfScan {
     let mut scan = PdfScan::default();
     let mut budget = Budget::new();
     let mut fonts = FontCache::default();
+    let labels = page_label_ranges(doc);
     for (page_no, page_id) in doc.get_pages() {
         let annots = page_annotations(doc, page_id);
         if annots.is_empty() {
             continue;
         }
+        let page_label = page_label(&labels, page_no);
         let bounds = page_bounds(doc, page_id);
         let mut glyphs: Option<PageGlyphs> = None;
         for dict in annots {
@@ -267,6 +290,7 @@ fn scan_document(doc: &Document) -> PdfScan {
             }
             scan.annotations.push(PdfAnnotation {
                 page: page_no,
+                page_label: page_label.clone(),
                 kind,
                 name: dict
                     .get(b"NM")
@@ -304,6 +328,176 @@ fn scan_document(doc: &Document) -> PdfScan {
         "read pdf annotations"
     );
     scan
+}
+
+/// One entry of a file's `/PageLabels`: how pages are numbered from the page at `first` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelRange {
+    /// 0-based index of the first page it covers.
+    first: u32,
+    /// `D`, `R`, `r`, `A` or `a`; `None` is a label of the prefix alone.
+    style: Option<u8>,
+    prefix: String,
+    /// The number the first page takes.
+    start: i64,
+}
+
+/// The file's page-label ranges by first page; none where it declares none or more than this
+/// module reads. A range that is not well formed gives its pages no label, rather than leaving
+/// them the label of the range before it.
+fn page_label_ranges(doc: &Document) -> Vec<LabelRange> {
+    let Some(root) = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"PageLabels").ok())
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_dict().ok())
+    else {
+        return Vec::new();
+    };
+    let mut ranges: Vec<(u32, Option<LabelRange>)> = Vec::new();
+    let mut nodes = vec![root];
+    let mut visited = 0;
+    while let Some(node) = nodes.pop() {
+        visited += 1;
+        if visited > MAX_LABEL_NODES {
+            return Vec::new();
+        }
+        if let Some(Object::Array(nums)) = node.get(b"Nums").ok().and_then(|o| deref(doc, o)) {
+            for pair in nums.chunks_exact(2) {
+                if ranges.len() >= MAX_LABEL_RANGES {
+                    return Vec::new();
+                }
+                let Some(first) = number(doc, &pair[0])
+                    .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+                    .map(|n| n as u32)
+                else {
+                    continue;
+                };
+                ranges.push((first, label_range(doc, first, &pair[1])));
+            }
+        }
+        if let Some(Object::Array(kids)) = node.get(b"Kids").ok().and_then(|o| deref(doc, o)) {
+            nodes.extend(
+                kids.iter()
+                    .take(MAX_LABEL_NODES)
+                    .filter_map(|k| deref(doc, k))
+                    .filter_map(|k| k.as_dict().ok()),
+            );
+        }
+    }
+    ranges.sort_by_key(|(first, _)| *first);
+    ranges.dedup_by_key(|(first, _)| *first);
+    ranges
+        .into_iter()
+        .map(|(first, range)| {
+            range.unwrap_or(LabelRange {
+                first,
+                style: None,
+                prefix: String::new(),
+                start: 1,
+            })
+        })
+        .collect()
+}
+
+fn label_range(doc: &Document, first: u32, o: &Object) -> Option<LabelRange> {
+    let dict = deref(doc, o)?.as_dict().ok()?;
+    let style = match dict.get(b"S").ok().and_then(|o| deref(doc, o)) {
+        None => None,
+        Some(o) => match o.as_name().ok()? {
+            [s @ (b'D' | b'R' | b'r' | b'A' | b'a')] => Some(*s),
+            _ => return None,
+        },
+    };
+    let prefix = match dict.get(b"P").ok().and_then(|o| deref(doc, o)) {
+        None => String::new(),
+        Some(o) => {
+            let bytes = string_of(o)?;
+            if bytes.len() > MAX_LABEL_PREFIX_BYTES {
+                return None;
+            }
+            pdf_text(bytes)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect()
+        }
+    };
+    let start = match dict.get(b"St").ok() {
+        None => 1,
+        Some(o) => number(doc, o)
+            .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+            .map(|n| n as i64)?,
+    };
+    Some(LabelRange {
+        first,
+        style,
+        prefix,
+        start,
+    })
+}
+
+/// The label of the 1-based page `page_no`, or `None` where no range covers it or its range
+/// gives it an empty or unwritable label.
+fn page_label(ranges: &[LabelRange], page_no: u32) -> Option<String> {
+    let index = page_no.checked_sub(1)?;
+    let range = ranges.iter().rev().find(|r| r.first <= index)?;
+    let n = range.start + i64::from(index - range.first);
+    let number = match range.style {
+        None => String::new(),
+        Some(b'D') => n.to_string(),
+        Some(b'R') => roman(n)?,
+        Some(b'r') => roman(n)?.to_lowercase(),
+        Some(b'A') => letters(n, b'A')?,
+        Some(b'a') => letters(n, b'a')?,
+        Some(_) => return None,
+    };
+    let label = format!("{}{number}", range.prefix);
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn roman(n: i64) -> Option<String> {
+    if !(1..=3999).contains(&n) {
+        return None;
+    }
+    const PARTS: [(i64, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut n = n;
+    let mut out = String::new();
+    for (value, numeral) in PARTS {
+        while n >= value {
+            out.push_str(numeral);
+            n -= value;
+        }
+    }
+    Some(out)
+}
+
+/// `A` to `Z`, then `AA` to `ZZ`, and so on, as PDF numbers pages by letter.
+fn letters(n: i64, a: u8) -> Option<String> {
+    if n < 1 {
+        return None;
+    }
+    let repeat = (n - 1) / 26 + 1;
+    if repeat > MAX_LABEL_LETTERS {
+        return None;
+    }
+    let letter = char::from(a + ((n - 1) % 26) as u8);
+    Some(std::iter::repeat_n(letter, repeat as usize).collect())
 }
 
 fn page_annotations(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
@@ -1129,6 +1323,8 @@ pub fn highlights_of(scan: &PdfScan, copy_id: Option<i64>) -> Vec<ImportedHighli
                 color: a.color.clone(),
                 chapter: None,
                 page: Some(i64::from(a.page)),
+                page_label: a.page_label.clone(),
+                mark: Some(a.kind.mark()),
                 pos_kind: Some(PosKind::PdfRect),
                 pos0: Some(pos0_of(&place)),
                 pos1: None,
@@ -1352,6 +1548,24 @@ pub fn synthetic_annotated_pdf_with(
     info: &[(&str, &str)],
     xmp: Option<&str>,
 ) -> Vec<u8> {
+    synthetic_pdf_in_catalog(pages, info, xmp, "")
+}
+
+/// [`synthetic_annotated_pdf`] whose catalog also holds `catalog`, written as PDF syntax
+/// (`/PageLabels << /Nums [0 << /S /r >>] >>`).
+#[cfg(any(test, feature = "internals"))]
+pub fn synthetic_annotated_pdf_in_catalog(pages: &[SyntheticPage], catalog: &str) -> Vec<u8> {
+    synthetic_pdf_in_catalog(pages, &[], None, &format!(" {catalog}"))
+}
+
+/// `catalog` is written straight after the catalog's other entries, so it starts with a space.
+#[cfg(any(test, feature = "internals"))]
+fn synthetic_pdf_in_catalog(
+    pages: &[SyntheticPage],
+    info: &[(&str, &str)],
+    xmp: Option<&str>,
+    catalog: &str,
+) -> Vec<u8> {
     let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
     let mut offsets: Vec<usize> = Vec::new();
     let push = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, n: usize, body: &str| {
@@ -1374,7 +1588,7 @@ pub fn synthetic_annotated_pdf_with(
         &mut out,
         &mut offsets,
         1,
-        &format!("<< /Type /Catalog /Pages 2 0 R{metadata} >>"),
+        &format!("<< /Type /Catalog /Pages 2 0 R{metadata}{catalog} >>"),
     );
     let kids: String = bases.iter().map(|b| format!("{b} 0 R ")).collect();
     push(
@@ -1478,6 +1692,47 @@ pub fn synthetic_annotated_pdf_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label tree whose node names itself as its kid ends at a cap and labels no page.
+    #[test]
+    fn a_page_label_tree_that_names_itself_ends() {
+        let mut doc = Document::with_version("1.4");
+        let node = doc.new_object_id();
+        let mut range = Dictionary::new();
+        range.set("S", Object::Name(b"D".to_vec()));
+        let mut labels = Dictionary::new();
+        labels.set(
+            "Nums",
+            Object::Array(vec![Object::Integer(0), Object::Dictionary(range)]),
+        );
+        labels.set("Kids", Object::Array(vec![Object::Reference(node)]));
+        doc.objects.insert(node, Object::Dictionary(labels));
+        let mut catalog = Dictionary::new();
+        catalog.set("PageLabels", Object::Reference(node));
+        let root = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(root));
+
+        assert!(page_label_ranges(&doc).is_empty());
+
+        let Some(Object::Dictionary(labels)) = doc.objects.get_mut(&node) else {
+            unreachable!()
+        };
+        labels.remove(b"Kids");
+        let ranges = page_label_ranges(&doc);
+        assert_eq!(page_label(&ranges, 3).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn letters_and_numerals_number_pages_as_pdf_does() {
+        assert_eq!(roman(1994).as_deref(), Some("MCMXCIV"));
+        assert_eq!(roman(0), None);
+        assert_eq!(roman(4000), None);
+        assert_eq!(letters(1, b'A').as_deref(), Some("A"));
+        assert_eq!(letters(26, b'a').as_deref(), Some("z"));
+        assert_eq!(letters(27, b'A').as_deref(), Some("AA"));
+        assert_eq!(letters(53, b'A').as_deref(), Some("AAA"));
+        assert_eq!(letters(26 * MAX_LABEL_LETTERS + 1, b'A'), None);
+    }
 
     #[tokio::test]
     async fn an_unchanged_rescan_still_stamps_when_the_place_was_seen() {

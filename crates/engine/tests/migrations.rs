@@ -1434,3 +1434,315 @@ async fn kinds_back_fill_book_only_where_an_isbn_says_so() {
         .expect("one identifier on two items is allowed");
     }
 }
+
+const ANNOTATION_PLACES: i64 = 50;
+
+async fn marked(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    text: &str,
+    origin: &str,
+    pos_kind: Option<&str>,
+    pos0: Option<&str>,
+) -> i64 {
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, source, origin, pos_kind, pos0, page,
+                                 identity_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 3, ?, 0) RETURNING id",
+    )
+    .bind(book_id)
+    .bind(text)
+    .bind(origin)
+    .bind(origin)
+    .bind(pos_kind)
+    .bind(pos0)
+    .bind(format!("{book_id}-{text}"))
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+    .try_get("id")
+    .unwrap()
+}
+
+/// The kind of mark is back-filled only from a position that records it; the page label, which
+/// no row recorded, is not guessed from the page's position in the file.
+#[tokio::test]
+async fn marks_back_fill_from_a_pdf_position_and_page_labels_stay_unknown() {
+    let mut conn = migrated_below(ANNOTATION_PLACES).await;
+    let book = plain_book(&mut conn, "Middlemarch").await;
+    let rect = Some("pdf_rect");
+    let mut rows = Vec::new();
+    for (text, origin, kind, pos0) in [
+        (
+            "a",
+            "preview",
+            rect,
+            Some("p3:h:72,700,300,700,72,688,300,688"),
+        ),
+        ("b", "preview", rect, Some("p3:u:72,600,300,612")),
+        ("c", "preview", rect, Some("p12:s:72,500,300,512")),
+        ("d", "preview", rect, Some("p3:t:72,400,90,418")),
+        ("e", "preview", rect, Some("p3:f:72,300,200,340")),
+        ("f", "preview", rect, Some("p3:x:72,300,200,340")),
+        ("g", "preview", rect, Some("3:h:1,2,3,4")),
+        ("h", "preview", rect, None),
+        (
+            "i",
+            "koreader",
+            Some("koreader_xpointer"),
+            Some("/body/p[1]:h:"),
+        ),
+        ("j", "kindle", Some("kindle_location"), Some("p3:h:1")),
+        ("k", "user", None, None),
+    ] {
+        rows.push(marked(&mut conn, book, text, origin, kind, pos0).await);
+    }
+
+    apply(&mut conn, ANNOTATION_PLACES).await;
+
+    let mut marks: Vec<Option<String>> = Vec::new();
+    for id in &rows {
+        let (mark, label): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT mark, page_label FROM highlights WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(label, None);
+        marks.push(mark);
+    }
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        marks,
+        [
+            some("highlight"),
+            some("underline"),
+            some("strikeout"),
+            some("note"),
+            some("text"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
+}
+
+/// A note, a citation, a flashcard and a reading's card passage made from the highlight `h`;
+/// returns the note and the reading.
+async fn hang_off(conn: &mut SqliteConnection, book: i64, h: i64) -> (i64, i64) {
+    let note: i64 = sqlx::query_scalar(
+        "INSERT INTO notes (book_id, highlight_id, file_path, title, kind, created_at,
+                            last_modified)
+         VALUES (?, ?, 'middlemarch/candle.md', 'Candle', 'note', 0, 0) RETURNING id",
+    )
+    .bind(book)
+    .bind(h)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO citations (note_id, highlight_id, created_at) VALUES (?, ?, 0)")
+        .bind(note)
+        .bind(h)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO flashcards (book_id, highlight_id, word, created_at)
+         VALUES (?, ?, 'candle', 0)",
+    )
+    .bind(book)
+    .bind(h)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let reading: i64 = sqlx::query_scalar(
+        "INSERT INTO readings (book_id, status, source, card_highlight_id, created_at,
+                               last_modified)
+         VALUES (?, 'reading', 'user', ?, 0, 0) RETURNING id",
+    )
+    .bind(book)
+    .bind(h)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+
+    (note, reading)
+}
+
+/// The table is not rebuilt: every row keeps its id and everything made from a highlight
+/// (a flashcard, a citation, a note's link, a reading's card passage, the search index) stays.
+/// A word neither list held is then accepted, on this connection and on one that was already
+/// open; the 0-or-1 check is kept.
+#[tokio::test]
+async fn highlight_vocabularies_open_without_losing_what_hangs_off_a_highlight() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("app.db").display());
+    let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for m in MIGRATIONS.iter().filter(|m| m.version < ANNOTATION_PLACES) {
+        conn.apply(m).await.unwrap();
+    }
+    let book = plain_book(&mut conn, "Middlemarch").await;
+    let h = marked(
+        &mut conn,
+        book,
+        "a candle in the dark",
+        "preview",
+        Some("pdf_rect"),
+        Some("p3:h:72,700,300,712"),
+    )
+    .await;
+    let refused = sqlx::query("UPDATE highlights SET origin = 'zotero' WHERE id = ?")
+        .bind(h)
+        .execute(&mut conn)
+        .await;
+    assert!(refused.is_err(), "the list is closed before the migration");
+
+    let (note, reading) = hang_off(&mut conn, book, h).await;
+
+    let mut other = SqliteConnection::connect(&url).await.unwrap();
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM highlights")
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    assert_eq!(seen, 1);
+
+    apply(&mut conn, ANNOTATION_PLACES).await;
+
+    let hung: (i64, i64, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM highlights WHERE id = ?1),
+                (SELECT count(*) FROM citations WHERE highlight_id = ?1),
+                (SELECT count(*) FROM flashcards WHERE highlight_id = ?1),
+                (SELECT highlight_id FROM notes WHERE id = ?2),
+                (SELECT card_highlight_id FROM readings WHERE id = ?3)",
+    )
+    .bind(h)
+    .bind(note)
+    .bind(reading)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(hung, (1, 1, 1, Some(h), Some(h)));
+    assert_eq!(fts_hits(&mut conn, "candle").await, vec![h]);
+
+    sqlx::query(
+        "UPDATE highlights SET origin = 'zotero', pos_kind = 'zotero_position' WHERE id = ?",
+    )
+    .bind(h)
+    .execute(&mut conn)
+    .await
+    .expect("a word the lists did not hold");
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, origin, pos_kind, identity_hash, created_at)
+         VALUES (?, 'the other connection', 'another_app', 'another_unit', 'other', 0)",
+    )
+    .bind(book)
+    .execute(&mut other)
+    .await
+    .expect("a connection open before the migration reads the new definition");
+    let not_a_flag = sqlx::query("UPDATE highlights SET text_unavailable = 2 WHERE id = ?")
+        .bind(h)
+        .execute(&mut conn)
+        .await;
+    assert!(not_a_flag.is_err());
+
+    let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'highlights'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        !sql.contains("CHECK (origin") && !sql.contains("CHECK (pos_kind"),
+        "{sql}"
+    );
+    assert!(sql.contains("CHECK (text_unavailable IN (0, 1))"), "{sql}");
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert!(broken.is_empty());
+    let leftover: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'highlight_vocabularies_opened'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(leftover, 0);
+
+    sqlx::query("DELETE FROM highlights WHERE id = ?")
+        .bind(h)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let after: (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM citations), (SELECT count(*) FROM flashcards),
+                (SELECT highlight_id FROM notes WHERE id = ?)",
+    )
+    .bind(note)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(after, (0, 0, None), "the foreign keys still act");
+}
+
+/// A table whose definition is not the one every library has keeps a constraint, and the
+/// migration then refuses to finish rather than leave a list half open.
+#[tokio::test]
+async fn a_highlights_table_that_keeps_a_list_refuses_the_migration() {
+    let mut conn = migrated_below(ANNOTATION_PLACES).await;
+    sqlx::raw_sql(
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_master SET sql = replace(sql, 'CHECK (origin IN', 'CHECK (origin  IN')
+          WHERE name = 'highlights';
+         PRAGMA writable_schema = RESET;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let migration = MIGRATIONS
+        .iter()
+        .find(|m| m.version == ANNOTATION_PLACES)
+        .unwrap();
+    assert!(conn.apply(migration).await.is_err());
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('highlights')")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert!(
+        !columns.iter().any(|c| c == "mark"),
+        "a refused migration leaves nothing behind"
+    );
+}
+
+/// The index is NOCASE and partial, so only a comparison written the same way searches it.
+#[tokio::test]
+async fn a_citation_key_is_found_through_its_index() {
+    const FIND: &str = "SELECT book_id FROM item_fields
+                         WHERE field = 'citation-key' AND value = 'eliot1871' COLLATE NOCASE";
+    let mut conn = migrated_below(ANNOTATION_PLACES).await;
+    let before = plan(&mut conn, FIND).await;
+    assert!(!before.contains("idx_item_fields_citation_key"), "{before}");
+    apply(&mut conn, ANNOTATION_PLACES).await;
+    let after = plan(&mut conn, FIND).await;
+    assert!(
+        after.contains("SEARCH item_fields USING INDEX idx_item_fields_citation_key (value=?)"),
+        "{after}"
+    );
+    let binary = plan(
+        &mut conn,
+        "SELECT book_id FROM item_fields WHERE field = 'citation-key' AND value = 'eliot1871'",
+    )
+    .await;
+    assert!(
+        !binary.contains("SEARCH item_fields USING INDEX idx_item_fields_citation_key"),
+        "{binary}"
+    );
+}

@@ -7,6 +7,7 @@ mod based;
 pub mod book;
 pub mod book_store;
 pub mod calibre;
+pub mod citekey;
 pub mod cloud_folder;
 pub mod config;
 pub mod copies;
@@ -113,8 +114,8 @@ pub use goodreads::{
     TextOutcome, UnmatchedRow,
 };
 pub use highlight_origin::{
-    HighlightImportSummary, HighlightOrigin, IdentityScope, ImportedHighlight, ImportedOutcome,
-    PosKind, normalize_passage, same_passages,
+    HighlightImportSummary, HighlightMark, HighlightOrigin, IdentityScope, ImportedHighlight,
+    ImportedOutcome, PosKind, normalize_passage, same_passages,
 };
 pub use history::{
     DayRun, HistoryCompare, HistoryFigures, HistoryGroup, HistoryMetric, HistoryRead,
@@ -3986,7 +3987,8 @@ impl Engine {
                     HighlightOrigin::AppleBooks => seen(c, PlaceKind::AppleBooks, false),
                     HighlightOrigin::Kindle
                     | HighlightOrigin::KindleApp
-                    | HighlightOrigin::User => None,
+                    | HighlightOrigin::User
+                    | HighlightOrigin::Other => None,
                 });
                 CopyHighlightSource {
                     copy_id,

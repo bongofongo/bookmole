@@ -360,6 +360,8 @@ mod tests {
                 pos_kind: None,
                 text_unavailable: false,
                 created_at: at,
+                page_label: None,
+                mark: None,
             },
             snippet: String::new(),
         }

@@ -11,6 +11,8 @@ pub struct Scheme {
     pub normalise: fn(&str) -> Option<String>,
     /// Whether two live items holding the same identifier of this scheme are made one.
     pub joins: bool,
+    /// Whether text typed alone is read as one of these, to ask a provider about.
+    pub typed: bool,
 }
 
 pub const SCHEMES: &[Scheme] = &[
@@ -18,11 +20,21 @@ pub const SCHEMES: &[Scheme] = &[
         name: "doi",
         normalise: normalise_doi,
         joins: true,
+        typed: true,
     },
     Scheme {
         name: "arxiv",
         normalise: normalise_arxiv,
         joins: true,
+        typed: true,
+    },
+    // Zotero's own name for an item, which only Zotero gives. Two items naming one Zotero item
+    // are left as two: Zotero keeps what a reader deliberately holds twice apart too.
+    Scheme {
+        name: "zotero",
+        normalise: normalise_zotero,
+        joins: false,
+        typed: false,
     },
 ];
 
@@ -50,6 +62,66 @@ pub fn normalise(name: &str, value: &str) -> Option<String> {
     scheme(name).and_then(|s| (s.normalise)(value))
 }
 
+/// The longest text looked at as a Zotero item, in bytes.
+const MAX_ZOTERO_INPUT: usize = 256;
+
+/// A Zotero item as Zotero's own links name it, without what comes before the library:
+/// `library/items/<KEY>` in the reader's own library, `groups/<id>/items/<KEY>` in a group's.
+/// Read from a `zotero://select/` link, a `zotero.org` address, or a path of Zotero's API, whose
+/// `users/<id>` is the reader's own library whichever id it carries. The key is eight letters
+/// and digits, stored upper case. A key alone is not read: it names no library.
+pub fn normalise_zotero(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    if text.len() > MAX_ZOTERO_INPUT {
+        return None;
+    }
+    for prefix in [
+        "zotero://select/",
+        "https://www.zotero.org/",
+        "http://www.zotero.org/",
+        "https://zotero.org/",
+        "http://zotero.org/",
+        "https://api.zotero.org/",
+        "/api/",
+    ] {
+        if let Some(rest) = strip_prefix_ignore_case(text, prefix) {
+            text = rest;
+            break;
+        }
+    }
+    let parts: Vec<&str> = text.trim_end_matches('/').split('/').collect();
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit());
+    let (library, key) = match parts.as_slice() {
+        [library, items, key]
+            if library.eq_ignore_ascii_case("library") && items.eq_ignore_ascii_case("items") =>
+        {
+            ("library".to_string(), key)
+        }
+        [users, id, items, key]
+            if users.eq_ignore_ascii_case("users")
+                && digits(id)
+                && items.eq_ignore_ascii_case("items") =>
+        {
+            ("library".to_string(), key)
+        }
+        [groups, id, items, key]
+            if groups.eq_ignore_ascii_case("groups")
+                && digits(id)
+                && items.eq_ignore_ascii_case("items") =>
+        {
+            (
+                format!("groups/{}", id.trim_start_matches('0').max("0")),
+                key,
+            )
+        }
+        _ => return None,
+    };
+    if key.len() != 8 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("{library}/items/{}", key.to_ascii_uppercase()))
+}
+
 /// The other identifiers an identifier is, normalised: an arXiv DOI is also its arXiv id.
 pub fn implied(name: &str, value: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -72,6 +144,7 @@ pub fn classify(text: &str) -> Option<(&'static str, String)> {
     }
     SCHEMES
         .iter()
+        .filter(|s| s.typed)
         .find_map(|s| (s.normalise)(text).map(|v| (s.name, v)))
         .or_else(|| crate::normalize_isbn(text).map(|v| ("isbn", v)))
 }
@@ -286,6 +359,64 @@ fn old_style(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zotero_item_is_one_value_however_zotero_names_it() {
+        for raw in [
+            "library/items/ABCD2345",
+            "zotero://select/library/items/ABCD2345",
+            "zotero://select/library/items/abcd2345",
+            "https://www.zotero.org/users/475425/items/ABCD2345",
+            "/api/users/0/items/ABCD2345",
+            "users/0/items/ABCD2345/",
+        ] {
+            assert_eq!(
+                normalise_zotero(raw).as_deref(),
+                Some("library/items/ABCD2345"),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "zotero://select/groups/12345/items/ABCD2345",
+            "https://www.zotero.org/groups/12345/items/ABCD2345",
+            "groups/0012345/items/abcd2345",
+        ] {
+            assert_eq!(
+                normalise_zotero(raw).as_deref(),
+                Some("groups/12345/items/ABCD2345"),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "ABCD2345",
+            "library/items/ABCD234",
+            "library/items/ABCD23456",
+            "library/items/ABCD-345",
+            "groups/x/items/ABCD2345",
+            "groups//items/ABCD2345",
+            "library/collections/ABCD2345",
+            "",
+        ] {
+            assert_eq!(normalise_zotero(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            normalise("zotero", "zotero://select/library/items/ABCD2345").as_deref(),
+            Some("library/items/ABCD2345")
+        );
+    }
+
+    /// A Zotero link typed alone is not something a provider can be asked about, and one Zotero
+    /// item on two items does not make them one.
+    #[test]
+    fn a_zotero_item_is_neither_typed_nor_joining() {
+        assert_eq!(classify("zotero://select/library/items/ABCD2345"), None);
+        assert_eq!(classify("library/items/ABCD2345"), None);
+        assert!(!joining().any(|s| s == "zotero"));
+        assert_eq!(
+            classify("10.5555/middlemarch.1871"),
+            Some(("doi", "10.5555/middlemarch.1871".into()))
+        );
+    }
 
     #[test]
     fn a_doi_is_one_value_however_it_is_written() {

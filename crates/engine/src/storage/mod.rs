@@ -1053,6 +1053,122 @@ mod tests {
         assert_eq!(replica.collect(&mut conn).await.unwrap(), 1);
     }
 
+    /// A synced library's update to open highlight vocabularies keeps every highlight the row it
+    /// was to sync and leaves capture running. The kind of mark the migration back-filled is
+    /// sent as the oldest write there can be, which fills the field where another device has
+    /// not back-filled yet and never replaces what one wrote; the lists' removal sends nothing.
+    /// A word the lists did not hold, a page label and a kind of mark written afterwards are
+    /// sent as any edit.
+    #[tokio::test]
+    async fn an_update_opens_highlight_vocabularies_in_a_synced_library() {
+        use sqlx::Connection;
+        use sqlx::migrate::Migrate;
+
+        const FIRST_LATER: i64 = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("app.db").display());
+        let opts = SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        conn.ensure_migrations_table().await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version < FIRST_LATER) {
+            conn.apply(m).await.unwrap();
+        }
+        let book: i64 = sqlx::query_scalar(
+            "INSERT INTO books (title, created_at, last_modified)
+             VALUES ('Middlemarch', 0, 0) RETURNING id",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let highlight: i64 = sqlx::query_scalar(
+            "INSERT INTO highlights (book_id, text, source, origin, pos_kind, pos0, page,
+                                     identity_hash, created_at)
+             VALUES (?1, 'the roar which lies on the other side of silence', 'preview', 'preview',
+                     'pdf_rect', 'p194:u:72,700,300,712', 194, 'a place in a file', 0)
+             RETURNING id",
+        )
+        .bind(book)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO flashcards (book_id, highlight_id, word, created_at)
+             VALUES (?1, ?2, 'roar', 0)",
+        )
+        .bind(book)
+        .bind(highlight)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let earlier = crate::sync::registry().unwrap().collections().to_vec();
+        let replica = crate::sync::replica_of_columns(&mut conn, earlier).await;
+        replica.install(&mut conn).await.unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let sent = replica.outbox(&mut conn, 10_000).await.unwrap();
+        assert!(!sent.changes.is_empty());
+        replica.acknowledge(&mut conn, sent.through).await.unwrap();
+        let gid = replica
+            .gid_of(&mut conn, "highlights", highlight)
+            .await
+            .unwrap();
+        assert!(gid.is_some());
+        conn.close().await.unwrap();
+
+        let s = Storage::connect(&url).await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        let mut conn = s.pool().acquire().await.unwrap();
+        assert!(capture_installed(&mut conn).await.unwrap());
+        let (id, mark, cards): (i64, Option<String>, i64) = sqlx::query_as(
+            "SELECT h.id, h.mark, (SELECT count(*) FROM flashcards f WHERE f.highlight_id = h.id)
+               FROM highlights h",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            (id, mark.as_deref(), cards),
+            (highlight, Some("underline"), 1)
+        );
+        assert_eq!(
+            replica
+                .gid_of(&mut conn, "highlights", highlight)
+                .await
+                .unwrap(),
+            gid
+        );
+        while replica.install_step(&mut conn, 100).await.unwrap().more {}
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        let sent: Vec<(&str, &str, u64)> = out
+            .changes
+            .iter()
+            .map(|c| (c.collection.as_str(), c.field.as_str(), c.clock.wall_ms))
+            .collect();
+        assert_eq!(sent, [("highlights", "mark", 0)], "{:?}", out.changes);
+        replica.acknowledge(&mut conn, out.through).await.unwrap();
+
+        sqlx::query(
+            "UPDATE highlights SET origin = 'another_app', pos_kind = 'another_unit',
+                                   page_label = 'xiv', mark = 'squiggle'",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        replica.collect(&mut conn).await.unwrap();
+        let out = replica.outbox(&mut conn, 10_000).await.unwrap();
+        let mut fields: Vec<&str> = out
+            .changes
+            .iter()
+            .filter(|c| c.collection == "highlights")
+            .map(|c| c.field.as_str())
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["mark", "origin", "page_label", "pos_kind"]);
+    }
+
     /// A library synced before book files did gets them on its update: each file of a book is
     /// sent once, naming its bytes as the kernel names files, and a file left behind is not.
     #[tokio::test]
