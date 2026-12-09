@@ -241,6 +241,7 @@ ClearBookCover book_id
 NoteFileNotices
 DismissNoteFileNotice id
 AllStoredFiles limit offset
+StoredFilesProblemsFirst limit offset
 CheckStoreLocation path
 SyncIfDue
 SyncSchedule
