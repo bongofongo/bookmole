@@ -312,8 +312,22 @@ fn keys_of<'t>(
         .map(|t| ids(&t.key))
 }
 
+/// Dates each file of no book that has no date. The trigger on a book's deletion dates the
+/// files it leaves, but sync takes a file from its book before it deletes the book, and a file
+/// another device left arrives as a row of no book, so neither is seen by it. The date is this
+/// device's, never synced: when it learned the file was left.
+async fn date_files_of_no_book(conn: &mut SqliteConnection) -> Result<()> {
+    sqlx::query(
+        "UPDATE store_files SET unreferenced_since = unixepoch()
+          WHERE book_id IS NULL AND unreferenced_since IS NULL",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Brings what this device derives from synced rows in line after an apply that wrote
-/// `touched`, which ran after [`watch_covers`]: sort keys; a cover file carried from a row a
+/// `touched`, which ran after [`watch_covers`]: the date a file was left by its book; sort keys; a cover file carried from a row a
 /// merge gave up; a downloaded cover whose URL changed elsewhere forgotten here, so the book
 /// reads as one whose cover is to be fetched and the old file as unused (a cover from a file on
 /// this device is its own origin and stays); the notes index. `vault` is where
@@ -332,6 +346,12 @@ pub(crate) async fn repair(
     }
     let before = covers_before(conn).await?;
     let files_before = cover_files_before(conn).await?;
+    if touched
+        .iter()
+        .any(|t| matches!(t.collection.as_str(), "books" | "store_files"))
+    {
+        date_files_of_no_book(conn).await?;
+    }
     let books: BTreeSet<i64> = keys_of(touched, &["books"])
         .filter_map(|k| k.first().copied())
         .collect();

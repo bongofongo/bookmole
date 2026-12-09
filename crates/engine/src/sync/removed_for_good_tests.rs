@@ -1043,6 +1043,54 @@ async fn the_reader_never_removes_a_file_the_store_did_not_record_or_one_of_a_bo
     assert!(of_book.path.unwrap().is_file());
 }
 
+/// A book with a file is removed for good on one device. On the other, which syncs the
+/// removal, the file is a file of no book as it is where the removal was made, and is dated
+/// there too: from when that device learned of it.
+#[tokio::test]
+async fn the_file_of_a_book_removed_for_good_elsewhere_is_listed_and_dated_here() {
+    let (server, devices) = library(2).await;
+    let (a, b) = (&devices[0], &devices[1]);
+    let book = a
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the whole of Middlemarch").unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+    sync(a, &server).await;
+    sync(b, &server).await;
+    assert!(
+        b.engine
+            .unreferenced_stored_files()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    a.engine.remove_book(book).await.unwrap();
+    pass(a, 31);
+    assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    let before = crate::storage::now_unix();
+    let outcome = sync(b, &server).await;
+    assert_eq!(outcome.removed_elsewhere.len(), 1, "{outcome:?}");
+    assert!(book_on(b).await.is_none());
+
+    for d in [a, b] {
+        let listed = d.engine.unreferenced_stored_files().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].book_id, None);
+        assert!(
+            listed[0]
+                .unreferenced_since
+                .is_some_and(|at| at >= before - 60),
+            "{listed:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_content_store_file_left_by_a_removed_book_goes_only_with_its_recorded_bytes() {
     let d = device().await;
