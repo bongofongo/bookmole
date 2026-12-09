@@ -1073,22 +1073,111 @@ async fn the_file_of_a_book_removed_for_good_elsewhere_is_listed_and_dated_here(
     a.engine.remove_book(book).await.unwrap();
     pass(a, 31);
     assert_eq!(sync(a, &server).await.removed_for_good.len(), 1);
+    // A second later, so that no time the removal carries can read as this device's.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let before = crate::storage::now_unix();
     let outcome = sync(b, &server).await;
+    let after = crate::storage::now_unix();
     assert_eq!(outcome.removed_elsewhere.len(), 1, "{outcome:?}");
     assert!(book_on(b).await.is_none());
 
-    for d in [a, b] {
-        let listed = d.engine.unreferenced_stored_files().await.unwrap();
-        assert_eq!(listed.len(), 1, "{listed:?}");
-        assert_eq!(listed[0].book_id, None);
-        assert!(
-            listed[0]
-                .unreferenced_since
-                .is_some_and(|at| at >= before - 60),
-            "{listed:?}"
-        );
+    let listed = b.engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].book_id, None);
+    assert!(
+        listed[0]
+            .unreferenced_since
+            .is_some_and(|at| (before..=after).contains(&at)),
+        "{listed:?}"
+    );
+    let listed = a.engine.unreferenced_stored_files().await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].unreferenced_since.is_some_and(|at| at < before));
+}
+
+/// A file another device added to a book while it was being removed for good here arrives as a
+/// file of no book and is dated. Moved there to a book of its own, it has a book again here and
+/// no date; that book removed for good in turn, the file is dated from then.
+#[tokio::test]
+async fn a_file_of_no_book_given_a_book_elsewhere_is_dated_again_only_once_left_again() {
+    let (server, devices) = library(3).await;
+    let (a, c) = (&devices[0], &devices[2]);
+    let book = a
+        .engine
+        .save_book(&middlemarch())
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    for d in &devices {
+        sync(d, &server).await;
     }
+    a.engine.remove_book(book).await.unwrap();
+    sync(a, &server).await;
+    sync(c, &server).await;
+    let on_c = book_on(c).await.unwrap();
+    let src = c.root.join("Middlemarch.epub");
+    std::fs::write(&src, b"the whole of Middlemarch").unwrap();
+    c.engine.add_stored_file(on_c, &src).await.unwrap();
+    // The removal for good is sent while the file is on its way.
+    pass(a, 31);
+    server.hold_on("append");
+    let removing = sync(a, &server);
+    let adding = async {
+        server.held().await;
+        sync(c, &server).await;
+        server.release();
+    };
+    let (removed, ()) = tokio::join!(removing, adding);
+    assert_eq!(removed.removed_for_good.len(), 1);
+    sync(a, &server).await;
+    let file = |listed: Vec<crate::StoredFile>| {
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        listed.into_iter().next().unwrap()
+    };
+    let left = file(a.engine.unreferenced_stored_files().await.unwrap());
+    assert!(left.unreferenced_since.is_some(), "{left:?}");
+
+    let moved = sync(c, &server).await;
+    assert_eq!(moved.late_work_moved.len(), 1, "{moved:?}");
+    let rescued = moved.late_work_moved[0].book_id;
+    sync(a, &server).await;
+    assert!(
+        a.engine
+            .unreferenced_stored_files()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let kept: Vec<(Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT book_id, unreferenced_since FROM store_files")
+            .fetch_all(a.engine.storage().pool())
+            .await
+            .unwrap();
+    assert!(
+        matches!(kept[..], [(Some(_), None)]),
+        "a file of a book is dated: {kept:?}"
+    );
+
+    let removed_again = crate::storage::now_unix();
+    let waiting: Option<i64> = sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
+        .bind(rescued)
+        .fetch_one(c.engine.storage().pool())
+        .await
+        .unwrap();
+    if waiting.is_none() {
+        c.engine.remove_book(rescued).await.unwrap();
+    }
+    sync(c, &server).await;
+    pass(c, 31);
+    assert_eq!(sync(c, &server).await.removed_for_good.len(), 1);
+    sync(a, &server).await;
+    let left = file(a.engine.unreferenced_stored_files().await.unwrap());
+    assert!(
+        left.unreferenced_since
+            .is_some_and(|at| at >= removed_again),
+        "{left:?}"
+    );
 }
 
 #[tokio::test]

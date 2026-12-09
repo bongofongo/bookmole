@@ -23,8 +23,9 @@ struct Cover {
 }
 
 /// Temporary triggers on this connection record a book's cover as it stood before the apply
-/// removed the row or changed its cover URL, and the path of every note it removed or moved, so
-/// the repair reads only the rows the apply touched. Made inside the apply's transaction and
+/// removed the row or changed its cover URL, the path of every note it removed or moved, and the
+/// date of each file of no book it removed or gave a book, so the repair reads only the rows the
+/// apply touched. Made inside the apply's transaction and
 /// dropped by [`repair`] in it. [`watch_arrivals`] adds more.
 const WATCH_COVERS: &[&str] = &[
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_cover_before (
@@ -51,6 +52,21 @@ const WATCH_COVERS: &[&str] = &[
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_note_moved BEFORE UPDATE OF file_path ON main.notes
      BEGIN
         INSERT INTO bookmole_note_path_before VALUES (old.file_path);
+     END",
+    "CREATE TEMP TABLE IF NOT EXISTS bookmole_file_left_before (
+        sha256 TEXT PRIMARY KEY, since INTEGER NOT NULL)",
+    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_file_left_gone BEFORE DELETE ON main.store_files
+     WHEN old.unreferenced_since IS NOT NULL
+     BEGIN
+        INSERT INTO bookmole_file_left_before VALUES (old.sha256, old.unreferenced_since)
+            ON CONFLICT (sha256) DO UPDATE SET since = min(since, excluded.since);
+     END",
+    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_file_left_taken
+     BEFORE UPDATE OF book_id ON main.store_files
+     WHEN old.unreferenced_since IS NOT NULL AND new.book_id IS NOT NULL
+     BEGIN
+        INSERT INTO bookmole_file_left_before VALUES (old.sha256, old.unreferenced_since)
+            ON CONFLICT (sha256) DO UPDATE SET since = min(since, excluded.since);
      END",
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_cover_moved BEFORE UPDATE OF cover_url ON main.books
      WHEN old.cover_url IS NOT new.cover_url
@@ -312,13 +328,30 @@ fn keys_of<'t>(
         .map(|t| ids(&t.key))
 }
 
-/// Dates each file of no book that has no date. The trigger on a book's deletion dates the
-/// files it leaves, but sync takes a file from its book before it deletes the book, and a file
-/// another device left arrives as a row of no book, so neither is seen by it. The date is this
-/// device's, never synced: when it learned the file was left.
-async fn date_files_of_no_book(conn: &mut SqliteConnection) -> Result<()> {
+/// Dates each file of no book that has no date, and takes the date from each file the apply gave
+/// a book again. The trigger on a book's deletion dates the files it leaves, but sync takes a
+/// file from its book before it deletes the book, and a file another device left arrives as a
+/// row of no book, so neither is seen by it. The date is this device's, never synced: when it
+/// learned the file was left. Where the apply removed a dated record of the same bytes, or gave
+/// it a book, as it does when it makes two records one, the file keeps the earliest such date.
+async fn date_files_of_no_book(conn: &mut SqliteConnection, touched: &[Touched]) -> Result<()> {
+    let files: Vec<i64> = keys_of(touched, &["store_files"])
+        .filter_map(|k| k.first().copied())
+        .collect();
     sqlx::query(
-        "UPDATE store_files SET unreferenced_since = unixepoch()
+        "UPDATE store_files SET unreferenced_since = NULL
+          WHERE id IN (SELECT value FROM json_each(?))
+            AND book_id IS NOT NULL AND unreferenced_since IS NOT NULL",
+    )
+    .bind(serde_json::to_string(&files)?)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE store_files
+            SET unreferenced_since = coalesce(
+                    (SELECT since FROM temp.bookmole_file_left_before AS b
+                      WHERE b.sha256 = store_files.sha256),
+                    unixepoch())
           WHERE book_id IS NULL AND unreferenced_since IS NULL",
     )
     .execute(conn)
@@ -326,12 +359,26 @@ async fn date_files_of_no_book(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
+/// Stops recording what [`date_files_of_no_book`] reads.
+async fn forget_files_left_before(conn: &mut SqliteConnection) -> Result<()> {
+    for sql in [
+        "DROP TRIGGER IF EXISTS temp.bookmole_file_left_gone",
+        "DROP TRIGGER IF EXISTS temp.bookmole_file_left_taken",
+        "DROP TABLE IF EXISTS temp.bookmole_file_left_before",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 /// Brings what this device derives from synced rows in line after an apply that wrote
-/// `touched`, which ran after [`watch_covers`]: the date a file was left by its book; sort keys; a cover file carried from a row a
-/// merge gave up; a downloaded cover whose URL changed elsewhere forgotten here, so the book
-/// reads as one whose cover is to be fetched and the old file as unused (a cover from a file on
-/// this device is its own origin and stays); the notes index. `vault` is where
-/// notes' files live, to check their paths against. Work is proportional to `touched`.
+/// `touched`, which ran after [`watch_covers`]: the date a file was left by its book; sort keys;
+/// a cover file carried from a row a merge gave up; a downloaded cover whose URL changed
+/// elsewhere forgotten here, so the book reads as one whose cover is to be fetched and the old
+/// file as unused (a cover from a file on this device is its own origin and stays); the notes
+/// index. `vault` is where notes' files live, to check their paths against. Work is proportional
+/// to `touched`, but for the dating, which reads every file of no book after an apply that wrote
+/// a book or a file.
 pub(crate) async fn repair(
     conn: &mut SqliteConnection,
     touched: &[Touched],
@@ -350,8 +397,9 @@ pub(crate) async fn repair(
         .iter()
         .any(|t| matches!(t.collection.as_str(), "books" | "store_files"))
     {
-        date_files_of_no_book(conn).await?;
+        date_files_of_no_book(conn, touched).await?;
     }
+    forget_files_left_before(conn).await?;
     let books: BTreeSet<i64> = keys_of(touched, &["books"])
         .filter_map(|k| k.first().copied())
         .collect();
