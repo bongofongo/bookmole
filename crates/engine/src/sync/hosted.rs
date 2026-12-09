@@ -127,8 +127,10 @@ pub struct HostedLinkAbandoned {
     /// on the site whose grant never reached this device, which the account page lists all the
     /// same.
     pub was_confirmed: bool,
-    /// The account page of the site the link dropped was at, or of the one this device stays
-    /// linked at; `None` when it has no link and none was under way.
+    /// The account page of the site a link under way here was at: one dropped, or one this
+    /// device never finished ([`HostedLinkStage::Unfinished`]), which the reader may have
+    /// confirmed on the site. `None` when no link was under way, also for a library linked here
+    /// ([`HostedLinkStage::Linked`]), which abandoning leaves as it was.
     pub account_page: Option<String>,
 }
 
@@ -794,7 +796,9 @@ impl Engine {
                 self.identities().remove_whole().await?;
                 stored = header.hosted.map(|(site, _)| (site, grant_stored));
             }
-            Stored::Found(header) => kept = header.hosted.map(|(site, _)| site),
+            Stored::Found(header) if !(installed && header.grant_stored == Some(true)) => {
+                kept = header.hosted.map(|(site, _)| site);
+            }
             _ => {}
         }
         let pending = link.take();
