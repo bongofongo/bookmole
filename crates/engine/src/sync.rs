@@ -1163,6 +1163,8 @@ mod removed_for_good_tests;
 pub mod test_server;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_site;
+#[cfg(test)]
+mod upgrade_tests;
 
 #[cfg(test)]
 mod tests {

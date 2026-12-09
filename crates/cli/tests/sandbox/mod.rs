@@ -15,11 +15,17 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_bookmole");
 /// `bookmole` under `root`: `root/home` is `HOME`, `root/config` is
 /// `XDG_CONFIG_HOME`, `root/data` is `BOOKMOLE_DATA_DIR`, and `root` is the cwd.
 pub fn command(root: &Path) -> Command {
+    command_of(Path::new(BIN), root)
+}
+
+/// [`command`] for another build of `bookmole`, as a test of two builds against one library
+/// names it.
+pub fn command_of(bin: &Path, root: &Path) -> Command {
     let home = root.join("home");
     for dir in [&home, &root.join("config"), &root.join("data")] {
         std::fs::create_dir_all(dir).expect("sandbox dirs");
     }
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin);
     cmd.current_dir(root)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", root.join("config"))
