@@ -32,8 +32,6 @@ struct Net {
     /// How much each device had sent when the devices were set up; only what follows is received
     /// again to check that receiving twice changes nothing.
     setup: Vec<usize>,
-    /// Where this net's databases live.
-    dir: tempfile::TempDir,
 }
 
 impl Net {
@@ -42,21 +40,12 @@ impl Net {
             devices: Vec::new(),
             got: vec![vec![0; n]; n],
             setup: vec![0; n],
-            dir: tempfile::tempdir().unwrap(),
         };
-        for d in 0..n {
-            let storage = Storage::open(&net.url(d)).await.unwrap();
+        for _ in 0..n {
+            let storage = Storage::open("sqlite::memory:").await.unwrap();
             net.join(storage).await;
         }
         net
-    }
-
-    fn file(&self, d: usize) -> std::path::PathBuf {
-        self.dir.path().join(format!("{d}.db"))
-    }
-
-    fn url(&self, d: usize) -> String {
-        format!("sqlite://{}", self.file(d).display())
     }
 
     async fn join(&mut self, storage: Storage) {
@@ -305,42 +294,33 @@ impl Net {
         }
     }
 
-    /// Closes the databases and keeps them as files, for each run to start from a copy.
+    /// Keeps the databases as they are, for each run to start from a copy.
     async fn freeze(self) -> Template {
-        let sent = self
-            .devices
-            .iter()
-            .map(|d| (d.sent.clone(), d.sends.clone()))
-            .collect();
-        for d in &self.devices {
-            d.storage.pool().close().await;
+        let mut devices = Vec::new();
+        for d in self.devices {
+            devices.push((d.storage.image().await.unwrap(), d.sent, d.sends));
         }
-        Template {
-            dir: self.dir,
-            sent,
-        }
+        Template { devices }
     }
 }
 
 /// Devices as a setup left them, every device having received all the others sent.
 struct Template {
-    dir: tempfile::TempDir,
-    sent: Vec<(Vec<Change>, Vec<usize>)>,
+    /// Each device's database, every change it has sent and where each send ends.
+    devices: Vec<(Vec<u8>, Vec<Change>, Vec<usize>)>,
 }
 
 impl Template {
     async fn thaw(&self) -> Net {
-        let n = self.sent.len();
-        let lengths: Vec<usize> = self.sent.iter().map(|(s, _)| s.len()).collect();
+        let n = self.devices.len();
+        let lengths: Vec<usize> = self.devices.iter().map(|(_, s, _)| s.len()).collect();
         let mut net = Net {
             devices: Vec::new(),
             got: vec![lengths.clone(); n],
             setup: lengths,
-            dir: tempfile::tempdir().unwrap(),
         };
-        for (d, (sent, sends)) in self.sent.iter().enumerate() {
-            std::fs::copy(self.dir.path().join(format!("{d}.db")), net.file(d)).unwrap();
-            let storage = Storage::open(&net.url(d)).await.unwrap();
+        for (d, (image, sent, sends)) in self.devices.iter().enumerate() {
+            let storage = Storage::from_image(image).await.unwrap();
             net.add(storage, replica().unwrap());
             net.devices[d].sent.clone_from(sent);
             net.devices[d].sends.clone_from(sends);
@@ -642,17 +622,35 @@ where
     Fut: Future<Output = Net>,
 {
     for (from, to) in [(0, 1), (1, 0)] {
-        let n = scenario(2).await.pending(from, to);
-        assert!(n > 0);
-        for cut in 0..=n {
-            let mut net = scenario(2).await;
-            net.deliver(from, to, cut).await;
-            assert_eq!(net.decisions(to).await, 0, "a page alone decided");
-            net.pull(from).await;
-            net.pull(to).await;
-            check(&net.converge_or_quiet(cut == 0).await, 2);
-        }
+        cut_what_one_sent(&scenario, check, from, to).await;
     }
+    cut_the_answers(&scenario, check, one_answers).await;
+}
+
+/// The part of [`cut_everywhere`] that cuts what `from` sent `to`.
+async fn cut_what_one_sent<F, Fut>(scenario: F, check: fn(&[String], usize), from: usize, to: usize)
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Net>,
+{
+    let n = scenario(2).await.pending(from, to);
+    assert!(n > 0);
+    for cut in 0..=n {
+        let mut net = scenario(2).await;
+        net.deliver(from, to, cut).await;
+        assert_eq!(net.decisions(to).await, 0, "a page alone decided");
+        net.pull(from).await;
+        net.pull(to).await;
+        check(&net.converge_or_quiet(cut == 0).await, 2);
+    }
+}
+
+/// The part of [`cut_everywhere`] that cuts what the devices send in answer.
+async fn cut_the_answers<F, Fut>(scenario: F, check: fn(&[String], usize), one_answers: bool)
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Net>,
+{
     let mut answered = false;
     for cut in 0.. {
         let mut net = scenario(2).await;
@@ -1183,16 +1181,74 @@ fn with_no_reading_here(seen: &[String], _: usize) {
     one_book_and_the_reading_made_last_open(seen, 2000, 2);
 }
 
+/// [`at_every_cut`] of these rows makes several hundred exchanges, so each of its parts is a
+/// test of its own: what the device with one row sent, what the device with two sent, and the
+/// answer.
 #[tokio::test]
-async fn book_rows_that_become_one_keep_only_the_reading_made_last_open() {
-    at_every_cut(|n| book_rows_to_become_one(n, true), with_a_reading_here).await;
+async fn book_rows_that_become_one_keep_only_the_reading_made_last_open_at_every_cut_of_the_one_row()
+ {
+    cut_what_one_sent(
+        |n| book_rows_to_become_one(n, true),
+        with_a_reading_here,
+        0,
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn book_rows_that_become_one_keep_only_the_reading_made_last_open_at_every_cut_of_the_two_rows()
+ {
+    cut_what_one_sent(
+        |n| book_rows_to_become_one(n, true),
+        with_a_reading_here,
+        1,
+        0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn book_rows_that_become_one_keep_only_the_reading_made_last_open_at_every_cut_of_the_answer()
+{
+    cut_the_answers(
+        |n| book_rows_to_become_one(n, true),
+        with_a_reading_here,
+        true,
+    )
+    .await;
 }
 
 /// The device with one row receives both readings at once and puts the older down itself, as
-/// the device that holds both rows does.
+/// the device that holds both rows does: both may answer. In three parts, as above.
 #[tokio::test]
-async fn book_rows_that_become_one_with_no_reading_elsewhere_keep_the_later_open() {
-    cut_everywhere(
+async fn book_rows_that_become_one_with_no_reading_elsewhere_keep_the_later_open_at_every_cut_of_the_one_row()
+ {
+    cut_what_one_sent(
+        |n| book_rows_to_become_one(n, false),
+        with_no_reading_here,
+        0,
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn book_rows_that_become_one_with_no_reading_elsewhere_keep_the_later_open_at_every_cut_of_the_two_rows()
+ {
+    cut_what_one_sent(
+        |n| book_rows_to_become_one(n, false),
+        with_no_reading_here,
+        1,
+        0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn book_rows_that_become_one_with_no_reading_elsewhere_keep_the_later_open_at_every_cut_of_the_answers()
+ {
+    cut_the_answers(
         |n| book_rows_to_become_one(n, false),
         with_no_reading_here,
         false,
@@ -1203,6 +1259,11 @@ async fn book_rows_that_become_one_with_no_reading_elsewhere_keep_the_later_open
 #[tokio::test]
 async fn book_rows_that_become_one_settle_on_three_devices_in_any_order() {
     in_any_order(|n| book_rows_to_become_one(n, true), with_a_reading_here).await;
+}
+
+#[tokio::test]
+async fn book_rows_that_become_one_with_no_reading_elsewhere_settle_on_three_devices_in_any_order()
+{
     in_any_order(|n| book_rows_to_become_one(n, false), with_no_reading_here).await;
 }
 
