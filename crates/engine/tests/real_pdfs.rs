@@ -1,7 +1,7 @@
 //! A measurement over the PDFs dropped into `tests/fixtures/pdf/real/` (gitignored): what each
 //! says it is, read offline, and how its annotations read. It prints, per file, the identifiers
-//! it names and where, whether it states a title, and how many annotations were read and how
-//! many of those have no text. Asserts only that nothing panics.
+//! it names and where, whether it states a title, how many annotations were read and how many
+//! of those have no text, and each annotation as it was read. Asserts only that nothing panics.
 
 mod common;
 
@@ -50,6 +50,19 @@ fn real_pdfs_say_what_they_are() {
                     "{name}: {} annotations read, {unavailable} with no extractable text",
                     rows.len()
                 );
+                for h in &rows {
+                    println!(
+                        "  p{} ({}) {}: {}{}",
+                        h.page.unwrap_or(0),
+                        h.page_label.as_deref().unwrap_or("-"),
+                        h.mark.map_or("-", |m| m.as_str()),
+                        h.text,
+                        h.origin_note
+                            .as_deref()
+                            .map(|n| format!(" [{n}]"))
+                            .unwrap_or_default()
+                    );
+                }
             }
             Err(d) => println!("{name}: annotations not read ({d})"),
         }

@@ -7,7 +7,7 @@ use std::path::Path;
 use bookmole::preview::{
     AnnotKind, PdfAnnotation, PdfScan, RescanOutcome, SyntheticPage, highlights_of,
     import_pdf_annotations, rescan_path_place, scan_pdf_annotations, synthetic_annotated_pdf,
-    synthetic_annotated_pdf_in_catalog,
+    synthetic_annotated_pdf_in_catalog, synthetic_stream, synthetic_typeset_pdf,
 };
 use bookmole::{
     CopyForm, DiagnosticKind, HighlightMark, HighlightOrigin, LearnedFrom, NewCopy, NewPlace,
@@ -1286,4 +1286,152 @@ async fn a_pdf_of_a_removed_book_keeps_its_annotations_there() {
         sum.diagnostics
     );
     assert!(e.book_removal(book).await.unwrap().unwrap().newer_work);
+}
+
+const COURIER: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>";
+const HELVETICA: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+/// A highlight over the line at `y`, from `x0` to `x1`.
+fn over(x0: f64, x1: f64, y: f64) -> String {
+    let (lo, hi) = (y - 3.0, y + 12.0);
+    format!(
+        "/Subtype /Highlight /Rect [{x0} {lo} {x1} {hi}] \
+         /QuadPoints [{x0} {hi} {x1} {hi} {x0} {lo} {x1} {lo}]"
+    )
+}
+
+/// What the one-page file's highlights read, in the file's order; `None` where the words could
+/// not be stated.
+fn words_under(
+    content: &str,
+    resources: &str,
+    objects: &[String],
+    marks: &[String],
+) -> Vec<Option<String>> {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = write(
+        dir.path(),
+        "typeset.pdf",
+        &synthetic_typeset_pdf(content, resources, objects, marks),
+    );
+    let scan = scan_pdf_annotations(&pdf).unwrap();
+    assert_eq!(scan.annotations.len(), marks.len());
+    scan.annotations.into_iter().map(|a| a.text).collect()
+}
+
+/// A typesetter draws no spaces: it moves the pen between words, inside one string's kerning or
+/// with a new position. The words come apart where the pen moved, and nowhere a kern is.
+#[test]
+fn words_set_apart_by_moving_the_pen_read_as_words() {
+    let content = "BT /F1 12 Tf 72 700 Td [(Middle) -100 (march) -400 (is) -400 (long)] TJ \
+                   250 0 Td (indeed) Tj ET";
+    let got = words_under(
+        content,
+        "/Font << /F1 5 0 R >>",
+        &[COURIER.into()],
+        &[over(60.0, 400.0, 700.0)],
+    );
+    assert_eq!(got, [Some("Middlemarch is long indeed".to_string())]);
+}
+
+/// Space the file asks for between every letter moves the letters, and is not a gap between
+/// words.
+#[test]
+fn letters_spaced_by_the_file_stay_one_word() {
+    let content = "BT /F1 12 Tf 3 Tc 72 700 Td (Dorothea) Tj ET";
+    let got = words_under(
+        content,
+        "/Font << /F1 5 0 R >>",
+        &[COURIER.into()],
+        // Unspaced, the word ends at 129.6; spaced, its last letter starts at 143.4.
+        &[over(60.0, 200.0, 700.0), over(140.0, 200.0, 700.0)],
+    );
+    assert_eq!(got, [Some("Dorothea".to_string()), Some("a".to_string())]);
+}
+
+/// A page whose words are drawn by a form, as a paper stamped after it was made is: the words
+/// are read where the form's matrix puts them.
+#[test]
+fn words_drawn_by_a_form_are_read_where_the_form_puts_them() {
+    let form = synthetic_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Matrix [1 0 0 1 100 -50] \
+         /Resources << /Font << /F1 6 0 R >> >>",
+        "BT /F1 12 Tf 72 700 Td (Dorothea Brooke) Tj ET",
+    );
+    let got = words_under(
+        "q /Fm1 Do Q",
+        "/XObject << /Fm1 5 0 R >>",
+        &[form, COURIER.into()],
+        &[
+            over(172.0, 172.0 + 8.0 * 7.2, 650.0),
+            over(72.0, 300.0, 700.0),
+        ],
+    );
+    assert_eq!(got, [Some("Dorothea".to_string()), None]);
+}
+
+/// A form that draws itself ends at a cap, and no highlight on its page claims words.
+#[test]
+fn a_form_that_draws_itself_ends_and_leaves_the_page_unread() {
+    let form = synthetic_stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Resources << /Font << /F1 6 0 R >> /XObject << /Fm1 5 0 R >> >>",
+        "BT /F1 12 Tf 72 700 Td (Dorothea Brooke) Tj ET /Fm1 Do",
+    );
+    let got = words_under(
+        "/Fm1 Do",
+        "/XObject << /Fm1 5 0 R >>",
+        &[form, COURIER.into()],
+        &[over(72.0, 300.0, 700.0)],
+    );
+    assert_eq!(got, [None]);
+}
+
+/// A composite font, as most papers not set by TeX use: two bytes a glyph, widths by glyph
+/// number, and a map to Unicode in which one glyph may read as two letters or as a joined one.
+/// A glyph the map leaves out makes its line unreadable, and only its line.
+#[test]
+fn a_composite_font_is_read_through_its_map_to_unicode() {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Body /Encoding /Identity-H \
+                /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>";
+    let descendant = "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Body \
+                      /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                      /DW 1000 /W [1 [600 600 600] 4 6 600] >>";
+    let map = synthetic_stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         /CMapName /Body def /CMapType 2 def \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         6 beginbfchar <0001> <00660069> <0002> <006E> <0003> <0064> <0004> <FB02> \
+         <0005> <0061> <0006> <0077> endbfchar \
+         endcmap CMapName currentdict /CMap defineresource pop end end",
+    );
+    // "find", then a pen move, then "flaw"; on the next line "find" with a glyph the map omits.
+    let content = "BT /F1 12 Tf 72 700 Td [<000100020003> -500 <000400050006>] TJ \
+                   0 -40 Td <0001000200030009> Tj ET";
+    let got = words_under(
+        content,
+        "/Font << /F1 5 0 R >>",
+        &[font.into(), descendant.into(), map],
+        &[over(60.0, 300.0, 700.0), over(60.0, 300.0, 660.0)],
+    );
+    assert_eq!(got, [Some("find flaw".to_string()), None]);
+}
+
+/// Text that cannot be read refuses the lines it runs into, not the lines it runs beside: a
+/// stamp set up the margin leaves the page's lines readable.
+#[test]
+fn unreadable_text_up_the_margin_leaves_the_lines_readable() {
+    let content = "BT /F2 12 Tf 0 1 -1 0 30 300 Tm (stamped up the margin) Tj ET \
+                   BT /F1 12 Tf 72 700 Td (Dorothea Brooke) Tj ET \
+                   BT /F2 12 Tf 20 500 Td (unread) Tj /F1 12 Tf 100 0 Td (Casaubon) Tj ET";
+    let got = words_under(
+        content,
+        "/Font << /F1 5 0 R /F2 6 0 R >>",
+        &[COURIER.into(), HELVETICA.into()],
+        &[over(60.0, 300.0, 700.0), over(110.0, 300.0, 500.0)],
+    );
+    assert_eq!(got, [Some("Dorothea Brooke".to_string()), None]);
 }
