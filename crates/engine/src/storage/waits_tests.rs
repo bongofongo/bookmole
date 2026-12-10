@@ -37,6 +37,15 @@ async fn waits<T: std::fmt::Debug>(
     what: &str,
     write: impl Future<Output = Result<T>>,
 ) -> T {
+    let (written, took) = while_held(url, write).await;
+    let written = written.unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(took >= HELD, "{what} did not wait: {took:?}");
+    written
+}
+
+/// What `write` answered while another connection on `url` held the write lock for [`HELD`],
+/// and how long after the lock was taken.
+async fn while_held<T>(url: &str, write: impl Future<Output = Result<T>>) -> (Result<T>, Duration) {
     let mut other = sqlx::SqliteConnection::connect(url).await.unwrap();
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut other)
@@ -52,9 +61,7 @@ async fn waits<T: std::fmt::Debug>(
         (written, began.elapsed())
     };
     let ((written, took), ()) = tokio::join!(writer, holder);
-    let written = written.unwrap_or_else(|e| panic!("{what}: {e}"));
-    assert!(took >= HELD, "{what} did not wait: {took:?}");
-    written
+    (written, took)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,4 +158,116 @@ async fn a_readers_writes_that_read_first_wait_for_another_writer() {
         .await
     );
     assert!(waits(&url, "removing a book", s.remove_book(middlemarch, 1_000)).await);
+}
+
+type Write<'a> = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+fn write<'a, T>(write: impl Future<Output = Result<T>> + Send + 'a) -> Write<'a> {
+    Box::pin(async move { write.await.map(|_| ()) })
+}
+
+/// Every other write that reads before it writes, each run while another connection holds the
+/// write lock: each waits for the lock and is not refused for it. Some find nothing to change
+/// here and say so; what is asked of each is that it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_write_that_reads_first_waits_for_another_writer() {
+    use crate::copies::{NewPlace, PlaceKind};
+
+    let (_dir, url, s) = file_storage().await;
+    let book_id = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let list = s.create_list("To read", None).await.unwrap().id;
+    s.add_to_list(list, book_id, None).await.unwrap();
+    let copy = s
+        .create_copy(&NewCopy::new(
+            book_id,
+            None,
+            Tenure::Unrecorded,
+            LearnedFrom::User,
+        ))
+        .await
+        .unwrap()
+        .id;
+    let fuller = Book {
+        page_count: Some(880),
+        ..book("Middlemarch", None, None)
+    };
+    let shelf = NewPlace::new(PlaceKind::Path, "/library/Middlemarch.epub");
+    let moved = NewPlace::new(PlaceKind::Path, "/library/George Eliot/Middlemarch.epub");
+    let stale = [shelf.reference.clone()];
+    let cases: Vec<(&str, Write)> = vec![
+        ("filling a book", write(s.fill_book(book_id, &fuller, None))),
+        (
+            "refreshing sort keys",
+            write(s.refresh_sort_keys_of(book_id)),
+        ),
+        (
+            "settling declined covers",
+            write(s.settle_declined_covers(&[])),
+        ),
+        ("attaching a place", write(s.attach_place(copy, &shelf))),
+        (
+            "setting a place's files",
+            write(s.set_place_files(PlaceKind::Path, &shelf.reference, &[])),
+        ),
+        (
+            "moving a path place",
+            write(s.relocate_path_place(copy, &moved, &stale)),
+        ),
+        ("moving in a list", write(s.move_in_list(list, book_id, 0))),
+        (
+            "noting in a list",
+            write(s.set_list_note(list, book_id, Some("Prelude first"))),
+        ),
+        (
+            "removing from a list",
+            write(s.remove_from_list(list, book_id)),
+        ),
+        (
+            "a rating scale",
+            write(s.put_rating_scale("tenths", 0.0, 10.0, 0.5)),
+        ),
+        ("refilling reading days", write(s.refill_reading_events())),
+        (
+            "reading days from highlights",
+            write(s.fill_events_from_highlights()),
+        ),
+        ("reading days from notes", write(s.fill_events_from_notes())),
+        (
+            "reading days from readings",
+            write(s.fill_events_from_readings()),
+        ),
+        (
+            "recording reading days",
+            write(s.record_reading_events(&[])),
+        ),
+        (
+            "promoting an alternative",
+            write(s.promote_annotation_alternative(1, "Prelude")),
+        ),
+        (
+            "removing an alternative",
+            write(s.remove_annotation_alternative(1, "Prelude")),
+        ),
+        (
+            "removing an imported highlight",
+            write(s.remove_imported_highlight_row(1)),
+        ),
+        (
+            "finishing a move in the store",
+            write(s.finish_store_move(1)),
+        ),
+        ("removing a book for good", write(s.delete_book(book_id))),
+    ];
+    let mut refused = Vec::new();
+    for (what, write) in cases {
+        match while_held(&url, write).await {
+            (Err(e), _) if e.to_string().contains("locked") => refused.push(format!("{what}: {e}")),
+            (_, took) if took < HELD => refused.push(format!("{what} did not wait: {took:?}")),
+            _ => {}
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
 }
