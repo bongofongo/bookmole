@@ -37,6 +37,8 @@ mod sidecar_seen;
 mod store_files;
 pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
 pub(crate) mod synced;
+#[cfg(test)]
+mod waits_tests;
 
 pub use annotation_alternatives::AnnotationAlternative;
 pub use book_files::BookFile;
