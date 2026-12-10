@@ -103,6 +103,18 @@ async fn raw(s: &Storage) -> Vec<Tie> {
     .unwrap()
 }
 
+/// The one row left once the reader takes back Chapter as a part of Volume.
+fn taken_back() -> Vec<Tie> {
+    vec![(
+        "Chapter".into(),
+        "not-part-of".into(),
+        "Volume".into(),
+        None,
+        None,
+        "user".into(),
+    )]
+}
+
 async fn titles(s: &Storage) -> Vec<(String, bool)> {
     sqlx::query_as("SELECT title, removed_at IS NOT NULL FROM books ORDER BY 1, 2")
         .fetch_all(s.pool())
@@ -391,10 +403,9 @@ async fn the_readers_tie_shows_over_a_providers_said_at_once_and_arriving_twice(
 }
 
 /// The reader takes their tie back on one device while a provider states it for the first time
-/// on another: the provider's shows once they meet. A `not-part-of` row is written only where a
-/// provider's row is already on the device.
+/// on another: the provider's stays hidden once they meet.
 #[tokio::test]
-async fn known_a_providers_tie_stated_elsewhere_shows_after_the_reader_took_theirs_back() {
+async fn a_providers_tie_stated_elsewhere_stays_hidden_after_the_reader_took_theirs_back() {
     let (a, b) = (dev().await, dev().await);
     item(&a.1, "Chapter").await;
     item(&a.1, "Volume").await;
@@ -421,15 +432,7 @@ async fn known_a_providers_tie_stated_elsewhere_shows_after_the_reader_took_thei
     mesh(&[&a, &b]).await;
     same(&[&a, &b]).await;
     for d in [&a, &b] {
-        assert_eq!(
-            shown(&d.1, "Volume").await,
-            [(
-                "Chapter".to_string(),
-                Some(7),
-                Some("99".to_string()),
-                "crossref".to_string()
-            )]
-        );
+        assert!(shown(&d.1, "Volume").await.is_empty());
     }
 }
 
@@ -1124,7 +1127,7 @@ async fn a_removal_and_an_edit_made_apart_agree_and_a_tie_said_again_starts_afre
         give(&c, &cb).await;
         mesh(&[&a, &b, &c]).await;
         let rows = same(&[&a, &b, &c]).await;
-        assert!(rows.is_empty(), "remove last {remove_last}: {rows:?}");
+        assert_eq!(rows, taken_back(), "remove last {remove_last}");
         tie(&c, "Chapter", "Volume", Some(7), None, Source::User).await;
         mesh(&[&a, &b, &c]).await;
         let rows = same(&[&a, &b, &c]).await;
@@ -1688,7 +1691,7 @@ async fn a_tie_taken_back_while_an_older_build_holds_it_unseen_stays_taken_back(
     mesh(&[&a, &b]).await;
     let b = updated(b).await;
     mesh(&[&a, &b]).await;
-    assert!(same(&[&a, &b]).await.is_empty());
+    assert_eq!(same(&[&a, &b]).await, taken_back());
 }
 
 /// The reader's tie on one device and a provider's on another, to two items a third device

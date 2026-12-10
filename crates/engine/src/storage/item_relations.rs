@@ -3,8 +3,8 @@
 //!
 //! Each source states its own row for a pair, so no source's statement overwrites another's on
 //! any device. What is shown of a pair is the reader's row; where the reader has said nothing,
-//! a provider's, in the order of `PRECEDENCE`. The reader takes back what a provider states
-//! with a row of their own under `not-part-of`, which hides every provider's row for the pair
+//! a provider's, in the order of `PRECEDENCE`. A tie the reader removes gets a row of theirs
+//! under `not-part-of`, which hides every provider's row for the pair, stated before or after,
 //! and never the reader's own.
 //!
 //! The reader's word also stands over a provider's tie that would close a ring with the reader's
@@ -496,10 +496,11 @@ impl Storage {
         Ok(written > 0)
     }
 
-    /// The reader says `part` is not a part of `whole`. Their own tie is removed; a tie a
-    /// provider states stays as that provider's and is hidden by a row of the reader's, so the
-    /// provider saying it again changes nothing. Returns whether `part` was shown as a part of
-    /// `whole`.
+    /// The reader says `part` is not a part of `whole`. Their own tie is removed, and a row of
+    /// theirs under `not-part-of` is written whoever stated the tie, or if nobody did: a tie a
+    /// provider states, now or later, here or on another device, stays as that provider's and is
+    /// hidden by it, so the provider saying it changes nothing. Returns whether `part` was shown
+    /// as a part of `whole`.
     pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
         let mut tx = begin::write(self.pool()).await?;
         let shown: Option<i64> = sqlx::query_scalar(&format!(
@@ -523,8 +524,9 @@ impl Storage {
         sqlx::query(
             "INSERT INTO item_relations (book_id, relation, other_id, source, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5
-              WHERE EXISTS (SELECT 1 FROM item_relations
-                             WHERE book_id = ?1 AND relation = ?6 AND other_id = ?3)
+              WHERE ?1 != ?3
+                AND EXISTS (SELECT 1 FROM books WHERE id = ?1)
+                AND EXISTS (SELECT 1 FROM books WHERE id = ?3)
              ON CONFLICT (book_id, relation, other_id, source) DO NOTHING",
         )
         .bind(part)
@@ -532,7 +534,6 @@ impl Storage {
         .bind(whole)
         .bind(USER)
         .bind(now_unix())
-        .bind(PART_OF)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -901,6 +902,44 @@ mod tests {
         assert!(s.remove_part_of(poem, anthology).await.unwrap());
         assert!(!s.remove_part_of(poem, anthology).await.unwrap());
         assert_eq!(ids(&s.wholes_of(poem).await.unwrap()), [collected]);
+    }
+
+    /// A tie the reader made and removed, which no provider stated then, stays removed when a
+    /// provider states it afterwards; so does one the reader removed without it being shown.
+    /// Stating it themselves shows it again.
+    #[tokio::test]
+    async fn a_tie_the_reader_removed_stays_removed_whatever_a_provider_states_after() {
+        let s = library().await;
+        let chapter = item(&s, "Middlemarch and the Woman Question").await;
+        let volume = item(&s, "Critical Essays on Middlemarch").await;
+        let other = item(&s, "Middlemarch and Science").await;
+        part(&s, chapter, volume).await;
+        assert!(s.remove_part_of(chapter, volume).await.unwrap());
+        assert!(!s.remove_part_of(other, volume).await.unwrap());
+        for p in [chapter, other] {
+            s.set_part_of(p, volume, Some(3), None, Source::Crossref)
+                .await
+                .unwrap();
+        }
+        assert!(s.parts_of(volume).await.unwrap().is_empty());
+        assert!(s.wholes_of(chapter).await.unwrap().is_empty());
+
+        part(&s, chapter, volume).await;
+        assert_eq!(ids(&s.parts_of(volume).await.unwrap()), [chapter]);
+
+        // Nothing is written for an item that is not there, or for an item and itself.
+        assert!(!s.remove_part_of(chapter, volume + 100).await.unwrap());
+        assert!(!s.remove_part_of(chapter, chapter).await.unwrap());
+        let not: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_relations WHERE relation = 'not-part-of'",
+        )
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            not, 1,
+            "only the one for the item removed and never stated again"
+        );
     }
 
     #[tokio::test]
