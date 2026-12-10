@@ -789,7 +789,15 @@ impl Engine {
         patience: Patience,
     ) -> (Asked, Vec<Diagnostic>) {
         match patience {
-            Patience::Wait => self.ask_identifier_now(scheme, value, patience).await,
+            // A turn further off than a provider's whole budget could only time out, as though
+            // the provider had been asked and failed: it is not waited for, and nobody is asked.
+            Patience::Wait => {
+                crate::providers::with_patience(
+                    search::PROVIDER_TIMEOUT,
+                    self.ask_identifier_now(scheme, value, patience),
+                )
+                .await
+            }
             Patience::NoWait => {
                 crate::providers::with_patience(
                     IMPATIENT_WAIT,

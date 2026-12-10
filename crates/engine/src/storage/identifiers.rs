@@ -14,9 +14,14 @@ pub const FIRST_RETRY_WAIT: i64 = 60 * 60;
 /// The longest a candidate waits to be asked about again: an identifier every provider always fails
 /// on is asked about once a month at most.
 pub const LONGEST_RETRY_WAIT: i64 = 30 * 24 * 60 * 60;
-/// A candidate whose wait is over at the time bound to `?`: a row from before waits were kept has
-/// none.
-const DUE: &str = "(c.retry_wait IS NULL OR c.tried_at + c.retry_wait <= ?)";
+/// A candidate whose wait is over at the time `now` names: a row from before waits were kept has
+/// none, and one due further off than its wait from now was written under a clock since set back.
+fn due(now: &str) -> String {
+    format!(
+        "(c.retry_due IS NULL OR c.retry_due <= {now}
+          OR c.retry_due > {now} + coalesce(c.retry_wait, 0))"
+    )
+}
 
 /// One identifier of an item, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,11 +285,12 @@ impl Storage {
         let now = now_unix();
         let books: Vec<i64> = sqlx::query_scalar(&format!(
             "SELECT c.book_id FROM item_candidates c
-              WHERE {} AND {DUE}
+              WHERE {} AND {}
               GROUP BY c.book_id
               ORDER BY max(coalesce(c.tried_at, 0)), c.book_id
-              LIMIT ?",
-            super::present_sql("c.book_id")
+              LIMIT ?2",
+            super::present_sql("c.book_id"),
+            due("?1")
         ))
         .bind(now)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
@@ -310,11 +316,11 @@ impl Storage {
     async fn pending_of(&self, book_id: i64, due: Option<i64>) -> Result<Option<PendingItem>> {
         let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
             "SELECT c.scheme, c.value, c.found_in, c.titles FROM item_candidates c
-              WHERE c.book_id = ? AND (? IS NULL OR {DUE})
-              ORDER BY coalesce(c.tried_at, 0), c.rowid"
+              WHERE c.book_id = ?1 AND (?2 IS NULL OR {})
+              ORDER BY coalesce(c.tried_at, 0), c.rowid",
+            self::due("?2")
         ))
         .bind(book_id)
-        .bind(due)
         .bind(due)
         .fetch_all(self.pool())
         .await?;
@@ -338,9 +344,10 @@ impl Storage {
 
     /// Records that a candidate went unanswered now. Where `failed`, a provider was asked about it
     /// and failed, and the wait before it is asked again doubles, from [`FIRST_RETRY_WAIT`] to
-    /// [`LONGEST_RETRY_WAIT`]; otherwise none was asked (none's turn was free, or each that could
-    /// answer had asked to be left alone or was switched off), and the wait stays as it was. Either
-    /// way it goes behind the candidates asked about less recently.
+    /// [`LONGEST_RETRY_WAIT`], and runs from now; otherwise none was asked (none's turn was free,
+    /// or each that could answer had asked to be left alone or was switched off), and the wait and
+    /// its end stay as they were, so a candidate already due stays due. Either way it goes behind
+    /// the candidates asked about less recently.
     pub async fn tried_item_candidate(
         &self,
         book_id: i64,
@@ -350,10 +357,12 @@ impl Storage {
     ) -> Result<()> {
         sqlx::query(
             "UPDATE item_candidates
-                SET tried_at = ?,
-                    retry_wait = CASE WHEN ? THEN min(max(2 * coalesce(retry_wait, 0), ?), ?)
-                                      ELSE retry_wait END
-              WHERE book_id = ? AND scheme = ? AND value = ?",
+                SET tried_at = ?1,
+                    retry_wait = CASE WHEN ?2 THEN min(max(2 * coalesce(retry_wait, 0), ?3), ?4)
+                                      ELSE retry_wait END,
+                    retry_due = CASE WHEN ?2 THEN ?1 + min(max(2 * coalesce(retry_wait, 0), ?3), ?4)
+                                     ELSE retry_due END
+              WHERE book_id = ?5 AND scheme = ?6 AND value = ?7",
         )
         .bind(now_unix())
         .bind(failed)
@@ -367,12 +376,14 @@ impl Storage {
         Ok(())
     }
 
-    /// Moves every candidate's last try `secs` into the past, as if that long had gone by.
+    /// Moves every candidate's last try, and the end of its wait, `secs` into the past, as if that
+    /// long had gone by.
     #[cfg(any(test, feature = "internals"))]
     #[doc(hidden)]
     pub async fn age_item_candidates(&self, secs: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE item_candidates SET tried_at = tried_at - ? WHERE tried_at IS NOT NULL",
+            "UPDATE item_candidates SET tried_at = tried_at - ?1, retry_due = retry_due - ?1
+              WHERE tried_at IS NOT NULL",
         )
         .bind(secs)
         .execute(self.pool())
