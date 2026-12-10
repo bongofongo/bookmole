@@ -781,7 +781,7 @@ impl Storage {
         claims: &[(&'static str, Source)],
         first_copy: impl FnOnce(i64) -> NewCopy,
     ) -> Result<i64> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let mut existed = false;
         for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
             existed |= sqlx::query_scalar::<_, bool>(
