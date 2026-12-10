@@ -1526,3 +1526,91 @@ fn add_names_what_it_cannot_read_and_show_prints_an_items_identifiers() {
         .has("container-title")
         .has("Journal of Provincial Studies");
 }
+
+/// Zotero as its local API answers: a work only near a book here, with an annotation under its
+/// attachment, and an article.
+const ZOTERO_ITEMS: &str = r##"[
+  {"key": "BOOKKEY4", "version": 7, "data": {"key": "BOOKKEY4", "version": 7, "itemType": "book",
+    "title": "Middlemarch", "creators": [{"creatorType": "author", "firstName": "George", "lastName": "Eliot"}]}},
+  {"key": "PDFATTA3", "version": 8, "data": {"key": "PDFATTA3", "version": 8, "itemType": "attachment",
+    "parentItem": "BOOKKEY4", "contentType": "application/pdf"}},
+  {"key": "ANNOTAT1", "version": 9, "data": {"key": "ANNOTAT1", "version": 9, "itemType": "annotation",
+    "parentItem": "PDFATTA3", "annotationType": "highlight",
+    "annotationText": "We are all of us born in moral stupidity", "annotationColor": "#ffd400",
+    "annotationPosition": "{\"pageIndex\":0,\"rects\":[[72,700,300,712]]}"}},
+  {"key": "ARTICLE2", "version": 10, "data": {"key": "ARTICLE2", "version": 10, "itemType": "journalArticle",
+    "title": "Sketches of Rome for a Gentleman's Journal", "DOI": "10.5555/own.1",
+    "creators": [{"creatorType": "author", "firstName": "Will", "lastName": "Ladislaw"}]}}
+]"##;
+
+#[test]
+fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let cli = Cli::new().offline();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let near = rt.block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(cli.data_dir()))
+            .await
+            .unwrap();
+        engine
+            .save_book(&bookmole::Book {
+                title: Some("Middlemarch: A Study of Provincial Life".into()),
+                authors: vec!["Eliot, George".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap()
+    });
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified-Version", "40")
+                    .insert_header("Total-Results", "4")
+                    .set_body_string(ZOTERO_ITEMS),
+            )
+            .mount(&server)
+            .await;
+        server
+    });
+    let base = format!("{}/api", server.uri());
+
+    cli.run(&["zotero", "read", "--base", &base])
+        .has("new      #")
+        .has("Sketches of Rome for a Gentleman's Journal")
+        .has("undecided BOOKKEY4 Middlemarch")
+        .has(&format!(
+            "maybe #{near}: Middlemarch: A Study of Provincial Life"
+        ))
+        .has("bookmole zotero link BOOKKEY4 <book>")
+        .has("1 annotations wait");
+    cli.run(&["zotero", "link", "BOOKKEY4", &near.to_string()])
+        .has(&format!("placed   #{near} Middlemarch (as you said)"))
+        .has("1 highlights added");
+
+    let refusing = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        server
+    });
+    let out = cli.try_run(&[
+        "zotero",
+        "read",
+        "--base",
+        &format!("{}/api", refusing.uri()),
+    ]);
+    assert!(!out.ok);
+    out.has("allow other applications");
+    let out = cli.try_run(&["zotero", "read", "--base", "http://127.0.0.1:9/api"]);
+    assert!(!out.ok);
+    out.has("Zotero did not answer");
+}

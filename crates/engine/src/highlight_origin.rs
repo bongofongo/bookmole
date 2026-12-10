@@ -18,6 +18,8 @@ string_enum! {
         AppleBooks => "apple_books",
         Kindle => "kindle",
         KindleApp => "kindle_app",
+        /// Zotero's annotations, read through its local API.
+        Zotero => "zotero",
         User => "user",
         /// An app this build does not know; the stored word is kept as it is and never written.
         Other => "other",

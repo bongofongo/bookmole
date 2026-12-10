@@ -16,6 +16,7 @@ pub mod reflect;
 pub mod search;
 pub mod sort_keys;
 pub mod sync;
+pub mod zotero;
 
 use anyhow::{Result, bail};
 use bookmole::{Book, Engine, NoteRecord, NoteScope};

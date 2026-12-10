@@ -65,6 +65,7 @@ pub(crate) mod volumes;
 pub mod watch;
 pub mod wireless;
 mod xmlscan;
+pub mod zotero;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -4377,6 +4378,7 @@ impl Engine {
                     HighlightOrigin::AppleBooks => seen(c, PlaceKind::AppleBooks, false),
                     HighlightOrigin::Kindle
                     | HighlightOrigin::KindleApp
+                    | HighlightOrigin::Zotero
                     | HighlightOrigin::User
                     | HighlightOrigin::Other => None,
                 });

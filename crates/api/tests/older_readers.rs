@@ -436,7 +436,7 @@ fn an_app_a_client_does_not_know_reads_as_other() {
     use bookmole_api::{HighlightOriginDto, HighlightOriginFactDto};
     let fact: HighlightOriginFactDto = serde_json::from_value(serde_json::json!({
         "highlight_id": 3,
-        "origin": "zotero",
+        "origin": "somewhere_new",
         "on_this_computer": false,
         "text_unavailable": false,
     }))
@@ -445,5 +445,9 @@ fn an_app_a_client_does_not_know_reads_as_other() {
     assert_eq!(
         serde_json::from_str::<HighlightOriginDto>(r#""preview""#).unwrap(),
         HighlightOriginDto::Preview
+    );
+    assert_eq!(
+        serde_json::from_str::<HighlightOriginDto>(r#""zotero""#).unwrap(),
+        HighlightOriginDto::Zotero
     );
 }

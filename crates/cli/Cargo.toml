@@ -34,6 +34,7 @@ bookmole = { path = "../engine", features = ["internals"] }
 serde_json.workspace = true
 # A provider the tests script, as the engine's `MetadataProvider` is an `async_trait`.
 async-trait.workspace = true
+wiremock = "0.6"
 
 [lints]
 workspace = true

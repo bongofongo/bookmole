@@ -4602,6 +4602,8 @@ pub enum SourceDto {
     Crossref,
     Arxiv,
     Openalex,
+    /// The reader's Zotero.
+    Zotero,
     User,
     /// A source a client's build is too old to name.
     #[serde(other)]
@@ -4621,6 +4623,7 @@ impl From<Source> for SourceDto {
             Source::Crossref => SourceDto::Crossref,
             Source::Arxiv => SourceDto::Arxiv,
             Source::OpenAlex => SourceDto::Openalex,
+            Source::Zotero => SourceDto::Zotero,
             Source::User => SourceDto::User,
         }
     }
@@ -6242,7 +6245,7 @@ impl CopyDto {
 wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     HighlightOriginDto <=> bookmole::HighlightOrigin {
-        Koreader, Preview, AppleBooks, Kindle, KindleApp, User,
+        Koreader, Preview, AppleBooks, Kindle, KindleApp, Zotero, User,
         /// An app a client's build is too old to name.
         #[serde(other)]
         Other
