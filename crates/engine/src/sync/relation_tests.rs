@@ -364,6 +364,39 @@ async fn tie(s: &Storage, part: &str, whole: &str, locator: &str, source: Source
     .unwrap();
 }
 
+/// A tie the reader made and then removed on one device, which no provider had stated, stays
+/// removed on both when a provider states it on the other.
+#[tokio::test]
+async fn a_tie_the_reader_removed_is_not_brought_back_by_a_provider_elsewhere() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    item(&a, VOLUME).await;
+    item(&a, CHAPTER).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    tie(&a, CHAPTER, VOLUME, "98-118", Source::User).await;
+    assert!(
+        a.remove_part_of(id_of(&a, CHAPTER).await, id_of(&a, VOLUME).await)
+            .await
+            .unwrap()
+    );
+    exchange((&ra, &a), (&rb, &b)).await;
+    tie(&b, CHAPTER, VOLUME, "99", Source::Crossref).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert!(shown(s, VOLUME).await.is_empty());
+        assert_eq!(
+            rows(s)
+                .await
+                .iter()
+                .map(|r| (r.1.as_str(), r.3.as_deref(), r.4.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("not-part-of", None, "user"),
+                ("part-of", Some("99"), "crossref")
+            ]
+        );
+    }
+}
+
 /// A provider's tie written on one device and the reader's written on another are two rows on
 /// both, whichever was written last, and the reader's is the one shown. Taken back by the
 /// reader, the tie stays hidden on every device however the provider's row changes after.

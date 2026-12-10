@@ -1634,8 +1634,8 @@ pub enum Request {
         #[serde(default)]
         locator: Option<String>,
     },
-    /// One book is no longer a part of another; both stay. Answered with `Bool`: whether it was
-    /// one until now.
+    /// One book is no longer a part of another, and a provider saying it is, then or later,
+    /// does not make it one again; both stay. Answered with `Bool`: whether it was one until now.
     RemoveItemPartOf {
         part_id: i64,
         whole_id: i64,
