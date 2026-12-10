@@ -688,8 +688,14 @@ enum CardsCmd {
     },
 }
 
+fn main() -> std::process::ExitCode {
+    // Before the runtime starts: a helper serves from here and never returns.
+    bookmole::run_helper_if_asked();
+    exit_code()
+}
+
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn exit_code() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // As std writes an error `main` returns, through `eprintln!` above.

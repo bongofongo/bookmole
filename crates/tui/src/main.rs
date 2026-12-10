@@ -185,8 +185,14 @@ impl From<GlyphArg> for render3d::GlyphSet {
     }
 }
 
+fn main() -> Result<()> {
+    // Before the runtime starts: a helper serves from here and never returns.
+    bookmole::run_helper_if_asked();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Before anything opens the engine: the probe must not create a `database/` directory.

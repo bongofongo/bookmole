@@ -8,6 +8,11 @@ title, and how many of its annotations were read and how many of those have no
 text, then each annotation's page, page label, kind, words and note, to be read
 against the page; it is a measurement, offline, and asserts only that nothing
 panics.
+`crates/cli/tests/pdf_helper.rs` reads each one through the PDF helper and
+asserts that every reading equals the same reading in-process, and reads
+three public books (`d2l-en.pdf`, `RLbook2020.pdf`, `stacks-book.pdf`) whole
+when they are here. Set `BOOKMOLE_REAL_PDFS` to folders separated as in
+`PATH` to read PDFs from somewhere else instead.
 Anything here except this README and `.gitkeep` is **gitignored**
 — your books never get committed.
 

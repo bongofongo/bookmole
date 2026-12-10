@@ -18,9 +18,6 @@ use crate::highlight_origin::{
 use crate::pdf_content::ContentOps;
 use crate::storage::Storage;
 
-/// The largest file read. lopdf holds the whole file and every object it parses at once; a paper
-/// is a few megabytes, and a book scanned page by page may be past this and is not read.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Most one content stream, a page's or a form's, may inflate to.
 pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
@@ -175,6 +172,11 @@ impl PdfScan {
 
 /// `Err` is a typed [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
 pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
+    crate::pdf_helper::marks(path)
+}
+
+/// [`scan_pdf_annotations`] in this process.
+pub(crate) fn marks_here(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
     let doc = load_untrusted(path)?;
     match crate::crash::catch(|| scan_document(&doc)) {
         Ok(scan) => Ok(scan),
@@ -184,6 +186,16 @@ pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnos
             "malformed PDF",
         )),
     }
+}
+
+/// Why the PDF at `path` cannot be read, from a full parse of it; `None` when it can.
+pub fn pdf_refusal(path: &Path) -> Option<Diagnostic> {
+    crate::pdf_helper::refusal(path)
+}
+
+/// [`pdf_refusal`], read in this process.
+pub(crate) fn refusal_here(path: &Path) -> Option<Diagnostic> {
+    load_untrusted(path).err()
 }
 
 /// Loads a PDF from bytes nobody vouches for, within this module's size caps. `Err` is a typed
@@ -231,12 +243,12 @@ fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
     if !meta.is_file() {
         return Err(unreadable(ErrorClass::Io, "not a file".into()));
     }
-    if meta.len() > MAX_FILE_BYTES {
+    if meta.len() > crate::pdf_helper::file_limit() {
         return Err(unreadable(ErrorClass::Other, "too large to read".into()));
     }
     let bytes = std::fs::read(path)
         .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    if bytes.len() as u64 > crate::pdf_helper::file_limit() {
         return Err(unreadable(ErrorClass::Other, "too large to read".into()));
     }
     // A panic inside the measure becomes a diagnostic.
