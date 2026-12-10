@@ -128,9 +128,57 @@ async fn a_record_read_before_its_book_was_dated_again_finds_it() {
     let mill = add(&s, "The Mill on the Floss", 3_000).await;
     assert_eq!(mill, romola, "the id was not taken again");
     let read = record(&s, mill).await;
-    s.set_book_created_at(mill, 1_500).await.unwrap();
+    sqlx::query("UPDATE books SET created_at = 1500 WHERE id = ?")
+        .bind(mill)
+        .execute(s.pool())
+        .await
+        .unwrap();
     assert_eq!(save(&s, &read, 880).await, mill);
     assert_eq!(pages(&s, mill).await, Some(880));
+}
+
+/// A book an importer dates as it makes it never had the date it was made with: a book made then
+/// that takes its id once it went, removed or folded into another, is the only book its own
+/// record can be of.
+#[tokio::test]
+async fn a_book_an_importer_dated_never_had_the_date_it_was_made_with() {
+    for folded in [false, true] {
+        let s = storage().await;
+        let kept = add(&s, "Adam Bede", 1_000).await;
+        let romola = s
+            .upsert_book(
+                &Book {
+                    title: Some("Romola".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let made = record(&s, romola)
+            .await
+            .created_at
+            .unwrap()
+            .unix_timestamp();
+        s.set_book_created_at(romola, 1_578_182_400).await.unwrap();
+        if folded {
+            s.merge_books(romola, kept).await.unwrap();
+        } else {
+            s.delete_book(romola).await.unwrap();
+        }
+        let felix: i64 = sqlx::query_scalar(
+            "INSERT INTO books (id, title, created_at, last_modified)
+             VALUES (?1, 'Felix Holt', ?2, ?2) RETURNING id",
+        )
+        .bind(romola)
+        .bind(made)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        let own = record(&s, felix).await;
+        assert_eq!(save(&s, &own, 880).await, felix, "folded: {folded}");
+        assert_eq!(pages(&s, felix).await, Some(880));
+    }
 }
 
 /// A sync step that removed an id twice gives its sync id to the latest going alone, and never
