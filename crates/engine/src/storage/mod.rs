@@ -38,7 +38,7 @@ mod search_cache;
 mod settings;
 mod sidecar_seen;
 mod store_files;
-mod zotero;
+pub(crate) mod zotero;
 pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
 #[cfg(test)]
 mod cancel_tests;

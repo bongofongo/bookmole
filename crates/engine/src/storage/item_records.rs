@@ -20,8 +20,13 @@ pub(crate) struct RecordWrite<'a> {
     pub identifiers: &'a [(String, String)],
     /// Identifiers the record names for another form of the work, linked as `related_source`'s.
     pub related: &'a [(String, String)],
+    /// Identifiers linked as `source`'s that never find the book a record lands on: they name
+    /// the item only on this device, and another device's item may carry the same.
+    pub own: &'a [(String, String)],
     pub source: Source,
     pub related_source: &'a str,
+    /// The kept Zotero work `(library, key)` to record as placed on the book written.
+    pub zotero: Option<(&'a str, &'a str)>,
 }
 
 /// Most identifiers one record links.
@@ -153,6 +158,7 @@ impl Storage {
         let links = record
             .identifiers
             .iter()
+            .chain(record.own)
             .map(|i| (i, record.source.as_str()))
             .chain(record.related.iter().map(|i| (i, record.related_source)));
         for (n, ((scheme, value), source)) in links.enumerate() {
@@ -176,6 +182,9 @@ impl Storage {
                 None => isbn_holder(&mut tx, record.book).await?.unwrap_or(id),
             }
         };
+        if let Some((library, key)) = record.zotero {
+            super::zotero::set_placed_in(&mut tx, library, key, book_id).await?;
+        }
         tx.commit().await?;
         Ok(RecordWritten {
             book_id,
@@ -222,8 +231,10 @@ mod tests {
                     fields: &[],
                     identifiers: &[],
                     related: &[],
+                    own: &[],
                     source: Source::OpenLibrary,
                     related_source: "",
+                    zotero: None,
                 },
                 None,
                 None,

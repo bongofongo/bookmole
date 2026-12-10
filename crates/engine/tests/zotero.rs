@@ -1,23 +1,42 @@
-//! The reader's Zotero, read through its local API: every item listed with its version, what is
-//! newer than what was kept fetched by key; each work placed on a book, its annotations kept as
-//! highlights. Zotero here is a scripted library served on this machine; nothing leaves it.
+//! The reader's Zotero, read through its local API: every item listed with its version, the
+//! trash listed, edits looked for by their time, and what changed fetched; each work placed on a
+//! book, its annotations kept as highlights. Zotero here is a scripted library served on this
+//! machine, answering as Zotero 7, 9 or 10 does; nothing leaves it.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use bookmole::zotero::{ZoteroMatch, ZoteroOptions, ZoteroOutcome, ZoteroReport};
-use bookmole::{Book, Engine, HighlightMark, HighlightOrigin, PosKind};
-use common::engine;
+use bookmole::zotero::{ZoteroChange, ZoteroMatch, ZoteroOptions, ZoteroOutcome, ZoteroReport};
+use bookmole::{Book, Engine, EngineConfig, HighlightMark, HighlightOrigin, PosKind};
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const ARTICLE: &str = "ARTICLE2";
 const PDF: &str = "PDFATTA3";
 const BOOK: &str = "BOOKKEY4";
 const TITLE: &str = "Provincial Life in Middlemarch";
+/// How long before now the scripted Zotero's first edit is made: its edits come an hour apart,
+/// and stay in the past, as edits Zotero has made do.
+const BEFORE_NOW: i64 = 90 * 24 * 3600;
+
+/// Which Zotero answers: how it numbers versions and what an edit touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Release {
+    /// Versions are zotero.org's, which an edit here leaves until Zotero syncs; putting an item
+    /// in the trash touches no date an API shows; a request by key brings no children.
+    Seven,
+    /// As 7, but putting an item in the trash is an edit by its date, and a request by key
+    /// brings the children of the items named.
+    Nine,
+    /// Versions are Zotero's own count of its edits, except putting an item in the trash or
+    /// taking it out; each installation names itself.
+    #[default]
+    Ten,
+}
 
 /// The library of a Zotero beside this computer, served as its local API serves it.
 #[derive(Clone, Default)]
@@ -25,12 +44,28 @@ struct Zotero(Arc<Mutex<Library>>);
 
 #[derive(Default)]
 struct Library {
+    release: Release,
     /// The zotero.org user it is signed in as; 0 where it is not.
     user: u64,
+    /// Zotero 10's name for its installation.
+    server: String,
+    /// The library's version: zotero.org's (7 to 9) or Zotero's own count of its edits (10).
     version: i64,
+    /// Zotero's clock, unix seconds.
+    clock: i64,
     items: BTreeMap<String, Value>,
-    /// How many keys each request by key named.
-    asked: Vec<usize>,
+    /// Keys in the order the items were added.
+    added: Vec<String>,
+    /// Keys by the time of their last edit, newest first; `None` once an edit came after.
+    by_edit: Option<Vec<String>>,
+    /// Edited here since the last sync with zotero.org (7 to 9).
+    unsynced: BTreeSet<String>,
+    /// Each request served, as its path and query.
+    requests: Vec<String>,
+    /// Requests answered before each answers an error instead.
+    fail_after: Option<usize>,
+    /// How long each answer takes once `fail_after` requests were answered, instead of failing.
+    slow: Option<Duration>,
     /// Items as they are once the next listing has been served: an edit made meanwhile.
     after_listing: Vec<Value>,
     /// Whether the next listing names an item badly.
@@ -39,10 +74,20 @@ struct Library {
 
 impl Zotero {
     async fn start() -> (MockServer, Zotero) {
+        Zotero::as_release(Release::Ten).await
+    }
+
+    async fn as_release(release: Release) -> (MockServer, Zotero) {
         let server = MockServer::start().await;
         let zotero = Zotero::default();
+        {
+            let mut lib = zotero.lib();
+            lib.release = release;
+            lib.clock = time::OffsetDateTime::now_utc().unix_timestamp() - BEFORE_NOW;
+            lib.server = "install-1".into();
+        }
         Mock::given(method("GET"))
-            .and(path("/api/users/0/items"))
+            .and(path_regex(r"^/api/users/0/items(/[^/]+)?$"))
             .respond_with(zotero.clone())
             .mount(&server)
             .await;
@@ -53,34 +98,73 @@ impl Zotero {
         self.0.lock().unwrap()
     }
 
-    /// Puts `items` in the library as they are now, each at a version after the last.
+    /// Edits `items` into the library, as one does in Zotero, an hour after the last edit.
     fn put(&self, items: impl IntoIterator<Item = Value>) {
         let mut lib = self.lib();
+        lib.clock += 3600;
         for item in items {
-            lib.version += 1;
-            let item = versioned(item, lib.version);
-            let key = item["key"].as_str().unwrap().to_string();
-            lib.items.insert(key, item);
+            lib.edit(item);
         }
     }
 
     /// Puts the item `key` in Zotero's trash, or takes it out.
     fn trash(&self, key: &str, trashed: bool) {
-        let mut item = self.lib().items[key].clone();
+        let mut lib = self.lib();
+        lib.clock += 3600;
+        let mut item = lib.items[key].clone();
         match trashed {
             true => item["data"]["deleted"] = json!(1),
             false => {
                 item["data"].as_object_mut().unwrap().remove("deleted");
             }
         }
-        self.put([item]);
+        if lib.release != Release::Seven {
+            item["data"]["dateModified"] = json!(stamp(lib.clock));
+            lib.by_edit = None;
+        }
+        lib.items.insert(key.to_string(), item);
+        if lib.release != Release::Ten {
+            lib.unsynced.insert(key.to_string());
+        }
     }
 
     /// Deletes `key` for good, as emptying Zotero's trash does.
     fn forget(&self, key: &str) {
         let mut lib = self.lib();
-        lib.version += 1;
         lib.items.remove(key);
+        lib.added.retain(|k| k != key);
+        lib.by_edit = None;
+        if lib.release == Release::Ten {
+            lib.version += 1;
+        }
+    }
+
+    /// Zotero 7 to 9 send what was edited here to zotero.org, which numbers it.
+    fn sync(&self) {
+        let mut lib = self.lib();
+        lib.version += 1;
+        let version = lib.version;
+        for key in std::mem::take(&mut lib.unsynced) {
+            if let Some(item) = lib.items.get_mut(&key) {
+                item["version"] = json!(version);
+                item["data"]["version"] = json!(version);
+            }
+        }
+    }
+
+    /// Zotero 10 set up again on the same items (a new computer, or a profile synced down anew):
+    /// another installation, numbering every item from the start.
+    fn set_up_again(&self) {
+        let mut lib = self.lib();
+        lib.server = "install-2".into();
+        lib.version = 0;
+        for key in lib.added.clone() {
+            lib.version += 1;
+            let version = lib.version;
+            let item = lib.items.get_mut(&key).unwrap();
+            item["version"] = json!(version);
+            item["data"]["version"] = json!(version);
+        }
     }
 
     fn sign_in(&self, user: u64) {
@@ -90,75 +174,224 @@ impl Zotero {
     fn edit_after_listing(&self, item: Value) {
         self.lib().after_listing.push(item);
     }
+
+    fn requests(&self) -> Vec<String> {
+        self.lib().requests.clone()
+    }
 }
 
-fn versioned(mut item: Value, version: i64) -> Value {
-    item["version"] = json!(version);
-    item["data"]["version"] = json!(version);
-    item
+impl Library {
+    fn edit(&mut self, mut item: Value) {
+        let key = item["key"].as_str().unwrap().to_string();
+        self.clock += 1;
+        let added = match self.items.get(&key) {
+            Some(was) => was["data"]["dateAdded"].clone(),
+            None => {
+                self.added.push(key.clone());
+                json!(stamp(self.clock))
+            }
+        };
+        if item["data"].get("dateAdded").is_none() {
+            item["data"]["dateAdded"] = added;
+        }
+        item["data"]["dateModified"] = json!(stamp(self.clock));
+        let version = match self.release {
+            Release::Ten => {
+                self.version += 1;
+                self.version
+            }
+            Release::Seven | Release::Nine => {
+                self.unsynced.insert(key.clone());
+                self.items
+                    .get(&key)
+                    .and_then(|was| was["version"].as_i64())
+                    .unwrap_or(0)
+            }
+        };
+        item["version"] = json!(version);
+        item["data"]["version"] = json!(version);
+        self.items.insert(key, item);
+        self.by_edit = None;
+    }
+
+    fn shown(&self, item: &Value) -> Value {
+        let mut item = item.clone();
+        item["library"] = json!({"type": "user", "id": self.user, "name": "My Library"});
+        item
+    }
+
+    /// The keys a request for items names, in the order it asks for, from `start`, at most
+    /// `limit`; and how many it names in all.
+    fn named(
+        &mut self,
+        query: &BTreeMap<String, String>,
+        trash: bool,
+        start: usize,
+        limit: usize,
+    ) -> (Vec<String>, usize) {
+        let sort = query.get("sort").map_or("dateModified", String::as_str);
+        if sort != "dateAdded" && self.by_edit.is_none() {
+            let mut keys: Vec<(String, String)> = self
+                .added
+                .iter()
+                .map(|k| {
+                    let at = self.items[k]["data"]["dateModified"].as_str().unwrap();
+                    (at.to_string(), k.clone())
+                })
+                .collect();
+            keys.sort_by(|a, b| b.0.cmp(&a.0));
+            self.by_edit = Some(keys.into_iter().map(|(_, k)| k).collect());
+        }
+        let base: &[String] = match sort {
+            "dateAdded" => &self.added,
+            _ => self.by_edit.as_deref().unwrap(),
+        };
+        let ascending = query.get("direction").map(String::as_str) == Some("asc");
+        let reversed = (sort == "dateAdded") != ascending;
+        let at = |i: usize| &base[if reversed { base.len() - 1 - i } else { i }];
+        let trashed_too = trash || query.get("includeTrashed").map(String::as_str) == Some("1");
+        let named: Option<BTreeSet<&str>> = query.get("itemKey").map(|k| k.split(',').collect());
+        if trashed_too && !trash && named.is_none() {
+            let end = base.len().min(start.saturating_add(limit));
+            let page = (start.min(end)..end).map(|i| at(i).clone()).collect();
+            return (page, base.len());
+        }
+        let deleted = |k: &str| {
+            self.items
+                .get(k)
+                .is_some_and(|i| i["data"].get("deleted").is_some())
+        };
+        let children = self.release != Release::Seven;
+        let keys: Vec<String> = (0..base.len())
+            .map(at)
+            .filter(|k| {
+                let data = &self.items[k.as_str()]["data"];
+                let parent = data["parentItem"].as_str();
+                (trashed_too || !deleted(k))
+                    && (!trash || deleted(k) || parent.is_some_and(deleted))
+                    && named.as_ref().is_none_or(|named| {
+                        named.contains(k.as_str())
+                            || (children && parent.is_some_and(|p| named.contains(p)))
+                    })
+            })
+            .cloned()
+            .collect();
+        let total = keys.len();
+        (keys.into_iter().skip(start).take(limit).collect(), total)
+    }
+}
+
+/// Zotero's `2026-01-01T00:00:00Z` for unix seconds.
+fn stamp(at: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(at)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
 }
 
 impl Respond for Zotero {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let query: BTreeMap<String, String> = request.url.query_pairs().into_owned().collect();
         let mut lib = self.lib();
-        let trashed_too = query.get("includeTrashed").map(String::as_str) == Some("1");
-        let user = lib.user;
-        let shown = |item: &Value| {
-            let mut item = item.clone();
-            item["library"] = json!({"type": "user", "id": user, "name": "My Library"});
-            item
-        };
-        let visible = |item: &&Value| trashed_too || item["data"].get("deleted").is_none();
-        let body = if query.get("format").map(String::as_str) == Some("versions") {
-            let mut listed: serde_json::Map<String, Value> = lib
-                .items
+        let served = lib.requests.len();
+        lib.requests.push(format!(
+            "{}?{}",
+            request.url.path(),
+            request.url.query().unwrap_or("")
+        ));
+        let mut answer = ResponseTemplate::new(200);
+        if lib.fail_after.is_some_and(|n| served >= n) {
+            match lib.slow {
+                Some(slow) => answer = answer.set_delay(slow),
+                None => {
+                    return ResponseTemplate::new(503).set_body_string("database is locked");
+                }
+            }
+        }
+        answer = answer.insert_header("Last-Modified-Version", lib.version.to_string());
+        if lib.release == Release::Ten {
+            answer = answer.insert_header("Zotero-Server-ID", lib.server.clone());
+        }
+        if lib.user != 0 {
+            answer = answer.insert_header(
+                "Link",
+                format!(
+                    "<https://www.zotero.org/users/{}/items>; rel=\"alternate\"",
+                    lib.user
+                ),
+            );
+        }
+        let rest = request
+            .url
+            .path()
+            .trim_start_matches("/api/users/0/items")
+            .trim_start_matches('/');
+        let trash = rest == "trash";
+        if !rest.is_empty() && !trash {
+            return match lib.items.get(rest) {
+                Some(item) => answer.set_body_json(lib.shown(item)),
+                None => ResponseTemplate::new(404).set_body_string("Not found"),
+            };
+        }
+        let versions = query.get("format").map(String::as_str) == Some("versions");
+        let start: usize = query.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let limit: usize = query
+            .get("limit")
+            .and_then(|l| l.parse().ok())
+            .filter(|_| !versions)
+            .unwrap_or(usize::MAX);
+        let (keys, total) = lib.named(&query, trash, start, limit);
+        answer = answer.insert_header("Total-Results", total.to_string());
+        if versions {
+            let mut listed: serde_json::Map<String, Value> = keys
                 .iter()
-                .filter(|(_, item)| visible(item))
-                .map(|(key, item)| (key.clone(), item["version"].clone()))
+                .map(|k| (k.clone(), lib.items[k]["version"].clone()))
                 .collect();
-            if std::mem::take(&mut lib.garble_listing) {
-                listed.insert("NOT A KEY".into(), json!(1));
+            if !trash {
+                if std::mem::take(&mut lib.garble_listing) {
+                    listed.insert("NOT A KEY".into(), json!(1));
+                }
+                for edit in std::mem::take(&mut lib.after_listing) {
+                    lib.clock += 1;
+                    lib.edit(edit);
+                }
             }
-            let edits = std::mem::take(&mut lib.after_listing);
-            let version = lib.version;
-            drop(lib);
-            for edit in edits {
-                self.put([edit]);
-            }
-            return ResponseTemplate::new(200)
-                .insert_header("Last-Modified-Version", version.to_string())
-                .set_body_json(Value::Object(listed));
-        } else if let Some(keys) = query.get("itemKey") {
-            let keys: Vec<&str> = keys.split(',').collect();
-            lib.asked.push(keys.len());
-            keys.iter()
-                .filter_map(|k| lib.items.get(*k))
-                .filter(visible)
-                .map(shown)
-                .collect::<Vec<_>>()
-        } else {
-            let limit: usize = query
-                .get("limit")
-                .and_then(|l| l.parse().ok())
-                .unwrap_or(usize::MAX);
-            lib.items
-                .values()
-                .filter(visible)
-                .take(limit)
-                .map(shown)
-                .collect()
-        };
-        ResponseTemplate::new(200)
-            .insert_header("Last-Modified-Version", lib.version.to_string())
-            .set_body_json(body)
+            return answer.set_body_json(Value::Object(listed));
+        }
+        let shown: Vec<Value> = keys.iter().map(|k| lib.shown(&lib.items[k])).collect();
+        answer.set_body_json(shown)
     }
+}
+
+/// A file database, so a test can reach the rows through a second connection.
+async fn engine() -> (tempfile::TempDir, Engine) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("database")).unwrap();
+    let mut config = EngineConfig::in_memory(tmp.path());
+    config.db_url = format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("database/app.db").display()
+    );
+    let engine = Engine::open(config).await.unwrap();
+    (tmp, engine)
+}
+
+async fn sql(engine: &Engine, statement: &str) {
+    let pool = sqlx::SqlitePool::connect(engine.db_url()).await.unwrap();
+    sqlx::query(statement).execute(&pool).await.unwrap();
+    pool.close().await;
 }
 
 fn item(key: &str, data: Value) -> Value {
     let mut data = data;
     data["key"] = json!(key);
     json!({"key": key, "version": 0, "data": data})
+}
+
+fn keyed(mut item: Value, key: &str) -> Value {
+    item["key"] = json!(key);
+    item["data"]["key"] = json!(key);
+    item
 }
 
 fn article(title: &str) -> Value {
@@ -217,7 +450,9 @@ fn options(server: &MockServer) -> ZoteroOptions {
 }
 
 async fn read(engine: &Engine, server: &MockServer) -> ZoteroReport {
-    engine.read_zotero(&options(server)).await.expect("read")
+    let report = engine.read_zotero(&options(server)).await.expect("read");
+    assert_eq!(report.stopped, None, "{report:?}");
+    report
 }
 
 fn book_of(report: &ZoteroReport, key: &str) -> i64 {
@@ -256,6 +491,37 @@ async fn zotero_ids(engine: &Engine, book: i64) -> Vec<String> {
         .collect()
 }
 
+async fn live_books(engine: &Engine) -> i64 {
+    engine.count_books(&Default::default()).await.unwrap()
+}
+
+/// Each highlight's words and the reader's note from Zotero, on the book `book`, in order.
+async fn marks(engine: &Engine, book: i64) -> Vec<String> {
+    let mut marks: Vec<String> = engine
+        .list_highlights(book)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| match h.origin_note {
+            Some(note) => format!("{} | {note}", h.text),
+            None => h.text,
+        })
+        .collect();
+    marks.sort();
+    marks
+}
+
+/// Every highlight of every book, as `(book, words)`.
+async fn every_highlight(engine: &Engine) -> Vec<(i64, String)> {
+    let pool = sqlx::SqlitePool::connect(engine.db_url()).await.unwrap();
+    let all = sqlx::query_as("SELECT book_id, text FROM highlights ORDER BY book_id, text")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    all
+}
+
 #[tokio::test]
 async fn a_first_read_makes_each_work_a_book_and_its_annotations_highlights() {
     let (_tmp, engine) = engine().await;
@@ -275,7 +541,7 @@ async fn a_first_read_makes_each_work_a_book_and_its_annotations_highlights() {
     ]);
     let report = read(&engine, &server).await;
     assert!(report.complete);
-    assert_eq!(report.read, 6);
+    assert_eq!((report.read, report.listed), (6, 6));
     assert_eq!(report.works.len(), 2);
     assert!(
         report
@@ -364,64 +630,126 @@ async fn a_first_read_makes_each_work_a_book_and_its_annotations_highlights() {
     assert_eq!(b.kind.as_deref(), Some("book"));
 }
 
-/// A later read fetches only what is newer than what was kept. Zotero's word replaces its own,
+/// A later read fetches only what changed since what was kept. Zotero's word replaces its own,
 /// and a value the reader gave here stays; an annotation edited in Zotero is refreshed in place.
 #[tokio::test]
 async fn a_later_read_fetches_what_changed_and_refreshes_it_in_place() {
-    let (_tmp, engine) = engine().await;
-    let (server, zotero) = Zotero::start().await;
-    zotero.put([
-        article(TITLE),
-        attachment(PDF, ARTICLE),
-        annotation("ANNOTAT1", "highlight", "Miss Brooke", "first thought"),
-    ]);
-    let first = read(&engine, &server).await;
-    let paper = book_of(&first, ARTICLE);
-    let before = engine.list_highlights(paper).await.unwrap();
-    engine
-        .set_book_fields(
-            paper,
-            &Book {
-                publisher: Some("The reader's own press".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    for release in [Release::Seven, Release::Nine, Release::Ten] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", "first thought"),
+        ]);
+        let first = read(&engine, &server).await;
+        let paper = book_of(&first, ARTICLE);
+        let before = engine.list_highlights(paper).await.unwrap();
+        engine
+            .set_book_fields(
+                paper,
+                &Book {
+                    publisher: Some("The reader's own press".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
-    let mut renamed = article("Provincial Life in Middlemarch, Revised");
-    renamed["data"]["publisher"] = json!("Zotero's press");
-    zotero.put([
-        renamed,
-        annotation("ANNOTAT1", "highlight", "Miss Brooke", "second thought"),
-    ]);
-    let second = read(&engine, &server).await;
-    assert_eq!(second.read, 2);
-    assert_eq!(
-        second.works[0].outcome,
-        ZoteroOutcome::Matched {
-            book_id: paper,
-            by: ZoteroMatch::Identifier
-        }
-    );
-    assert_eq!(
-        (second.highlights.inserted, second.highlights.updated),
-        (0, 1)
-    );
-    let b = engine.get_book(paper).await.unwrap().unwrap();
-    assert_eq!(
-        b.title.as_deref(),
-        Some("Provincial Life in Middlemarch, Revised")
-    );
-    assert_eq!(b.publisher.as_deref(), Some("The reader's own press"));
-    let after = engine.list_highlights(paper).await.unwrap();
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].id, before[0].id);
-    assert_eq!(after[0].origin_note.as_deref(), Some("second thought"));
+        let mut renamed = article("Provincial Life in Middlemarch, Revised");
+        renamed["data"]["publisher"] = json!("Zotero's press");
+        zotero.put([
+            renamed,
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", "second thought"),
+        ]);
+        let second = read(&engine, &server).await;
+        assert_eq!(second.read, 2, "{release:?}");
+        assert_eq!(
+            second.works[0].outcome,
+            ZoteroOutcome::Matched {
+                book_id: paper,
+                by: ZoteroMatch::Identifier
+            }
+        );
+        assert_eq!(
+            (second.highlights.inserted, second.highlights.updated),
+            (0, 1)
+        );
+        let b = engine.get_book(paper).await.unwrap().unwrap();
+        assert_eq!(
+            b.title.as_deref(),
+            Some("Provincial Life in Middlemarch, Revised")
+        );
+        assert_eq!(b.publisher.as_deref(), Some("The reader's own press"));
+        let after = engine.list_highlights(paper).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, before[0].id);
+        assert_eq!(after[0].origin_note.as_deref(), Some("second thought"));
 
-    let third = read(&engine, &server).await;
-    assert_eq!((third.read, third.works.len()), (0, 0));
-    assert!(third.complete);
+        let third = read(&engine, &server).await;
+        assert_eq!((third.read, third.works.len()), (0, 0), "{release:?}");
+        assert!(third.complete);
+    }
+}
+
+/// Zotero 7 to 9 give an item the version zotero.org gave it, which a Zotero never signed in
+/// keeps at 0, and an edit here leaves as it was until Zotero syncs: the edit is seen by its
+/// time. Zotero 7 dates no move into its trash, which its listing of the trash shows instead.
+#[tokio::test]
+async fn zotero_7_to_9_edits_are_seen_though_their_versions_stay() {
+    for release in [Release::Seven, Release::Nine] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+            annotation("ANNOTAT2", "highlight", "had that kind of beauty", ""),
+        ]);
+        let first = read(&engine, &server).await;
+        let paper = book_of(&first, ARTICLE);
+        assert!(zotero.lib().items.values().all(|i| i["version"] == 0));
+
+        let mut retitled = article("Retitled in Zotero");
+        retitled["data"]["DOI"] = json!("10.5555/own.1");
+        zotero.put([
+            retitled,
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", "edited in Zotero"),
+        ]);
+        zotero.trash("ANNOTAT2", true);
+        assert!(zotero.lib().items.values().all(|i| i["version"] == 0));
+        let second = read(&engine, &server).await;
+        assert!(second.complete, "{release:?} {second:?}");
+        assert_eq!(
+            engine
+                .get_book(paper)
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Retitled in Zotero"),
+            "{release:?}"
+        );
+        assert_eq!(second.removed, 1, "{release:?}");
+        assert_eq!(
+            marks(&engine, paper).await,
+            ["Miss Brooke | edited in Zotero"],
+            "{release:?}"
+        );
+
+        zotero.sync();
+        let synced = read(&engine, &server).await;
+        assert_eq!(
+            (synced.read, synced.works.len()),
+            (0, 0),
+            "{release:?}: numbered by zotero.org, nothing new"
+        );
+        zotero.trash("ANNOTAT2", false);
+        let back = read(&engine, &server).await;
+        assert_eq!(back.highlights.inserted, 1, "{release:?}");
+        assert_eq!(marks(&engine, paper).await.len(), 2);
+    }
 }
 
 /// An item is kept at the version it was fetched at: one edited after the listing and before
@@ -496,7 +824,7 @@ async fn a_work_near_a_book_waits_until_the_reader_says_which() {
     };
     assert_eq!(candidates[0].book_id, near);
     assert_eq!(first.annotations_waiting, 1);
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
     let again = read(&engine, &server).await;
     assert_eq!(
         (again.read, again.annotations_waiting),
@@ -532,7 +860,7 @@ async fn a_work_near_a_book_waits_until_the_reader_says_which() {
         "placed, so not placed again: {:?}",
         later.works
     );
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
     assert!(engine.link_zotero_work("NOSUCHKY", near).await.is_err());
     assert!(
         engine.link_zotero_work(PDF, near).await.is_err(),
@@ -589,7 +917,7 @@ async fn a_later_read_with_new_makes_a_book_beside_a_near_one() {
     ));
     assert_eq!(report.highlights.inserted, 1);
     assert_eq!(engine.list_highlights(made).await.unwrap().len(), 1);
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 2);
+    assert_eq!(live_books(&engine).await, 2);
 }
 
 #[tokio::test]
@@ -616,7 +944,7 @@ async fn a_work_sharing_an_isbn_with_a_book_lands_on_it() {
             by: ZoteroMatch::Isbn
         }
     );
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
 }
 
 #[tokio::test]
@@ -644,7 +972,74 @@ async fn a_work_whose_title_and_authors_surely_name_a_book_lands_on_it() {
             by: ZoteroMatch::Title
         }
     );
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
+}
+
+/// Works whose titles differ by a number, a part or a subtitle are each a book of their own:
+/// by its title a work lands on no book that holds another Zotero item, or a DOI, ISBN or
+/// arXiv id unlike its own.
+#[tokio::test]
+async fn works_titled_alike_are_each_a_book_of_their_own() {
+    for (one, two) in [
+        (
+            "Provincial paper number 1 on Middlemarch",
+            "Provincial paper number 2 on Middlemarch",
+        ),
+        (
+            "Provincial Life in Middlemarch, Part I",
+            "Provincial Life in Middlemarch, Part II",
+        ),
+        (
+            "Provincial Life in Middlemarch",
+            "Provincial Life in Middlemarch: A Reply",
+        ),
+    ] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.put([article(one)]);
+        let first = read(&engine, &server).await;
+        let mut second = keyed(article(two), "SECOND22");
+        second["data"]["DOI"] = json!("10.5555/own.2");
+        zotero.put([second]);
+        let report = read(&engine, &server).await;
+        assert!(
+            matches!(report.works[0].outcome, ZoteroOutcome::Created { .. }),
+            "{two:?}: {:?}",
+            report.works
+        );
+        assert_eq!(live_books(&engine).await, 2, "{two:?}");
+        let b1 = book_of(&first, ARTICLE);
+        assert_eq!(zotero_ids(&engine, b1).await, ["library/items/ARTICLE2"]);
+        assert_eq!(
+            engine.get_book(b1).await.unwrap().unwrap().title.as_deref(),
+            Some(one)
+        );
+    }
+
+    let (_tmp, engine) = engine().await;
+    let held = engine
+        .save_book(&Book {
+            title: Some(TITLE.into()),
+            authors: vec!["Dorothea Brooke".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    engine
+        .storage()
+        .link_item_identifier(held, "doi", "10.5555/reply.9", bookmole::Source::Crossref)
+        .await
+        .unwrap();
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([article(TITLE)]);
+    let report = read(&engine, &server).await;
+    assert!(
+        matches!(report.works[0].outcome, ZoteroOutcome::Created { .. }),
+        "another DOI: {:?}",
+        report.works
+    );
 }
 
 /// A book in Recently deleted still holds its work: a later read, even of the work retitled in
@@ -692,7 +1087,62 @@ async fn a_book_in_recently_deleted_keeps_its_work_and_takes_what_comes_after() 
     let third = read(&engine, &server).await;
     assert!(third.works.is_empty(), "nothing left to place: {third:?}");
     assert!(engine.restore_book(paper).await.unwrap());
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
+}
+
+/// A work whose book the reader removed for good stays without one, read after read, and even
+/// when Zotero is read anew, until Zotero changes it; then it is a book again.
+#[tokio::test]
+async fn a_work_whose_book_was_removed_for_good_waits_until_zotero_changes_it() {
+    let (_tmp, engine) = engine().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        article(TITLE),
+        attachment(PDF, ARTICLE),
+        annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+        middlemarch(),
+    ]);
+    let first = read(&engine, &server).await;
+    let paper = book_of(&first, ARTICLE);
+    engine.remove_book(paper).await.unwrap();
+    engine.remove_for_good(paper).await.unwrap();
+    assert_eq!(live_books(&engine).await, 1);
+
+    for _ in 0..2 {
+        let again = read(&engine, &server).await;
+        assert!(again.works.is_empty(), "{:?}", again.works);
+        assert_eq!(again.annotations_waiting, 0);
+        assert_eq!(live_books(&engine).await, 1);
+    }
+    zotero.put([annotation(
+        "ANNOTAT2",
+        "highlight",
+        "had that kind of beauty",
+        "",
+    )]);
+    let annotated = read(&engine, &server).await;
+    assert!(annotated.works.is_empty(), "{:?}", annotated.works);
+    zotero.set_up_again();
+    let anew = read(&engine, &server).await;
+    assert_eq!(anew.passed_over, 1);
+    assert_eq!(
+        anew.works
+            .iter()
+            .map(|w| w.key.as_str())
+            .collect::<Vec<_>>(),
+        [BOOK]
+    );
+    assert_eq!(live_books(&engine).await, 1);
+
+    zotero.put([article("Provincial Life in Middlemarch, Revised")]);
+    let changed = read(&engine, &server).await;
+    let made = book_of(&changed, ARTICLE);
+    assert!(matches!(
+        changed.works[0].outcome,
+        ZoteroOutcome::Created { .. }
+    ));
+    assert_eq!(marks(&engine, made).await.len(), 2);
+    assert_eq!(live_books(&engine).await, 2);
 }
 
 /// A PDF kept in Zotero with no work above it is a work of its own once it has annotations:
@@ -748,11 +1198,83 @@ async fn a_pdf_standing_alone_with_annotations_is_a_work_of_its_own() {
             .as_deref(),
         Some("Plans for Cottages at Tipton")
     );
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
+}
+
+/// A PDF that stood alone, given a parent in Zotero: the parent lands on the PDF's book, which
+/// keeps its highlights once each, and takes the PDF's later annotations.
+#[tokio::test]
+async fn a_pdf_given_a_parent_brings_the_parent_to_its_book() {
+    let (_tmp, engine) = engine().await;
+    let (server, zotero) = Zotero::start().await;
+    let mut alone = item(
+        "LONEPDF5",
+        json!({"itemType": "attachment", "linkMode": "imported_file",
+               "contentType": "application/pdf", "filename": "Dorothea's Plans.pdf"}),
+    );
+    zotero.put([
+        alone.clone(),
+        annotation_on(
+            "ANNOTAT1",
+            "LONEPDF5",
+            "highlight",
+            "plans for cottages",
+            "",
+        ),
+    ]);
+    let first = read(&engine, &server).await;
+    let lone = book_of(&first, "LONEPDF5");
+
+    alone["data"]["parentItem"] = json!("PARENT77");
+    zotero.put([
+        keyed(article("Cottages for the Poor at Tipton"), "PARENT77"),
+        alone,
+    ]);
+    let second = read(&engine, &server).await;
+    assert_eq!(
+        second.works[0].outcome,
+        ZoteroOutcome::Matched {
+            book_id: lone,
+            by: ZoteroMatch::Attachment
+        }
+    );
+    assert_eq!(live_books(&engine).await, 1);
+    assert_eq!(
+        every_highlight(&engine).await,
+        [(lone, "plans for cottages".to_string())]
+    );
+    assert_eq!(
+        engine
+            .get_book(lone)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Cottages for the Poor at Tipton")
+    );
+
+    zotero.put([annotation_on(
+        "ANNOTAT2",
+        "LONEPDF5",
+        "highlight",
+        "a later one",
+        "",
+    )]);
+    let third = read(&engine, &server).await;
+    assert_eq!(third.highlights.inserted, 1);
+    assert_eq!(
+        every_highlight(&engine).await,
+        [
+            (lone, "a later one".to_string()),
+            (lone, "plans for cottages".to_string())
+        ]
+    );
 }
 
 /// An annotation put in Zotero's trash loses its highlight; taken out again, it comes back as
-/// one highlight. One whose highlight carries the reader's note keeps it, and is counted.
+/// one highlight. One whose highlight carries the reader's note keeps it, and is counted. Zotero
+/// 10 numbers no move into the trash or out of it.
 #[tokio::test]
 async fn an_annotation_in_zotero_s_trash_loses_its_highlight_unless_the_reader_wrote_on_it() {
     let (_tmp, engine) = engine().await;
@@ -775,8 +1297,10 @@ async fn an_annotation_in_zotero_s_trash_loses_its_highlight_unless_the_reader_w
         .await
         .unwrap();
 
+    let version = zotero.lib().version;
     zotero.trash("ANNOTAT1", true);
     zotero.trash("ANNOTAT2", true);
+    assert_eq!(zotero.lib().version, version);
     let second = read(&engine, &server).await;
     assert_eq!((second.removed, second.kept), (1, 1));
     let left = engine.list_highlights(paper).await.unwrap();
@@ -795,11 +1319,11 @@ async fn an_annotation_in_zotero_s_trash_loses_its_highlight_unless_the_reader_w
     assert!(back.iter().any(|h| h.id == worked.id));
 }
 
-/// An annotation deleted for good (Zotero's trash emptied) loses its highlight once a listing
-/// that came back whole no longer names it; a listing with an entry it cannot read takes
-/// nothing as deleted.
+/// Only what Zotero marks deleted is taken as deleted: an annotation Zotero no longer has
+/// (deleted in its reader, or emptied from its trash before a read saw it there) keeps its
+/// highlight, and a listing with an entry it cannot read is no complete read.
 #[tokio::test]
-async fn an_annotation_zotero_no_longer_has_goes_only_after_a_whole_listing() {
+async fn an_annotation_zotero_no_longer_has_keeps_its_highlight() {
     let (_tmp, engine) = engine().await;
     let (server, zotero) = Zotero::start().await;
     zotero.put([
@@ -814,44 +1338,357 @@ async fn an_annotation_zotero_no_longer_has_goes_only_after_a_whole_listing() {
     zotero.lib().garble_listing = true;
     let garbled = read(&engine, &server).await;
     assert!(!garbled.complete);
-    assert_eq!(garbled.removed, 0);
-    assert_eq!(engine.list_highlights(paper).await.unwrap().len(), 1);
-
+    assert_eq!(garbled.unreadable, 1);
     let whole = read(&engine, &server).await;
     assert!(whole.complete);
-    assert_eq!(whole.removed, 1);
-    assert!(engine.list_highlights(paper).await.unwrap().is_empty());
-    assert_eq!(read(&engine, &server).await.removed, 0);
+    assert_eq!((whole.removed, whole.kept), (0, 0));
+    assert_eq!(marks(&engine, paper).await, ["Miss Brooke"]);
 }
 
-/// A change larger than one read fetches is fetched over several reads, each going on from what
-/// the last kept, never more than fifty keys a request; every annotation is placed once.
+/// A Zotero answering with nothing (a new profile, a data directory not found) takes nothing
+/// as deleted, says so, and once its items are back each highlight is there once.
+#[tokio::test]
+async fn an_empty_zotero_takes_nothing_as_deleted() {
+    for release in [Release::Seven, Release::Ten] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+            annotation("ANNOTAT2", "note", "", "a note in Zotero"),
+        ]);
+        let first = read(&engine, &server).await;
+        let paper = book_of(&first, ARTICLE);
+        let before: Vec<i64> = engine
+            .list_highlights(paper)
+            .await
+            .unwrap()
+            .iter()
+            .map(|h| h.id)
+            .collect();
+
+        let saved = std::mem::take(&mut zotero.lib().items);
+        let added = std::mem::take(&mut zotero.lib().added);
+        zotero.lib().by_edit = None;
+        let empty = read(&engine, &server).await;
+        assert_eq!((empty.listed, empty.removed), (0, 0), "{release:?}");
+        assert_eq!(engine.list_highlights(paper).await.unwrap().len(), 2);
+
+        zotero.lib().items = saved;
+        zotero.lib().added = added;
+        zotero.lib().by_edit = None;
+        let back = read(&engine, &server).await;
+        assert_eq!(back.highlights.inserted, 0, "{release:?}");
+        let after: Vec<i64> = engine
+            .list_highlights(paper)
+            .await
+            .unwrap()
+            .iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(live_books(&engine).await, 1);
+    }
+}
+
+/// Zotero 10 set up again numbers the same items from the start: every item is read again,
+/// edits made meanwhile are taken in, and nothing is taken as deleted.
+#[tokio::test]
+async fn zotero_set_up_again_is_read_again_whole() {
+    let (_tmp, engine) = engine().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        article(TITLE),
+        attachment(PDF, ARTICLE),
+        annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+        annotation("ANNOTAT2", "highlight", "had that kind of beauty", ""),
+    ]);
+    for _ in 0..20 {
+        let again = zotero.lib().items["ANNOTAT2"].clone();
+        zotero.put([again]);
+    }
+    let first = read(&engine, &server).await;
+    let paper = book_of(&first, ARTICLE);
+
+    zotero.set_up_again();
+    {
+        let mut lib = zotero.lib();
+        for (key, field, value) in [
+            (ARTICLE, "title", json!("Retitled in Zotero")),
+            ("ANNOTAT1", "annotationComment", json!("edited in Zotero")),
+        ] {
+            let item = lib.items.get_mut(key).unwrap();
+            item["data"][field] = value;
+        }
+    }
+    zotero.put([annotation("ANNOTAT3", "highlight", "a new one", "")]);
+    let second = read(&engine, &server).await;
+    assert_eq!(second.changed, Some(ZoteroChange::Installation));
+    assert!(second.complete);
+    assert_eq!(
+        engine
+            .get_book(paper)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Retitled in Zotero")
+    );
+    assert_eq!(
+        marks(&engine, paper).await,
+        [
+            "Miss Brooke | edited in Zotero",
+            "a new one",
+            "had that kind of beauty"
+        ]
+    );
+    assert_eq!(second.removed, 0);
+    let third = read(&engine, &server).await;
+    assert_eq!((third.read, third.changed), (0, None));
+}
+
+/// A Zotero put back from a backup is at an earlier version than the last read saw: every item
+/// is read again, each as the backup has it, and nothing is taken as deleted.
+#[tokio::test]
+async fn a_zotero_put_back_from_a_backup_is_read_again_whole() {
+    let (_tmp, engine) = engine().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        article(TITLE),
+        attachment(PDF, ARTICLE),
+        annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+    ]);
+    let backup = {
+        let lib = zotero.lib();
+        (lib.items.clone(), lib.added.clone(), lib.version)
+    };
+    zotero.put([
+        article("Retitled after the backup"),
+        annotation("ANNOTAT2", "highlight", "had that kind of beauty", ""),
+    ]);
+    let first = read(&engine, &server).await;
+    let paper = book_of(&first, ARTICLE);
+    {
+        let mut lib = zotero.lib();
+        (lib.items, lib.added, lib.version) = backup;
+        lib.by_edit = None;
+    }
+    let second = read(&engine, &server).await;
+    assert_eq!(second.changed, Some(ZoteroChange::Earlier));
+    assert!(second.complete);
+    assert_eq!(
+        engine
+            .get_book(paper)
+            .await
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some(TITLE)
+    );
+    assert_eq!(second.removed, 0);
+    assert_eq!(marks(&engine, paper).await.len(), 2);
+    let third = read(&engine, &server).await;
+    assert_eq!((third.read, third.changed), (0, None));
+}
+
+/// Zotero 9 and 10 answer a request naming keys with the children of each item named too, and
+/// cut the answer at its limit: a read asks for items otherwise, and has each work and each
+/// highlight after one read, however many annotations hang under a work.
+#[tokio::test]
+async fn children_zotero_adds_to_an_answer_take_no_item_s_place() {
+    for release in [Release::Nine, Release::Ten] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([article(TITLE), attachment(PDF, ARTICLE)]);
+        zotero.put((0..60).map(|i| {
+            annotation(
+                &format!("ANN{i:05}"),
+                "highlight",
+                &format!("passage {i}"),
+                "",
+            )
+        }));
+        zotero.put([middlemarch()]);
+        let report = read(&engine, &server).await;
+        assert!(report.complete, "{release:?}");
+        assert_eq!(report.works.len(), 2);
+        assert_eq!(report.highlights.inserted, 60);
+        assert_eq!(report.annotations_waiting, 0);
+
+        for p in 0..40 {
+            let (w, a) = (format!("WORK{p:04}"), format!("ATTA{p:04}"));
+            let mut work = keyed(article(&format!("Provincial paper number {p}")), &w);
+            work["data"]["DOI"] = json!(format!("10.5555/own.{p}"));
+            zotero.put([work, attachment(&a, &w)]);
+            zotero.put((0..3).map(|i| {
+                annotation_on(
+                    &format!("A{p:03}N{i:03}"),
+                    &a,
+                    "highlight",
+                    &format!("p{p} passage {i}"),
+                    "",
+                )
+            }));
+        }
+        let many = read(&engine, &server).await;
+        assert!(many.complete, "{release:?}");
+        assert_eq!((many.works.len(), many.highlights.inserted), (40, 120));
+        assert_eq!(live_books(&engine).await, 42);
+        assert!(
+            zotero.requests().iter().all(|r| !r.contains("itemKey")),
+            "{release:?}"
+        );
+    }
+}
+
+/// A read that stops part way, as Zotero fails to answer or answers that its database is busy,
+/// as this library's database refuses a write, or as the read is dropped, loses nothing: the
+/// next read takes in all of it, each highlight once.
+#[tokio::test]
+async fn a_read_that_stops_part_way_loses_nothing() {
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        Zotero(usize),
+        Dropped(usize),
+        Database,
+    }
+    let mut stops: Vec<Stop> = (0..8).map(Stop::Zotero).collect();
+    stops.extend([Stop::Dropped(3), Stop::Dropped(4), Stop::Database]);
+    for release in [Release::Seven, Release::Ten] {
+        for stop in &stops {
+            let (_tmp, engine) = engine().await;
+            let (server, zotero) = Zotero::as_release(release).await;
+            zotero.put([
+                article(TITLE),
+                attachment(PDF, ARTICLE),
+                annotation("ANNOTAT0", "highlight", "To be trashed", ""),
+                annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+            ]);
+            let first = read(&engine, &server).await;
+            let paper = book_of(&first, ARTICLE);
+            zotero.put([middlemarch()]);
+            read(&engine, &server).await;
+
+            zotero.put((0..120).map(|i| {
+                annotation(
+                    &format!("NEW{i:05}"),
+                    "highlight",
+                    &format!("passage {i:03}"),
+                    "",
+                )
+            }));
+            zotero.put([annotation(
+                "ANNOTAT1",
+                "highlight",
+                "Miss Brooke",
+                "edited in Zotero",
+            )]);
+            zotero.trash("ANNOTAT0", true);
+            let served = zotero.lib().requests.len();
+            match *stop {
+                Stop::Zotero(n) => {
+                    zotero.lib().fail_after = Some(served + n);
+                    if let Ok(r) = engine.read_zotero(&options(&server)).await {
+                        assert_eq!(r.complete, r.stopped.is_none(), "{stop:?}: {r:?}");
+                    }
+                }
+                Stop::Dropped(n) => {
+                    {
+                        let mut lib = zotero.lib();
+                        lib.fail_after = Some(served + n);
+                        lib.slow = Some(Duration::from_secs(5));
+                    }
+                    let opts = options(&server);
+                    let read = engine.read_zotero(&opts);
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(500), read)
+                            .await
+                            .is_err(),
+                        "{stop:?}"
+                    );
+                }
+                Stop::Database => {
+                    sql(
+                        &engine,
+                        "CREATE TRIGGER busy BEFORE INSERT ON highlights
+                          WHEN (SELECT count(*) FROM highlights) >= 40
+                         BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+                    )
+                    .await;
+                    let r = engine.read_zotero(&options(&server)).await.unwrap();
+                    assert!(r.stopped.is_some() && !r.complete, "{r:?}");
+                    sql(&engine, "DROP TRIGGER busy").await;
+                }
+            }
+            {
+                let mut lib = zotero.lib();
+                lib.fail_after = None;
+                lib.slow = None;
+            }
+            let next = read(&engine, &server).await;
+            assert!(next.complete, "{release:?} {stop:?}: {next:?}");
+            let on_paper = marks(&engine, paper).await;
+            assert_eq!(on_paper.len(), 121, "{release:?} {stop:?}: {on_paper:?}");
+            assert!(
+                on_paper.contains(&"Miss Brooke | edited in Zotero".to_string()),
+                "{release:?} {stop:?}"
+            );
+            assert!(
+                !on_paper.contains(&"To be trashed".to_string()),
+                "{release:?} {stop:?}"
+            );
+            assert_eq!(next.annotations_waiting, 0);
+            let again = read(&engine, &server).await;
+            assert_eq!(
+                (again.read, again.highlights.inserted),
+                (0, 0),
+                "{release:?} {stop:?}"
+            );
+            assert_eq!(
+                every_highlight(&engine).await.len(),
+                121,
+                "{release:?} {stop:?}"
+            );
+            assert_eq!(live_books(&engine).await, 2);
+        }
+    }
+}
+
+/// A change larger than one read takes is taken over several reads, each going on from what
+/// the last kept, never more than a page of items an answer: in a first read, and in a later one
+/// looking through what Zotero edited since; every annotation is placed once.
 #[tokio::test]
 async fn a_change_of_a_quarter_million_items_is_read_over_several_reads() {
-    const ANNOTATIONS: usize = 2_000;
     const ITEMS: usize = 250_000;
+    const FIRST: usize = 120_000;
     let (_tmp, engine) = engine().await;
     let (server, zotero) = Zotero::start().await;
     let mut items = vec![article(TITLE), attachment(PDF, ARTICLE)];
-    // Keys in an order that puts annotations before and after their attachment and work.
-    for i in 0..ANNOTATIONS {
-        items.push(annotation(
-            &format!("{}{i:06}", if i % 2 == 0 { "A0" } else { "Z0" }),
-            "highlight",
-            &format!("passage {i}"),
-            "",
-        ));
-    }
+    let mut annotations = 0;
     while items.len() < ITEMS {
         let n = items.len();
-        items.push(item(
-            &format!("N{n:07}"),
-            json!({"itemType": "note", "parentItem": ARTICLE, "note": "<p>a note</p>"}),
-        ));
+        items.push(if n % 125 == 0 {
+            annotations += 1;
+            annotation(
+                &format!("A{n:07}"),
+                "highlight",
+                &format!("passage {n}"),
+                "",
+            )
+        } else {
+            item(
+                &format!("N{n:07}"),
+                json!({"itemType": "note", "parentItem": ARTICLE, "note": "<p>a note</p>"}),
+            )
+        });
     }
+    let later = items.split_off(FIRST);
     zotero.put(items);
-
-    let mut reads = Vec::new();
+    let mut reads = vec![read(&engine, &server).await];
+    zotero.put(later);
     loop {
         let report = read(&engine, &server).await;
         let done = report.complete;
@@ -864,22 +1701,29 @@ async fn a_change_of_a_quarter_million_items_is_read_over_several_reads() {
     assert_eq!(
         reads.iter().map(|r| r.read).sum::<usize>(),
         ITEMS,
-        "each item fetched once"
+        "each item taken once"
     );
-    assert_eq!(reads[0].left, ITEMS - 100_000);
+    assert_eq!(reads[0].left, FIRST - 100_000);
+    assert_eq!(reads[1].left, ITEMS - 200_000);
     assert_eq!(
         reads.iter().map(|r| r.highlights.inserted).sum::<usize>(),
-        ANNOTATIONS
+        annotations
     );
     assert_eq!(reads.last().unwrap().annotations_waiting, 0);
     let paper = book_of(&reads[0], ARTICLE);
     assert_eq!(
         engine.list_highlights(paper).await.unwrap().len(),
-        ANNOTATIONS
+        annotations
     );
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
-    let largest = zotero.lib().asked.iter().copied().max();
-    assert_eq!(largest, Some(50));
+    assert_eq!(live_books(&engine).await, 1);
+    for request in zotero.requests() {
+        assert!(!request.contains("itemKey"), "{request}");
+        let limit = request
+            .split('&')
+            .find_map(|p| p.strip_prefix("limit="))
+            .map(|l| l.parse::<usize>().unwrap());
+        assert!(limit.is_none_or(|l| l <= 100), "{request}");
+    }
     assert_eq!(read(&engine, &server).await.read, 0);
 }
 
@@ -901,6 +1745,13 @@ async fn a_zotero_signed_in_later_names_its_works_by_the_user_and_makes_no_secon
 
     zotero.sign_in(475_425);
     let second = read(&engine, &server).await;
+    assert_eq!(
+        second.changed,
+        Some(ZoteroChange::Library {
+            was: None,
+            now: Some("users/475425".into())
+        })
+    );
     assert_eq!(book_of(&second, ARTICLE), paper);
     assert_eq!(
         zotero_ids(&engine, paper).await,
@@ -916,7 +1767,58 @@ async fn a_zotero_signed_in_later_names_its_works_by_the_user_and_makes_no_secon
     assert!(third.works.is_empty(), "{third:?}");
     assert_eq!(third.highlights.inserted, 1);
     assert_eq!(engine.list_highlights(paper).await.unwrap().len(), 2);
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 1);
+    assert_eq!(live_books(&engine).await, 1);
+}
+
+/// A book never holds items of two zotero.org libraries: once Zotero is signed in to another
+/// user, straight away or after a time signed out, its works are made books of their own, and
+/// the reader cannot link one to a book of the first.
+#[tokio::test]
+async fn a_book_never_holds_items_of_two_zotero_org_libraries() {
+    for users in [&[42, 77][..], &[42, 0, 77]] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(users[0]);
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+        ]);
+        let first = read(&engine, &server).await;
+        let paper = book_of(&first, ARTICLE);
+        for &user in &users[1..] {
+            zotero.sign_in(user);
+            let again = read(&engine, &server).await;
+            assert!(
+                matches!(again.changed, Some(ZoteroChange::Library { .. })),
+                "{again:?}"
+            );
+        }
+        assert_eq!(live_books(&engine).await, 2, "{users:?}");
+        let other = engine
+            .list_books(&Default::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|b| b.id)
+            .find(|&b| b != paper)
+            .unwrap();
+        assert_eq!(
+            zotero_ids(&engine, paper).await,
+            ["library/items/ARTICLE2", "users/42/items/ARTICLE2"],
+            "{users:?}"
+        );
+        assert_eq!(
+            zotero_ids(&engine, other).await,
+            ["library/items/ARTICLE2", "users/77/items/ARTICLE2"],
+            "{users:?}"
+        );
+        assert_eq!(marks(&engine, other).await, ["Miss Brooke"]);
+        zotero.put([middlemarch()]);
+        let novel = book_of(&read(&engine, &server).await, BOOK);
+        assert!(engine.link_zotero_work(ARTICLE, paper).await.is_err());
+        assert!(engine.link_zotero_work(BOOK, novel).await.is_ok());
+    }
 }
 
 /// A citation key Zotero gives that the library cannot hold is said in the read's summary.
@@ -957,7 +1859,7 @@ async fn a_zotero_that_refuses_or_is_not_there_says_so_and_changes_nothing() {
         .mount(&garbled)
         .await;
     assert!(engine.read_zotero(&options(&garbled)).await.is_err());
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 0);
+    assert_eq!(live_books(&engine).await, 0);
 }
 
 /// Zotero's DOI for a work is only its word: it makes the work one with a book a provider
@@ -995,7 +1897,7 @@ async fn a_work_naming_a_doi_a_book_holds_under_another_title_stays_apart() {
     );
     let paper = book_of(&report, ARTICLE);
     assert_ne!(paper, identified);
-    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 2);
+    assert_eq!(live_books(&engine).await, 2);
     let source_of = |ids: Vec<bookmole::ItemIdentifier>| {
         ids.into_iter()
             .find(|i| i.scheme == "doi")
