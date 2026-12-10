@@ -344,7 +344,9 @@ fn scan_document(doc: &Document) -> PdfScan {
         arrays: HashSet::new(),
         entries_left: MAX_ANNOTATION_ENTRIES,
     };
-    for (page_no, page_id) in doc.get_pages() {
+    // Never `get_pages`: it reserves room for every page the tree's `/Count`s claim.
+    for (i, page_id) in doc.page_iter().enumerate() {
+        let page_no = u32::try_from(i + 1).unwrap_or(u32::MAX);
         let (annots, cut) = page_annotations(doc, page_id, &mut listed);
         if cut {
             scan.truncated = true;

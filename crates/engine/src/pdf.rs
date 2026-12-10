@@ -48,13 +48,12 @@ const MAX_COUNTED_PAGES: usize = 2_000_000;
 
 fn info_of_document(doc: &Document) -> PdfInfo {
     // Pages are counted as lopdf walks the tree, without recursion, never taken from `/Count`.
+    // Nothing collects `page_iter` or calls `get_pages`: lopdf's size hint for it adds up every
+    // `/Count` the tree states, and a collection reserves that much before reading a page.
     let pages = doc.page_iter().take(MAX_COUNTED_PAGES).count();
     let page_count = i64::try_from(pages).ok().filter(|n| *n > 0);
     let title = info_of(doc)
-        .and_then(|info| info.get(b"Title").ok())
-        .and_then(|o| deref(doc, o))
-        .and_then(string_of)
-        .map(|b| doc_text(head(b, MAX_INFO_BYTES)))
+        .and_then(|info| info_text(doc, info, b"Title"))
         .as_deref()
         .and_then(title_or_none);
     tracing::debug!(page_count, has_title = title.is_some(), "read pdf metadata");
@@ -66,7 +65,19 @@ fn doc_text(b: &[u8]) -> String {
     if b.starts_with(&[0xFE, 0xFF]) || b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return pdf_text(b);
     }
-    lopdf::decode_text_string(&Object::string_literal(b)).unwrap_or_else(|_| pdf_text(b))
+    // lopdf's table leaves out the tab and line breaks PDFDocEncoding has, which would join the
+    // words either side of them.
+    let spaced: Vec<u8> = b
+        .iter()
+        .map(|&c| {
+            if matches!(c, b'\t' | b'\n' | b'\r') {
+                b' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    lopdf::decode_text_string(&Object::string_literal(spaced)).unwrap_or_else(|_| pdf_text(b))
 }
 
 /// Extensions that show up in `/Info /Title` when a producer echoed a source filename.
@@ -75,8 +86,20 @@ const AUTHORING_EXTENSIONS: [&str; 10] = [
     ".doc", ".docx", ".rtf", ".odt", ".pages", ".tex", ".indd", ".qxd", ".pdf", ".ps",
 ];
 
+/// `text` as one line with no controls, so it can neither recolour nor retitle the terminal it is
+/// printed to: white space of any kind is one space, any other control is dropped.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Every title a PDF gives is [`one_line`].
 fn title_or_none(raw: &str) -> Option<String> {
-    let t = raw.trim();
+    let t = one_line(raw);
     if t.is_empty() {
         return None;
     }
@@ -85,7 +108,7 @@ fn title_or_none(raw: &str) -> Option<String> {
         tracing::debug!("pdf title looks like a source filename; falling back");
         return None;
     }
-    Some(t.to_string())
+    Some(t)
 }
 
 /// Largest XMP packet read, in bytes.
@@ -243,7 +266,7 @@ fn info_text(doc: &Document, info: &Dictionary, key: &[u8]) -> Option<String> {
         .ok()
         .and_then(|o| deref(doc, o))
         .and_then(string_of)
-        .map(|b| pdf_text(head(b, MAX_INFO_BYTES)))
+        .map(|b| doc_text(head(b, MAX_INFO_BYTES)))
 }
 
 fn info_evidence(doc: &Document, ev: &mut PdfEvidence) {
@@ -280,8 +303,7 @@ fn info_evidence(doc: &Document, ev: &mut PdfEvidence) {
 /// The first page names the document's own DOI or arXiv id; later pages are where it cites other
 /// works. A first page naming more than one distinct DOI names none it can be told by.
 fn text_evidence(doc: &Document, ev: &mut PdfEvidence) {
-    let pages = doc.get_pages();
-    let isbn_pages = if pages.len() >= MIN_BOOK_PAGES {
+    let isbn_pages = if doc.page_iter().take(MIN_BOOK_PAGES).count() >= MIN_BOOK_PAGES {
         ISBN_PAGES
     } else {
         0
@@ -289,12 +311,12 @@ fn text_evidence(doc: &Document, ev: &mut PdfEvidence) {
     let mut budget = Budget::new();
     let mut fonts = TextFonts::default();
     let mut isbns: Vec<String> = Vec::new();
-    for (i, page_id) in pages
-        .values()
+    for (i, page_id) in doc
+        .page_iter()
         .take(IDENTITY_PAGES.max(isbn_pages))
         .enumerate()
     {
-        let lines = page_lines(doc, *page_id, &mut fonts, &mut budget);
+        let lines = page_lines(doc, page_id, &mut fonts, &mut budget);
         if i < IDENTITY_PAGES {
             let stamps = crate::identify::distinct(
                 lines
@@ -927,13 +949,40 @@ mod tests {
     }
 
     #[test]
-    fn a_title_in_the_pdf_s_own_encoding_is_read_in_it() {
+    fn a_title_in_the_pdf_s_own_encoding_is_read_alike_for_the_book_and_as_evidence() {
         let (_d, p) = write(
             &synthetic_pdf(1, Some(b"Middlemarch \x84 a Study")),
             "doc.pdf",
         );
-        let title = pdf_info(&p).unwrap().title;
-        assert_eq!(title.as_deref(), Some("Middlemarch \u{2014} a Study"));
+        let title = "Middlemarch \u{2014} a Study";
+        assert_eq!(pdf_info(&p).unwrap().title.as_deref(), Some(title));
+        assert_eq!(pdf_evidence(&p).unwrap().titles, vec![title.to_string()]);
+    }
+
+    #[test]
+    fn a_title_keeps_no_control_that_could_reach_a_terminal() {
+        let utf16 = |s: &str| {
+            let mut out = vec![0xFE, 0xFF];
+            out.extend(s.encode_utf16().flat_map(u16::to_be_bytes));
+            out
+        };
+        let utf8 = |s: &str| [b"\xEF\xBB\xBF".as_slice(), s.as_bytes()].concat();
+        for raw in [
+            b"Middle[31mmarch\r\n\ta Study".to_vec(),
+            utf8("Middle\u{1b}[31mmarch\u{7}\n a\u{85}\u{7f} Study"),
+            utf16("Middle\u{1b}[31mmarch\u{1b}]0;x\u{7}\u{9b}\n a\u{85}\u{0} Study"),
+        ] {
+            let (_d, p) = write(&synthetic_pdf(1, Some(&raw)), "doc.pdf");
+            let info = pdf_info(&p).unwrap().title.unwrap();
+            let evidence = pdf_evidence(&p).unwrap().titles;
+            for title in std::iter::once(&info).chain(&evidence) {
+                assert!(!title.chars().any(char::is_control), "{title:?}");
+                assert!(
+                    title.starts_with("Middle[31mmarch") && title.ends_with(" a Study"),
+                    "{title:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1329,16 +1378,18 @@ mod tests {
 
             #[test]
             fn a_title_is_absent_or_non_empty(s in ".{0,80}") {
+                let line = one_line(&s);
+                prop_assert!(!line.chars().any(char::is_control));
                 match title_or_none(&s) {
                     Some(t) => {
                         prop_assert!(!t.is_empty());
-                        prop_assert_eq!(t, s.trim());
+                        prop_assert_eq!(t, line);
                     }
                     None => prop_assert!(
-                        s.trim().is_empty()
+                        line.is_empty()
                             || AUTHORING_EXTENSIONS
                                 .iter()
-                                .any(|e| s.trim().to_ascii_lowercase().ends_with(e))
+                                .any(|e| line.to_ascii_lowercase().ends_with(e))
                     ),
                 }
             }
