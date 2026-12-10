@@ -2681,6 +2681,12 @@ impl Api {
             R::RemoveItemPartOf { part_id, whole_id } => {
                 Response::Bool(self.remove_item_part_of(part_id, whole_id).await?)
             }
+            R::ClearItemField { book_id, field } => {
+                Response::Bool(self.clear_item_field(book_id, &field).await?)
+            }
+            R::ClearItemKind { book_id } => {
+                Response::Book(Some(self.clear_item_kind(book_id).await?))
+            }
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2722,6 +2728,15 @@ impl Api {
 
     pub async fn set_item_kind(&self, book_id: i64, kind: &str) -> ApiResult<BookDto> {
         Ok(self.engine.set_item_kind(book_id, kind).await?.into())
+    }
+
+    /// Whether the book had the detail.
+    pub async fn clear_item_field(&self, book_id: i64, field: &str) -> ApiResult<bool> {
+        Ok(self.engine.clear_item_field(book_id, field).await?)
+    }
+
+    pub async fn clear_item_kind(&self, book_id: i64) -> ApiResult<BookDto> {
+        Ok(self.engine.clear_item_kind(book_id).await?.into())
     }
 
     pub async fn list_books_of_kind(
@@ -3602,7 +3617,9 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::ItemParts { .. }
         | R::ItemWholes { .. }
         | R::SetItemPartOf { .. }
-        | R::RemoveItemPartOf { .. } => 8,
+        | R::RemoveItemPartOf { .. }
+        | R::ClearItemField { .. }
+        | R::ClearItemKind { .. } => 8,
     }
 }
 

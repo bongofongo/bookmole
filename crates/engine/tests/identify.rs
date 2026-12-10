@@ -890,6 +890,34 @@ async fn an_epub_book_gets_its_kind_and_keeps_the_one_the_reader_gave() {
     let _ = Source::Epub;
 }
 
+/// The kind the reader clears from a book with an EPUB stays cleared, and is not counted as
+/// one filled, when pending items are asked about and when the file is added again; the reader
+/// may say one again.
+#[tokio::test]
+async fn an_epub_book_s_kind_the_reader_cleared_stays_cleared() {
+    let (tmp, engine) = engine().await;
+    install(&engine, Vec::new());
+    let path = tmp.path().join("middlemarch.epub");
+    common::write_isbnless_epub(&path, "Middlemarch");
+    let book_id = import(&engine, &path).await;
+    let kind = async || engine.get_book(book_id).await.unwrap().unwrap().kind;
+    assert_eq!(kind().await.as_deref(), Some("book"));
+
+    assert_eq!(engine.clear_item_kind(book_id).await.unwrap().kind, None);
+    assert_eq!(engine.identify_pending().await.unwrap().kinds, 0);
+    assert_eq!(kind().await, None);
+    assert_eq!(import(&engine, &path).await, book_id);
+    assert_eq!(kind().await, None);
+    assert_eq!(engine.identify_pending().await.unwrap().kinds, 0);
+    assert_eq!(
+        claim_of(&engine, book_id, "kind").await.as_deref(),
+        Some("user")
+    );
+
+    engine.set_item_kind(book_id, "essay").await.unwrap();
+    assert_eq!(kind().await.as_deref(), Some("essay"));
+}
+
 /// An annotated e-print: arXiv's stamp names it, its `/Info` states its title, and its reader's
 /// marks are read as they are for any PDF.
 #[tokio::test]

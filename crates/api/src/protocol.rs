@@ -1534,15 +1534,16 @@ pub enum Request {
         book_id: i64,
     },
     /// The reader sets one detail of a book, by CSL variable name; no provider's value replaces
-    /// it. A detail cannot be cleared: an empty value is `invalid_input`. Answered with `Unit`.
+    /// it. An empty value is `invalid_input`; `ClearItemField` clears a detail. Answered with
+    /// `Unit`.
     SetItemField {
         book_id: i64,
         field: String,
         value: String,
     },
     /// The reader says what kind of item a book is (`book`, `paper`, `chapter`, or any word up
-    /// to 64 bytes, kept trimmed and lowercased); no provider's kind replaces it. A kind cannot
-    /// be cleared. Answered with `Book`.
+    /// to 64 bytes, kept trimmed and lowercased); no provider's kind replaces it.
+    /// `ClearItemKind` clears it. Answered with `Book`.
     SetItemKind {
         book_id: i64,
         kind: String,
@@ -1628,6 +1629,20 @@ pub enum Request {
     RemoveItemPartOf {
         part_id: i64,
         whole_id: i64,
+    },
+    /// The reader clears one detail of a book, by CSL variable name, whoever gave it, on every
+    /// device: no provider's value replaces the clearing, and `SetItemField` gives one again.
+    /// Answered with `Bool`: whether the book had it.
+    ClearItemField {
+        book_id: i64,
+        field: String,
+    },
+    /// The reader returns a book to no known kind, whoever said the one it had, on every device:
+    /// it is listed with the books of no known kind (`ListBooksOfKind` with `kind` `null`), no
+    /// provider's kind replaces the clearing, and `SetItemKind` says one again. Answered with
+    /// `Book`.
+    ClearItemKind {
+        book_id: i64,
     },
 }
 

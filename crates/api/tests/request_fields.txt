@@ -285,3 +285,5 @@ ItemParts book_id
 ItemWholes book_id
 SetItemPartOf part_id whole_id position locator
 RemoveItemPartOf part_id whole_id
+ClearItemField book_id field
+ClearItemKind book_id

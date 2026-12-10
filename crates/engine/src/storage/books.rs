@@ -1389,6 +1389,28 @@ impl Storage {
         Ok(())
     }
 
+    /// Returns a book to no known kind as the user's: no provider's kind, nor the kind an EPUB
+    /// gives, replaces the clearing, and the user may say a kind again. Returns whether it had
+    /// one; a book of no known kind is left alone.
+    pub async fn clear_item_kind(&self, book_id: i64) -> Result<bool> {
+        let mut tx = begin::write(self.pool()).await?;
+        let done = sqlx::query(
+            "UPDATE books SET kind = NULL, last_modified = ?1
+              WHERE id = ?2 AND kind IS NOT NULL",
+        )
+        .bind(now_unix())
+        .bind(book_id)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() > 0 {
+            // The claim is written, never deleted: sync orders a clearing against a later edit
+            // elsewhere only as a write to the same fields.
+            field_provenance::stamp(&mut tx, book_id, &["kind"], Source::User).await?;
+        }
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Lets go of the cover the reader chose for a book, so that it shows the cover taken from
     /// its file, if any, else its URL's. The reference sync carries it shows afterwards.
     pub(crate) async fn clear_reader_cover(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
@@ -1834,6 +1856,7 @@ pub(crate) async fn fold_books(
     };
     let other = row_to_book(&other_row)?;
     let (keep, user_wins) = kept_details(conn, row_to_book(&keep_row)?, &other, how).await?;
+    let kind_cleared = keeps_a_cleared_kind(conn, &keep, &user_wins, dst).await?;
     report.src_existed = true;
 
     let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
@@ -1890,6 +1913,9 @@ pub(crate) async fn fold_books(
             .execute(&mut *conn)
             .await?;
     }
+    if kind_cleared {
+        clear_kind_in(conn, stays).await?;
+    }
     if declared {
         sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
             .bind(created)
@@ -1936,6 +1962,28 @@ pub(crate) async fn fold_books(
     refresh_sort_keys(conn, stays).await?;
 
     Ok(Some(report))
+}
+
+/// Whether the kind a fold keeps is one the user cleared: the writes of a fold fill a value
+/// missing on one book from the other, which would undo the clearing.
+async fn keeps_a_cleared_kind(
+    conn: &mut SqliteConnection,
+    keep: &Book,
+    user_wins: &[&'static str],
+    dst: i64,
+) -> Result<bool> {
+    Ok(keep.kind.is_none()
+        && (user_wins.contains(&"kind")
+            || field_provenance::user_owns_now(conn, dst, "kind").await?))
+}
+
+/// Clears the kind of `book_id` as the user's.
+async fn clear_kind_in(conn: &mut SqliteConnection, book_id: i64) -> Result<()> {
+    sqlx::query("UPDATE books SET kind = NULL WHERE id = ? AND kind IS NOT NULL")
+        .bind(book_id)
+        .execute(&mut *conn)
+        .await?;
+    field_provenance::stamp(&mut *conn, book_id, &["kind"], Source::User).await
 }
 
 /// What a fold keeps of `keep` (`dst`'s row), and, for a join, the columns whose values it takes
