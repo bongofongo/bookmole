@@ -5367,6 +5367,89 @@ async fn kinds_details_and_offers_refuse_what_they_cannot_hold() {
     assert_eq!(api.get_book(book).await.unwrap().unwrap().kind, None);
 }
 
+/// A kind and a detail the reader clears are gone: the book is listed with those of no known
+/// kind, and clearing what is not there says so. A book not in the library, or in Recently
+/// deleted, is refused.
+#[tokio::test]
+async fn the_reader_clears_a_kind_and_a_detail_across_the_seam() {
+    let (api, _tmp) = api().await;
+    let book = seed(&api).await;
+    have(&api, book).await;
+    api.set_item_kind(book, "essay").await.unwrap();
+    api.set_item_field(book, "volume", "12").await.unwrap();
+    let unknown_kind = Request::ListBooksOfKind {
+        kind: None,
+        limit: -1,
+        sort: Default::default(),
+        offset: 0,
+    };
+    let listed = |r: Response| match r {
+        Response::Books(b) => b.into_iter().filter_map(|b| b.id).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert!(listed(ok(api.dispatch(unknown_kind.clone()).await)).is_empty());
+
+    let cleared = match ok(api.dispatch(Request::ClearItemKind { book_id: book }).await) {
+        Response::Book(Some(b)) => b,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(cleared.kind, None);
+    assert_eq!(listed(ok(api.dispatch(unknown_kind).await)), [book]);
+    assert!(
+        api.field_provenance(book)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "kind" && c.source == "user"),
+        "the clearing is the reader's"
+    );
+
+    let clear_volume = Request::ClearItemField {
+        book_id: book,
+        field: "volume".into(),
+    };
+    assert_eq!(
+        ok(api.dispatch(clear_volume.clone()).await),
+        Response::Bool(true)
+    );
+    assert_eq!(
+        ok(api.dispatch(clear_volume.clone()).await),
+        Response::Bool(false)
+    );
+    assert!(api.item_fields(book).await.unwrap().is_empty());
+    let err = api
+        .dispatch(Request::ClearItemField {
+            book_id: book,
+            field: "vol\0ume".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+
+    for request in [
+        Request::ClearItemKind {
+            book_id: book + 100,
+        },
+        Request::ClearItemField {
+            book_id: book + 100,
+            field: "volume".into(),
+        },
+    ] {
+        let err = api.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+    }
+    api.set_item_kind(book, "essay").await.unwrap();
+    api.remove_book(book).await.unwrap();
+    for request in [Request::ClearItemKind { book_id: book }, clear_volume] {
+        let err = api.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InRecentlyDeleted, "{err:?}");
+    }
+    assert_eq!(
+        api.get_book(book).await.unwrap().unwrap().kind.as_deref(),
+        Some("essay")
+    );
+}
+
 /// The reader's kind, details and links: each is the reader's, kept against providers, and a
 /// kind filters the library's books.
 #[tokio::test]

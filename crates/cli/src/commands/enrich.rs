@@ -206,8 +206,16 @@ pub struct SetArgs {
     pub series: Option<String>,
     /// What kind of item it is: book, paper, chapter, article, essay, poem, thesis, report, or
     /// a word of your own
-    #[arg(long)]
+    #[arg(long, conflicts_with = "clear_kind")]
     pub kind: Option<String>,
+    /// Clear its kind, whoever said it: it is of no known kind until you say one, whatever a
+    /// provider says
+    #[arg(long = "clear-kind")]
+    pub clear_kind: bool,
+    /// Clear one of its details by name (volume, page, container-title, ...), whoever gave
+    /// it, so no provider fills it again; repeatable
+    #[arg(long = "clear-detail", value_name = "NAME")]
+    pub clear_details: Vec<String>,
     /// Fractional is fine. Refused when the book is in no series and `--series` is not given.
     #[arg(long = "series-index")]
     pub series_index: Option<f64>,
@@ -253,7 +261,8 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         }
     }
 
-    if is_empty(&fields) && args.cover.is_none() && !args.clear_cover {
+    let clears = args.clear_kind || !args.clear_details.is_empty();
+    if is_empty(&fields) && args.cover.is_none() && !args.clear_cover && !clears {
         bail!("nothing to set — name at least one field (--help lists them)");
     }
     if let Some(orphan) = orphan_index(&fields, &book) {
@@ -264,6 +273,12 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         );
     }
 
+    if clears {
+        clear(engine, &book, args).await?;
+        if is_empty(&fields) && args.cover.is_none() && !args.clear_cover {
+            return Ok(());
+        }
+    }
     if args.clear_cover {
         let after = engine.clear_book_cover(id).await?;
         println!(
@@ -299,6 +314,32 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
                 .map(series_index_text)
                 .expect("checked just above")
         );
+    }
+    Ok(())
+}
+
+/// `--clear-kind` and `--clear-detail`, each said as done or as not there to clear.
+async fn clear(engine: &Engine, book: &Book, args: &SetArgs) -> Result<()> {
+    let id = book.id.expect("a stored book has an id");
+    let title = book.display_title();
+    if args.clear_kind {
+        match &book.kind {
+            Some(kind) => {
+                engine.clear_item_kind(id).await?;
+                println!("{title} — no longer said to be {kind}: its kind is not known now.");
+            }
+            None => println!("{title} — its kind was not known; nothing to clear."),
+        }
+    }
+    for name in &args.clear_details {
+        if engine.clear_item_field(id, name).await? {
+            println!("{title} — {} cleared.", name.trim());
+        } else {
+            println!(
+                "{title} had no {}; `bookmole show {id}` lists its details.",
+                name.trim()
+            );
+        }
     }
     Ok(())
 }

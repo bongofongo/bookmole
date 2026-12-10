@@ -1,10 +1,11 @@
 //! Items' identifiers and details between two devices.
 
 use fongo_sync_client::Apply;
+use fongo_sync_sqlite::Replica;
 use sqlx::Connection;
 
 use super::Receiver;
-use super::tests::{Side, exchange, installed_pair, outbox};
+use super::tests::{Side, exchange, installed_pair, outbox, settle};
 use crate::book::Book;
 use crate::storage::{Source, Storage};
 
@@ -58,6 +59,189 @@ async fn a_detail_travels_with_who_gave_it() {
     assert!(
         on_a == ("1".into(), "user".into()) || on_a == ("2".into(), "openlibrary".into()),
         "{on_a:?}"
+    );
+}
+
+async fn the_book(s: &Storage) -> i64 {
+    sqlx::query_scalar("SELECT id FROM books")
+        .fetch_one(s.pool())
+        .await
+        .unwrap()
+}
+
+async fn volume(s: &Storage) -> Option<(String, String)> {
+    let f = s.item_field(the_book(s).await, "volume").await.unwrap()?;
+    Some((f.value, f.source))
+}
+
+/// The book's kind and who said it, or cleared it.
+async fn kind(s: &Storage) -> (Option<String>, Option<String>) {
+    let id = the_book(s).await;
+    let kind = s.get_book(id).await.unwrap().unwrap().kind;
+    (kind, s.field_source(id, "kind").await.unwrap())
+}
+
+async fn say_kind(s: &Storage, kind: &str, source: Source) {
+    let book = Book {
+        kind: Some(kind.into()),
+        ..Default::default()
+    };
+    s.enrich_book(the_book(s).await, &book, Some(source))
+        .await
+        .unwrap();
+}
+
+async fn set_volume(s: &Storage, value: &str, source: Source) -> bool {
+    s.set_item_field(the_book(s).await, "volume", value, source)
+        .await
+        .unwrap()
+}
+
+async fn clear_volume(s: &Storage) {
+    assert!(
+        s.clear_item_field(the_book(s).await, "volume")
+            .await
+            .unwrap()
+    );
+}
+
+async fn clear_kind(s: &Storage) {
+    assert!(s.clear_item_kind(the_book(s).await).await.unwrap());
+}
+
+/// Far enough on that a write here is later than one just made on the other device.
+async fn later() {
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+}
+
+/// Two devices holding Middlemarch with Crossref's volume `1` and the reader's kind `essay`.
+async fn pair_with_details() -> ((Replica, Storage), (Replica, Storage)) {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    book(&a, "Middlemarch", None).await;
+    set_volume(&a, "1", Source::Crossref).await;
+    say_kind(&a, "essay", Source::User).await;
+    assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+    assert_eq!(volume(&b).await, Some(("1".into(), "crossref".into())));
+    assert_eq!(kind(&b).await, (Some("essay".into()), Some("user".into())));
+    ((ra, a), (rb, b))
+}
+
+async fn both<T: PartialEq + std::fmt::Debug>(
+    a: Side<'_>,
+    b: Side<'_>,
+    read: impl AsyncFn(&Storage) -> T,
+) -> T {
+    assert!(settle(a, b).await.is_empty());
+    let (on_a, on_b) = (read(a.1).await, read(b.1).await);
+    assert_eq!(on_a, on_b, "the two devices disagree");
+    on_a
+}
+
+/// A detail and a kind the reader clears on one device are cleared on the other too, as the
+/// reader's: no provider's value replaces them there.
+#[tokio::test]
+async fn a_cleared_detail_and_kind_are_cleared_on_the_other_device() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    clear_volume(&a).await;
+    clear_kind(&a).await;
+    exchange((&ra, &a), (&rb, &b)).await;
+    assert!(b.item_fields(the_book(&b).await).await.unwrap().is_empty());
+    assert_eq!(kind(&b).await, (None, Some("user".into())));
+
+    assert!(!set_volume(&b, "3", Source::Crossref).await);
+    say_kind(&b, "book", Source::OpenLibrary).await;
+    assert_eq!(volume(&b).await, None);
+    assert_eq!(kind(&b).await, (None, Some("user".into())));
+}
+
+/// A detail cleared on one device and given by the reader later on the other, before it heard
+/// of the clearing, is the reader's later value on both.
+#[tokio::test]
+async fn a_detail_cleared_then_given_later_elsewhere_is_the_later_value() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    clear_volume(&a).await;
+    later().await;
+    assert!(set_volume(&b, "2", Source::User).await);
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), volume).await,
+        Some(("2".into(), "user".into()))
+    );
+}
+
+/// A detail the reader gives on one device and clears later on the other is cleared on both,
+/// and no provider gives it again.
+#[tokio::test]
+async fn a_detail_given_then_cleared_later_elsewhere_is_cleared() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    assert!(set_volume(&b, "2", Source::User).await);
+    later().await;
+    clear_volume(&a).await;
+    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, None);
+    assert!(!set_volume(&a, "3", Source::Crossref).await);
+    assert!(!set_volume(&b, "3", Source::Crossref).await);
+    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, None);
+}
+
+/// A provider's value written on a device that has not yet heard of a clearing made earlier
+/// elsewhere is a later write, and is the value on both, as it is over a reader's value given
+/// earlier elsewhere: sync orders the two writes by time, and a clearing outranks a provider
+/// exactly as a reader's value does, no more.
+#[tokio::test]
+async fn a_detail_cleared_then_given_by_a_provider_later_elsewhere_fares_as_a_readers_value() {
+    let crossref = Some(("3".into(), "crossref".into()));
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    clear_volume(&a).await;
+    later().await;
+    assert!(set_volume(&b, "3", Source::Crossref).await);
+    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, crossref);
+
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    assert!(set_volume(&a, "2", Source::User).await);
+    later().await;
+    assert!(set_volume(&b, "3", Source::Crossref).await);
+    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, crossref);
+}
+
+/// A kind cleared on one device and said by the reader later on the other is the reader's
+/// later kind on both, kept against a provider's.
+#[tokio::test]
+async fn a_kind_cleared_then_said_later_elsewhere_is_the_later_kind() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    clear_kind(&a).await;
+    later().await;
+    say_kind(&b, "article", Source::User).await;
+    let article = (Some("article".into()), Some("user".into()));
+    assert_eq!(both((&ra, &a), (&rb, &b), kind).await, article);
+    say_kind(&a, "book", Source::OpenLibrary).await;
+    say_kind(&b, "book", Source::OpenLibrary).await;
+    assert_eq!(both((&ra, &a), (&rb, &b), kind).await, article);
+}
+
+/// A kind the reader says on one device and clears later on the other is cleared on both, and
+/// no provider says one again.
+#[tokio::test]
+async fn a_kind_said_then_cleared_later_elsewhere_is_cleared() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    say_kind(&b, "article", Source::User).await;
+    later().await;
+    clear_kind(&a).await;
+    let cleared = (None, Some("user".into()));
+    assert_eq!(both((&ra, &a), (&rb, &b), kind).await, cleared);
+    say_kind(&a, "book", Source::OpenLibrary).await;
+    assert_eq!(both((&ra, &a), (&rb, &b), kind).await, cleared);
+}
+
+/// A kind cleared on one device stays cleared when a provider later says one on the other,
+/// which held the reader's kind and so refused it.
+#[tokio::test]
+async fn a_kind_cleared_then_given_by_a_provider_elsewhere_stays_cleared() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    clear_kind(&a).await;
+    later().await;
+    say_kind(&b, "book", Source::OpenLibrary).await;
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), kind).await,
+        (None, Some("user".into()))
     );
 }
 

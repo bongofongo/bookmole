@@ -1085,6 +1085,33 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
         .has("essay");
     cli.run(&["show", &id]).has("kind").has("essay");
 
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(cli.data_dir()))
+            .await
+            .unwrap();
+        engine
+            .set_item_field(id.parse().unwrap(), "container-title", "Blackwood's")
+            .await
+            .unwrap();
+    });
+    let refused = cli.try_run(&["set", &id, "--kind", "essay", "--clear-kind"]);
+    assert!(!refused.ok);
+    cli.run(&[
+        "set",
+        &id,
+        "--clear-kind",
+        "--clear-detail",
+        "container-title",
+        "--clear-detail",
+        "volume",
+    ])
+    .has("no longer said to be essay")
+    .has("container-title cleared")
+    .has("had no volume");
+    cli.run(&["show", &id]).lacks("essay").lacks("Blackwood's");
+    cli.run(&["set", &id, "--clear-kind"])
+        .has("its kind was not known");
+
     cli.run(&["import", path.to_str().unwrap()])
         .has("already in the library");
 }

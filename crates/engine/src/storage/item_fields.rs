@@ -68,8 +68,9 @@ fn row_to_field(r: &sqlx::sqlite::SqliteRow) -> Result<ItemField> {
 }
 
 impl Storage {
-    /// Sets one detail of an item. A value the user gave is never replaced by another source's:
-    /// returns whether the value was written.
+    /// Sets one detail of an item. A value the user gave, or a clearing, is never replaced by
+    /// another source's, and an empty value writes nothing: returns whether the value was
+    /// written.
     pub async fn set_item_field(
         &self,
         book_id: i64,
@@ -81,10 +82,30 @@ impl Storage {
         set_field_in(&mut conn, book_id, field, value, source).await
     }
 
+    /// Clears one detail of an item, whoever gave it, as the user's: no provider's value replaces
+    /// the clearing, and the user may give a value again. Returns whether it had one; one it
+    /// lacks is left alone.
+    pub async fn clear_item_field(&self, book_id: i64, field: &str) -> Result<bool> {
+        let field = field_name(field)?;
+        // Kept as a row, not deleted: sync orders a clearing against a later edit elsewhere only
+        // as a write to the same fields.
+        let done = sqlx::query(
+            "UPDATE item_fields SET value = '', source = ?1, fetched_at = ?2
+              WHERE book_id = ?3 AND field = ?4 AND value != ''",
+        )
+        .bind(USER)
+        .bind(now_unix())
+        .bind(book_id)
+        .bind(field)
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     pub async fn item_field(&self, book_id: i64, field: &str) -> Result<Option<ItemField>> {
         let row = sqlx::query(
             "SELECT field, value, source, fetched_at FROM item_fields
-              WHERE book_id = ? AND field = ?",
+              WHERE book_id = ? AND field = ? AND value != ''",
         )
         .bind(book_id)
         .bind(field.trim())
@@ -122,7 +143,7 @@ impl Storage {
     pub async fn item_fields(&self, book_id: i64) -> Result<Vec<ItemField>> {
         let rows = sqlx::query(
             "SELECT field, value, source, fetched_at FROM item_fields
-              WHERE book_id = ? ORDER BY field",
+              WHERE book_id = ? AND value != '' ORDER BY field",
         )
         .bind(book_id)
         .fetch_all(self.pool())
@@ -274,6 +295,10 @@ pub(super) async fn set_field_in(
         .await?;
     if exists.is_none() {
         return Err(EngineError::NotFound(format!("book id {book_id}")));
+    }
+    // An empty value is the user's clearing (`clear_item_field`).
+    if value.is_empty() {
+        return Ok(false);
     }
     let done = sqlx::query(
         "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
@@ -470,6 +495,131 @@ mod tests {
             .map(|f| format!("{}={}", f.field, f.value))
             .collect();
         assert_eq!(all, ["container-title=Blackwood's", "volume=5"]);
+    }
+
+    /// A detail or a kind cleared is gone whoever gave it, and stays gone as the user's: no
+    /// provider gives it again, and the user does.
+    #[tokio::test]
+    async fn a_cleared_detail_or_kind_is_gone_and_only_the_user_gives_it_again() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        s.set_item_field(id, "volume", "2", Source::User)
+            .await
+            .unwrap();
+        s.set_item_field(id, "page", "98-118", Source::Crossref)
+            .await
+            .unwrap();
+        assert!(s.clear_item_field(id, " volume ").await.unwrap());
+        assert!(s.clear_item_field(id, "page").await.unwrap());
+        assert!(!s.clear_item_field(id, "volume").await.unwrap());
+        assert!(!s.clear_item_field(id, "issue").await.unwrap());
+        assert!(s.item_fields(id).await.unwrap().is_empty());
+        assert_eq!(s.item_field(id, "page").await.unwrap(), None);
+        assert!(matches!(
+            s.clear_item_field(id, " ").await,
+            Err(EngineError::InvalidInput(_))
+        ));
+        for provider in [Source::Crossref, Source::OpenLibrary] {
+            assert!(!s.set_item_field(id, "page", "1-2", provider).await.unwrap());
+        }
+        assert!(
+            !s.set_item_field(id, "page", "", Source::User)
+                .await
+                .unwrap()
+        );
+        assert!(s.item_fields(id).await.unwrap().is_empty());
+        assert!(
+            s.set_item_field(id, "page", "3-4", Source::User)
+                .await
+                .unwrap()
+        );
+        let got = s.item_field(id, "page").await.unwrap().unwrap();
+        assert_eq!((got.value.as_str(), got.source.as_str()), ("3-4", "user"));
+
+        let kind = |k: &str| Book {
+            kind: Some(k.into()),
+            ..Default::default()
+        };
+        let kind_of = async || s.get_book(id).await.unwrap().unwrap().kind;
+        s.enrich_book(id, &kind("book"), Some(Source::OpenLibrary))
+            .await
+            .unwrap();
+        assert!(s.clear_item_kind(id).await.unwrap());
+        assert!(!s.clear_item_kind(id).await.unwrap());
+        assert_eq!(kind_of().await, None);
+        assert_eq!(
+            s.field_source(id, "kind").await.unwrap().as_deref(),
+            Some("user")
+        );
+        s.enrich_book(id, &kind("article"), Some(Source::Crossref))
+            .await
+            .unwrap();
+        s.fill_book(id, &kind("book"), Some(Source::Epub))
+            .await
+            .unwrap();
+        assert_eq!(kind_of().await, None);
+        s.enrich_book(id, &kind("essay"), Some(Source::User))
+            .await
+            .unwrap();
+        assert_eq!(kind_of().await.as_deref(), Some("essay"));
+    }
+
+    /// Two books made one keep a kind the reader cleared on the book whose claim wins, though
+    /// the other has one: `dst`'s in a manual fold, and the reader's over a provider's in a
+    /// join.
+    #[tokio::test]
+    async fn a_fold_keeps_a_kind_the_reader_cleared() {
+        use super::super::books::{Fold, fold_books};
+        for (how, cleared_dst) in [
+            (Fold::Manual, true),
+            (Fold::Join, true),
+            (Fold::Join, false),
+        ] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let mut ids = Vec::new();
+            for title in ["Middlemarch", "Middlemarch: A Study of Provincial Life"] {
+                let id = s
+                    .upsert_book(
+                        &Book {
+                            title: Some(title.into()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let book = Book {
+                    kind: Some("book".into()),
+                    ..Default::default()
+                };
+                s.fill_book(id, &book, Some(Source::Epub)).await.unwrap();
+                ids.push(id);
+            }
+            let (src, dst) = (ids[0], ids[1]);
+            assert!(
+                s.clear_item_kind(if cleared_dst { dst } else { src })
+                    .await
+                    .unwrap()
+            );
+            let mut conn = s.pool().acquire().await.unwrap();
+            let stays = fold_books(&mut conn, src, dst, how)
+                .await
+                .unwrap()
+                .unwrap()
+                .remains;
+            drop(conn);
+            let case = format!("{how:?}, cleared on dst: {cleared_dst}");
+            assert_eq!(
+                s.get_book(stays).await.unwrap().unwrap().kind,
+                None,
+                "{case}"
+            );
+            assert_eq!(
+                s.field_source(stays, "kind").await.unwrap().as_deref(),
+                Some("user"),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

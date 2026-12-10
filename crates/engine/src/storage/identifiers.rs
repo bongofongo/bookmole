@@ -411,12 +411,12 @@ impl Storage {
         .flatten())
     }
 
-    /// At most `limit` books in the library with no kind that have an EPUB file on this device: in
-    /// the file store, or at a path last seen present.
+    /// At most `limit` books in the library with no kind, the user not having cleared it, that
+    /// have an EPUB file on this device: in the file store, or at a path last seen present.
     pub async fn epub_books_without_kind(&self, limit: usize) -> Result<Vec<i64>> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(&format!(
             "SELECT b.id FROM books b
-              WHERE b.kind IS NULL AND b.removed_at IS NULL
+              WHERE b.kind IS NULL AND b.removed_at IS NULL AND NOT {}
                 AND (EXISTS (SELECT 1 FROM book_files f
                               WHERE f.book_id = b.id AND f.format = 'epub')
                      OR EXISTS (SELECT 1 FROM copies c JOIN copy_places p ON p.copy_id = c.id
@@ -424,7 +424,8 @@ impl Storage {
                                    AND p.missing_since IS NULL
                                    AND lower(p.ref) LIKE '%.epub'))
               ORDER BY b.id LIMIT ?",
-        )
+            super::field_provenance::user_owns("b.id", "kind")
+        ))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(self.pool())
         .await?)
