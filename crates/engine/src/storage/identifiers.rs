@@ -8,6 +8,16 @@ use super::{Source, Storage, now_unix};
 use crate::error::{EngineError, Result};
 use crate::identifiers;
 
+/// The wait, in seconds, before a candidate a provider failed on is asked about again, after the
+/// first failure; each further one doubles it.
+pub const FIRST_RETRY_WAIT: i64 = 60 * 60;
+/// The longest a candidate waits to be asked about again: an identifier every provider always fails
+/// on is asked about once a month at most.
+pub const LONGEST_RETRY_WAIT: i64 = 30 * 24 * 60 * 60;
+/// A candidate whose wait is over at the time bound to `?`: a row from before waits were kept has
+/// none.
+const DUE: &str = "(c.retry_wait IS NULL OR c.tried_at + c.retry_wait <= ?)";
+
 /// One identifier of an item, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemIdentifier {
@@ -263,23 +273,26 @@ impl Storage {
         Ok(())
     }
 
-    /// At most `limit` books in the library with candidates to ask about, those asked about least
-    /// recently first.
+    /// At most `limit` books in the library with candidates to ask about now, those asked about
+    /// least recently first, each with only the candidates whose wait is over
+    /// ([`Storage::tried_item_candidate`]).
     pub async fn pending_items(&self, limit: usize) -> Result<Vec<PendingItem>> {
+        let now = now_unix();
         let books: Vec<i64> = sqlx::query_scalar(&format!(
             "SELECT c.book_id FROM item_candidates c
-              WHERE {}
+              WHERE {} AND {DUE}
               GROUP BY c.book_id
               ORDER BY max(coalesce(c.tried_at, 0)), c.book_id
               LIMIT ?",
             super::present_sql("c.book_id")
         ))
+        .bind(now)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(self.pool())
         .await?;
         let mut out = Vec::with_capacity(books.len());
         for book_id in books {
-            out.extend(self.pending_of(book_id).await?);
+            out.extend(self.pending_of(book_id, Some(now)).await?);
         }
         Ok(out)
     }
@@ -287,18 +300,22 @@ impl Storage {
     /// The candidates kept for one book, those asked about least recently first.
     pub async fn item_candidates(&self, book_id: i64) -> Result<Vec<ItemCandidate>> {
         Ok(self
-            .pending_of(book_id)
+            .pending_of(book_id, None)
             .await?
             .map(|p| p.candidates)
             .unwrap_or_default())
     }
 
-    async fn pending_of(&self, book_id: i64) -> Result<Option<PendingItem>> {
-        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT scheme, value, found_in, titles FROM item_candidates
-              WHERE book_id = ? ORDER BY coalesce(tried_at, 0), rowid",
-        )
+    /// A book's candidates, or with `due`, only those whose wait is over at that time.
+    async fn pending_of(&self, book_id: i64, due: Option<i64>) -> Result<Option<PendingItem>> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(&format!(
+            "SELECT c.scheme, c.value, c.found_in, c.titles FROM item_candidates c
+              WHERE c.book_id = ? AND (? IS NULL OR {DUE})
+              ORDER BY coalesce(c.tried_at, 0), c.rowid"
+        ))
         .bind(book_id)
+        .bind(due)
+        .bind(due)
         .fetch_all(self.pool())
         .await?;
         if rows.is_empty() {
@@ -319,23 +336,68 @@ impl Storage {
         }))
     }
 
-    /// Records that a provider was asked about a candidate and could not answer.
+    /// Records that a candidate went unanswered now. Where `failed`, a provider was asked about it
+    /// and failed, and the wait before it is asked again doubles, from [`FIRST_RETRY_WAIT`] to
+    /// [`LONGEST_RETRY_WAIT`]; otherwise none was asked (none's turn was free, or each that could
+    /// answer had asked to be left alone or was switched off), and the wait stays as it was. Either
+    /// way it goes behind the candidates asked about less recently.
     pub async fn tried_item_candidate(
         &self,
         book_id: i64,
         scheme: &str,
         value: &str,
+        failed: bool,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE item_candidates SET tried_at = ? WHERE book_id = ? AND scheme = ? AND value = ?",
+            "UPDATE item_candidates
+                SET tried_at = ?,
+                    retry_wait = CASE WHEN ? THEN min(max(2 * coalesce(retry_wait, 0), ?), ?)
+                                      ELSE retry_wait END
+              WHERE book_id = ? AND scheme = ? AND value = ?",
         )
         .bind(now_unix())
+        .bind(failed)
+        .bind(FIRST_RETRY_WAIT)
+        .bind(LONGEST_RETRY_WAIT)
         .bind(book_id)
         .bind(scheme)
         .bind(value)
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Moves every candidate's last try `secs` into the past, as if that long had gone by.
+    #[cfg(any(test, feature = "internals"))]
+    #[doc(hidden)]
+    pub async fn age_item_candidates(&self, secs: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE item_candidates SET tried_at = tried_at - ? WHERE tried_at IS NOT NULL",
+        )
+        .bind(secs)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// The wait, in seconds, before a candidate is asked about again: `None` where none is set.
+    #[cfg(any(test, feature = "internals"))]
+    #[doc(hidden)]
+    pub async fn item_candidate_wait(
+        &self,
+        book_id: i64,
+        scheme: &str,
+        value: &str,
+    ) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT retry_wait FROM item_candidates WHERE book_id = ? AND scheme = ? AND value = ?",
+        )
+        .bind(book_id)
+        .bind(scheme)
+        .bind(value)
+        .fetch_optional(self.pool())
+        .await?
+        .flatten())
     }
 
     /// At most `limit` books in the library with no kind that have an EPUB file on this device: in
@@ -687,13 +749,72 @@ mod tests {
             .await
             .unwrap();
         for c in &kept[..4] {
-            s.tried_item_candidate(id, &c.scheme, &c.value)
+            s.tried_item_candidate(id, &c.scheme, &c.value, false)
                 .await
                 .unwrap();
         }
         let pending = s.pending_items(16).await.unwrap();
         assert_eq!(pending[0].candidates[0].value, "10.5555/own.5");
         assert_eq!(pending[0].candidates.len(), 5);
+    }
+
+    /// A candidate a provider failed on waits out its hour; another of the same book, which no
+    /// provider was asked about, is asked about meanwhile.
+    #[tokio::test]
+    async fn a_candidate_waits_after_a_failure_and_its_neighbour_does_not() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s, "Middlemarch", None).await;
+        let kept: Vec<ItemCandidate> = (1..=2)
+            .map(|n| ItemCandidate {
+                scheme: "doi".into(),
+                value: format!("10.5555/own.{n}"),
+                found_in: "xmp".into(),
+            })
+            .collect();
+        s.keep_item_candidates(id, &kept, &["Middlemarch".into()])
+            .await
+            .unwrap();
+        s.tried_item_candidate(id, "doi", "10.5555/own.1", true)
+            .await
+            .unwrap();
+        s.tried_item_candidate(id, "doi", "10.5555/own.2", false)
+            .await
+            .unwrap();
+        let due = |s: &Storage| {
+            let s = s.clone();
+            async move {
+                s.pending_items(16)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|p| p.candidates)
+                    .map(|c| c.value)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(due(&s).await, ["10.5555/own.2"]);
+        assert_eq!(s.item_candidates(id).await.unwrap().len(), 2, "both kept");
+        assert_eq!(
+            s.item_candidate_wait(id, "doi", "10.5555/own.2")
+                .await
+                .unwrap(),
+            None
+        );
+
+        s.age_item_candidates(FIRST_RETRY_WAIT - 60).await.unwrap();
+        assert_eq!(due(&s).await, ["10.5555/own.2"]);
+        s.age_item_candidates(60).await.unwrap();
+        assert_eq!(due(&s).await.len(), 2);
+
+        s.tried_item_candidate(id, "doi", "10.5555/own.1", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.item_candidate_wait(id, "doi", "10.5555/own.1")
+                .await
+                .unwrap(),
+            Some(2 * FIRST_RETRY_WAIT)
+        );
     }
 
     #[tokio::test]

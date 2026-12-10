@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::book::{Book, normalize_isbn};
 use crate::copies::{LearnedFrom, NewCopy, Tenure};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::error::{EngineError, Result};
 use crate::identifiers;
 use crate::providers::{ItemRecord, ProviderId};
@@ -633,7 +633,10 @@ pub(crate) enum Asked {
     Found(Box<ItemRecord>),
     /// Every provider asked answered, and none knows it: an answer, not a failure.
     Unknown,
-    /// Every provider asked failed, or a provider's turn was not free.
+    /// A provider was asked and failed: an error, an answer too large or unreadable, or none in
+    /// time.
+    Failed,
+    /// No provider was asked: none's turn was free, or each had asked to be left alone.
     Unanswered,
     /// No provider that could answer is enabled.
     Nobody,
@@ -647,6 +650,8 @@ pub(crate) struct Answers {
     pub unverified: Vec<(FoundIdentifier, ItemRecord)>,
     pub unknown: Vec<FoundIdentifier>,
     pub unanswered: Vec<FoundIdentifier>,
+    /// Of the unanswered, those a provider was asked about and failed on ([`Asked::Failed`]).
+    pub failed: Vec<FoundIdentifier>,
     /// Not asked about: a record the file bears out names it already.
     pub covered: Vec<FoundIdentifier>,
     /// Their records are the file's by title, but a book the reader gave the identifier, under
@@ -678,6 +683,18 @@ impl Answers {
         self.verified = rest;
         self.unverified.extend(taken);
         self.apart.push(f.clone());
+    }
+}
+
+/// Whether a warning says a provider was asked and failed, rather than not asked: its turn was not
+/// free, or it had asked to be left alone ([`Diagnostic::provider_rate_limited`]).
+fn attempt_failed(d: &Diagnostic) -> bool {
+    match d.kind {
+        DiagnosticKind::ProviderTimedOut { .. } => true,
+        DiagnosticKind::ProviderFailed { .. } => {
+            !d.detail.contains(crate::providers::TURN_NOT_FREE)
+        }
+        _ => false,
     }
 }
 
@@ -796,13 +813,15 @@ impl Engine {
             }
             let outcome = search::lookup_isbn_result(&providers, value).await;
             // A provider that failed, or whose turn was not free, may still know it.
-            let failed = !outcome.warnings.is_empty();
+            let unanswered = !outcome.warnings.is_empty();
+            let failed = outcome.warnings.iter().any(attempt_failed);
             return match outcome.results.into_iter().next() {
                 Some(r) => (
                     Asked::Found(Box::new(isbn_record(r, value))),
                     outcome.warnings,
                 ),
-                None if failed => (Asked::Unanswered, outcome.warnings),
+                None if failed => (Asked::Failed, outcome.warnings),
+                None if unanswered => (Asked::Unanswered, outcome.warnings),
                 None => (Asked::Unknown, outcome.warnings),
             };
         }
@@ -844,6 +863,7 @@ impl Engine {
                     return (Asked::Found(Box::new(record)), Vec::new());
                 }
                 Ok(None) => {}
+                Err(d) if attempt_failed(&d) => return (Asked::Failed, vec![d]),
                 Err(d) => return (Asked::Unanswered, vec![d]),
             }
         }
@@ -873,6 +893,10 @@ impl Engine {
                 }
                 Asked::Found(record) => answers.unverified.push((f.clone(), *record)),
                 Asked::Unknown => answers.unknown.push(f.clone()),
+                Asked::Failed => {
+                    answers.failed.push(f.clone());
+                    answers.unanswered.push(f.clone());
+                }
                 Asked::Unanswered | Asked::Nobody => answers.unanswered.push(f.clone()),
             }
         }
@@ -1100,11 +1124,17 @@ impl Engine {
                 }
             }
             // Only now is it known which were answered: a candidate goes once what answered it is
-            // written, and one whose answer could not be written stays.
+            // written, and one whose answer could not be written stays. One a provider failed on
+            // waits longer each time before it is asked again.
             for f in &found {
                 if answers.unanswered.contains(f) {
                     self.storage
-                        .tried_item_candidate(pending.book_id, f.scheme, &f.value)
+                        .tried_item_candidate(
+                            pending.book_id,
+                            f.scheme,
+                            &f.value,
+                            answers.failed.contains(f),
+                        )
                         .await?;
                 } else {
                     self.storage

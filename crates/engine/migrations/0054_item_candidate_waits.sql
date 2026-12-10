@@ -1,0 +1,14 @@
+-- ---------------------------------------------------------------------------
+-- `item_candidates.retry_wait`: not synced, like its table. How long, in
+-- seconds after `tried_at`, an identifier waits before it is asked about
+-- again. It is set when a provider was asked and failed (an error, an answer
+-- too large or unreadable, no answer in time): an hour after the first such
+-- failure, doubling after each, to at most 30 days. Asking nobody (no
+-- provider's turn was free, a provider had asked to be left alone, none is
+-- switched on) leaves it as it is. An answer removes the row, and with it
+-- the wait.
+--
+-- NULL where no attempt has failed since this column was added, so a row
+-- from before it is asked about as soon as it was then.
+-- ---------------------------------------------------------------------------
+ALTER TABLE item_candidates ADD COLUMN retry_wait INTEGER;

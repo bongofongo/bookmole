@@ -481,6 +481,10 @@ pub async fn with_patience<T>(
     PATIENCE.scope(patience, call).await
 }
 
+/// What a provider says when its turn was further off than the task's patience, and it was not
+/// asked: no attempt, which a caller may tell from one that failed.
+pub(crate) const TURN_NOT_FREE: &str = "its turn is not free yet; asked later";
+
 /// A provider's rate limit and *closed until* state. A token bucket: `burst` requests at once,
 /// tokens return at `per_second`, and a request without one waits inside the caller's search
 /// budget. A 429 or 503 with `Retry-After` closes it (capped at [`MAX_CLOSED`]) instead of being
@@ -587,7 +591,7 @@ impl Manners {
         } else {
             Err(crate::error::EngineError::Provider {
                 provider,
-                message: "its turn is not free yet; asked later".into(),
+                message: TURN_NOT_FREE.into(),
             })
         }
     }

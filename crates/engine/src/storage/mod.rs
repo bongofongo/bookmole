@@ -70,7 +70,9 @@ pub use fts::{SearchHit, SearchSource};
 pub(crate) use highlights::{DeviceDigest, Revision, is_ko_time};
 pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
-pub use identifiers::{ItemCandidate, ItemIdentifier, PendingItem};
+pub use identifiers::{
+    FIRST_RETRY_WAIT, ItemCandidate, ItemIdentifier, LONGEST_RETRY_WAIT, PendingItem,
+};
 pub use imported_highlights::imported_identity_hash;
 pub use item_fields::{
     ItemField, ItemSuggestion, MAX_FIELD_NAME_LEN, MAX_FIELD_VALUE_LEN, MAX_SUGGESTION_LEN,
