@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use fongo_sync_client::protocol::SEALED_CHUNK_LEN;
 use fongo_sync_client::protocol::api::Route;
 use fongo_sync_client::{Method, Request, Response, Transport, TransportError};
 use url::{Host, Url};
@@ -25,6 +26,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// unlimited), so no legitimate maximum is knowable here: this is a fixed ceiling, far above what
 /// a page of a real library reaches. A page over it fails the sync rather than exhaust memory.
 const PAGE_LIMIT: usize = 128 << 20;
+/// The largest answer to a read of a stored file's chunk: one sealed chunk.
+const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
 /// The largest answer to anything else: capabilities, a device list, an append's sequence
 /// number, an error. All are small JSON.
 const JSON_LIMIT: usize = 1 << 20;
@@ -282,10 +285,10 @@ impl Transport for HttpTransport {
                 Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
             })
             .collect();
-        let limit = if endpoint == "batches" && request.method == Method::Get {
-            self.limits.page
-        } else {
-            self.limits.json
+        let limit = match (Route::parse(&request.target), request.method) {
+            (Some((Route::Batches(_), _)), Method::Get) => self.limits.page,
+            (Some((Route::BlobChunk(..), _)), Method::Get) => CHUNK_LIMIT,
+            _ => self.limits.json,
         };
         let body = read_body(response, limit).await.map_err(|failure| {
             tracing::debug!(endpoint, status, %failure, "sync server's answer was not read");

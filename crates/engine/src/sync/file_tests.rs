@@ -12,7 +12,7 @@ use crate::config::EngineConfig;
 use crate::storage::FileHome;
 use crate::{Book, Engine, Presence, RecoveryCode, StoredFile, SyncOutcome};
 
-use super::http::Origin;
+use super::http::{HttpTransport, Origin};
 
 struct Device {
     _dir: tempfile::TempDir,
@@ -206,6 +206,61 @@ async fn a_file_added_on_one_device_is_elsewhere_on_another_and_fetched_on_deman
         ["George Eliot/Middlemarch/Middlemarch.epub"],
         "no partial file is left behind"
     );
+}
+
+/// Through a server on a loopback port: the answer to a read of a full chunk is a sealed chunk,
+/// larger than any JSON answer.
+#[tokio::test]
+async fn a_file_with_a_full_chunk_goes_up_and_comes_down_over_http() {
+    let server = TestServer::default();
+    server.offer_files(true);
+    let http = server.serve().unwrap();
+    let origin = Origin::parse(&http.url()).unwrap();
+    let transport = || HttpTransport::new(origin.clone()).unwrap();
+    let (a, b) = (
+        device(FileHome::Bookmole).await,
+        device(FileHome::Bookmole).await,
+    );
+    let code = a
+        .engine
+        .create_sync_library_via(origin.clone(), "Study", &transport())
+        .await
+        .unwrap();
+    b.engine
+        .join_sync_library_via(origin.clone(), code.as_str(), "Reading chair", &transport())
+        .await
+        .unwrap();
+    let bytes = bytes_of(TWO_CHUNKS);
+    let book = add_book(&a).await;
+    let src = a.root.join("Middlemarch.epub");
+    std::fs::write(&src, &bytes).unwrap();
+    a.engine.add_stored_file(book, &src).await.unwrap();
+
+    let sent = a
+        .engine
+        .sync_now_with(HttpTransport::new, Receiver::default())
+        .await
+        .unwrap();
+    let files = sent
+        .files
+        .expect("files move on a device whose home is the store");
+    assert!(files.sent && !files.waiting, "{files:?}");
+    assert_eq!(files.failed, None);
+    b.engine
+        .sync_now_with(HttpTransport::new, Receiver::default())
+        .await
+        .unwrap();
+    let record = only_file(&b, book_on(&b).await).await;
+    let fetched = b
+        .engine
+        .fetch_stored_file_via(record.id, HttpTransport::new)
+        .await
+        .unwrap();
+    let FetchOutcome::Here(here) = fetched else {
+        panic!("the file is fetched at once: {fetched:?}");
+    };
+    assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), bytes);
+    assert_eq!(server.count("chunk down"), 2);
 }
 
 #[tokio::test]
