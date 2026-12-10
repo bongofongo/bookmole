@@ -568,6 +568,9 @@ const INDEXES: &[&str] = &[
 
 const BATCH: usize = 4000;
 
+/// How long a part file goes unwritten before it is taken for one a build left when it died.
+const STALE_PART: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 async fn build_file(dir: &Path, path: &Path, stamp: &str, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let started = std::time::Instant::now();
@@ -575,6 +578,7 @@ async fn build_file(dir: &Path, path: &Path, stamp: &str, bytes: &[u8]) -> Resul
     // Built beside, then renamed: concurrent builders each write their own file and a half-built one is
     // never at the name.
     let part = dir.join(format!("wellknown-{stamp}.{}.part", std::process::id()));
+    remove_stale_parts(dir);
     let _ = std::fs::remove_file(&part);
     {
         let pool = crate::storage::pool_options()
@@ -605,6 +609,28 @@ async fn build_file(dir: &Path, path: &Path, stamp: &str, bytes: &[u8]) -> Resul
         "offline index built"
     );
     Ok(())
+}
+
+/// Removes each part file in `dir` that no build has written to for [`STALE_PART`]. Another
+/// builder's part, still being written, stays.
+fn remove_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let unwritten = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if name.starts_with("wellknown-")
+            && name.ends_with(".part")
+            && unwritten.is_some_and(|u| u >= STALE_PART)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// The stamp is written last, so a file with a stamp is whole.
@@ -861,6 +887,41 @@ mod tests {
         assert!(w.titles[1].original);
         assert!(w.titles[2].alias);
         assert_eq!(w.display_title(), "Dune");
+    }
+
+    #[tokio::test]
+    async fn a_part_left_by_a_build_that_died_goes_when_the_next_build_starts() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("wellknown-0123456789abcdef-v1.4242.part");
+        let writing = dir.path().join("wellknown-0123456789abcdef-v1.4343.part");
+        for part in [&left, &writing] {
+            std::fs::write(part, b"half an index").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&left)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - STALE_PART - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let text = "#readingbuddy-wellknown 1\n#built 2026-11-12\nQ190192\t77\t1965\tOL893414W\tFrank Herbert\tDune\t1\tde=Der Wüstenplanet\t*en,fr=Dune\t~en=Dune (novel)\n";
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(text.as_bytes()).unwrap();
+        let path = dir.path().join("wellknown-0123456789abcdef-v1.db");
+        build_file(
+            dir.path(),
+            &path,
+            "0123456789abcdef-v1",
+            &gz.finish().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!left.exists(), "the part a build left");
+        assert!(writing.exists(), "the part another build is writing");
+        assert!(path.exists());
     }
 
     #[test]

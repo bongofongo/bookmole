@@ -28,12 +28,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const PAGE_LIMIT: usize = 128 << 20;
 /// The largest answer to a read of a stored file's chunk: one sealed chunk.
 const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
-/// The largest answer to a read of the device list. A record, removed ones included, is about 440
-/// bytes, so this holds some 38,000.
+/// The largest answer of the device routes: a read of the list, an added device and a removal are
+/// each answered with the whole list. A record, removed ones included, is about 440 bytes, so this
+/// holds some 38,000.
 const DEVICES_LIMIT: usize = 16 << 20;
 /// What the answer to a query or a claim of blob ids, which lists some of the ids sent, may hold
-/// beyond the length of the request.
-const ID_LIST_SLACK: usize = 1 << 10;
+/// beyond twice the length of the request: the same ids laid out with any indent and line ends.
+const ID_LIST_SLACK: usize = 4 << 10;
 /// The largest answer to anything else, and the least to a query or a claim of blob ids:
 /// capabilities, an append's sequence number, an error. All are small JSON.
 const JSON_LIMIT: usize = 1 << 20;
@@ -302,9 +303,9 @@ impl Transport for HttpTransport {
         let limit = match (Route::parse(&request.target), request.method) {
             (Some((Route::Batches(_), _)), Method::Get) => self.limits.page,
             (Some((Route::BlobChunk(..), _)), Method::Get) => CHUNK_LIMIT,
-            (Some((Route::Devices(_), _)), Method::Get) => DEVICES_LIMIT,
+            (Some((Route::Devices(_) | Route::RemoveDevice(_), _)), _) => DEVICES_LIMIT,
             (Some((Route::BlobsQuery(_) | Route::BlobsClaim(_), _)), Method::Post) => {
-                self.limits.json.max(sent + ID_LIST_SLACK)
+                self.limits.json.max(2 * sent + ID_LIST_SLACK)
             }
             _ => self.limits.json,
         };
@@ -660,15 +661,15 @@ mod tests {
         }
     }
 
-    /// A list of blob ids may come back as long as the ids sent, a device list up to 16 MiB and a
-    /// stored file's chunk as one sealed chunk.
+    /// A list of blob ids may come back twice as long as the ids sent, the device list up to 16 MiB
+    /// from each device route and a stored file's chunk as one sealed chunk.
     #[tokio::test]
     async fn an_answer_that_can_honestly_be_long_has_a_bound_of_its_own() {
         let sent = 4 * JSON;
         let server = MockServer::start().await;
         for (route, body, size) in [
-            ("query", b'a', sent + ID_LIST_SLACK),
-            ("claim", b'b', sent + ID_LIST_SLACK + 1),
+            ("query", b'a', 2 * sent + ID_LIST_SLACK),
+            ("claim", b'b', 2 * sent + ID_LIST_SLACK + 1),
             ("retire", b'c', JSON + 1),
         ] {
             Mock::given(method("POST"))
@@ -688,7 +689,7 @@ mod tests {
             post(format!("/v1/libraries/{LIBRARY}/blobs/{route}"), body)
         };
         let at_limit = t.send(ids("query", vec![b'a'; sent])).await.unwrap();
-        assert_eq!(at_limit.body.len(), sent + ID_LIST_SLACK);
+        assert_eq!(at_limit.body.len(), 2 * sent + ID_LIST_SLACK);
         assert!(too_large(t.send(ids("claim", vec![b'b'; sent])).await));
         assert!(too_large(t.send(ids("retire", vec![b'c'; sent])).await));
         let roomy =
@@ -703,15 +704,63 @@ mod tests {
         let t = |origin| HttpTransport::with_limits(origin, PAGE, JSON);
         let devices = format!("/v1/libraries/{LIBRARY}/devices");
         let chunk = format!("/v1/libraries/{LIBRARY}/blobs/{}/chunks/0", "ab".repeat(32));
-        for (target, limit) in [(devices, DEVICES_LIMIT), (chunk, CHUNK_LIMIT)] {
-            let at_limit = t(answering_with(sized(limit)))
-                .send(get(target.clone()))
-                .await;
+        for (request, limit) in [
+            (get(devices.clone()), DEVICES_LIMIT),
+            (post(devices.clone(), b"{}".to_vec()), DEVICES_LIMIT),
+            (
+                post(format!("{devices}/remove"), b"{}".to_vec()),
+                DEVICES_LIMIT,
+            ),
+            (get(chunk), CHUNK_LIMIT),
+        ] {
+            let target = request.target.clone();
+            let at_limit = t(answering_with(sized(limit))).send(request.clone()).await;
             assert_eq!(at_limit.unwrap().body.len(), limit, "{target}");
-            let past = t(answering_with(chunked(limit + 1)))
-                .send(get(target))
+            let past = t(answering_with(chunked(limit + 1))).send(request).await;
+            assert!(too_large(past), "{target}");
+        }
+    }
+
+    /// A server that answers a query or a claim with every id sent, laid out with a four-space
+    /// indent and CRLF line ends, is read well past the point where the JSON bound alone holds such
+    /// an answer.
+    #[tokio::test]
+    async fn every_id_sent_comes_back_however_the_answer_is_laid_out() {
+        use fongo_sync_client::protocol::BlobId;
+        use fongo_sync_client::protocol::api::{BlobIds, CompleteBlobs};
+        use serde::Serialize;
+
+        let server = MockServer::start().await;
+        let t = HttpTransport::new(Origin::parse(&server.uri()).unwrap()).unwrap();
+        for (route, n) in [("query", 16_000_u64), ("claim", 20_000)] {
+            let ids: Vec<BlobId> = (0..n)
+                .map(|i| {
+                    let mut id = [0; 32];
+                    id[..8].copy_from_slice(&i.to_be_bytes());
+                    BlobId(id)
+                })
+                .collect();
+            let request = serde_json::to_vec(&BlobIds { ids: ids.clone() }).unwrap();
+            let mut laid_out = Vec::new();
+            CompleteBlobs { complete: ids }
+                .serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut laid_out,
+                    serde_json::ser::PrettyFormatter::with_indent(b"    "),
+                ))
+                .unwrap();
+            let answer = String::from_utf8(laid_out)
+                .unwrap()
+                .replace('\n', "\r\n")
+                .into_bytes();
+            assert!(answer.len() > JSON_LIMIT, "{route}: {}", answer.len());
+            let target = format!("/v1/libraries/{LIBRARY}/blobs/{route}");
+            Mock::given(method("POST"))
+                .and(path(target.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(answer.clone()))
+                .mount(&server)
                 .await;
-            assert!(too_large(past));
+            let read = t.send(post(target, request)).await.unwrap();
+            assert_eq!(read.body, answer, "{route}");
         }
     }
 

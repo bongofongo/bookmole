@@ -1348,14 +1348,13 @@ impl Engine {
                 .purge_step(&mut conn, u64::MAX, from.as_ref(), PURGE_ROWS)
                 .await
                 .map_err(kernel_error)?;
-            fongo_sync_client::note_files(
+            super::note_files(
                 &mut conn,
                 identity.credentials.library_id(),
                 &purged.files,
                 now(),
             )
-            .await
-            .map_err(engine_error)?;
+            .await?;
             cleared |= purged.cleared > 0;
             match purged.next {
                 Some(next) => from = Some(next),
