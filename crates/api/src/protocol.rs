@@ -53,8 +53,9 @@ pub enum Request {
     /// else by its `id`, and is new only when neither finds one. To edit a stored book, send back
     /// the `BookDto` the API answered with its `id` and `created_at` as they came: once a book
     /// goes, a new book may take its id, and then only a record with the new book's `created_at`
-    /// is saved into it; any other record of that id is saved as a new book. Send no `id` for a
-    /// new book.
+    /// is saved into it. A record of a book that sync has since joined to another is saved into
+    /// the book it became; any other record of an id that went is saved as a new book. Send no
+    /// `id` for a new book.
     SaveBook {
         book: BookDto,
     },

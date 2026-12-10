@@ -384,6 +384,7 @@ pub(crate) async fn repair(
     touched: &[Touched],
     vault: Option<&Path>,
 ) -> Result<Repaired> {
+    super::books::ids_gone_by_sync(conn, touched).await?;
     // A fold that arrived may have joined the two ends of a tie another device was writing.
     if touched
         .iter()
