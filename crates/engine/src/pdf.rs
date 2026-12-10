@@ -128,7 +128,7 @@ impl PdfEvidence {
 /// (a font with no map to Unicode, a page over a cap) is no evidence, not an error.
 pub fn pdf_evidence(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
     let doc = preview::load_untrusted(path)?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evidence_of(&doc))).map_err(|_| {
+    crate::crash::catch(|| evidence_of(&doc)).map_err(|_| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
     })
 }
@@ -350,14 +350,18 @@ fn heading_of(lines: &[TextLine]) -> Option<String> {
 
 struct TextFont<'a> {
     encoding: Option<lopdf::Encoding<'a>>,
-    widths: Option<Widths>,
+    /// The font's widths, and what one unit of them is in units of its size.
+    widths: Option<(Widths, f64)>,
 }
 
-/// Fonts read once per file, keyed by the font dictionary's address.
+/// Fonts read once per file, keyed by the font dictionary's address, at most
+/// [`preview::MAX_FILE_FONTS`] of them.
 #[derive(Default)]
 struct TextFonts<'a> {
     fonts: Vec<TextFont<'a>>,
     by_dict: HashMap<usize, usize>,
+    /// The one font every font past the cap is read as: one whose text is not known.
+    past_cap: Option<usize>,
 }
 
 impl<'a> TextFonts<'a> {
@@ -365,6 +369,16 @@ impl<'a> TextFonts<'a> {
         let key = dict as *const Dictionary as usize;
         if let Some(&i) = self.by_dict.get(&key) {
             return i;
+        }
+        if self.by_dict.len() >= preview::MAX_FILE_FONTS {
+            let fonts = &mut self.fonts;
+            return *self.past_cap.get_or_insert_with(|| {
+                fonts.push(TextFont {
+                    encoding: None,
+                    widths: None,
+                });
+                fonts.len() - 1
+            });
         }
         let composite = dict
             .get(b"Subtype")
@@ -388,7 +402,7 @@ impl<'a> TextFonts<'a> {
         let widths = if composite {
             None
         } else {
-            preview::font_widths(doc, dict)
+            preview::font_widths(doc, dict).zip(preview::width_scale(doc, dict))
         };
         self.fonts.push(TextFont { encoding, widths });
         self.by_dict.insert(key, self.fonts.len() - 1);
@@ -488,8 +502,8 @@ fn decode_run(font: Option<&TextFont<'_>>, bytes: &[u8], size: f64) -> Option<(S
     let text = Document::decode_text(font.encoding.as_ref()?, bytes).ok()?;
     let chars = text.chars().count();
     let em = match &font.widths {
-        Some(w) if chars == bytes.len() => {
-            bytes.iter().map(|c| w.of(u32::from(*c))).sum::<f64>() / 1000.0
+        Some((w, scale)) if chars == bytes.len() => {
+            bytes.iter().map(|c| w.of(u32::from(*c))).sum::<f64>() * scale
         }
         // Unknown widths: half an em a character, enough to tell a gap from a continuation.
         _ => 0.5 * chars as f64,
@@ -549,8 +563,11 @@ impl<'a> TextSink<'a> for LineSink<'a, '_> {
     }
 
     fn show(&mut self, bytes: &[u8], gs: &Gs, tm: &mut Mat) {
-        if let Some((text, adv)) = decode_run(gs.font.map(|i| &self.fonts.fonts[i]), bytes, gs.size)
-        {
+        if let Some((text, adv)) = decode_run(
+            gs.font.and_then(|i| self.fonts.fonts.get(i)),
+            bytes,
+            gs.size,
+        ) {
             show(&mut self.lines, tm, gs.ctm, gs.size, &text, adv);
         }
     }
@@ -563,7 +580,7 @@ impl<'a> TextSink<'a> for LineSink<'a, '_> {
         for item in items.iter().take(MAX_RUN_PARTS) {
             match item {
                 Object::String(b, _) => {
-                    match decode_run(gs.font.map(|i| &self.fonts.fonts[i]), b, gs.size) {
+                    match decode_run(gs.font.and_then(|i| self.fonts.fonts.get(i)), b, gs.size) {
                         Some((t, w)) => {
                             text.push_str(&t);
                             adv += w;

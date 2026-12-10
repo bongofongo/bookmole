@@ -929,7 +929,10 @@ fn setup_terminal(meter: perf::Meter) -> Result<(CountedTerminal, render3d::Caps
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        // A file the engine failed to read is reported and the program goes on.
+        if !bookmole::crash::caught_here() {
+            restore_terminal();
+        }
         previous(info);
     }));
     let counted = perf::CountingWriter::new(stdout(), meter, perf::ByteClass::Text);

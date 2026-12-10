@@ -8,7 +8,7 @@ use crate::preview::{Budget, MAX_FONT_BYTES, deref, number};
 
 /// Tokens read after `/Encoding`; a table of 256 codes takes about a thousand.
 const MAX_ENCODING_TOKENS: usize = 4096;
-const MAX_GLYPH_NAME_BYTES: usize = 64;
+pub(crate) const MAX_GLYPH_NAME_BYTES: usize = 64;
 
 /// What a font's own program says its codes are.
 pub(crate) enum BuiltIn {

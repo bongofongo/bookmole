@@ -1733,6 +1733,182 @@ fn an_encoding_is_read_exactly_or_its_codes_are_left_unread() {
     );
 }
 
+/// A map to Unicode for one-byte codes, with `entries` as `<code> <unicode>` pairs.
+fn one_byte_map(entries: &[(&str, &str)]) -> String {
+    let pairs: String = entries
+        .iter()
+        .map(|(c, u)| format!("<{c}> <{u}> "))
+        .collect();
+    synthetic_stream(
+        "",
+        &format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+             /CMapName /Body def /CMapType 2 def \
+             1 begincodespacerange <00> <FF> endcodespacerange \
+             {} beginbfchar {pairs}endbfchar \
+             endcmap CMapName currentdict /CMap defineresource pop end end",
+            entries.len()
+        ),
+    )
+}
+
+/// A simple font's map to Unicode is read before the encoding it names, which reads the codes
+/// the map leaves out, and all of them where the map cannot be read.
+#[test]
+fn a_map_to_unicode_is_read_before_the_encoding_a_font_names() {
+    let font = simple_font("/Encoding /WinAnsiEncoding /ToUnicode 6 0 R");
+    let map = one_byte_map(&[("41", "0414"), ("66", "0444")]);
+    assert_eq!(
+        two_lines_in(&[font.clone(), map]),
+        [some("ДBCD фg"), some("CD фg")]
+    );
+    let garbage = synthetic_stream("", "garbage, not a map");
+    assert_eq!(
+        two_lines_in(&[font, garbage]),
+        [some("ABCD fg"), some("CD fg")]
+    );
+}
+
+/// A font that reads a code as a control, a mark that turns text around or a private character
+/// says nothing a reader could read: the line with it states no words.
+#[test]
+fn a_code_read_as_no_readable_character_leaves_its_line_without_words() {
+    for read_as in ["0000", "001B", "202E", "2066", "E000", "FFFD"] {
+        let map = one_byte_map(&[
+            ("41", read_as),
+            ("42", "0042"),
+            ("43", "0043"),
+            ("44", "0044"),
+            ("20", "0020"),
+            ("66", "0066"),
+            ("67", "0067"),
+        ]);
+        assert_eq!(
+            two_lines_in(&[simple_font("/ToUnicode 6 0 R"), map]),
+            [None, some("CD fg")],
+            "{read_as}"
+        );
+    }
+}
+
+/// With no encoding named, only a Type 1 font with no program in the file, which is one of the
+/// standard fonts, reads in the standard order. A TrueType font's codes are its program's.
+/// `/Differences` with no base, over a program that is in the file and not read here, say only
+/// the codes they name.
+#[test]
+fn the_standard_order_is_taken_only_where_the_format_says_so() {
+    assert_eq!(
+        two_lines_in(&[simple_font("")]),
+        [some("ABCD fg"), some("CD fg")]
+    );
+    let truetype = simple_font("").replace("/Type1", "/TrueType");
+    assert_eq!(two_lines_in(&[truetype]), [None, None]);
+    let embedded = [
+        simple_font(
+            "/FontDescriptor 6 0 R /Encoding << /Differences [67 /C /D 32 /space 102 /f /g] >>",
+        )
+        .replace("/Type1", "/TrueType"),
+        "<< /Type /FontDescriptor /FontName /Body /Flags 32 /FontFile2 7 0 R >>".to_string(),
+        synthetic_stream("", "not a program this reader reads"),
+    ];
+    assert_eq!(two_lines_in(&embedded), [None, some("CD fg")]);
+    // With no program in the file, they lie over the standard order, as the format says.
+    let unembedded =
+        simple_font("/Encoding << /Differences [65 /B] >>").replace("/Type1", "/TrueType");
+    assert_eq!(
+        two_lines_in(&[unembedded]),
+        [some("BBCD fg"), some("CD fg")]
+    );
+}
+
+/// A Type 3 font's glyphs are as wide as its own matrix makes them, so a mark over the second
+/// of two letters reads it.
+#[test]
+fn a_type3_font_s_glyphs_are_as_wide_as_its_matrix_makes_them() {
+    let widths = "60 ".repeat(35);
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] \
+         /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << >> \
+         /Encoding << /Type /Encoding /Differences [32 /space 65 /A /B] >> \
+         /FirstChar 32 /LastChar 66 /Widths [{widths}] >>"
+    );
+    // A runs from 72 to 79.2, the space to 86.4, B to 93.6.
+    let got = words_under(
+        "BT /F1 12 Tf 72 700 Td (A B) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        std::slice::from_ref(&font),
+        &[over(60.0, 80.0, 700.0), over(85.0, 100.0, 700.0)],
+    );
+    assert_eq!(got, [some("A"), some("B")]);
+    let slanted = font.replace("[0.01 0 0 0.01 0 0]", "[0.01 0 0.002 0.01 0 0]");
+    let got = words_under(
+        "BT /F1 12 Tf 72 700 Td (A B) Tj ET",
+        "/Font << /F1 5 0 R >>",
+        &[slanted],
+        &[over(60.0, 100.0, 700.0)],
+    );
+    assert_eq!(got, [None]);
+}
+
+/// A later reading that cannot state a mark's words says nothing of them: the words read
+/// before are kept while the rest of the mark is refreshed, and words read again replace them.
+#[tokio::test]
+async fn a_rescan_that_reads_no_words_keeps_the_words_read_before() {
+    let (tmp, e) = engine().await;
+    let s = e.storage();
+    let book = seed_book(&e, "Middlemarch").await;
+    let pdf = |text: &str, encoding: &str, note: &str| {
+        synthetic_typeset_pdf(
+            &format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET"),
+            "/Font << /F1 5 0 R >>",
+            &[simple_font(&format!("/Encoding /{encoding}"))],
+            &[format!("{} /Contents ({note})", over(60.0, 300.0, 700.0))],
+        )
+    };
+    let read = || async {
+        let rows = s
+            .imported_highlights(book, HighlightOrigin::Preview)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        (r.text.clone(), r.text_unavailable, r.origin_note.clone())
+    };
+    let p = write(
+        tmp.path(),
+        "a.pdf",
+        &pdf("ABCD fg", "WinAnsiEncoding", "first"),
+    );
+    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!(
+        read().await,
+        ("ABCD fg".into(), false, Some("first".into()))
+    );
+
+    write(
+        tmp.path(),
+        "a.pdf",
+        &pdf("ABCD fg", "FooEncoding", "second"),
+    );
+    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!((sum.inserted, sum.updated), (0, 1));
+    assert_eq!(
+        read().await,
+        ("ABCD fg".into(), false, Some("second".into()))
+    );
+    let again = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!((again.updated, again.unchanged), (0, 1));
+
+    write(
+        tmp.path(),
+        "a.pdf",
+        &pdf("CD fg", "WinAnsiEncoding", "second"),
+    );
+    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    assert_eq!(sum.updated, 1);
+    assert_eq!(read().await, ("CD fg".into(), false, Some("second".into())));
+}
+
 /// A font whose own codes are symbols says nothing by having no encoding, and its
 /// `/Differences` say only what they name.
 #[test]

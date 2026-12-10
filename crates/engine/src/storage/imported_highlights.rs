@@ -292,12 +292,17 @@ const ATTACHED_SQL: &str = "(EXISTS (SELECT 1 FROM notes n WHERE n.highlight_id 
 
 /// Parameters: ?1 row id, ?2 text, ?3 text_unavailable, ?4 origin_note, ?5 colour, ?6 chapter,
 /// ?7 page, ?8 pos_kind, ?9 pos0, ?10 pos1, ?11 stamp, ?12 page label, ?13 mark. Shared by the
-/// refresh and its dry run.
-const SOURCE_FIELDS_DIFFER: &str = "(text IS NOT ?2 OR text_unavailable IS NOT ?3
+/// refresh and its dry run. A source that could not read a mark's words this time says nothing
+/// of them, so words already held are kept ([`KEEPS_WORDS`]).
+const SOURCE_FIELDS_DIFFER: &str = "(((text IS NOT ?2 OR text_unavailable IS NOT ?3)
+            AND NOT (?3 = 1 AND text_unavailable = 0 AND text != ''))
         OR origin_note IS NOT ?4 OR last_seen_origin_note IS NOT ?4 OR color IS NOT ?5
         OR chapter IS NOT ?6 OR page IS NOT ?7 OR pos_kind IS NOT ?8 OR pos0 IS NOT ?9
         OR pos1 IS NOT ?10 OR ko_datetime IS NOT ?11 OR page_label IS NOT ?12
         OR mark IS NOT ?13)";
+
+/// The row holds words and the source has none for it this time: the words stay.
+const KEEPS_WORDS: &str = "(?3 = 1 AND text_unavailable = 0 AND text != '')";
 
 fn check_origin(origin: HighlightOrigin) -> Result<()> {
     match origin {
@@ -709,7 +714,9 @@ async fn refresh_imported_row(
     // `IS NOT`, not `!=`: a note deleted in the source (NULL vs 'x') must count as a change.
     let sql = format!(
         "UPDATE highlights
-            SET text = ?2, text_unavailable = ?3, origin_note = ?4, last_seen_origin_note = ?4,
+            SET text = CASE WHEN {KEEPS_WORDS} THEN text ELSE ?2 END,
+                text_unavailable = CASE WHEN {KEEPS_WORDS} THEN 0 ELSE ?3 END,
+                origin_note = ?4, last_seen_origin_note = ?4,
                 color = ?5, chapter = ?6, page = ?7, pos_kind = ?8, pos0 = ?9, pos1 = ?10,
                 ko_datetime = ?11, page_label = ?12, mark = ?13
           WHERE id = ?1 AND {SOURCE_FIELDS_DIFFER}"
