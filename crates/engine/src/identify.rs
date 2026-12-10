@@ -750,6 +750,34 @@ pub(crate) enum Landing {
     Nowhere,
     /// The reader gave this book the record's identifier, and its title is not the record's.
     Apart(i64),
+    /// This book holds one of the record's ISBNs, and its title is one the reader gave it that
+    /// is not the record's ([`reader_titled_otherwise`]): the record is offered to it, never
+    /// written onto it unasked.
+    Titled(i64),
+}
+
+/// Whether the reader gave `book` its title and the record's title is not one with it: the
+/// record has none, or the two do not name one work by [`titles_agree_as`], the comparison
+/// that decides whether a record's title is borne out by an item's anywhere in identifying.
+async fn reader_titled_otherwise(
+    storage: &crate::storage::Storage,
+    book: &Book,
+    record_title: Option<&str>,
+    drop_subtitle: bool,
+) -> Result<bool> {
+    let Some(id) = book.id else {
+        return Ok(false);
+    };
+    let readers = storage
+        .field_provenance(id)
+        .await?
+        .iter()
+        .any(|c| c.field == "title" && c.source == Source::User.as_str());
+    let agrees = matches!(
+        (book.title.as_deref(), record_title),
+        (Some(h), Some(t)) if titles_agree_as(h, t, drop_subtitle)
+    );
+    Ok(readers && !agrees)
 }
 
 /// What writing a record did.
@@ -921,7 +949,9 @@ impl Engine {
     /// provider's record gave the identifier takes the record whatever the reader has since
     /// titled it; any other holder takes it only where its title agrees with the record's. A
     /// book the reader gave the identifier under another title keeps it, and the record lands on
-    /// none ([`Landing::Apart`]): nothing of the reader's is overwritten.
+    /// none ([`Landing::Apart`]): nothing of the reader's is overwritten. A book holding one of
+    /// its ISBNs under a title the reader gave it that is not the record's is
+    /// [`Landing::Titled`]: the record is offered to it rather than written onto it.
     pub(crate) async fn landing(
         &self,
         record: &ItemRecord,
@@ -964,6 +994,9 @@ impl Engine {
                 && Some(id) != except
                 && !self.storage.is_removed(id).await?
             {
+                if reader_titled_otherwise(&self.storage, &book, theirs, drop_subtitle).await? {
+                    return Ok(Landing::Titled(id));
+                }
                 return Ok(Landing::On(id));
             }
         }
@@ -1232,7 +1265,7 @@ impl Engine {
     /// by its ISBNs.
     pub async fn shelf_of_item(&self, record: &ItemRecord) -> Result<Option<i64>> {
         match self.landing(record, None, true).await? {
-            Landing::On(id) => Ok(Some(id)),
+            Landing::On(id) | Landing::Titled(id) => Ok(Some(id)),
             Landing::Apart(_) => Ok(None),
             Landing::Nowhere => self.shelf_of(&record.book).await,
         }
@@ -1243,13 +1276,31 @@ impl Engine {
     /// [`Engine::save_book_unrecorded`] makes one. Its identifiers are linked and join the books
     /// holding them where a join may be made, its details written, each field stamped with its
     /// provider. Saving it twice makes one book. A record whose own identifiers are not one
-    /// record's is refused ([`ItemRecord::check_own_identifiers`]).
+    /// record's is refused ([`ItemRecord::check_own_identifiers`]). Where a book holds one of its
+    /// ISBNs under a title the reader gave it that is not the record's ([`Landing::Titled`]),
+    /// nothing is written: the record is offered to that book, to accept or dismiss, and that
+    /// book is returned as it was; one dismissed stays dismissed.
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
         record.check_own_identifiers()?;
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
         let written = match self.landing(record, None, true).await? {
             Landing::On(home) => self.write_record(record, Some(home), None).await?,
+            Landing::Titled(home) => {
+                self.storage
+                    .suggest_for_item(
+                        home,
+                        record.provider.as_str(),
+                        &record.key,
+                        &encode(record)?,
+                    )
+                    .await?;
+                return self
+                    .storage
+                    .get_book(home)
+                    .await?
+                    .ok_or_else(|| EngineError::NotFound(format!("book id {home}")));
+            }
             Landing::Nowhere | Landing::Apart(_) => {
                 self.write_record(record, None, Some(first_copy)).await?
             }
