@@ -748,6 +748,22 @@ impl Receiver {
     }
 }
 
+/// Notes files for the kernel in a transaction that takes the write lock when it begins: the
+/// kernel begins its own deferred, which fails at once while another connection writes.
+pub(crate) async fn note_files(
+    conn: &mut SqliteConnection,
+    library: fongo_sync_client::protocol::LibraryId,
+    changes: &fongo_sync_client::sqlite::FileChanges,
+    at: u64,
+) -> Result<()> {
+    let mut tx = crate::storage::begin::write_on(conn).await?;
+    fongo_sync_client::note_files(&mut tx, library, changes, at)
+        .await
+        .map_err(session::engine_error)?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Applies `changes` (none, to retry held rows and collect local writes) and brings up to date
 /// what this device derives from the rows that wrote, so no read sees a remote row without it.
 /// With `give_way`, rows here that lose a clash with a held row are given up

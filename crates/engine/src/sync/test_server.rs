@@ -360,6 +360,29 @@ impl TestServer {
         self.with(|s| s.horizon = horizon);
     }
 
+    /// Adds `n` removed devices to every library; the length of a library's device list as JSON.
+    pub fn pad_devices(&self, n: usize) -> usize {
+        self.with(|s| {
+            let mut listed = 0;
+            for library in s.libraries.values_mut() {
+                for _ in 0..n {
+                    let key = fongo_sync_client::protocol::generate_signing_key()
+                        .unwrap()
+                        .verifying_key();
+                    let mut removed = record(key, None, None);
+                    removed.removed = true;
+                    library.devices.push(removed);
+                }
+                listed = serde_json::to_vec(&Devices {
+                    devices: library.devices.clone(),
+                })
+                .unwrap()
+                .len();
+            }
+            listed
+        })
+    }
+
     /// Devices every library lists, recovery keys left out.
     pub fn devices(&self) -> usize {
         self.with(|s| {

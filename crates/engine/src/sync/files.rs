@@ -749,14 +749,13 @@ impl Engine {
         let mut changes = fongo_sync_client::sqlite::FileChanges::default();
         changes.automatic.clone_from(&lost);
         let mut conn = self.storage.pool().acquire().await?;
-        fongo_sync_client::note_files(
+        super::note_files(
             &mut conn,
             identity.credentials.library_id(),
             &changes,
             now(),
         )
-        .await
-        .map_err(engine_error)?;
+        .await?;
         Ok(lost)
     }
 

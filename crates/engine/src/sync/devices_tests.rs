@@ -12,6 +12,54 @@ use crate::{
 
 const TOKEN: &str = "bme1.a-token-the-operator-issued";
 
+/// A device list longer than the bound of any other short answer comes back over HTTP from each
+/// device route: read, answered to a device that joins, and to a removal.
+#[tokio::test]
+async fn a_long_device_list_comes_back_from_every_device_route_over_http() {
+    use super::http::{HttpTransport, Origin};
+
+    let server = TestServer::default();
+    server.max_devices(64);
+    server.offer_removal(true);
+    let http = server.serve().unwrap();
+    let origin = Origin::parse(&http.url()).unwrap();
+    let transport = || HttpTransport::new(origin.clone()).unwrap();
+    let (a, b, c) = (device().await, device().await, device().await);
+    let code = a
+        .engine
+        .create_sync_library_via(origin.clone(), "Study", &transport())
+        .await
+        .unwrap();
+    b.engine
+        .join_sync_library_via(origin.clone(), code.as_str(), "Reading chair", &transport())
+        .await
+        .unwrap();
+    let listed = server.pad_devices(15_000);
+    assert!(listed > 1 << 20, "{listed} bytes");
+
+    let identity = a.engine.syncing().await.unwrap();
+    let list = a
+        .engine
+        .sync_devices_via(&identity, &transport())
+        .await
+        .unwrap();
+    assert!(list.devices.len() >= 15_002, "{}", list.devices.len());
+    c.engine
+        .join_sync_library_via(origin.clone(), code.as_str(), "Kitchen", &transport())
+        .await
+        .unwrap();
+    let on_b = b.engine.syncing().await.unwrap();
+    a.engine
+        .remove_sync_device_via(
+            &identity,
+            &on_b.credentials.device_id().to_hex(),
+            &transport(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.devices(), 15_003);
+}
+
 async fn devices(d: &Device, server: &TestServer) -> SyncDevices {
     let identity = d.engine.syncing().await.unwrap();
     d.engine.sync_devices_via(&identity, server).await.unwrap()

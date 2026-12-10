@@ -101,6 +101,33 @@ async fn a_book_saved_with_its_first_copy_waits_for_another_writer() {
     assert_eq!(s.copies_for_book(id).await.unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_noted_for_the_kernel_wait_for_another_writer() {
+    use fongo_sync_client::protocol::{ContentHash, FileRef, LibraryId};
+    use fongo_sync_client::sqlite::FileChanges;
+
+    let (_dir, url, s) = file_storage().await;
+    let library = LibraryId([7; 16]);
+    let file = |n: u8| {
+        let mut changes = FileChanges::default();
+        changes.automatic.push(FileRef {
+            hash: ContentHash([n; 32]),
+            size: 10,
+        });
+        changes
+    };
+    let mut conn = s.pool().acquire().await.unwrap();
+    crate::sync::note_files(&mut conn, library, &file(1), 1)
+        .await
+        .unwrap();
+    waits(
+        &url,
+        "files noted",
+        crate::sync::note_files(&mut conn, library, &file(2), 2),
+    )
+    .await;
+}
+
 /// Holds every connection of the pool once each is back in it, so the next write opens a new one.
 /// A connection that has not used a search index yet, as each the pool opens, connects the index
 /// at its first statement on a table the index follows, and the index reads its settings then.
