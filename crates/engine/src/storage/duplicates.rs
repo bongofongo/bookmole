@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 
@@ -719,7 +720,7 @@ impl Storage {
             "book_id"
         };
         // Immediate: a read before the write would otherwise fail at once on a sync's lock.
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let rows: Vec<(i64, i64)> = sqlx::query_as(&format!(
             "SELECT id, {book} FROM {table} WHERE id IN (SELECT value FROM json_each(?))"
         ))

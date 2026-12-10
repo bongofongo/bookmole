@@ -5,6 +5,7 @@
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 
@@ -109,7 +110,7 @@ impl Storage {
                 "a scale needs min < max and a positive step (got {min}..{max} step {step})"
             )));
         }
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let existing: Option<i64> =
             sqlx::query_scalar("SELECT id FROM rating_scales WHERE name = ?")
                 .bind(name)

@@ -11,6 +11,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 
 use super::annotation_alternatives::holds_reader_text;
+use super::begin;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
@@ -189,7 +190,7 @@ impl Storage {
         }
         let mut waiting = None;
         let tx = loop {
-            match self.pool().begin_with("BEGIN IMMEDIATE").await {
+            match begin::write(self.pool()).await {
                 Ok(tx) => break tx,
                 Err(e) if super::sqlx_busy(&e) => {
                     waiting.get_or_insert_with(|| {

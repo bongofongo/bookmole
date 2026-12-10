@@ -3,6 +3,7 @@
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::{Source, Storage, now_unix};
 use crate::error::{EngineError, Result};
 use crate::identifiers;
@@ -108,7 +109,7 @@ impl Storage {
         value: &str,
         source: Source,
     ) -> Result<Vec<(&'static str, String)>> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let linked = link_in(&mut tx, book_id, scheme, value, source).await?;
         tx.commit().await?;
         Ok(linked)
@@ -243,7 +244,7 @@ impl Storage {
         titles: &[String],
     ) -> Result<()> {
         let titles = serde_json::to_string(titles)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         for c in candidates {
             sqlx::query(
                 "INSERT INTO item_candidates (book_id, scheme, value, found_in, titles)

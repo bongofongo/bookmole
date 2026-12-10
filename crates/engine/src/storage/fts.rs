@@ -5,6 +5,7 @@
 
 use sqlx::Row;
 
+use super::begin;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
 use super::notes::{NOTE_COLUMNS, qualified, row_to_note};
 use super::{Highlight, NoteRecord, Storage};
@@ -245,7 +246,7 @@ impl Storage {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::read(self.pool()).await?;
         sqlx::query(
             "CREATE VIRTUAL TABLE IF NOT EXISTS temp.text_probe
              USING fts5(body, tokenize='porter unicode61')",

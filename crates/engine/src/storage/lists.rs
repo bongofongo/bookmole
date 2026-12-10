@@ -5,6 +5,7 @@
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::books::{BOOK_COLUMNS, BOOK_FROM, row_to_book};
 use super::{Storage, in_library_sql, now_unix};
 use crate::book::Book;
@@ -426,7 +427,7 @@ impl Storage {
         book_id: i64,
         note: Option<&str>,
     ) -> Result<ListEntry> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         list_exists(&mut tx, list_id).await?;
         book_exists(&mut tx, book_id).await?;
         if let Some(existing) = Self::get_entry(&mut tx, list_id, book_id).await? {
@@ -456,7 +457,7 @@ impl Storage {
     }
 
     pub(crate) async fn remove_from_list(&self, list_id: i64, book_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         list_exists(&mut tx, list_id).await?;
         book_exists(&mut tx, book_id).await?;
         let done = sqlx::query("DELETE FROM book_list_entries WHERE list_id = ? AND book_id = ?")
@@ -473,7 +474,7 @@ impl Storage {
 
     /// `to` is clamped to the last place; the book must be on the list.
     pub(crate) async fn move_in_list(&self, list_id: i64, book_id: i64, to: usize) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         list_exists(&mut tx, list_id).await?;
         let mut ids = entry_order(&mut tx, list_id).await?;
         let Some(from) = ids.iter().position(|b| *b == book_id) else {
@@ -509,7 +510,7 @@ impl Storage {
         book_id: i64,
         note: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         list_exists(&mut tx, list_id).await?;
         let done =
             sqlx::query("UPDATE book_list_entries SET note = ? WHERE list_id = ? AND book_id = ?")
@@ -654,7 +655,7 @@ impl Storage {
         }
         let name = self.shelf_name(tag).await?;
         let now = now_unix();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO book_lists (name, source, source_ref, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?) RETURNING id",

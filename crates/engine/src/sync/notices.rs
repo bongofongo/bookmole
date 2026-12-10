@@ -14,6 +14,7 @@ use crate::Engine;
 use crate::error::Result;
 use crate::note_files::UnwrittenReason;
 use crate::storage::Storage;
+use crate::storage::begin;
 
 /// The most notices kept of each kind; older ones go first. Per kind, so a sync that finds
 /// many conflicts never pushes out a copied data directory.
@@ -316,7 +317,7 @@ impl Storage {
         let mut conn = self.pool().acquire().await?;
         let tellings = tellings(&mut conn, outcome).await?;
         drop(conn);
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         if only_while_syncing && !super::installed(&mut tx).await? {
             return Ok(None);
         }
@@ -406,7 +407,7 @@ impl Storage {
     }
 
     pub(crate) async fn forget_sync_notices(&self) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query("DELETE FROM sync_notices")
             .execute(&mut *tx)
             .await?;
@@ -526,7 +527,7 @@ impl Engine {
     /// Stops telling these notices as they were shown. One told again since (a greater
     /// `rev`) stays, as does one kept no longer, which is not an error.
     pub async fn mark_sync_notices_seen(&self, shown: &[SyncNoticeMark]) -> Result<()> {
-        let mut tx = self.storage.pool().begin().await?;
+        let mut tx = begin::write(self.storage.pool()).await?;
         for m in shown {
             sqlx::query("DELETE FROM sync_notices WHERE id = ? AND rev = ?")
                 .bind(m.id)

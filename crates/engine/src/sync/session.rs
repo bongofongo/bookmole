@@ -21,7 +21,7 @@ use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, 
 use super::{Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
-use crate::storage::{sqlite_busy, sqlx_busy};
+use crate::storage::{begin, sqlite_busy, sqlx_busy};
 
 /// Why sync could not do what was asked. None carries a secret or an address with a query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1130,7 +1130,7 @@ impl Engine {
     /// Drops the kernel's tables and triggers, every one, the client's state among them.
     async fn uninstall(&self) -> Result<()> {
         let mut conn = self.storage.pool().acquire().await?;
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+        let mut tx = begin::write_on(&mut conn).await.map_err(db_error)?;
         replica()?.uninstall(&mut tx).await.map_err(kernel_error)?;
         tx.commit().await.map_err(db_error)
     }
@@ -1779,7 +1779,7 @@ pub(super) async fn prepare(
 ) -> std::result::Result<Collected, ClientError> {
     let app = |e: EngineError| ClientError::Application(Box::new(e));
     let rows = receiver.collect_rows();
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin::write_on(&mut *conn).await?;
     if !super::installed(&mut tx).await.map_err(app)? {
         return Err(app(SyncError::Off.into()));
     }
@@ -1863,7 +1863,7 @@ async fn install_step(
     #[cfg(not(test))]
     let rows = receiver.collect_rows();
     let began = std::time::Instant::now();
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin::write_on(&mut *conn).await?;
     let (collected, timing, _) = step_and_repair(
         &mut tx,
         replica,

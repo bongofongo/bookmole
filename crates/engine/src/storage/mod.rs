@@ -1,4 +1,5 @@
 mod annotation_alternatives;
+pub(crate) mod begin;
 mod book_files;
 mod book_search;
 mod books;
@@ -36,6 +37,8 @@ mod settings;
 mod sidecar_seen;
 mod store_files;
 pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
+#[cfg(test)]
+mod cancel_tests;
 #[cfg(test)]
 mod save_by_id_tests;
 pub(crate) mod synced;
@@ -187,7 +190,7 @@ impl Storage {
         let in_memory = db_url.contains(":memory:");
         let file = (!in_memory).then(|| opts.get_filename().to_path_buf());
         let max = if in_memory { 1 } else { 5 };
-        let pool = SqlitePoolOptions::new()
+        let pool = pool_options()
             .max_connections(max)
             .connect_with(opts)
             .await?;
@@ -234,10 +237,7 @@ impl Storage {
     /// collected, which an open of a file does.
     pub(crate) async fn from_image(image: &[u8]) -> Result<Storage> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await?;
+        let pool = pool_options().max_connections(1).connect_with(opts).await?;
         let copy = sqlx::sqlite::SqliteOwnedBuf::try_from(image)?;
         pool.acquire().await?.deserialize(None, copy, false).await?;
         Ok(Storage {
@@ -246,6 +246,39 @@ impl Storage {
             imports: std::sync::Arc::default(),
         })
     }
+}
+
+/// The options every pool of the engine's starts from: a connection that comes back to its pool
+/// inside a transaction is rolled back before it is handed out again, or closed.
+pub(crate) fn pool_options() -> SqlitePoolOptions {
+    SqlitePoolOptions::new().after_release(|conn, _| Box::pin(settle_released(conn)))
+}
+
+/// Ends a transaction no `Transaction` will end, and says to close the connection where that may
+/// have failed. sqlx 0.8 leaves one when a begin is dropped after its `BEGIN` ran and before it
+/// returned: the connection then holds the write lock, or a stale snapshot, while it waits in the
+/// pool, and every begin on it fails.
+async fn settle_released(conn: &mut SqliteConnection) -> std::result::Result<bool, sqlx::Error> {
+    use sqlx::TransactionManager;
+    use sqlx::sqlite::SqliteTransactionManager;
+
+    // Runs what the connection still has queued, such as the rollback a dropped `Transaction`
+    // asked for, so that only a transaction nothing will end is left.
+    conn.ping().await?;
+    let begun = SqliteTransactionManager::get_transaction_depth(conn) > 0;
+    while SqliteTransactionManager::get_transaction_depth(conn) > 0 {
+        SqliteTransactionManager::rollback(conn).await?;
+    }
+    if begun {
+        tracing::debug!("a connection came back to its pool inside a begun transaction");
+    }
+    // sqlx counts only the transactions it began, not one a statement such as a savepoint began.
+    match sqlx::query("ROLLBACK").execute(&mut *conn).await {
+        Ok(_) => tracing::warn!("a connection came back to its pool inside a transaction"),
+        Err(sqlx::Error::Database(e)) if e.message().contains("no transaction is active") => {}
+        Err(_) => return Ok(false),
+    }
+    Ok(true)
 }
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -536,7 +569,7 @@ async fn collect_all(
     vault: Option<&std::path::Path>,
 ) -> Result<()> {
     loop {
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write_on(&mut *conn).await?;
         let (collected, _, _) = crate::sync::step_and_repair(
             &mut tx,
             replica,
@@ -576,7 +609,7 @@ pub(crate) async fn settle_capture(
     vault: Option<&std::path::Path>,
 ) -> Result<()> {
     let replica = crate::sync::replica()?;
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = begin::write_on(&mut *conn).await?;
     if !crate::sync::installed(&mut tx).await? {
         return Ok(());
     }

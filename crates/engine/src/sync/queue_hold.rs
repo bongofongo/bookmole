@@ -22,10 +22,10 @@
 //! upload's lease takes the row as it is; neither keeps anything of the hold's.
 
 use fongo_sync_client::protocol::{FileRef, LibraryId};
-use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
 
 use crate::error::{EngineError, Result};
+use crate::storage::begin;
 
 /// How every hold's owner begins.
 pub(crate) const PREFIX: &[u8] = b"bookmole-store-hold:";
@@ -85,7 +85,7 @@ impl Hold {
         now: u64,
     ) -> Result<usize> {
         let table = queue.table();
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write_on(&mut *conn).await?;
         if files.is_empty() || !exists(&mut tx, table).await? {
             return Ok(0);
         }

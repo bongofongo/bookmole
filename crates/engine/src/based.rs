@@ -4,6 +4,7 @@
 
 use crate::Engine;
 use crate::error::{EngineError, Result};
+use crate::storage::begin;
 use sqlx::SqliteConnection;
 
 use crate::notebook::{parts_of, refuse_marker};
@@ -155,7 +156,7 @@ impl Engine {
         make: impl FnOnce(&str) -> Result<String>,
     ) -> Result<String> {
         let file = self.owned_note_file(note).await?;
-        let mut tx = self.storage.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.storage.pool()).await?;
         let content = std::fs::read_to_string(&file)?;
         let standing = Standing::read(&mut tx, note.id, &content).await?;
         let was = standing

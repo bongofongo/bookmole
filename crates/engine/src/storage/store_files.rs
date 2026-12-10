@@ -5,6 +5,7 @@
 use fongo_sync_client::protocol::{ContentHash, FileRef};
 use sqlx::Row;
 
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 use crate::store_path;
@@ -165,7 +166,7 @@ impl Storage {
     /// nothing. Returns the row as it now stands.
     pub(crate) async fn set_file_home(&self, home: FileHome) -> Result<FileHomeRow> {
         let now = now_unix();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query(
             "INSERT INTO file_home (id, home, updated_at) VALUES (1, 'calibre', ?)
              ON CONFLICT (id) DO NOTHING",
@@ -237,7 +238,7 @@ impl Storage {
         rel_path: &str,
         copied_from: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
             .bind(file_id)
             .execute(&mut *tx)
@@ -392,7 +393,7 @@ impl Storage {
         file_id: i64,
         arrival: &Arrival<'_>,
     ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query("DELETE FROM store_file_places WHERE file_id = ?")
             .bind(file_id)
             .execute(&mut *tx)
@@ -488,7 +489,7 @@ impl Storage {
         file: &NewStoreFile<'_>,
         arrival: &Arrival<'_>,
     ) -> Result<i64> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO store_files
                 (book_id, format, sha256, size, original_name, added_at, content)
@@ -523,7 +524,7 @@ impl Storage {
 
     /// The file is now at its pending path.
     pub(crate) async fn finish_store_move(&self, file_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let pending: Option<String> =
             sqlx::query_scalar("SELECT pending_path FROM store_file_places WHERE file_id = ?")
                 .bind(file_id)
@@ -577,7 +578,7 @@ impl Storage {
         rel_path: &str,
     ) -> Result<i64> {
         let now = now_unix();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO store_files (book_id, format, sha256, size, added_at, unreferenced_since)
              VALUES (NULL, ?, ?, ?, ?, ?) RETURNING id",

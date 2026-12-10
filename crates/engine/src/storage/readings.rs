@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::books::{BOOK_COLUMNS, BOOK_FROM, bind_all, book_current_join, row_to_book};
 use super::duplicates::DuplicateKind;
 use super::query::{Predicate, ReadingFilter, ReadingQuery};
@@ -878,7 +879,7 @@ impl Storage {
             ));
         }
         // Immediate: a read before the write would otherwise fail at once on a sync's lock.
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let books: Vec<(i64, i64)> =
             sqlx::query_as("SELECT id, book_id FROM readings WHERE id IN (?1, ?2)")
                 .bind(keep)

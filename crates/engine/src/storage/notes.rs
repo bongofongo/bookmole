@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use sqlx::Row;
 use time::OffsetDateTime;
 
+use super::begin;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
 use super::{Highlight, Storage, now_unix};
 use crate::error::{EngineError, Result};
@@ -505,7 +506,7 @@ impl Storage {
                 "a note's file is not a markdown file inside the vault".into(),
             ));
         }
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let key = path_key(file_path);
         if groups(&mut tx, &[key.clone()].into())
             .await?
@@ -550,7 +551,7 @@ impl Storage {
     }
 
     pub async fn set_note_links(&self, note_id: i64, title: &str, links: &[String]) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         // Replaced, not merged: a link deleted from the body must leave the graph.
         sqlx::query("DELETE FROM note_links WHERE from_note = ?")
             .bind(note_id)
@@ -562,7 +563,7 @@ impl Storage {
     }
 
     pub async fn refresh_note_body(&self, note_id: i64, title: &str, body: &str) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         reindex(&mut tx, note_id, title, body).await?;
         tx.commit().await?;
         Ok(())
@@ -577,7 +578,7 @@ impl Storage {
         body: &str,
         links: &[String],
     ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         reindex_note_in(&mut tx, note_id, title, body, links).await?;
         tx.commit().await?;
         Ok(())
@@ -635,7 +636,7 @@ impl Storage {
     /// Deletes a note and its index entry; a note that shared its file with this one and now
     /// owns it is indexed.
     pub async fn delete_note(&self, note_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let path: Option<String> = sqlx::query_scalar("SELECT file_path FROM notes WHERE id = ?")
             .bind(note_id)
             .fetch_optional(&mut *tx)
