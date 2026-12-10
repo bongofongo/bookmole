@@ -655,8 +655,9 @@ pub(crate) async fn import_parsed(
     };
     report.book_id = Some(book_id);
     report.copy_id = kindle_copy(storage, book_id).await?;
-    let (inserted, updated, unchanged) =
+    let (inserted, updated, unchanged, unstored) =
         store_highlights(storage, book_id, report.copy_id, highlights, report.dry_run).await?;
+    report.summary.unparsed += unstored;
     report.summary.inserted = inserted;
     report.summary.updated = updated;
     report.summary.unchanged = unchanged;
