@@ -590,6 +590,43 @@ pub fn find_sidecars(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// The one sidecar `path` names: the file itself, or the only sidecar directly inside the
+/// directory, a book's `.sdr`. Books whose files share a name share an `.sdr`, so a directory
+/// holding more than one sidecar names none of them.
+pub fn one_sidecar(path: &Path) -> Result<PathBuf> {
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let p = entry?.path();
+        if p.is_file() && is_sidecar_file(&p) {
+            found.push(p);
+        }
+    }
+    found.sort();
+    match <[PathBuf; 1]>::try_from(found) {
+        Ok([one]) => Ok(one),
+        Err(found) if found.is_empty() => Err(EngineError::InvalidInput(format!(
+            "{} holds no KOReader sidecar (a metadata.<ext>.lua file)",
+            path.display()
+        ))),
+        Err(found) => {
+            let names: Vec<String> = found
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            Err(EngineError::InvalidInput(format!(
+                "{} holds a sidecar for each of {} books ({}); name the one you mean",
+                path.display(),
+                found.len(),
+                names.join(", ")
+            )))
+        }
+    }
+}
+
 fn collect_sidecars(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     collect_sidecars_at(path, out, 0)
 }
