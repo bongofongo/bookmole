@@ -133,6 +133,8 @@ use crate::error::Result;
 /// install or another process can hold the lock between its steps for a second or more, and
 /// several writers waiting for the same gap can each miss a few.
 pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Ids sent in one query that reads many books' rows at once.
+pub(crate) const IDS_PER_QUERY: usize = 10_000;
 
 /// Whether SQLite answered `code` because another connection held what it needed.
 pub(crate) fn sqlite_busy(code: i32) -> bool {

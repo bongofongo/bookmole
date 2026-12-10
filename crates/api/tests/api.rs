@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use bookmole::{Engine, EngineConfig};
 use bookmole_api::{
-    Api, ApiError, BookDto, BookFilterDto, BookQueryDto, CopyFormDto, DayRangeDto, EntryShowDto,
-    EntrySortDto, ErrorCode, GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, ListSortDto,
-    MomentKindDto, NewCopyDto, NewNoteDto, NoteKindDto, Outcome, ReadingFilterDto, ReadingQueryDto,
-    ReadingStateDto, Request, Response, SearchHitDto, SearchSourceDto, ShapeSourceDto,
-    StatusFilterDto, TenureDto,
+    Api, ApiError, BibliographyFormatDto, BookDto, BookFilterDto, BookQueryDto, CopyFormDto,
+    DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, GraphEdgeKindDto, GraphScopeDto,
+    LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto, NewNoteDto, NoteKindDto, Outcome,
+    ReadingFilterDto, ReadingQueryDto, ReadingStateDto, Request, Response, SearchHitDto,
+    SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
 };
 
 /// The `TempDir` is returned so the vault outlives the test body.
@@ -5750,6 +5750,120 @@ async fn highlight_positions_say_where_each_mark_sits() {
         .dispatch(Request::HighlightPositions { book_id: 9999 })
         .await
         .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+/// A marked PDF's passages are exported as Markdown citing the page the document prints, and
+/// the bibliography of what the Markdown cites resolves its key, as a `.bib` and as CSL-JSON.
+/// A key the reader gives replaces the made one in both. The typed methods and `dispatch` agree.
+#[tokio::test]
+async fn quotes_and_a_bibliography_cite_a_book_by_one_key() {
+    let (api, tmp) = api().await;
+    use bookmole::preview::{SyntheticPage, synthetic_annotated_pdf_in_catalog};
+    let bytes = synthetic_annotated_pdf_in_catalog(
+        &[SyntheticPage {
+            lines: vec![(
+                72.0,
+                700.0,
+                1,
+                "Dorothea found the town provincial and kind".to_string(),
+            )],
+            annots: vec![
+                "/Subtype /Highlight /Rect [72 697 144 712] \
+                 /QuadPoints [72 712 144 712 72 697 144 697] /NM (nm-1)"
+                    .to_string(),
+            ],
+        }],
+        "/PageLabels << /Nums [0 << /S /D /St 194 >>] >>",
+    );
+    let path = tmp.path().join("marked.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let book = api.import_file(&path, true).await.unwrap().book_id.unwrap();
+
+    let quotes = match ok(api.dispatch(Request::ExportQuotes { book_id: book }).await) {
+        Response::Quotes(q) => q,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(quotes, api.export_quotes(book).await.unwrap());
+    assert_eq!(quotes.cited.len(), 1);
+    let key = quotes.cited[0].key.clone();
+    assert!(quotes.cited[0].generated);
+    // Which letters the quad's right side takes is the PDF reader's to say: the quote is the
+    // words it stored, exactly.
+    let marked = api.list_highlights(book).await.unwrap();
+    assert_eq!(marked.len(), 1);
+    assert!(
+        marked[0].text.starts_with("Dorothea f"),
+        "{}",
+        marked[0].text
+    );
+    assert!(
+        quotes
+            .markdown
+            .contains(&format!("> {}\n\n[@{key}, p. 194]\n", marked[0].text)),
+        "{}",
+        quotes.markdown
+    );
+    assert!(quotes.without_words.is_empty());
+
+    let ids: Vec<i64> = quotes.cited.iter().map(|k| k.book_id).collect();
+    let bib = match ok(api
+        .dispatch(Request::ExportBibliography {
+            format: BibliographyFormatDto::Biblatex,
+            book_ids: Some(ids.clone()),
+        })
+        .await)
+    {
+        Response::Bibliography(b) => b,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        bib,
+        api.export_bibliography(BibliographyFormatDto::Biblatex, Some(&ids))
+            .await
+            .unwrap()
+    );
+    assert_eq!(bib.keys, quotes.cited);
+    assert!(bib.text.contains(&format!("{{{key},\n")), "{}", bib.text);
+
+    api.set_item_field(book, "citation-key", "Brooke1871")
+        .await
+        .unwrap();
+    let other = seed(&api).await;
+    let whole = api
+        .export_bibliography(BibliographyFormatDto::CslJson, None)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&whole.text).unwrap();
+    let cited: Vec<&str> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cited, ["Brooke1871", "mandelstation"]);
+    assert_eq!(parsed[1]["type"], "book");
+    assert_eq!(parsed[1]["author"][0]["family"], "Mandel");
+    assert_eq!(
+        whole.keys.iter().map(|k| k.book_id).collect::<Vec<_>>(),
+        [book, other]
+    );
+    assert!(
+        api.export_quotes(book)
+            .await
+            .unwrap()
+            .markdown
+            .contains("[@Brooke1871, p. 194]")
+    );
+
+    assert!(
+        api.export_bibliography(BibliographyFormatDto::Biblatex, Some(&[9999]))
+            .await
+            .unwrap()
+            .keys
+            .is_empty()
+    );
+    let err = api.export_quotes(9999).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 }
 

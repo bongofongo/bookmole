@@ -168,8 +168,16 @@ pub async fn cite(engine: &Engine, note_id: i64, highlight_id: Option<i64>) -> R
     println!("#{note_id} “{}” cites:", note.title);
     for h in cited {
         let page = h.page.map(|p| format!("p.{p} ")).unwrap_or_default();
-        let chapter = h.chapter.map(|c| format!("[{c}] ")).unwrap_or_default();
-        println!("  hl#{:<5} {page}{chapter}“{}”", h.id, h.text);
+        let chapter = h
+            .chapter
+            .as_deref()
+            .map(|c| format!("[{c}] "))
+            .unwrap_or_default();
+        println!(
+            "  hl#{:<5} {page}{chapter}{}",
+            h.id,
+            render::highlight_words(&h)
+        );
     }
     Ok(())
 }

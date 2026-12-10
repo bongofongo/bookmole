@@ -7,6 +7,7 @@ mod based;
 pub mod book;
 pub mod book_store;
 pub mod calibre;
+pub mod cite;
 pub mod citekey;
 pub mod cloud_folder;
 pub mod config;
@@ -62,7 +63,7 @@ pub mod watch;
 pub mod wireless;
 mod xmlscan;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -2816,6 +2817,140 @@ impl Engine {
             books.extend(self.storage.get_book(id).await?);
         }
         Ok(books)
+    }
+
+    /// What each of `ids` is cited from, in the order given, read together; ids of no book are
+    /// left out.
+    async fn cite_items(&self, ids: &[i64]) -> Result<Vec<cite::CiteItem>> {
+        let mut books: HashMap<i64, Book> = self
+            .storage
+            .books_by_ids(ids)
+            .await?
+            .into_iter()
+            .filter_map(|b| Some((b.id?, b)))
+            .collect();
+        let parts = self.storage.parts_among(ids).await?;
+        let mut ties: HashMap<i64, ItemPart> = HashMap::new();
+        for &id in ids.iter().filter(|id| parts.contains(id)) {
+            let mut wholes = self.storage.wholes_of(id).await?;
+            // A part of several wholes is cited as itself: nothing says which one is meant.
+            if let (Some(tie), true) = (wholes.pop(), wholes.is_empty()) {
+                ties.insert(id, tie);
+            }
+        }
+        let whole_ids: Vec<i64> = ties.values().map(|t| t.book_id).collect();
+        let wholes: HashMap<i64, Book> = self
+            .storage
+            .books_by_ids(&whole_ids)
+            .await?
+            .into_iter()
+            .filter_map(|b| Some((b.id?, b)))
+            .collect();
+        let read: Vec<i64> = ids.iter().chain(&whole_ids).copied().collect();
+        let mut fields = self.storage.item_fields_of(&read).await?;
+        let mut identifiers = self.storage.item_identifiers_of(ids).await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(book) = books.remove(id) else {
+                continue;
+            };
+            let whole = ties.remove(id).and_then(|tie| {
+                Some(cite::CiteWhole {
+                    book: wholes.get(&tie.book_id)?.clone(),
+                    fields: fields.get(&tie.book_id).cloned().unwrap_or_default(),
+                    locator: tie.locator,
+                })
+            });
+            out.push(cite::CiteItem {
+                book,
+                fields: fields.remove(id).unwrap_or_default(),
+                identifiers: identifiers.remove(id).unwrap_or_default(),
+                whole,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The key each item wanting the key one of `books` wants is cited by (every item where
+    /// `None`), as [`cite::assign_keys`] gives them, with ties between items alike in all else
+    /// broken by their ids in sync.
+    async fn cite_keys(
+        &self,
+        seeds: &mut [cite::KeySeed],
+        books: Option<&[i64]>,
+    ) -> Result<HashMap<i64, cite::CiteKey>> {
+        let tied = cite::tied(seeds, books);
+        if !tied.is_empty() {
+            let mut conn = self.storage.pool().acquire().await?;
+            let gids = crate::sync::book_gids(&mut conn, &tied).await?;
+            for seed in seeds.iter_mut() {
+                seed.gid = gids.get(&seed.book_id).cloned();
+            }
+        }
+        Ok(cite::assign_keys(seeds, books))
+    }
+
+    /// A bibliography of the books named, or of the whole library where none is named, in
+    /// `format`. Books in Recently deleted are left out, as are ids of no book. A book keeps the
+    /// key it holds; one with none is cited by a key made from its author, year and title. That
+    /// key is not stored: it changes when they do, and when an item wanting the same key is
+    /// added before it, removed for good, or given or relieved of that key. `bookmole citekey`
+    /// gives a book its key to keep.
+    pub async fn bibliography(
+        &self,
+        book_ids: Option<&[i64]>,
+        format: cite::BibliographyFormat,
+    ) -> Result<cite::Bibliography> {
+        let mut seeds = self.storage.cite_key_seeds().await?;
+        let live: HashSet<i64> = seeds
+            .iter()
+            .filter(|s| !s.removed)
+            .map(|s| s.book_id)
+            .collect();
+        let ids: Vec<i64> = match book_ids {
+            Some(ids) => ids.iter().copied().filter(|id| live.contains(id)).collect(),
+            None => seeds
+                .iter()
+                .filter(|s| !s.removed)
+                .map(|s| s.book_id)
+                .collect(),
+        };
+        let keys = self
+            .cite_keys(&mut seeds, book_ids.map(|_| ids.as_slice()))
+            .await?;
+        let items = self.cite_items(&ids).await?;
+        Ok(cite::bibliography(&items, &keys, format))
+    }
+
+    /// A book's marked passages as Markdown with Pandoc citations: each passage's words exactly,
+    /// the page as the document prints it, and what the reader wrote beside it. The keys cited
+    /// are the ones [`Engine::bibliography`] writes.
+    pub async fn quotes(&self, book_id: i64) -> Result<cite::Quotes> {
+        self.refuse_removed(book_id).await?;
+        let book = self
+            .storage
+            .get_book(book_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
+        let parts_of = self.storage.parts_of(book_id).await?;
+        let mut asked: Vec<i64> = parts_of.iter().map(|t| t.book_id).collect();
+        asked.push(book_id);
+        let mut seeds = self.storage.cite_key_seeds().await?;
+        let keys = self.cite_keys(&mut seeds, Some(&asked)).await?;
+        let key = keys
+            .get(&book_id)
+            .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
+        let parts: Vec<cite::CitePart> = parts_of
+            .into_iter()
+            .filter_map(|tie| {
+                Some(cite::CitePart {
+                    key: keys.get(&tie.book_id)?.clone(),
+                    locator: tie.locator,
+                })
+            })
+            .collect();
+        let highlights = self.storage.list_highlights(book_id).await?;
+        Ok(cite::quotes(&book, key, &parts, &highlights))
     }
 
     /// The parts of a book that are items of their own, in order; those in Recently deleted are

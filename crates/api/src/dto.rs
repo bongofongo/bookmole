@@ -10073,6 +10073,116 @@ impl From<bookmole::RelatedItem> for ItemPartDto {
     }
 }
 
+/// The format a bibliography is written in.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BibliographyFormatDto {
+    /// A `.bib` file as BibLaTeX and Pandoc read it.
+    Biblatex,
+    /// A CSL-JSON array.
+    CslJson,
+}
+
+impl From<BibliographyFormatDto> for bookmole::cite::BibliographyFormat {
+    fn from(f: BibliographyFormatDto) -> Self {
+        match f {
+            BibliographyFormatDto::Biblatex => bookmole::cite::BibliographyFormat::BibLatex,
+            BibliographyFormatDto::CslJson => bookmole::cite::BibliographyFormat::CslJson,
+        }
+    }
+}
+
+/// The key a book is cited by in an export.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiteKeyDto {
+    pub book_id: i64,
+    pub key: String,
+    /// The book holds no key: this one was made from its author, year and title.
+    pub generated: bool,
+    /// Another book holds or was given the same key, so one of them carries a number.
+    pub clashed: bool,
+}
+
+impl From<bookmole::cite::CiteKey> for CiteKeyDto {
+    fn from(k: bookmole::cite::CiteKey) -> Self {
+        let bookmole::cite::CiteKey {
+            book_id,
+            key,
+            generated,
+            clashed,
+        } = k;
+        CiteKeyDto {
+            book_id,
+            key,
+            generated,
+            clashed,
+        }
+    }
+}
+
+/// A bibliography as text, and the key of each book in it, in the order written.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibliographyDto {
+    pub text: String,
+    pub keys: Vec<CiteKeyDto>,
+}
+
+impl From<bookmole::cite::Bibliography> for BibliographyDto {
+    fn from(b: bookmole::cite::Bibliography) -> Self {
+        let bookmole::cite::Bibliography { text, keys } = b;
+        BibliographyDto {
+            text,
+            keys: keys.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// A book's marked passages as Markdown with Pandoc citations.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotesDto {
+    pub markdown: String,
+    /// The books the Markdown cites, first cited first: the book itself, and any part of it a
+    /// passage's page falls in. A bibliography of these ids resolves every citation.
+    pub cited: Vec<CiteKeyDto>,
+    /// The highlights left out because no words were read under them.
+    pub without_words: Vec<i64>,
+}
+
+impl From<bookmole::cite::Quotes> for QuotesDto {
+    fn from(q: bookmole::cite::Quotes) -> Self {
+        let bookmole::cite::Quotes {
+            markdown,
+            cited,
+            without_words,
+        } = q;
+        QuotesDto {
+            markdown,
+            cited: cited.into_iter().map(Into::into).collect(),
+            without_words,
+        }
+    }
+}
+
 /// A record a provider offered for an item whose file did not bear it out, not dismissed.
 #[cfg_attr(
     feature = "ts",

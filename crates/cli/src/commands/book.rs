@@ -407,7 +407,7 @@ fn print_highlight(h: &bookmole::Highlight, indent: &str) {
         .as_deref()
         .map(|c| format!("[{c}] "))
         .unwrap_or_default();
-    println!("{indent}{page}{chapter}“{}”", h.text);
+    println!("{indent}{page}{chapter}{}", render::highlight_words(h));
     if let Some(note) = &h.origin_note {
         println!("{indent}    ↳ {note}");
     }

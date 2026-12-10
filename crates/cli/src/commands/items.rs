@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use bookmole::cite::{BibliographyFormat, CiteKey};
 use bookmole::{
     Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, RelatedItem,
 };
@@ -400,6 +401,178 @@ pub async fn part(
         }
         if let (Some(was), None) = (before.position, position) {
             println!("  its place ({was}) is {gone}; add `--position {was}` to keep it");
+        }
+    }
+    Ok(())
+}
+
+/// `bib`: a bibliography of the books named, or of the whole library, printed or written.
+pub async fn bib(
+    engine: &Engine,
+    selectors: &[String],
+    csl: bool,
+    out: Option<&Path>,
+    force: bool,
+    quiet: bool,
+) -> Result<()> {
+    let mut ids = Vec::new();
+    for selector in selectors {
+        ids.extend(resolve_one(engine, selector).await?.id);
+    }
+    let format = if csl {
+        BibliographyFormat::CslJson
+    } else {
+        BibliographyFormat::BibLatex
+    };
+    let wanted = (!selectors.is_empty()).then_some(ids.as_slice());
+    let bibliography = engine.bibliography(wanted, format).await?;
+    if bibliography.keys.is_empty() {
+        if let Some(r) = engine.removed_books().await?.first() {
+            bail!(
+                "nothing to cite: every book is in Recently deleted. Bring one back with \
+                 `bookmole restore {}`, or see them all with `bookmole removed`",
+                r.book.id.unwrap_or_default()
+            );
+        }
+        bail!("nothing to cite: the library is empty. Add a book with `bookmole add`");
+    }
+    if !quiet {
+        warn_of_keys(&bibliography.keys);
+    }
+    match out {
+        Some(path) => {
+            write_new(path, &bibliography.text, force)?;
+            println!(
+                "wrote {} to {}",
+                plural(bibliography.keys.len(), "item"),
+                path.display()
+            );
+        }
+        None => write_data(&bibliography.text)?,
+    }
+    Ok(())
+}
+
+/// `quotes`: a book's highlights as Markdown with citations, and a .bib beside it if asked.
+pub async fn quotes(
+    engine: &Engine,
+    selector: &str,
+    bib: Option<&Path>,
+    force: bool,
+    quiet: bool,
+) -> Result<()> {
+    let book = resolve_one(engine, selector).await?;
+    let Some(id) = book.id else {
+        bail!("the book must be in the library");
+    };
+    let quotes = engine.quotes(id).await?;
+    if let Some(path) = bib {
+        let ids: Vec<i64> = quotes.cited.iter().map(|k| k.book_id).collect();
+        let bibliography = engine
+            .bibliography(Some(&ids), BibliographyFormat::BibLatex)
+            .await?;
+        write_new(path, &bibliography.text, force)?;
+    }
+    if !quiet {
+        warn_of_keys(&quotes.cited);
+        if !quotes.without_words.is_empty() {
+            eprintln!(
+                "warning: {} left out: no words could be read under {}",
+                plural(quotes.without_words.len(), "highlight"),
+                if quotes.without_words.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            );
+        }
+    }
+    write_data(&quotes.markdown)
+}
+
+/// A bibliography or quotes on stdout: data for a file or another program, so written byte for
+/// byte as `--out` writes it and not as the text this program prints to be read.
+fn write_data(text: &str) -> Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+fn warn_of_keys(keys: &[CiteKey]) {
+    for k in keys.iter().filter(|k| k.clashed) {
+        eprintln!(
+            "warning: #{} is cited as {} because another item has the same key; give it its \
+             own with `bookmole citekey {} KEY`",
+            k.book_id, k.key, k.book_id
+        );
+    }
+}
+
+/// Writes `text` to `path`, which must not be there unless `force`. The text is written to a
+/// file beside it first and then put in its place, so an interrupted write leaves what was
+/// there, and a file that appeared meanwhile is not overwritten without `force`.
+fn write_new(path: &Path, text: &str, force: bool) -> Result<()> {
+    use std::io::Write as _;
+    if path.is_dir() {
+        bail!("{} is a directory; name a file to write", path.display());
+    }
+    if !force && path.symlink_metadata().is_ok() {
+        bail!("{} is already there. Replace it: --force", path.display());
+    }
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::Builder::new()
+        .prefix(".bookmole-")
+        .tempfile_in(dir)
+        .map_err(|e| anyhow::anyhow!("could not write in {}: {e}", dir.display()))?;
+    temp.write_all(text.as_bytes())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+    if force {
+        temp.persist(path)
+            .map_err(|e| anyhow::anyhow!("could not write {}: {}", path.display(), e.error))?;
+    } else {
+        match temp.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("{} is already there. Replace it: --force", path.display())
+            }
+            Err(e) => bail!("could not write {}: {}", path.display(), e.error),
+        }
+    }
+    Ok(())
+}
+
+/// `citekey`: the key a book is cited by, shown or given.
+pub async fn citekey(engine: &Engine, selector: &str, key: Option<&str>) -> Result<()> {
+    let book = resolve_one(engine, selector).await?;
+    let Some(id) = book.id else {
+        bail!("the book must be in the library");
+    };
+    if let Some(key) = key {
+        engine
+            .set_item_field(id, bookmole::citekey::FIELD, key)
+            .await?;
+    }
+    match engine.citation_key(id).await? {
+        Some(key) => println!("#{id} {} is cited as @{key}", book.display_title()),
+        None => {
+            let made = engine
+                .bibliography(Some(&[id]), BibliographyFormat::BibLatex)
+                .await?;
+            match made.keys.first() {
+                Some(k) => println!(
+                    "#{id} {} has no citation key of its own; exports cite it as @{}. \
+                     Give it one: bookmole citekey {id} KEY",
+                    book.display_title(),
+                    k.key
+                ),
+                None => println!("#{id} {} has no citation key", book.display_title()),
+            }
         }
     }
     Ok(())

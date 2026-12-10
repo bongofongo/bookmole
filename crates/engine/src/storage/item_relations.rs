@@ -353,6 +353,22 @@ enum Ties {
 }
 
 impl Storage {
+    /// Those of `ids` that some tie names as a part of another item.
+    pub(crate) async fn parts_among(&self, ids: &[i64]) -> Result<std::collections::HashSet<i64>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in ids.chunks(super::IDS_PER_QUERY) {
+            let found: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT book_id FROM item_relations
+                  WHERE relation = 'part-of' AND book_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(serde_json::to_string(chunk)?)
+            .fetch_all(self.pool())
+            .await?;
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
     /// `source` says `part` is a part of `whole`, at `position` among its parts and at `locator`
     /// in it, where known: its own statement, beside any other source's. Said by the reader, it
     /// also ends the reader's taking back of the tie. Returns whether anything was written;
