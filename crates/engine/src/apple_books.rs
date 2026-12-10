@@ -857,11 +857,19 @@ async fn import_asset(
     let copy_id = copy_for_asset(storage, book_id, asset_id, store_bought, file.as_ref()).await?;
     entry.copy_id = copy_id;
 
-    for a in anns.iter().filter(|a| !a.deleted) {
-        let Verdict::Highlight(h) = verdict(a, copy_id) else {
-            continue;
-        };
-        match storage.upsert_imported_highlight(book_id, &h).await {
+    let highlights: Vec<_> = anns
+        .iter()
+        .filter(|a| !a.deleted)
+        .filter_map(|a| match verdict(a, copy_id) {
+            Verdict::Highlight(h) => Some(*h),
+            _ => None,
+        })
+        .collect();
+    for answer in storage
+        .upsert_imported_highlights(book_id, &highlights)
+        .await?
+    {
+        match answer {
             Ok(ImportedOutcome::Inserted(_)) => summary.inserted += 1,
             Ok(ImportedOutcome::Updated(_)) => summary.updated += 1,
             Ok(ImportedOutcome::Unchanged(_)) => summary.unchanged += 1,

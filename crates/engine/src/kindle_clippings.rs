@@ -740,13 +740,30 @@ pub(crate) async fn store_highlights(
     dry_run: bool,
 ) -> Result<(usize, usize, usize)> {
     let (mut inserted, mut updated, mut unchanged) = (0, 0, 0);
-    for mut h in highlights {
-        h.copy_id = copy_id;
-        let outcome = if dry_run {
-            storage.preview_imported_highlight(book_id, &h).await?
-        } else {
-            Some(storage.upsert_imported_highlight(book_id, &h).await?)
-        };
+    let highlights: Vec<_> = highlights
+        .into_iter()
+        .map(|mut h| {
+            h.copy_id = copy_id;
+            h
+        })
+        .collect();
+    let outcomes = if dry_run {
+        let mut outcomes = Vec::with_capacity(highlights.len());
+        for h in &highlights {
+            outcomes.push(storage.preview_imported_highlight(book_id, h).await?);
+        }
+        outcomes
+    } else {
+        let mut outcomes = Vec::with_capacity(highlights.len());
+        for answer in storage
+            .upsert_imported_highlights(book_id, &highlights)
+            .await?
+        {
+            outcomes.push(Some(answer?));
+        }
+        outcomes
+    };
+    for outcome in outcomes {
         match outcome {
             None | Some(ImportedOutcome::Inserted(_)) => inserted += 1,
             Some(ImportedOutcome::Updated(_)) => updated += 1,

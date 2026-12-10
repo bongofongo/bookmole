@@ -1368,8 +1368,12 @@ pub async fn import_pdf_annotations(
     let scan_complete = scan.is_complete();
 
     let mut seen: HashSet<i64> = HashSet::new();
-    for h in highlights_of(&scan, copy_id) {
-        let outcome = match storage.upsert_imported_highlight(book_id, &h).await {
+    let highlights = highlights_of(&scan, copy_id);
+    for answer in storage
+        .upsert_imported_highlights(book_id, &highlights)
+        .await?
+    {
+        let outcome = match answer {
             Ok(o) => o,
             // Every slot for this key is held by other copies' rows, so it cannot be stored; `unparsed` counts
             // it.
@@ -1416,6 +1420,7 @@ pub async fn import_pdf_annotations(
     }
     if let Some(copy) = copy_id.filter(|_| removable && complete) {
         let mut kept = 0usize;
+        let mut dropped = Vec::new();
         for row in storage
             .imported_highlights(book_id, HighlightOrigin::Preview)
             .await?
@@ -1425,10 +1430,12 @@ pub async fn import_pdf_annotations(
             }
             if storage.imported_highlight_kept(row.id).await? {
                 kept += 1;
-            } else if storage.remove_imported_highlight_row(row.id).await? {
-                summary.removed += 1;
+            } else {
+                dropped.push(row.id);
             }
         }
+        let removed = storage.remove_imported_highlight_rows(&dropped).await?;
+        summary.removed += removed.into_iter().filter(|&r| r).count();
         if kept > 0 {
             summary
                 .diagnostics
