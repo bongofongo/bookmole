@@ -1080,119 +1080,140 @@ async fn indexed(d: &Device, words: &str) -> usize {
         .len()
 }
 
-#[tokio::test]
-async fn notes_that_are_one_file_have_one_owner_whatever_order_they_arrive_in() {
-    let orders = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-    for order in orders {
-        let server = TestServer::default();
-        let (a, b) = (device().await, device().await);
-        let code = create(&a, &server).await;
-        join(&b, &server, &code).await;
-        let mut last = SyncOutcome::default();
-        for &i in &order {
-            let (path, words) = ONE_FILE[i];
-            raw_note(&a, path, words).await;
-            sync(&a, &server).await;
-            last = sync(&b, &server).await;
-        }
-        let owner_b = b
-            .engine
-            .storage()
-            .note_by_path(ONE_FILE[1].0)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut others_b = Vec::new();
-        for i in [0, 2] {
-            others_b.push(
-                b.engine
-                    .storage()
-                    .note_by_path(ONE_FILE[i].0)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-        let mut expected: Vec<i64> = others_b.iter().map(|n| n.id).collect();
-        expected.sort_unstable();
-        assert_eq!(last.refused_notes, expected, "order {order:?}");
-        assert_eq!(
-            (
-                indexed(&b, "alpha").await,
-                indexed(&b, "beta").await,
-                indexed(&b, "gamma").await
-            ),
-            (0, 1, 0),
-            "order {order:?}"
-        );
-        let on_a = sync(&a, &server).await;
-        assert_eq!(on_a.refused_notes.len(), 2, "order {order:?}");
-
-        let file = b.engine.note_path(&owner_b).unwrap();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "beta\n").unwrap();
-        for other in &others_b {
-            assert!(
-                b.engine
-                    .update_note_body(other, "overwritten")
-                    .await
-                    .is_err()
-            );
-        }
-        b.engine.delete_note(&others_b[1]).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "beta\n");
-        assert!(matches!(
+/// Notes that are one file have one owner whatever order they arrive in: one test for each of
+/// the six orders, so that each runs within the time a test is given on a busy machine.
+async fn notes_that_are_one_file_have_one_owner_arriving_in(order: [usize; 3]) {
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    join(&b, &server, &code).await;
+    let mut last = SyncOutcome::default();
+    for &i in &order {
+        let (path, words) = ONE_FILE[i];
+        raw_note(&a, path, words).await;
+        sync(&a, &server).await;
+        last = sync(&b, &server).await;
+    }
+    let owner_b = b
+        .engine
+        .storage()
+        .note_by_path(ONE_FILE[1].0)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut others_b = Vec::new();
+    for i in [0, 2] {
+        others_b.push(
             b.engine
                 .storage()
-                .insert_note(
-                    NewNoteMeta {
-                        book_id: None,
-                        reading_id: None,
-                        highlight_id: None,
-                        page: None,
-                        location: None,
-                        file_path: "Notes/E\u{301}.MD",
-                        title: "Prelude",
-                        kind: "note",
-                    },
-                    "",
-                    &[],
-                )
-                .await,
-            Err(EngineError::InvalidInput(_))
-        ));
-
-        // Deleting the owner hands the file to the next, everywhere.
-        let owner_a = a
-            .engine
-            .storage()
-            .note_by_path(ONE_FILE[1].0)
-            .await
-            .unwrap()
-            .unwrap();
-        a.engine.delete_note(&owner_a).await.unwrap();
-        assert_eq!(
-            indexed(&a, "alpha").await,
-            1,
-            "the next note was not handed the file"
-        );
-        converge(&[&a, &b], &server).await;
-        for d in [&a, &b] {
-            assert_eq!(indexed(d, "alpha").await, 1, "order {order:?}");
-            assert_eq!(indexed(d, "beta").await + indexed(d, "gamma").await, 0);
-        }
-        assert!(
-            sync(&b, &server).await.refused_notes.is_empty(),
-            "order {order:?}"
+                .note_by_path(ONE_FILE[i].0)
+                .await
+                .unwrap()
+                .unwrap(),
         );
     }
+    let mut expected: Vec<i64> = others_b.iter().map(|n| n.id).collect();
+    expected.sort_unstable();
+    assert_eq!(last.refused_notes, expected, "order {order:?}");
+    assert_eq!(
+        (
+            indexed(&b, "alpha").await,
+            indexed(&b, "beta").await,
+            indexed(&b, "gamma").await
+        ),
+        (0, 1, 0),
+        "order {order:?}"
+    );
+    let on_a = sync(&a, &server).await;
+    assert_eq!(on_a.refused_notes.len(), 2, "order {order:?}");
+
+    let file = b.engine.note_path(&owner_b).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "beta\n").unwrap();
+    for other in &others_b {
+        assert!(
+            b.engine
+                .update_note_body(other, "overwritten")
+                .await
+                .is_err()
+        );
+    }
+    b.engine.delete_note(&others_b[1]).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "beta\n");
+    assert!(matches!(
+        b.engine
+            .storage()
+            .insert_note(
+                NewNoteMeta {
+                    book_id: None,
+                    reading_id: None,
+                    highlight_id: None,
+                    page: None,
+                    location: None,
+                    file_path: "Notes/E\u{301}.MD",
+                    title: "Prelude",
+                    kind: "note",
+                },
+                "",
+                &[],
+            )
+            .await,
+        Err(EngineError::InvalidInput(_))
+    ));
+
+    // Deleting the owner hands the file to the next, everywhere.
+    let owner_a = a
+        .engine
+        .storage()
+        .note_by_path(ONE_FILE[1].0)
+        .await
+        .unwrap()
+        .unwrap();
+    a.engine.delete_note(&owner_a).await.unwrap();
+    assert_eq!(
+        indexed(&a, "alpha").await,
+        1,
+        "the next note was not handed the file"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(indexed(d, "alpha").await, 1, "order {order:?}");
+        assert_eq!(indexed(d, "beta").await + indexed(d, "gamma").await, 0);
+    }
+    assert!(
+        sync(&b, &server).await.refused_notes.is_empty(),
+        "order {order:?}"
+    );
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_012() {
+    notes_that_are_one_file_have_one_owner_arriving_in([0, 1, 2]).await;
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_021() {
+    notes_that_are_one_file_have_one_owner_arriving_in([0, 2, 1]).await;
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_102() {
+    notes_that_are_one_file_have_one_owner_arriving_in([1, 0, 2]).await;
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_120() {
+    notes_that_are_one_file_have_one_owner_arriving_in([1, 2, 0]).await;
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_201() {
+    notes_that_are_one_file_have_one_owner_arriving_in([2, 0, 1]).await;
+}
+
+#[tokio::test]
+async fn notes_that_are_one_file_have_one_owner_arriving_in_order_210() {
+    notes_that_are_one_file_have_one_owner_arriving_in([2, 1, 0]).await;
 }
 
 #[tokio::test]
@@ -3817,7 +3838,12 @@ async fn a_note_held_for_its_size_is_listed_after_a_sync_of_several_rounds() {
     .await
     .unwrap();
     sync(&a, &server).await;
-    server.repeat_last(2_100);
+    // One call reads at most 1,000 pages of the test server's two envelopes, so this pull takes
+    // two. Unreadable envelopes are refused without being opened, which keeps the second cheap.
+    server.repeat_last(100);
+    for _ in 0..2_000 {
+        server.append_raw(&[0; 8]);
+    }
     let book = add_book(&b, "Middlemarch").await;
     add_note(&b, Some(book), "Middlemarch/prelude.md", &too_long()).await;
     join(&b, &server, &code).await;
