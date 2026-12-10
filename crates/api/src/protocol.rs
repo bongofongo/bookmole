@@ -1331,9 +1331,12 @@ pub enum Request {
     /// `AllStoredFiles` with the whole store in one order: every file with a problem (`missing`,
     /// then `damaged`, then `differs`), then the rest, each group by record, and `limit` files
     /// from `offset` of that order, a negative `limit` being every file. So a problem is on the
-    /// first pages wherever its record is, and pages never repeat or skip a file while nothing
-    /// changes on disk. Each page looks at every recorded file's size on disk and reads no
-    /// file's contents. Answered with `StoredFiles`.
+    /// first pages wherever its record is. Each page is cut from the order as it stands when it
+    /// is asked for: pages never repeat or skip a file while the records and the files on disk
+    /// stay as they are, but a file found missing or put back, recorded or forgotten, or whose
+    /// book goes to Recently deleted between two pages moves the files after it, and one can
+    /// then be listed twice or not at all. Each page looks at every recorded file's size on disk
+    /// and reads no file's contents. Answered with `StoredFiles`.
     StoredFilesProblemsFirst {
         limit: i64,
         #[serde(default)]
