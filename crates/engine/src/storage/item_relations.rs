@@ -15,7 +15,7 @@
 //! refuse both; reads never follow a tie twice.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use sqlx::{Row, SqliteConnection};
@@ -50,8 +50,8 @@ pub struct ItemPart {
 }
 
 /// A provider's tie that is not shown, since it closes a ring with the reader's ties, and that a
-/// tie the reader asked for would close a ring through. Nothing lists it; the reader taking it
-/// back lets the asked tie be made.
+/// tie the reader asked for would close a ring through. Nothing lists it; where `alone`, the
+/// reader taking it back lets the asked tie be made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiddenTie {
     /// The part, as the provider states it.
@@ -64,14 +64,23 @@ pub struct HiddenTie {
     pub whole_title: String,
     /// The provider whose statement it is: of several, the one first in `PRECEDENCE`.
     pub provider: String,
+    /// Whether taking this tie back is enough by itself, nothing else changing meanwhile. Where
+    /// no one hidden tie is, this is one of those in the way.
+    pub alone: bool,
 }
 
 impl fmt::Display for HiddenTie {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let then = if self.alone {
+            "Taking that tie back lets this one be made"
+        } else {
+            "Other ties that are not shown stand in the way too, so taking that one back is not \
+             enough by itself"
+        };
         write!(
             f,
             "that would close a ring through a tie {} states, which is not shown: book id {} \
-             ({}) as a part of book id {} ({}). Taking that tie back lets this one be made",
+             ({}) as a part of book id {} ({}). {then}",
             self.provider, self.part, self.part_title, self.whole, self.whole_title
         )
     }
@@ -295,6 +304,13 @@ enum Walk {
     TooFar,
 }
 
+/// Which way a walk goes: up to the items an item is a part of, or down to its parts.
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    Up,
+    Down,
+}
+
 /// Which ties a walk follows.
 #[derive(Debug, Clone, Copy)]
 enum Ties {
@@ -365,7 +381,7 @@ impl Storage {
                     && closing(&mut tx, whole, &[part]).await?.is_empty());
             !shown
         } else {
-            !(has(PART_OF, true) || has(PART_OF, false) || taken_back)
+            !(has(PART_OF, false) || taken_back)
         };
         if walk {
             let ring = || {
@@ -383,7 +399,7 @@ impl Storage {
                 Walk::Apart => {}
                 Walk::TooFar => return Err(far()),
                 Walk::Reaches if by_reader => {
-                    return Err(match hidden_on_the_way(&mut tx, whole, part).await? {
+                    return Err(match in_the_way(&mut tx, whole, part).await? {
                         Some(tie) => EngineError::TiedThroughHidden(tie),
                         None => ring(),
                     });
@@ -531,14 +547,19 @@ impl Storage {
     }
 }
 
-/// The items met walking up from `from` through the items it is a part of, `from` among them,
-/// each once however the ties run; `None` where that is more than [`MAX_WALK`]. Which items are
-/// met, and whether there are too many, is the same on every device that holds the same rows.
+/// The items met walking `way` from `from`, `from` among them, each once however the ties run;
+/// `None` where that is more than [`MAX_WALK`]. Which items are met, and whether there are too
+/// many, is the same on every device that holds the same rows.
 async fn walked(
     conn: &mut SqliteConnection,
     from: i64,
+    way: Way,
     ties: Ties,
 ) -> Result<Option<HashSet<i64>>> {
+    let (near, far) = match way {
+        Way::Up => ("book_id", "other_id"),
+        Way::Down => ("other_id", "book_id"),
+    };
     let whose = match ties {
         Ties::Standing => "",
         Ties::Providers => "AND r.source != 'user'",
@@ -547,7 +568,7 @@ async fn walked(
         "WITH RECURSIVE met(id) AS (
              SELECT ?1
              UNION
-             SELECT r.other_id FROM item_relations r JOIN met ON r.book_id = met.id
+             SELECT r.{far} FROM item_relations r JOIN met ON r.{near} = met.id
               WHERE {STANDS} {whose}
              LIMIT ?2)
          SELECT id FROM met"
@@ -562,7 +583,7 @@ async fn walked(
 /// Whether a walk from `from` up through the items it is a part of comes to `to`. Ties the
 /// reader took back are not walked.
 async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64, ties: Ties) -> Result<Walk> {
-    Ok(match walked(conn, from, ties).await? {
+    Ok(match walked(conn, from, Way::Up, ties).await? {
         None => Walk::TooFar,
         Some(met) if met.contains(&to) => Walk::Reaches,
         Some(_) => Walk::Apart,
@@ -575,14 +596,14 @@ async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64, ties: Ties) ->
 /// refused where it is written, shows where it arrives; so does any tie where the walk meets more
 /// than [`MAX_WALK`] items.
 async fn closing(conn: &mut SqliteConnection, whole: i64, parts: &[i64]) -> Result<HashSet<i64>> {
-    let Some(met) = walked(conn, whole, Ties::Standing).await? else {
+    let Some(met) = walked(conn, whole, Way::Up, Ties::Standing).await? else {
         return Ok(HashSet::new());
     };
     let ringed: Vec<i64> = parts.iter().copied().filter(|p| met.contains(p)).collect();
     if ringed.is_empty() {
         return Ok(HashSet::new());
     }
-    let Some(by_providers) = walked(conn, whole, Ties::Providers).await? else {
+    let Some(by_providers) = walked(conn, whole, Way::Up, Ties::Providers).await? else {
         return Ok(HashSet::new());
     };
     Ok(ringed
@@ -591,61 +612,135 @@ async fn closing(conn: &mut SqliteConnection, whole: i64, parts: &[i64]) -> Resu
         .collect())
 }
 
-/// The provider's tie, not shown, met first on a way up from `from` to `to` through the ties that
-/// stand, where a pair the reader ties is gone up by the reader's tie.
-async fn hidden_on_the_way(
-    conn: &mut SqliteConnection,
+/// A tie on the ways up from one item to another.
+struct OnTheWay {
+    part: i64,
+    whole: i64,
+    /// `None` where the reader states it, else the provider first in `PRECEDENCE` of those that do.
+    provider: Option<String>,
+    hidden: bool,
+}
+
+/// Whether `ties`, but those `left_out`, lead up from `from` to `to`. `by_part` holds the index
+/// of each tie under its part.
+fn leads(
+    ties: &[OnTheWay],
+    by_part: &HashMap<i64, Vec<usize>>,
     from: i64,
     to: i64,
-) -> Result<Option<HiddenTie>> {
-    // Each item met, with the item below it on the way and whose tie joins the two.
-    let mut came: HashMap<i64, (i64, String)> = HashMap::new();
+    left_out: impl Fn(usize) -> bool,
+) -> bool {
     let mut seen = HashSet::from([from]);
-    let mut next = VecDeque::from([from]);
-    'walk: while let Some(at) = next.pop_front() {
-        let wholes: Vec<(i64, String)> = sqlx::query_as(&format!(
-            "SELECT r.other_id, r.source FROM item_relations r WHERE r.book_id = ? AND {STANDS}
-              ORDER BY r.other_id, {}, r.source",
-            rank("r.source")
-        ))
-        .bind(at)
-        .fetch_all(&mut *conn)
-        .await?;
-        for (whole, source) in wholes {
-            if !seen.insert(whole) {
-                continue;
+    let mut next = vec![from];
+    while let Some(at) = next.pop() {
+        for &i in by_part.get(&at).map(Vec::as_slice).unwrap_or_default() {
+            let whole = ties[i].whole;
+            if !left_out(i) && seen.insert(whole) {
+                if whole == to {
+                    return true;
+                }
+                next.push(whole);
             }
-            if seen.len() > MAX_WALK {
-                return Ok(None);
-            }
-            came.insert(whole, (at, source));
-            if whole == to {
-                break 'walk;
-            }
-            next.push_back(whole);
         }
     }
-    let mut way = Vec::new();
-    let mut at = to;
-    for _ in 0..MAX_WALK {
-        let Some((below, source)) = came.remove(&at) else {
-            break;
-        };
-        way.push((below, at, source));
-        at = below;
+    false
+}
+
+/// Where the ties that stand lead up from `from` to `to` and those shown do not by themselves,
+/// a provider's tie on the way that is not shown: one whose taking back alone leaves no way, where
+/// one does, else the first. `None` where the shown ties lead there, or the ways are more than
+/// [`MAX_WALK`] items or ties.
+async fn in_the_way(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<Option<HiddenTie>> {
+    if walked(conn, from, Way::Up, Ties::Standing).await?.is_none()
+        || walked(conn, to, Way::Down, Ties::Standing).await?.is_none()
+    {
+        return Ok(None);
     }
-    for (part, whole, source) in way.into_iter().rev() {
-        if source != USER && !closing(conn, whole, &[part]).await?.is_empty() {
-            return Ok(Some(HiddenTie {
-                part,
-                part_title: title_of(conn, part).await?,
-                whole,
-                whole_title: title_of(conn, whole).await?,
-                provider: source,
-            }));
+    // Every way up from `from` to `to` is made of ties from an item above `from` to one below `to`.
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(&format!(
+        "WITH RECURSIVE
+           above(id) AS (
+             SELECT ?1
+             UNION
+             SELECT r.other_id FROM item_relations r JOIN above ON r.book_id = above.id
+              WHERE {STANDS}
+             LIMIT ?3),
+           below(id) AS (
+             SELECT ?2
+             UNION
+             SELECT r.book_id FROM item_relations r JOIN below ON r.other_id = below.id
+              WHERE {STANDS}
+             LIMIT ?3)
+         SELECT r.book_id, r.other_id, r.source FROM item_relations r
+          WHERE r.book_id IN (SELECT id FROM above) AND r.other_id IN (SELECT id FROM below)
+            AND {STANDS}
+          ORDER BY r.book_id, r.other_id, {}, r.source
+          LIMIT ?3",
+        rank("r.source")
+    ))
+    .bind(from)
+    .bind(to)
+    .bind(MAX_WALK as i64 + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.len() > MAX_WALK {
+        return Ok(None);
+    }
+    let mut ties: Vec<OnTheWay> = Vec::new();
+    for (part, whole, source) in rows {
+        if ties
+            .last()
+            .is_some_and(|t| (t.part, t.whole) == (part, whole))
+        {
+            continue;
         }
+        ties.push(OnTheWay {
+            part,
+            whole,
+            provider: (source != USER).then_some(source),
+            hidden: false,
+        });
     }
-    Ok(None)
+    let mut theirs: HashMap<i64, Vec<i64>> = HashMap::new();
+    for tie in ties.iter().filter(|t| t.provider.is_some()) {
+        theirs.entry(tie.whole).or_default().push(tie.part);
+    }
+    let mut hidden: HashSet<(i64, i64)> = HashSet::new();
+    for (whole, parts) in theirs {
+        hidden.extend(
+            closing(conn, whole, &parts)
+                .await?
+                .into_iter()
+                .map(|part| (part, whole)),
+        );
+    }
+    let mut by_part: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, tie) in ties.iter_mut().enumerate() {
+        tie.hidden = tie.provider.is_some() && hidden.contains(&(tie.part, tie.whole));
+        by_part.entry(tie.part).or_default().push(i);
+    }
+    if leads(&ties, &by_part, from, to, |i| ties[i].hidden) {
+        return Ok(None);
+    }
+    let in_the_way: Vec<usize> = (0..ties.len()).filter(|&i| ties[i].hidden).collect();
+    let alone = in_the_way
+        .iter()
+        .copied()
+        .find(|&i| !leads(&ties, &by_part, from, to, |j| j == i));
+    let Some(tie) = alone.or(in_the_way.first().copied()).map(|i| &ties[i]) else {
+        return Ok(None);
+    };
+    let Some(provider) = tie.provider.clone() else {
+        return Ok(None);
+    };
+    Ok(Some(HiddenTie {
+        part: tie.part,
+        part_title: title_of(conn, tie.part).await?,
+        whole: tie.whole,
+        whole_title: title_of(conn, tie.whole).await?,
+        provider,
+        alone: alone.is_some(),
+    }))
 }
 
 async fn title_of(conn: &mut SqliteConnection, id: i64) -> Result<String> {
@@ -1080,7 +1175,7 @@ mod tests {
     /// Of providers stating one pair, the reader's own library kept elsewhere (Zotero) shows
     /// over a public registry (Crossref), whichever said it first, and both over any other.
     #[tokio::test]
-    async fn zotero_rowhows_over_crossref_and_both_over_others_whichever_said_it_first() {
+    async fn zotero_shows_over_crossref_and_both_over_others_whichever_said_it_first() {
         for zotero_first in [true, false] {
             let s = library().await;
             let chapter = item(&s, "Eliot and science").await;
@@ -1312,6 +1407,7 @@ mod tests {
                 whole: janet,
                 whole_title: "Janet's Repentance".into(),
                 provider: "crossref".into(),
+                alone: true,
             }
         );
         let said = EngineError::TiedThroughHidden(tie).to_string();
@@ -1325,6 +1421,90 @@ mod tests {
         ));
         assert!(s.remove_part_of(scenes, janet).await.unwrap());
         part(&s, chapter, scenes).await;
+    }
+
+    /// A provider stating a tie the reader states adds it to the providers' ties, so it is
+    /// checked against them: here it would close a ring of providers' ties alone, all shown.
+    #[tokio::test]
+    async fn a_provider_agreeing_with_the_reader_closes_no_ring_of_providers() {
+        let s = library().await;
+        let chapter = item(&s, "Eliot and science").await;
+        let volume = item(&s, "The Cambridge Companion to George Eliot").await;
+        let series = item(&s, "Cambridge Companions to Literature").await;
+        part(&s, chapter, volume).await;
+        s.set_part_of(volume, series, None, None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        s.set_part_of(series, chapter, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        assert!(s.wholes_of(volume).await.unwrap().is_empty());
+        assert!(s.wholes_of(series).await.unwrap().is_empty());
+        assert!(matches!(
+            s.set_part_of(chapter, volume, None, None, Source::Crossref)
+                .await,
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert_eq!(ids(&s.wholes_of(chapter).await.unwrap()), [volume]);
+        assert!(s.wholes_of(volume).await.unwrap().is_empty());
+        assert!(s.wholes_of(series).await.unwrap().is_empty());
+    }
+
+    /// Where the ties that show close the ring by themselves, the refusal names no hidden tie,
+    /// though the shortest way runs through one.
+    #[tokio::test]
+    async fn a_refusal_names_a_hidden_tie_only_where_every_way_runs_through_one() {
+        let s = library().await;
+        let p = item(&s, "Middlemarch").await;
+        let q = item(&s, "Book I: Miss Brooke").await;
+        let w = item(&s, "Chapter 1").await;
+        let x = item(&s, "Book II: Old and Young").await;
+        part(&s, p, q).await;
+        s.set_part_of(q, p, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        part(&s, w, q).await;
+        part(&s, w, x).await;
+        part(&s, x, p).await;
+        assert!(matches!(
+            s.set_part_of(p, w, None, None, Source::User).await,
+            Err(EngineError::InvalidInput(_))
+        ));
+    }
+
+    /// Where no one hidden tie stands in the way alone, the refusal says so of the one it
+    /// names; then it names the next, which is enough.
+    #[tokio::test]
+    async fn a_refusal_says_whether_taking_the_tie_it_names_back_is_enough() {
+        let s = library().await;
+        let x = item(&s, "Chapter 1").await;
+        let y = item(&s, "Middlemarch").await;
+        let m = item(&s, "Book I: Miss Brooke").await;
+        let n = item(&s, "Book II: Old and Young").await;
+        for (p, w) in [(m, y), (m, x), (n, y), (n, x)] {
+            part(&s, p, w).await;
+        }
+        s.set_part_of(y, m, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        s.set_part_of(y, n, None, None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        let refused = || async {
+            match s.set_part_of(x, y, None, None, Source::User).await {
+                Err(EngineError::TiedThroughHidden(tie)) => {
+                    (tie.part, tie.whole, tie.provider, tie.alone)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let first = refused().await;
+        assert_eq!(first, (y, m, "crossref".to_owned(), false));
+        assert!(s.remove_part_of(y, m).await.unwrap());
+        let second = refused().await;
+        assert_eq!(second, (y, n, "openlibrary".to_owned(), true));
+        assert!(s.remove_part_of(y, n).await.unwrap());
+        part(&s, x, y).await;
     }
 
     #[tokio::test]
@@ -1448,5 +1628,86 @@ mod tests {
         assert_eq!(selves, 0);
         assert!(s.parts_of(volume).await.unwrap().is_empty());
         assert!(s.wholes_of(report.remains).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use crate::book::Book;
+    use proptest::prelude::*;
+
+    const ITEMS: usize = 5;
+    const SOURCES: [Source; 4] = [
+        Source::User,
+        Source::Crossref,
+        Source::Arxiv,
+        Source::OpenLibrary,
+    ];
+
+    /// Whether the ties, as (part, whole), hold a ring.
+    fn ring(ties: &[(i64, i64)]) -> bool {
+        let mut left: Vec<(i64, i64)> = ties.to_vec();
+        // Peel off every item that is a whole of nothing left; what cannot be peeled is a ring.
+        loop {
+            let parts: HashSet<i64> = left.iter().map(|t| t.0).collect();
+            let before = left.len();
+            left.retain(|t| parts.contains(&t.1));
+            if left.is_empty() {
+                return false;
+            }
+            if left.len() == before {
+                return true;
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// On one device, no run of the reader's and providers' ties and takings back shows a
+        /// ring, and parts and wholes always list the same ties.
+        #[test]
+        fn no_ring_ever_shows_on_one_device(
+            steps in proptest::collection::vec((0..ITEMS, 1..ITEMS, 0..SOURCES.len() + 1), 30),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let s = Storage::open("sqlite::memory:").await.unwrap();
+                let mut items = Vec::new();
+                for n in 0..ITEMS {
+                    let book = Book { title: Some(format!("Item {n}")), ..Default::default() };
+                    items.push(s.upsert_book(&book, None).await.unwrap());
+                }
+                for (at, &(a, shift, what)) in steps.iter().enumerate() {
+                    let (p, w) = (items[a], items[(a + shift) % ITEMS]);
+                    match SOURCES.get(what) {
+                        Some(&source) => match s.set_part_of(p, w, None, None, source).await {
+                            Ok(_)
+                            | Err(EngineError::InvalidInput(_))
+                            | Err(EngineError::TiedThroughHidden(_)) => {}
+                            Err(other) => prop_assert!(false, "{other}"),
+                        },
+                        None => {
+                            s.remove_part_of(p, w).await.unwrap();
+                        }
+                    }
+                    let mut down = Vec::new();
+                    let mut up = Vec::new();
+                    for &id in &items {
+                        down.extend(s.parts_of(id).await.unwrap().iter().map(|t| (t.book_id, id)));
+                        up.extend(s.wholes_of(id).await.unwrap().iter().map(|t| (id, t.book_id)));
+                    }
+                    down.sort_unstable();
+                    up.sort_unstable();
+                    prop_assert_eq!(&down, &up);
+                    prop_assert!(!ring(&down), "a ring shows after {:?}: {down:?}", &steps[..=at]);
+                }
+                Ok(())
+            })?;
+        }
     }
 }
