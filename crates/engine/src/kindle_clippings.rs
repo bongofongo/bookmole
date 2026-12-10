@@ -732,17 +732,27 @@ pub async fn kindle_copy(storage: &Storage, book_id: i64) -> Result<Option<i64>>
     })
 }
 
-/// Stores `highlights` of `book_id`, answering how many were inserted, updated, unchanged and
-/// not stored: one whose key is held by as many rows of other copies as a book may hold is not,
-/// and the rest are.
+/// What [`store_highlights`] did with one book's highlights.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stored {
+    pub(crate) inserted: usize,
+    pub(crate) updated: usize,
+    pub(crate) unchanged: usize,
+    /// Each with its key held by as many rows of other copies as a book may hold.
+    pub(crate) unstored: usize,
+    /// Not written because the book was removed for good meanwhile.
+    pub(crate) skipped: usize,
+}
+
+/// Stores `highlights` of `book_id`, answering what it did with them.
 pub(crate) async fn store_highlights(
     storage: &Storage,
     book_id: i64,
     copy_id: Option<i64>,
     highlights: Vec<ImportedHighlight>,
     dry_run: bool,
-) -> Result<(usize, usize, usize, usize)> {
-    let (mut inserted, mut updated, mut unchanged, mut unstored) = (0, 0, 0, 0);
+) -> Result<Stored> {
+    let mut stored = Stored::default();
     let highlights: Vec<_> = highlights
         .into_iter()
         .map(|mut h| {
@@ -764,7 +774,8 @@ pub(crate) async fn store_highlights(
         {
             match answer {
                 Ok(outcome) => outcomes.push(Some(outcome)),
-                Err(EngineError::InvalidInput(_)) => unstored += 1,
+                Err(EngineError::InvalidInput(_)) => stored.unstored += 1,
+                Err(EngineError::NotFound(_)) => stored.skipped += 1,
                 Err(e) => return Err(e),
             }
         }
@@ -772,12 +783,12 @@ pub(crate) async fn store_highlights(
     };
     for outcome in outcomes {
         match outcome {
-            None | Some(ImportedOutcome::Inserted(_)) => inserted += 1,
-            Some(ImportedOutcome::Updated(_)) => updated += 1,
-            Some(ImportedOutcome::Unchanged(_)) => unchanged += 1,
+            None | Some(ImportedOutcome::Inserted(_)) => stored.inserted += 1,
+            Some(ImportedOutcome::Updated(_)) => stored.updated += 1,
+            Some(ImportedOutcome::Unchanged(_)) => stored.unchanged += 1,
         }
     }
-    Ok((inserted, updated, unchanged, unstored))
+    Ok(stored)
 }
 
 /// Matches each title through the shared matcher (auto band only); an unmatched title creates no
@@ -881,20 +892,29 @@ pub(crate) async fn import_parsed(
             }
         };
         let copy_id = kindle_copy(storage, book_id).await?;
-        let (inserted, updated, unchanged, unstored) =
-            store_highlights(storage, book_id, copy_id, book.highlights, dry_run).await?;
-        report.summary.unparsed += unstored;
-        report.summary.inserted += inserted;
-        report.summary.updated += updated;
-        report.summary.unchanged += unchanged;
+        let stored = store_highlights(storage, book_id, copy_id, book.highlights, dry_run).await?;
+        report.summary.unparsed += stored.unstored;
+        report.summary.inserted += stored.inserted;
+        report.summary.updated += stored.updated;
+        report.summary.unchanged += stored.unchanged;
+        if stored.skipped > 0 {
+            report
+                .summary
+                .diagnostics
+                .push(Diagnostic::book_removed_while_importing(
+                    book_id,
+                    &book.title,
+                    stored.skipped,
+                ));
+        }
         report.bookmarks += book.bookmarks;
         report.books.push(KindleClippingsBook {
             title_line: book.title_line,
             book_id,
             copy_id,
-            inserted,
-            updated,
-            unchanged,
+            inserted: stored.inserted,
+            updated: stored.updated,
+            unchanged: stored.unchanged,
         });
     }
     if parse.unparsed > 0 {
@@ -1019,7 +1039,11 @@ mod tests {
             store_highlights(&s, book, None, marks, false)
                 .await
                 .unwrap(),
-            (2, 0, 0, 1)
+            Stored {
+                inserted: 2,
+                unstored: 1,
+                ..Stored::default()
+            }
         );
     }
 

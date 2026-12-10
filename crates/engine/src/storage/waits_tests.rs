@@ -495,3 +495,77 @@ async fn an_import_waits_for_a_lock_held_past_the_busy_timeout() {
     );
     assert!(!s.import_waiting());
 }
+
+/// A book removed for good while its import pauses: the highlights of it not yet written are
+/// counted as skipped because it was removed, and the import goes on with the next book.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_import_goes_on_past_a_book_removed_while_it_pauses() {
+    use std::fmt::Write as _;
+
+    use crate::DiagnosticKind;
+
+    let (dir, _url, s) = file_storage().await;
+    s.import_pace().batch = Some(50);
+    let mut ids = Vec::new();
+    for title in ["Middlemarch", "Romola"] {
+        let mut b = book(title, None, None);
+        b.authors = vec!["George Eliot".into()];
+        ids.push(s.upsert_book(&b, None).await.unwrap());
+    }
+    let mut text = String::new();
+    for (title, n) in [("Middlemarch", 4_000), ("Romola", 3)] {
+        for i in 0..n {
+            write!(
+                text,
+                "{title} (George Eliot)\n- Your Highlight on page {} | Location {}-{} | Added on \
+                 Monday, March 3, 2025 10:15:22 AM\n\nPassage {i} of {title}: who that cares much \
+                 to know the history of man\n==========\n",
+                i / 10 + 1,
+                i * 10 + 1,
+                i * 10 + 4
+            )
+            .unwrap();
+        }
+    }
+    let path = dir.path().join("My Clippings.txt");
+    std::fs::write(&path, text).unwrap();
+    let import = crate::kindle_clippings::import_kindle_clippings(&s, &path, false);
+    let remove = async {
+        loop {
+            let written: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM highlights WHERE book_id = ?")
+                    .bind(ids[0])
+                    .fetch_one(s.pool())
+                    .await
+                    .unwrap();
+            if written > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        s.delete_book(ids[0]).await.unwrap();
+    };
+    let (report, ()) = tokio::join!(import, remove);
+    let report = report.unwrap();
+    let skipped = report
+        .summary
+        .diagnostics
+        .iter()
+        .find_map(|d| match d.kind {
+            DiagnosticKind::BookRemovedWhileImporting {
+                book_id, skipped, ..
+            } if book_id == ids[0] => Some(skipped),
+            _ => None,
+        });
+    assert!(
+        skipped.is_some_and(|n| n > 0 && n < 4_000),
+        "{:?}",
+        report.summary.diagnostics
+    );
+    let romola: i64 = sqlx::query_scalar("SELECT count(*) FROM highlights WHERE book_id = ?")
+        .bind(ids[1])
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(romola, 3);
+}

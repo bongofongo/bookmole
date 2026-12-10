@@ -1368,6 +1368,7 @@ pub async fn import_pdf_annotations(
     let scan_complete = scan.is_complete();
 
     let mut seen: HashSet<i64> = HashSet::new();
+    let mut skipped = 0;
     let highlights = highlights_of(&scan, copy_id);
     for answer in storage
         .upsert_imported_highlights(book_id, &highlights)
@@ -1379,6 +1380,10 @@ pub async fn import_pdf_annotations(
             // it.
             Err(EngineError::InvalidInput(_)) => {
                 summary.unparsed += 1;
+                continue;
+            }
+            Err(EngineError::NotFound(_)) => {
+                skipped += 1;
                 continue;
             }
             Err(e) => return Err(e),
@@ -1397,6 +1402,19 @@ pub async fn import_pdf_annotations(
                 seen.insert(id);
             }
         }
+    }
+
+    if skipped > 0 {
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        summary
+            .diagnostics
+            .push(Diagnostic::book_removed_while_importing(
+                book_id, &name, skipped,
+            ));
+        return Ok(summary);
     }
 
     // Only a copy that is exactly this one file can say which rows the file dropped.

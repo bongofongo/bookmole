@@ -308,7 +308,8 @@ impl Storage {
     /// [`IMPORT_BATCH`] to a transaction, paced as [`ImportPace`] says and in this import's turn,
     /// answering each highlight's outcome: `InvalidInput` for one that cannot be stored (its key
     /// held by as many rows of other copies as a book may hold), which writes nothing and leaves
-    /// the rest to be written. Any other failure ends the import; the transactions before it stay
+    /// the rest to be written, and `NotFound` for each not written because the book was removed
+    /// for good meanwhile. Any other failure ends the import; the transactions before it stay
     /// written, and importing again finds them.
     pub async fn upsert_imported_highlights(
         &self,
@@ -319,6 +320,13 @@ impl Storage {
         let mut answers = Vec::with_capacity(highlights.len());
         while answers.len() < highlights.len() {
             let (mut tx, began) = self.begin_import().await?;
+            if !book_here(&mut tx, book_id).await? {
+                self.commit_import(tx, began).await?;
+                while answers.len() < highlights.len() {
+                    answers.push(Err(EngineError::NotFound(format!("book {book_id}"))));
+                }
+                break;
+            }
             for h in highlights[answers.len()..].iter().take(self.import_batch()) {
                 match upsert_imported_in(&mut tx, book_id, h).await {
                     Err(EngineError::InvalidInput(e)) => {
@@ -508,6 +516,15 @@ async fn upsert_imported_in(
     let id: i64 = row.try_get("id")?;
     stamp_imported(conn, id, h).await?;
     refresh_imported_row(conn, id, h).await
+}
+
+async fn book_here(conn: &mut SqliteConnection, book_id: i64) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM books WHERE id = ?)")
+            .bind(book_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 async fn remove_imported_row_in(conn: &mut SqliteConnection, highlight_id: i64) -> Result<bool> {
@@ -740,6 +757,25 @@ mod tests {
             }
         }
         counts
+    }
+
+    /// The highlights of a book removed for good before they are written are each answered
+    /// `NotFound`, and nothing fails.
+    #[tokio::test]
+    async fn the_highlights_of_a_book_removed_for_good_are_skipped() {
+        let (s, book) = storage_with_book().await;
+        s.delete_book(book).await.unwrap();
+        let answers = s
+            .upsert_imported_highlights(book, &marks(3, "Prelude"))
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 3);
+        assert!(
+            answers
+                .iter()
+                .all(|a| matches!(a, Err(EngineError::NotFound(_)))),
+            "{answers:?}"
+        );
     }
 
     /// Highlights written over several transactions answer as one by one would: every one stored

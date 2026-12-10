@@ -655,16 +655,26 @@ pub(crate) async fn import_parsed(
     };
     report.book_id = Some(book_id);
     report.copy_id = kindle_copy(storage, book_id).await?;
-    let (inserted, updated, unchanged, unstored) =
+    let stored =
         store_highlights(storage, book_id, report.copy_id, highlights, report.dry_run).await?;
-    report.summary.unparsed += unstored;
-    report.summary.inserted = inserted;
-    report.summary.updated = updated;
-    report.summary.unchanged = unchanged;
+    report.summary.unparsed += stored.unstored;
+    report.summary.inserted = stored.inserted;
+    report.summary.updated = stored.updated;
+    report.summary.unchanged = stored.unchanged;
+    if stored.skipped > 0 {
+        report
+            .summary
+            .diagnostics
+            .push(Diagnostic::book_removed_while_importing(
+                book_id,
+                parse.title.as_deref().unwrap_or("(untitled)"),
+                stored.skipped,
+            ));
+    }
     tracing::debug!(
-        inserted,
-        updated,
-        unchanged,
+        inserted = stored.inserted,
+        updated = stored.updated,
+        unchanged = stored.unchanged,
         unparsed = report.summary.unparsed,
         dry_run = report.dry_run,
         "imported kindle notebook"
