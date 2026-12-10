@@ -46,8 +46,14 @@ struct Cli {
     no_auto_sync: bool,
 }
 
+fn main() -> anyhow::Result<()> {
+    // Before the runtime starts: a helper serves from here and never returns.
+    bookmole_api::run_helper_if_asked();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()

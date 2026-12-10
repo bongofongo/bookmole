@@ -8,7 +8,7 @@ use std::path::Path;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::diagnostic::{Diagnostic, ErrorClass};
-use crate::error::{EngineError, Result};
+use crate::error::Result;
 use crate::identifiers;
 use crate::identify::{FoundIdentifier, FoundIn};
 use crate::preview::{
@@ -29,10 +29,13 @@ pub struct PdfInfo {
 /// is. `Ok` with nothing set means it would not say.
 #[tracing::instrument(fields(path = %path.display()))]
 pub fn pdf_info(path: &Path) -> Result<PdfInfo> {
-    let doc = preview::load_untrusted(path)
-        .map_err(|d| EngineError::Pdf(format!("{}: {}", path.display(), d.detail)))?;
-    crate::crash::catch(|| info_of_document(&doc))
-        .map_err(|_| EngineError::Pdf(format!("{}: malformed PDF", path.display())))
+    crate::pdf_helper::info(path)
+}
+
+/// [`pdf_info`] in this process; `Err` says why it was not read.
+pub(crate) fn info_here(path: &Path) -> std::result::Result<PdfInfo, String> {
+    let doc = preview::load_untrusted(path).map_err(|d| d.detail)?;
+    crate::crash::catch(|| info_of_document(&doc)).map_err(|_| "malformed PDF".to_string())
 }
 
 /// [`pdf_info`] and [`pdf_evidence`] from one load of the file.
@@ -180,6 +183,11 @@ impl PdfEvidence {
 /// gives (not a PDF, truncated, encrypted, too large), never a panic. Text that cannot be read
 /// (a font with no map to Unicode, a page over a cap) is no evidence, not an error.
 pub fn pdf_evidence(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
+    crate::pdf_helper::evidence(path)
+}
+
+/// [`pdf_evidence`] in this process.
+pub(crate) fn evidence_here(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
     let doc = preview::load_untrusted(path)?;
     crate::crash::catch(|| evidence_of(&doc)).map_err(|_| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
@@ -891,6 +899,7 @@ impl SyntheticPdf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::EngineError;
 
     fn write(bytes: &[u8], name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");

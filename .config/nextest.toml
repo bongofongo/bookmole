@@ -45,6 +45,13 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'binary(zotero) & test(a_change_of_a_quarter_million_items_is_read_over_several_reads)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The PDF helper's real-PDF tests read whatever real PDFs they are given,
+# books among them: a 7654-page book takes minutes in a debug build. A slow
+# reading finishes; a hung one is still killed after the 900 s each file gets.
+[[profile.default.overrides]]
+filter = 'binary(pdf_helper) & test(/^real_/)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
 [profile.ci]
 # Keep going past the first failure — the point of a CI run is the whole
 # picture in one pass, not the first red test.

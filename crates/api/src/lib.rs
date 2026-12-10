@@ -17,6 +17,10 @@ use bookmole::{
 
 pub use bookmole::data_dir;
 pub use bookmole::data_dir::{DATA_DIR_ENV, DataDirError, LIBRARY_FOLDER_NAME};
+/// Call first thing in `main`, before any runtime starts: a program started as its own PDF
+/// helper serves from here and exits, and any other returns at once. A program that does not
+/// call it reads PDFs in its own process, without the helper's memory and time limits.
+pub use bookmole::run_helper_if_asked;
 pub use dto::*;
 pub use error::{ApiError, ApiErrorDetail, ApiResult, ErrorCode};
 pub use protocol::{API_VERSION, CRATE_VERSION, Call, Outcome, Reply, Request, Response};
