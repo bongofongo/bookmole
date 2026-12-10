@@ -1568,26 +1568,35 @@ fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
     });
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        let answer = |body: &str| {
+            ResponseTemplate::new(200)
+                .insert_header("Last-Modified-Version", "40")
+                .insert_header("Total-Results", "4")
+                .set_body_string(body)
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items/trash"))
+            .respond_with(answer("{}"))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/api/users/0/items"))
             .and(query_param("format", "versions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("Last-Modified-Version", "40")
-                    .set_body_string(
-                        r#"{"BOOKKEY4": 7, "PDFATTA3": 8, "ANNOTAT1": 9, "ARTICLE2": 10}"#,
-                    ),
-            )
+            .respond_with(answer(
+                r#"{"BOOKKEY4": 7, "PDFATTA3": 8, "ANNOTAT1": 9, "ARTICLE2": 10}"#,
+            ))
             .with_priority(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/users/0/items"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("Last-Modified-Version", "40")
-                    .set_body_string(ZOTERO_ITEMS),
-            )
+            .respond_with(move |request: &wiremock::Request| {
+                let first = request
+                    .url
+                    .query_pairs()
+                    .all(|(k, v)| k != "start" || v == "0");
+                answer(if first { ZOTERO_ITEMS } else { "[]" })
+            })
             .mount(&server)
             .await;
         server
@@ -1626,4 +1635,53 @@ fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
     let out = cli.try_run(&["zotero", "read", "--base", "http://127.0.0.1:9/api"]);
     assert!(!out.ok);
     out.has("Zotero did not answer");
+}
+
+/// A Zotero listing nothing is said, with nothing taken as deleted; a read Zotero stops part way
+/// says what stopped it and fails.
+#[test]
+fn zotero_read_says_when_zotero_listed_nothing_or_the_read_stopped() {
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let cli = Cli::new().offline();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (empty, busy) = rt.block_on(async {
+        let empty = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("format", "versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Total-Results", "0")
+                    .set_body_string("{}"),
+            )
+            .with_priority(1)
+            .mount(&empty)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Total-Results", "0")
+                    .set_body_string("[]"),
+            )
+            .mount(&empty)
+            .await;
+        let busy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("format", "versions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("database is locked"))
+            .with_priority(1)
+            .mount(&busy)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&busy)
+            .await;
+        (empty, busy)
+    });
+    let out = cli.run(&["zotero", "read", "--base", &format!("{}/api", empty.uri())]);
+    out.has("Zotero listed no items").lacks("removed");
+    let out = cli.try_run(&["zotero", "read", "--base", &format!("{}/api", busy.uri())]);
+    assert!(!out.ok);
+    out.has("stopped part way").has("503");
 }

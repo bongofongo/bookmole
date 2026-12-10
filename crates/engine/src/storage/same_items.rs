@@ -144,6 +144,7 @@ impl Pass {
         if group.books.len() < 2
             || group.isbns_conflict()
             || super::books::user_values_differ(conn, &group.books).await?
+            || zotero_libraries_differ(conn, &group.books).await?
         {
             self.passed += 1;
             return Ok(true);
@@ -393,6 +394,20 @@ async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Resu
         books: rows.iter().map(|r| r.0).collect(),
         isbns: rows.into_iter().map(|(_, a, b)| (a, b)).collect(),
     })
+}
+
+/// Whether `books` hold items of two zotero.org libraries, which no one book holds: what Zotero
+/// names in one library is no item of another, whatever else they share.
+async fn zotero_libraries_differ(conn: &mut SqliteConnection, books: &[i64]) -> Result<bool> {
+    let libraries: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT substr(value, 1, instr(value, '/items/'))) FROM item_identifiers
+          WHERE book_id IN (SELECT value FROM json_each(?1)) AND scheme = 'zotero'
+            AND (substr(value, 1, 6) = 'users/' OR substr(value, 1, 7) = 'groups/')",
+    )
+    .bind(serde_json::to_string(books)?)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(libraries > 1)
 }
 
 /// Folds `other` into `keep` inside a savepoint, undone where sync refuses (`None`), and where

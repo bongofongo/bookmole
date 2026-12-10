@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::engine_tests::{Device, converge, create, device, join, sync};
@@ -20,28 +20,63 @@ impl Respond for Zotero {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let query: BTreeMap<String, String> = request.url.query_pairs().into_owned().collect();
         let (user, items) = &*self.0.lock().unwrap();
-        let body = if query.get("format").map(String::as_str) == Some("versions") {
-            items
-                .iter()
-                .map(|(k, v)| (k.clone(), v["version"].clone()))
-                .collect::<serde_json::Map<_, _>>()
-                .into()
-        } else {
-            let asked: Option<Vec<&str>> = query.get("itemKey").map(|k| k.split(',').collect());
-            let shown: Vec<Value> = items
-                .iter()
-                .filter(|(k, _)| asked.as_ref().is_none_or(|a| a.contains(&k.as_str())))
-                .map(|(_, v)| {
-                    let mut v = v.clone();
-                    v["library"] = json!({"type": "user", "id": user});
-                    v
-                })
-                .collect();
-            Value::Array(shown)
+        let mut answer = ResponseTemplate::new(200).insert_header("Last-Modified-Version", "1");
+        if *user != 0 {
+            answer = answer.insert_header(
+                "Link",
+                format!("<https://www.zotero.org/users/{user}/items>; rel=\"alternate\""),
+            );
+        }
+        let shown = |v: &Value| {
+            let mut v = v.clone();
+            v["library"] = json!({"type": "user", "id": user});
+            v
         };
-        ResponseTemplate::new(200)
-            .insert_header("Last-Modified-Version", "1")
-            .set_body_json(body)
+        let rest = request
+            .url
+            .path()
+            .trim_start_matches("/api/users/0/items")
+            .trim_start_matches('/');
+        // As Zotero 9 and later: a request naming keys has the children of those named too.
+        let named: Option<Vec<&str>> = query.get("itemKey").map(|k| k.split(',').collect());
+        let keys: Vec<&String> = match rest {
+            "" => items
+                .iter()
+                .filter(|(k, v)| {
+                    named.as_ref().is_none_or(|named| {
+                        named.contains(&k.as_str())
+                            || v["data"]["parentItem"]
+                                .as_str()
+                                .is_some_and(|p| named.contains(&p))
+                    })
+                })
+                .map(|(k, _)| k)
+                .collect(),
+            "trash" => Vec::new(),
+            key => {
+                return match items.get(key) {
+                    Some(item) => answer.set_body_json(shown(item)),
+                    None => ResponseTemplate::new(404),
+                };
+            }
+        };
+        answer = answer.insert_header("Total-Results", keys.len().to_string());
+        if query.get("format").map(String::as_str) == Some("versions") {
+            let listed: serde_json::Map<String, Value> = keys
+                .into_iter()
+                .map(|k| (k.clone(), items[k]["version"].clone()))
+                .collect();
+            return answer.set_body_json(listed);
+        }
+        let number =
+            |name: &str, or: usize| query.get(name).and_then(|n| n.parse().ok()).unwrap_or(or);
+        let page: Vec<Value> = keys
+            .into_iter()
+            .skip(number("start", 0))
+            .take(number("limit", usize::MAX))
+            .map(|k| shown(&items[k]))
+            .collect();
+        answer.set_body_json(page)
     }
 }
 
@@ -50,7 +85,7 @@ impl Zotero {
         let server = MockServer::start().await;
         let zotero = Zotero(Arc::new(Mutex::new((user, BTreeMap::new()))));
         Mock::given(method("GET"))
-            .and(path("/api/users/0/items"))
+            .and(path_regex(r"^/api/users/0/items(/[^/]+)?$"))
             .respond_with(zotero.clone())
             .mount(&server)
             .await;
@@ -275,4 +310,90 @@ async fn a_zotero_signed_in_later_joins_its_book_with_the_other_device_s() {
         names,
         ["library/items/ARTICLE2", "users/475425/items/ARTICLE2"]
     );
+}
+
+/// The scoped Zotero names on each live book, by the zotero.org library they name.
+async fn libraries_on_books(d: &Device) -> BTreeMap<i64, Vec<String>> {
+    let names: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT book_id, value FROM item_identifiers
+          WHERE scheme = 'zotero' AND value NOT LIKE 'library/%'
+            AND book_id IN (SELECT id FROM books WHERE removed_at IS NULL)
+          ORDER BY book_id, value",
+    )
+    .fetch_all(d.engine.storage().pool())
+    .await
+    .unwrap();
+    let mut on: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for (book, name) in names {
+        let library = name.split("/items/").next().unwrap().to_string();
+        let libraries = on.entry(book).or_default();
+        if !libraries.contains(&library) {
+            libraries.push(library);
+        }
+    }
+    on
+}
+
+/// Two devices whose Zoteros are signed in to two zotero.org libraries holding an item of the
+/// same key and title: each is a book of its own, and no book holds items of both libraries.
+#[tokio::test]
+async fn items_of_two_zotero_org_libraries_are_never_one_book() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (of_42, _) = Zotero::start(42).await;
+    let (of_77, _) = Zotero::start(77).await;
+    read(&a, &of_42).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    let on_b = read(&b, &of_77).await;
+    assert!(
+        matches!(on_b.works[0].outcome, ZoteroOutcome::Created { .. }),
+        "{on_b:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        let on = libraries_on_books(d).await;
+        assert_eq!(on.len(), 2, "{on:?}");
+        assert!(on.values().all(|l| l.len() == 1), "{on:?}");
+        assert_eq!(live_books(d).await, 2);
+    }
+}
+
+/// Two Zoteros never signed in name their items only for themselves: an item of one is never
+/// found by the key of an item of the other.
+#[tokio::test]
+async fn zoteros_never_signed_in_find_nothing_by_each_other_s_keys() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, _) = Zotero::start(0).await;
+    let (on_b, b_zotero) = Zotero::start(0).await;
+    b_zotero.put(item(
+        "ARTICLE2",
+        json!({"itemType": "journalArticle", "title": "Sketches of Rome for a Gentleman's Journal",
+               "creators": [{"creatorType": "author", "firstName": "Will",
+                             "lastName": "Ladislaw"}]}),
+    ));
+    b_zotero.put(annotation("ANNOTAT1", "the Lowick sketches"));
+    read(&a, &on_a).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    let first = read(&b, &on_b).await;
+    assert!(
+        matches!(first.works[0].outcome, ZoteroOutcome::Created { .. }),
+        "{first:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(live_books(d).await, 2);
+        let marks: Vec<(i64, String)> =
+            sqlx::query_as("SELECT book_id, text FROM highlights ORDER BY text")
+                .fetch_all(d.engine.storage().pool())
+                .await
+                .unwrap();
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert_ne!(
+            marks[0].0, marks[1].0,
+            "one passage on each book: {marks:?}"
+        );
+    }
 }
