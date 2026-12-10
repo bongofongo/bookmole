@@ -216,9 +216,9 @@ pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagn
     Ok(doc)
 }
 
-/// Why [`load_untrusted`] refuses a file before lopdf parses it, where it does.
+/// Why [`load_untrusted`] gives no document for a file, where it gives none.
 pub(crate) fn refusal(path: &Path) -> Option<Diagnostic> {
-    measured(path).err()
+    load_untrusted(path).err()
 }
 
 /// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.

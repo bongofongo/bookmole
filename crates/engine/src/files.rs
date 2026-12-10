@@ -262,10 +262,12 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     let info = is_epub(&format)
         .then(|| crate::epub::epub_info(path).ok())
         .flatten();
-    let pdf = (format == "pdf")
-        .then(|| crate::pdf::pdf_info(path).ok())
-        .flatten()
-        .unwrap_or_default();
+    let (pdf, evidence) = if format == "pdf" {
+        let owned = path.to_path_buf();
+        pdf_read(tokio::task::spawn_blocking(move || crate::pdf::pdf_identity(&owned)).await)
+    } else {
+        Default::default()
+    };
     let title = info
         .as_ref()
         .and_then(|i| i.title.clone())
@@ -276,12 +278,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
             info.identifiers.clone(),
             info.title.iter().cloned().collect(),
         ),
-        (None, "pdf") => {
-            let owned = path.to_path_buf();
-            evidence_read(
-                tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned)).await,
-            )
-        }
+        (None, "pdf") => (evidence.identifiers, evidence.titles),
         _ => (Vec::new(), Vec::new()),
     };
 
@@ -355,24 +352,25 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
 
 /// The library's books scored against a file's title, a reply or an erratum not counting as a
 /// near miss of the work it answers.
-type EvidenceRead = std::result::Result<
-    std::result::Result<crate::pdf::PdfEvidence, crate::diagnostic::Diagnostic>,
+type PdfRead = std::result::Result<
+    std::result::Result<(crate::pdf::PdfInfo, crate::pdf::PdfEvidence), Diagnostic>,
     tokio::task::JoinError,
 >;
 
-/// What reading a pdf's own identifiers and titles on the blocking pool gave.
-fn evidence_read(read: EvidenceRead) -> (Vec<FoundIdentifier>, Vec<String>) {
+/// What reading a pdf's page count, title, identifiers and titles on the blocking pool gave:
+/// nothing where it could not be read.
+fn pdf_read(read: PdfRead) -> (crate::pdf::PdfInfo, crate::pdf::PdfEvidence) {
     match read {
-        Ok(Ok(ev)) => (ev.identifiers, ev.titles),
+        Ok(Ok(read)) => read,
         Ok(Err(d)) => {
-            tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
-            (Vec::new(), Vec::new())
+            tracing::debug!(diagnostic = %d, "a pdf's own details were not read");
+            Default::default()
         }
         // The reading catches its own panics, so one here is a crash.
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(e) => {
-            tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
-            (Vec::new(), Vec::new())
+            tracing::warn!(error = %e, "reading a pdf's own details stopped");
+            Default::default()
         }
     }
 }
@@ -896,7 +894,7 @@ mod tests {
             panic!("not caught by the reading")
         })
         .await;
-        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evidence_read(read)));
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_read(read)));
         let payload = raised.expect_err("a crash is not swallowed");
         assert_eq!(
             crate::crash::panic_message(payload.as_ref()),

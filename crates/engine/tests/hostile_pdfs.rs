@@ -655,3 +655,172 @@ fn white_space_lopdf_reads_on_into_is_charged_for_each_entry() {
     let aliases: Vec<(u32, u32)> = (12..212).map(|n| (n, 11)).collect();
     refused("late_length_x200", &aliased(&objects, &aliases));
 }
+
+/// Imports `bytes` as `Middlemarch.pdf`, as `bookmole import` does, within [`BOUND`] and, where
+/// the system tells, [`MEMORY_BOUND`]: the title and page count of the book it adds.
+fn imported(name: &str, bytes: &[u8]) -> (Option<String>, Option<i64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Middlemarch.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let added = runtime.block_on(async {
+            let (_tmp, engine) = common::engine().await;
+            engine.replace_providers(Vec::new());
+            let report = engine
+                .import_file(&path, bookmole::FileImportOptions::default())
+                .await
+                .unwrap();
+            assert!(report.created_book, "{report:?}");
+            let book = engine
+                .get_book(report.book_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            (book.title, book.page_count)
+        });
+        let _ = tx.send(added);
+    });
+    let added = match rx.recv_timeout(BOUND) {
+        Ok(added) => added,
+        Err(RecvTimeoutError::Timeout) => panic!("{name}: still importing after {BOUND:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{name}: the import panicked"),
+    };
+    if let Some(peak) = peak_memory() {
+        assert!(peak < MEMORY_BOUND, "{name}: {} MB held", peak >> 20);
+    }
+    drop(dir);
+    added
+}
+
+/// A zlib stream of `1 + 258 * copies` zero bytes, written directly: one block of fixed codes, a
+/// zero and then copies of 258 bytes from one byte back, so it is quick to make at any size.
+fn zlib_zeros(copies: usize) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let (mut bits, mut held) = (0u64, 0u32);
+    let mut put = |out: &mut Vec<u8>, value: u64, len: u32| {
+        bits |= value << held;
+        held += len;
+        while held >= 8 {
+            out.push(bits as u8);
+            bits >>= 8;
+            held -= 8;
+        }
+    };
+    // The last block, of fixed codes; then the literal 0 (`00110000`, written from its high bit).
+    put(&mut out, 0b011, 3);
+    put(&mut out, 0b0000_1100, 8);
+    for _ in 0..copies {
+        // Length 258 is code 285 (`11000101`); distance 1 is code 0, five bits of zero.
+        put(&mut out, 0b1010_0011, 8);
+        put(&mut out, 0, 5);
+    }
+    // The end of the block, seven bits of zero, then what is left of the last byte.
+    put(&mut out, 0, 7);
+    put(&mut out, 0, 7);
+    let n = 1 + 258 * copies as u64;
+    let adler = ((n % 65_521) << 16) | 1;
+    out.extend_from_slice(&u32::try_from(adler).unwrap().to_be_bytes());
+    out
+}
+
+#[test]
+fn zeros_written_by_hand_inflate_to_what_they_say() {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(zlib_zeros(1_000).as_slice())
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, vec![0; 1 + 258 * 1_000]);
+}
+
+/// Copies that inflate to a gigabyte and a little more.
+const GIGABYTE_OF_COPIES: usize = (1 << 30) / 258 + 1;
+
+/// The sizes are two tests so that each, read in a debug build, ends well inside nextest's limit
+/// on one test.
+#[test]
+fn a_cross_reference_stream_inflating_to_a_gigabyte_is_never_inflated_on_import() {
+    xref_stream_of_gigabytes(1);
+}
+
+#[test]
+fn a_cross_reference_stream_inflating_to_three_gigabytes_is_never_inflated_on_import() {
+    xref_stream_of_gigabytes(3);
+}
+
+fn xref_stream_of_gigabytes(gigabytes: usize) {
+    let data = zlib_zeros(gigabytes * GIGABYTE_OF_COPIES);
+    let mut out = b"%PDF-1.5\n".to_vec();
+    for (n, body) in [
+        b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.extend_from_slice(format!("{} 0 obj\n", n + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"4 0 obj\n");
+    out.extend_from_slice(&stream(
+        &data,
+        b"/Type /XRef /Size 5 /W [1 0 0] /Index [0 3] /Root 1 0 R /Filter /FlateDecode",
+    ));
+    out.extend_from_slice(format!("\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    let (title, _) = imported(&format!("xref_stream_{gigabytes}g"), &out);
+    assert_eq!(title.as_deref(), Some("Middlemarch"));
+}
+
+#[test]
+fn an_info_dictionary_in_an_object_stream_inflating_to_a_gigabyte_is_never_inflated_on_import() {
+    let mut objects = page_and(BTreeMap::new());
+    objects.insert(
+        11,
+        stream(
+            &zlib_zeros(GIGABYTE_OF_COPIES),
+            b"/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+        ),
+    );
+    let mut out = packed_pdf(&objects, &[(12, 11, 0)]);
+    let at = out.windows(11).rposition(|w| w == b"/Root 1 0 R").unwrap();
+    out.splice(at..at, b"/Info 12 0 R ".iter().copied());
+    let (title, _) = imported("info_object_stream", &out);
+    assert_eq!(title.as_deref(), Some("Middlemarch"));
+}
+
+#[test]
+fn a_page_tree_deeper_than_a_stack_is_counted_without_recursion_on_import() {
+    const DEPTH: u32 = 20_000;
+    let mut objects = BTreeMap::new();
+    objects.insert(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    for n in 2..2 + DEPTH {
+        let parent = if n > 2 {
+            format!("/Parent {} 0 R ", n - 1)
+        } else {
+            String::new()
+        };
+        objects.insert(
+            n,
+            format!("<< /Type /Pages {parent}/Kids [{} 0 R] >>", n + 1).into_bytes(),
+        );
+    }
+    objects.insert(
+        2 + DEPTH,
+        format!(
+            "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 612 792] >>",
+            1 + DEPTH
+        )
+        .into_bytes(),
+    );
+    let (title, _) = imported("kids_without_count", &pdf(&objects));
+    assert_eq!(title.as_deref(), Some("Middlemarch"));
+}

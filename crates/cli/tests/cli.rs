@@ -1134,7 +1134,7 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
 }
 
 #[test]
-fn a_pdf_too_complex_to_read_is_added_and_both_import_and_highlights_say_why_it_has_no_marks() {
+fn a_pdf_that_cannot_be_read_is_added_and_both_import_and_highlights_say_why_it_has_no_marks() {
     let cli = Cli::new().offline();
     let mut arrays = b"[".to_vec();
     arrays.extend(std::iter::repeat_n(*b"[]", 1_100_000).flatten());
@@ -1163,17 +1163,26 @@ fn a_pdf_too_complex_to_read_is_added_and_both_import_and_highlights_say_why_it_
         format!("trailer\n<< /Size 6 /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n")
             .as_bytes(),
     );
-    let path = cli.root.path().join("dense.pdf");
+    let path = cli.root.path().join("Middlemarch_dense.pdf");
     std::fs::write(&path, bytes).unwrap();
 
     let added = cli.run(&["import", path.to_str().unwrap()]);
     added
         .has("added #")
-        .has("Notes on Middlemarch")
+        .has("Middlemarch dense")
+        .lacks("Notes on Middlemarch")
         .has("its marks were not read: too complex to read");
     let id = added.book_id();
     cli.run(&["highlights", &id])
         .has("its PDF was not read: too complex to read")
+        .lacks("ko import");
+
+    let broken = cli.root.path().join("Middlemarch_broken.pdf");
+    std::fs::write(&broken, b"%PDF-1.4\nnot a document\n%%EOF\n").unwrap();
+    let added = cli.run(&["import", broken.to_str().unwrap(), "--new"]);
+    added.has("its marks were not read: not a readable PDF");
+    cli.run(&["highlights", &added.book_id()])
+        .has("its PDF was not read: not a readable PDF")
         .lacks("ko import");
 
     let plain = cli.pdf("notes.pdf", "Middlemarch, a Study", None);
