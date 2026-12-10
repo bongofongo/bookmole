@@ -517,6 +517,66 @@ async fn a_format_we_cannot_read_is_still_ours_to_keep() {
     );
 }
 
+/// Each ebook and scanned-document format comes in as an unidentified item titled from its file
+/// name, kept as the format it is; anything else is refused by name, with nothing written.
+#[tokio::test]
+async fn an_ebook_of_any_known_format_comes_in_and_another_file_is_refused() {
+    let (tmp, engine) = engine().await;
+    engine.replace_providers(Vec::new());
+    for (i, ext) in bookmole::folders::BOOK_EXTENSIONS.iter().enumerate() {
+        if matches!(*ext, "pdf" | "epub") {
+            continue;
+        }
+        let shouted = if i % 2 == 0 {
+            ext.to_uppercase()
+        } else {
+            ext.to_string()
+        };
+        let src = tmp.path().join(format!("Middlemarch Book {i}.{shouted}"));
+        write(
+            &src,
+            format!("{ext} bytes no reader here reads, {i}").as_bytes(),
+        );
+        let report = engine
+            .import_file(&src, FileImportOptions { new: true })
+            .await
+            .unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(report.created_book, "{ext}");
+        assert!(report.identified_by.is_none(), "{ext}");
+        let id = report.book_id.unwrap();
+        let book = engine.storage().get_book(id).await.unwrap().unwrap();
+        assert_eq!(book.title, Some(format!("Middlemarch Book {i}")), "{ext}");
+        assert_eq!(book.kind, None, "{ext}");
+        keep(&engine, &src).await;
+        assert_eq!(engine.book_files(id).await.unwrap()[0].format, *ext);
+    }
+
+    let books = engine.count_books(&Default::default()).await.unwrap();
+    for (name, said) in [
+        ("notes.txt", "notes.txt is a .txt file"),
+        ("Middlemarch.docx", "Middlemarch.docx is a .docx file"),
+        ("Half Downloaded.pdf.part", "is a .part file"),
+        ("Middlemarch", "Middlemarch is a file with no extension"),
+    ] {
+        let src = tmp.path().join(name);
+        write(&src, b"Middlemarch, a study of provincial life");
+        match engine
+            .import_file(&src, FileImportOptions { new: true })
+            .await
+        {
+            Err(bookmole::EngineError::InvalidInput(m)) => {
+                assert!(m.contains(said), "{m}");
+                assert!(m.contains("a PDF, an EPUB") && m.contains("DjVu"), "{m}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        engine.count_books(&Default::default()).await.unwrap(),
+        books
+    );
+}
+
 #[tokio::test]
 async fn identify_answers_without_writing_anything() {
     let (tmp, engine) = engine().await;

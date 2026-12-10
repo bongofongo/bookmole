@@ -9,8 +9,31 @@ use std::path::{Path, PathBuf};
 
 use crate::calibre::is_calibre_library;
 
-/// File kinds a walk returns, matching a file picker's; compared case-insensitively.
-pub const BOOK_EXTENSIONS: &[&str] = &["epub", "pdf", "mobi", "azw3"];
+/// The files a walk returns and an import takes, by extension, compared case-insensitively:
+/// PDF and EPUB (Kobo's `kepub` too), which are read; Kindle's (`mobi`, `prc`, `azw`, `azw3`,
+/// `kfx`), DjVu (`djvu`, `djv`), FictionBook (`fb2`), Microsoft Reader (`lit`) and comic book
+/// archives (`cbz`, `cbr`), which are kept and not read, so they come in unidentified. A file
+/// picker offers the same list.
+pub const BOOK_EXTENSIONS: &[&str] = &[
+    "pdf", "epub", "kepub", "mobi", "prc", "azw", "azw3", "kfx", "djvu", "djv", "fb2", "lit",
+    "cbz", "cbr",
+];
+
+/// What an import that refuses `path` says: which file it is, and the files it takes.
+pub fn not_a_book_file(path: &Path) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let what = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("a .{ext} file"),
+        _ => "a file with no extension".to_owned(),
+    };
+    format!(
+        "{name} is {what}, which is not added: an item comes from a PDF, an EPUB, a Kindle book \
+         (MOBI, PRC, AZW, AZW3, KFX), a DjVu, an FB2, a LIT or a comic book (CBZ, CBR)"
+    )
+}
 
 /// Folder depth read; the chosen folder is depth 0, so calibre's `Author/Title/book.epub` fits.
 pub const MAX_DEPTH: usize = 4;
@@ -179,6 +202,33 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect()
+    }
+
+    /// A walk returns every file an import takes, whatever the case of its extension, and
+    /// nothing else.
+    #[test]
+    fn a_walk_returns_each_format_an_import_takes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut want = Vec::new();
+        for (i, ext) in BOOK_EXTENSIONS.iter().enumerate() {
+            let name = format!(
+                "{i:02}.{}",
+                if i % 2 == 0 {
+                    ext.to_uppercase()
+                } else {
+                    ext.to_string()
+                }
+            );
+            touch(root, &name);
+            want.push(name);
+        }
+        for other in ["notes.txt", "paper.docx", "cover.jpg", "book.zip", "README"] {
+            touch(root, other);
+        }
+        let got = expand(&[root.to_path_buf()], Bounds::SHIPPED);
+        assert_eq!(rel(root, &got.files), want);
+        assert_eq!(got.skipped.not_books, 5);
     }
 
     #[test]
