@@ -786,7 +786,7 @@ pub async fn import(
                 .landing(&record, None, found.found_in.is_declared())
                 .await?;
             let (onto, made) = match landing {
-                Landing::Apart(_) => {
+                Landing::Apart(_) | Landing::Titled(_) => {
                     answers.hold_apart(&found);
                     return finish(engine, &id, &answers, None).await;
                 }

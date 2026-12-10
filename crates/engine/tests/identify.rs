@@ -2393,3 +2393,156 @@ async fn a_turn_waited_for_leaves_the_answer_its_whole_budget() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert!(engine.pending_identifiers(book).await.unwrap().is_empty());
 }
+
+const MONOGRAPH_ISBN: &str = "9781900000178";
+
+/// Crossref's record of a monograph: its ISBN is the book's.
+fn monograph(doi: &str, title: &str) -> ItemRecord {
+    let mut r = crossref(doi, title);
+    r.book.isbn_13 = Some(MONOGRAPH_ISBN.into());
+    r.book.kind = Some("book".into());
+    r
+}
+
+/// A book holding [`MONOGRAPH_ISBN`], titled `title` by the reader when `readers` is set and
+/// otherwise by nobody in particular.
+async fn holding_the_isbn(engine: &Engine, title: &str, readers: bool) -> i64 {
+    let id = engine
+        .save_book(&Book {
+            title: Some(if readers { "Untitled scan" } else { title }.into()),
+            isbn_13: Some(MONOGRAPH_ISBN.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    if readers {
+        engine
+            .set_book_fields(
+                id,
+                &Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// A record saved whose ISBN a book holds under a title the reader gave it, which is not the
+/// record's, is offered to that book and nothing of it is written; saved again it is offered
+/// once. Accepted, it fills that book and the reader's title stays.
+#[tokio::test]
+async fn a_saved_record_sharing_an_isbn_with_a_book_the_reader_titled_otherwise_is_offered() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+    assert_eq!(found.results[0].shelf_id, Some(held));
+    for _ in 0..2 {
+        let saved = engine
+            .save_item_record(&found.results[0].record)
+            .await
+            .unwrap();
+        assert_eq!(saved.id, Some(held));
+        assert_eq!(saved.publisher, None, "nothing of the record is written");
+        assert_eq!(saved.kind, None);
+        assert!(ids(&engine, held).await.is_empty());
+        let offered = engine.item_suggestions(held).await.unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].key, "doi:10.5555/mono.1");
+    }
+    assert_eq!(live_books(&engine).await, 1);
+
+    let offered = engine.item_suggestions(held).await.unwrap();
+    assert_eq!(
+        engine.accept_item_suggestion(offered[0].id).await.unwrap(),
+        held
+    );
+    let book = engine.get_book(held).await.unwrap().unwrap();
+    assert_eq!(
+        book.title.as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+    assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+    assert_eq!(
+        ids(&engine, held).await,
+        [("doi".into(), "10.5555/mono.1".into(), "crossref".into())]
+    );
+}
+
+/// An offer of that kind dismissed stays dismissed when the record is saved again, and nothing
+/// of it is written.
+#[tokio::test]
+async fn a_dismissed_record_sharing_an_isbn_with_the_reader_s_titled_book_stays_dismissed() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+    let record = &found.results[0].record;
+    engine.save_item_record(record).await.unwrap();
+    let offered = engine.item_suggestions(held).await.unwrap();
+    assert!(engine.dismiss_item_suggestion(offered[0].id).await.unwrap());
+    let again = engine.save_item_record(record).await.unwrap();
+    assert_eq!(again.id, Some(held));
+    assert_eq!(again.publisher, None);
+    assert!(engine.item_suggestions(held).await.unwrap().is_empty());
+}
+
+/// The record is written onto the book holding its ISBN, as before, where the reader did not
+/// give it its title, or gave it one the record's agrees with.
+#[tokio::test]
+async fn a_record_sharing_an_isbn_fills_a_book_whose_title_is_not_the_reader_s_or_agrees() {
+    for (title, readers) in [
+        ("Bulstrode's Bank and Its Failure", false),
+        ("Provincial life in Middlemarch", true),
+    ] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, title, readers).await;
+        install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+        let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+        let saved = engine
+            .save_item_record(&found.results[0].record)
+            .await
+            .unwrap();
+        assert_eq!(saved.id, Some(held), "{title}");
+        assert_eq!(saved.publisher.as_deref(), Some("Example Press"), "{title}");
+        assert!(engine.item_suggestions(held).await.unwrap().is_empty());
+        assert_eq!(live_books(&engine).await, 1);
+    }
+}
+
+/// A file whose record's ISBN a book holds under a title the reader gave it, which is not the
+/// record's, is its own item and is offered the record; the reader's book takes neither the
+/// file nor anything of the record.
+#[tokio::test]
+async fn a_file_whose_record_shares_an_isbn_with_the_reader_s_titled_book_is_its_own_item() {
+    let (tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    install(&engine, vec![monograph("10.5555/mono.2", TITLE)]);
+    let r = engine
+        .import_file(
+            &paper(tmp.path(), "m.pdf", "10.5555/mono.2", Some(TITLE)),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mine = r.book_id.unwrap();
+    assert_ne!(mine, held);
+    assert!(r.created_book);
+    assert!(r.identified_by.is_none());
+    let book = engine.get_book(held).await.unwrap().unwrap();
+    assert_eq!(
+        book.title.as_deref(),
+        Some("Bulstrode's Bank and Its Failure")
+    );
+    assert_eq!(book.publisher, None);
+    assert!(engine.copies_for_book(held).await.unwrap().is_empty());
+    assert!(engine.item_suggestions(held).await.unwrap().is_empty());
+    let offered = engine.item_suggestions(mine).await.unwrap();
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].key, "doi:10.5555/mono.2");
+}

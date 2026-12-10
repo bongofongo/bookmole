@@ -38,6 +38,18 @@ pub async fn add(engine: &Engine, text: &str, no_cover: bool) -> Result<()> {
         Some(_) => println!("already in the library: {}", render::book_line(&saved)),
         None => println!("saved {}", render::book_line(&saved)),
     }
+    if let Some(id) = saved.id
+        && engine
+            .item_suggestions(id)
+            .await?
+            .iter()
+            .any(|s| s.key == found.record.key)
+    {
+        println!(
+            "  its record is offered, not taken: the title you gave it is not the record's; \
+             bookmole identify {id}"
+        );
+    }
     if let Some(kind) = &saved.kind {
         println!("  kind: {kind}");
     }

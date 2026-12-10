@@ -1515,8 +1515,10 @@ pub enum Request {
     /// Saves a record `LookupIdentifier` found, sent back unchanged: onto the library's book for
     /// it, else as a new book with a first copy. Its identifiers are linked and join the books
     /// holding them where a join may be made; its details are written, each stamped with its
-    /// provider; a value the reader gave stays. Saving it twice makes one book. Answered with
-    /// `Book`.
+    /// provider; a value the reader gave stays. Saving it twice makes one book. Where a book
+    /// holds one of its ISBNs under a title the reader gave it that is not the record's, nothing
+    /// is written: the record is offered to that book (`ItemSuggestions`), and that book is the
+    /// answer. Answered with `Book`.
     SaveIdentified {
         record: ItemRecordDto,
     },
