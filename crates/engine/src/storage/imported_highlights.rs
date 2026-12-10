@@ -178,7 +178,9 @@ impl Storage {
             let mut pace = self.import_pace();
             if pace.held >= IMPORT_HOLD {
                 pace.held = Duration::ZERO;
-                pace.free_until = pace.ended.map(|ended| ended + IMPORT_PAUSE);
+                // A pause owed after waiting for another's turn may end later than this one.
+                let owed = pace.ended.map(|ended| ended + IMPORT_PAUSE);
+                pace.free_until = pace.free_until.max(owed);
             }
             pace.free_until
         };
@@ -773,6 +775,24 @@ mod tests {
             }
         }
         counts
+    }
+
+    /// Imports that have held the write lock their whole hold, and then waited for another's turn,
+    /// leave it free for the pause owed after that turn, not only for the one owed after their own
+    /// last transaction.
+    #[tokio::test]
+    async fn a_pause_owed_after_another_turn_is_kept_when_the_hold_is_spent() {
+        let (s, _) = storage_with_book().await;
+        let start = Instant::now();
+        {
+            let mut pace = s.import_pace();
+            pace.held = IMPORT_HOLD;
+            pace.ended = start.checked_sub(Duration::from_secs(10));
+            pace.free_until = Some(start + IMPORT_PAUSE);
+        }
+        let (tx, _) = s.begin_import().await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(start.elapsed() >= IMPORT_PAUSE, "{:?}", start.elapsed());
     }
 
     /// The highlights of a book removed for good before they are written are each answered
