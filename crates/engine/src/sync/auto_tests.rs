@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use super::super::Receiver;
 use super::super::engine_tests::{
-    Device, add_book, create, device, join, reopen, rows, sync_with, synced_pair,
+    Device, add_book, add_note, create, device, join, reopen, rows, sync_with, synced_pair,
+    too_long,
 };
 use super::super::test_server::{RefusalCode, TestServer};
 use super::{
@@ -584,4 +585,51 @@ fn a_stop_for_an_update_ends_with_the_update() {
     let n = next(&stopped("0.0.0-earlier"), false, None, 1_000);
     assert_eq!((n.at, n.why), (Some(1_000), SyncDue::Open));
     assert!(stopped("0.0.0-earlier").stop().is_none());
+}
+
+/// A row held back for its size stays unsent, and is no local change waiting: after the sync
+/// that held it, the next is due on the interval alone, and so after the sync due at the next
+/// open, which holds it again.
+#[tokio::test]
+async fn a_row_held_for_its_size_keeps_no_sync_due() {
+    let server = TestServer::default();
+    server.max_batch_bytes(8 << 10);
+    let t = base();
+    let d = opened_and_synced(&server, t).await;
+    let pool = d.engine.storage().pool();
+    let before: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM fongo_dirty")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let book = add_book(&d, "Romola").await;
+    add_note(&d, Some(book), "Romola/proem.md", &too_long()).await;
+    sqlx::query("UPDATE fongo_dirty SET at = ? WHERE seq > ?")
+        .bind(t + 1_000)
+        .bind(before)
+        .execute(pool)
+        .await
+        .unwrap();
+    let ran_at = t + 1_000 + ms(SETTLE);
+    set_clock(&d, ran_at);
+    let SyncIfDue::Ran(outcome) = if_due(&d, &server).await.unwrap() else {
+        panic!("the local changes are due");
+    };
+    assert!(outcome.sent);
+    assert_eq!(outcome.too_large.len(), 1, "{outcome:?}");
+    let idle = (Some((ran_at + ms(INTERVAL)) / 1000), SyncDue::Idle);
+    set_clock(&d, ran_at + ms(SETTLE) + ms(MAX_WAIT));
+    assert_eq!(not_due(&d, &server).await, idle);
+    let d = reopen(d).await;
+    let opened_at = ran_at + ms(SETTLE) + ms(MAX_WAIT);
+    set_clock(&d, opened_at);
+    let SyncIfDue::Ran(outcome) = if_due(&d, &server).await.unwrap() else {
+        panic!("a sync is due at open");
+    };
+    assert_eq!(outcome.too_large.len(), 1, "{outcome:?}");
+    set_clock(&d, opened_at + ms(SETTLE) + ms(MAX_WAIT));
+    assert_eq!(
+        not_due(&d, &server).await,
+        (Some((opened_at + ms(INTERVAL)) / 1000), SyncDue::Idle)
+    );
+    assert_eq!(d.engine.sync_rows_too_large().await.unwrap().len(), 1);
 }
