@@ -376,6 +376,46 @@ fn pull_then_progress_then_show_agree_about_the_same_book() {
     cli.run(&["show", &id]).has("120").has("A Rated Book");
 }
 
+/// `ko pull` and `ko link` take a book's `.sdr` directory as their help says, not only the
+/// sidecar file inside it.
+#[test]
+fn pull_and_link_take_the_sdr_directory() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sdr = |fixture: &str| {
+        let sidecar = place(&device, fixture);
+        sidecar.parent().unwrap().to_str().unwrap().to_owned()
+    };
+
+    cli.run(&["ko", "pull", &sdr("Gen-Summary.sdr")]);
+    let listed = cli.run(&["list"]);
+    listed.has("A Rated Book");
+    let id = listed.book_id();
+
+    let middlemarch = sdr("Middlemarch.sdr");
+    cli.run(&["ko", "link", &middlemarch, &id])
+        .has("linked")
+        .has("0d6ba6c47caf63b8b3d1a2b3c4d5e6f7");
+
+    let empty = device.join("Nothing.sdr");
+    std::fs::create_dir_all(&empty).unwrap();
+    let refused = cli.try_run(&["ko", "pull", empty.to_str().unwrap()]);
+    assert!(!refused.ok);
+    refused.has("holds no KOReader sidecar");
+
+    let shared = sdr("Gen-Summary-Legacy.sdr");
+    std::fs::write(
+        Path::new(&shared).join("metadata.pdf.lua"),
+        std::fs::read(Path::new(&middlemarch).join("metadata.epub.lua")).unwrap(),
+    )
+    .unwrap();
+    let refused = cli.try_run(&["ko", "pull", &shared]);
+    assert!(!refused.ok);
+    refused
+        .has("metadata.epub.lua, metadata.pdf.lua")
+        .has("name the one you mean");
+}
+
 /// EOF at a confirmation prompt must decline; reading it as yes would destroy a library unattended.
 #[test]
 fn a_destructive_command_declines_when_it_cannot_ask() {

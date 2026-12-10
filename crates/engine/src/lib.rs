@@ -2430,9 +2430,11 @@ impl Engine {
         koreader::import(&self.storage, path, dry_run).await
     }
 
+    /// `sidecar` is a sidecar file or its book's `.sdr` directory ([`koreader::one_sidecar`]), as
+    /// for [`Engine::sidecar_candidates`] and [`Engine::link_sidecar`].
     #[tracing::instrument(skip(self), fields(path = %sidecar.display()))]
     pub async fn pull_book_from_sidecar(&self, sidecar: &Path) -> Result<PullReport> {
-        koreader::import_book_from_sidecar(&self.storage, sidecar).await
+        koreader::import_book_from_sidecar(&self.storage, &koreader::one_sidecar(sidecar)?).await
     }
 
     #[tracing::instrument(skip(self), fields(root = %root.display()))]
@@ -2703,12 +2705,14 @@ impl Engine {
     }
 
     pub async fn sidecar_candidates(&self, sidecar: &Path) -> Result<Vec<MatchCandidate>> {
+        let sidecar = koreader::one_sidecar(sidecar)?;
         let sc = koreader::parse_sidecar(&std::fs::read_to_string(sidecar)?)?;
         koreader::match_candidates(&self.storage, &sc).await
     }
 
     pub async fn link_sidecar(&self, sidecar: &Path, book_id: i64) -> Result<String> {
-        let sc = koreader::parse_sidecar(&std::fs::read_to_string(sidecar)?)?;
+        let sidecar = koreader::one_sidecar(sidecar)?;
+        let sc = koreader::parse_sidecar(&std::fs::read_to_string(&sidecar)?)?;
         let Some(md5) = sc.partial_md5 else {
             return Err(EngineError::InvalidInput(format!(
                 "{} has no partial_md5_checksum, so there is nothing to link it by",
