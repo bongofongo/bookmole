@@ -35,26 +35,6 @@ publish = false
 # the release pipeline went in, the line tables are 90 MB of the TUI's 112 MB —
 # free on this machine, and not free over a network, which is what `dist` below
 # is for.
-# Test and debug builds optimise the sync kernel and the database layer under it. A sync test
-# makes thousands of small calls into the kernel, each through sqlx into SQLite, and spends
-# nearly all its time there: unoptimised, the clash tests took 2.7 times the CPU (40 s against
-# 15 for the longest), and on a busy machine that reached nextest's limit. The workspace's own
-# crates stay as they were.
-[profile.dev.package.fongo-sync-core]
-opt-level = 2
-
-[profile.dev.package.fongo-sync-sqlite]
-opt-level = 2
-
-[profile.dev.package.sqlx-core]
-opt-level = 2
-
-[profile.dev.package.sqlx-sqlite]
-opt-level = 2
-
-[profile.dev.package.libsqlite3-sys]
-opt-level = 2
-
 [profile.release]
 debug = "line-tables-only"
 strip = "none"
@@ -75,6 +55,22 @@ strip = "none"
 [profile.dist]
 inherits = "release"
 strip = "debuginfo"
+
+# Sync tests spend nearly all their time in the kernel, sqlx and SQLite, so these are optimised.
+[profile.dev.package.fongo-sync-core]
+opt-level = 2
+
+[profile.dev.package.fongo-sync-sqlite]
+opt-level = 2
+
+[profile.dev.package.sqlx-core]
+opt-level = 2
+
+[profile.dev.package.sqlx-sqlite]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
 
 [workspace.lints.clippy]
 struct_excessive_bools = "warn"
