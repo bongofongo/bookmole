@@ -1079,6 +1079,7 @@ impl Engine {
         }
         self.uninstall().await?;
         report::remove(self.data_dir())?;
+        self.forget_revoked_site()?;
         super::auto::remove(self.data_dir())?;
         self.storage.forget_sync_notices().await?;
         sqlx::query("DELETE FROM device_names")

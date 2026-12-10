@@ -887,7 +887,13 @@ fn sync_link_creates_a_hosted_library_and_renew_uses_the_link() {
         "{}",
         revoked.text()
     );
-    for out in [&linked, &renewed, &revoked, &status] {
+    let again = a.try_run(&["sync", "renew"]);
+    assert!(
+        !again.ok && again.stderr.contains("bookmole sync link"),
+        "a revoked link asks for a token: {}",
+        again.text()
+    );
+    for out in [&linked, &renewed, &revoked, &again, &status] {
         for secret in site.secrets() {
             assert!(
                 !out.stdout.contains(&secret) && !out.stderr.contains(&secret),

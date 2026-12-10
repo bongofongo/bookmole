@@ -350,10 +350,12 @@ async fn a_revocation_found_while_another_engine_syncs_is_answered_and_forgotten
     let lock = super::session::SyncLock::take(d.engine.data_dir()).unwrap();
     assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
+    assert!(grant_of(&d).await.is_some());
     drop(lock);
     super::engine_tests::sync(&d, &h.server).await;
+    assert!(grant_of(&d).await.is_none());
     let asked = h.site.count(SiteEndpoint::Entitlement);
-    assert_eq!(sync_error(renew(&d, &h).await), SyncError::NotLinked);
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
     assert_eq!(h.site.count(SiteEndpoint::Entitlement), asked);
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
 }
@@ -369,10 +371,87 @@ async fn a_revocation_found_while_another_engine_syncs_is_forgotten_when_the_lib
     assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
     drop(lock);
     let d = super::engine_tests::reopen(d).await;
+    assert!(grant_of(&d).await.is_none());
     let asked = h.site.count(SiteEndpoint::Entitlement);
-    assert_eq!(sync_error(renew(&d, &h).await), SyncError::NotLinked);
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
     assert_eq!(h.site.count(SiteEndpoint::Entitlement), asked);
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
+}
+
+/// The grant stored here, if any.
+async fn grant_of(d: &Device) -> Option<super::identity::Grant> {
+    match d.engine.identities().read().await.unwrap() {
+        super::identity::Stored::Found(identity) => identity.hosted.and_then(|h| h.grant),
+        _ => None,
+    }
+}
+
+fn marked(d: &Device) -> bool {
+    d.engine.data_dir().join(super::hosted::REVOKED).exists()
+}
+
+/// A revocation heard after the link was made again, by a renewal that took the old grant to
+/// the site before the new one was stored, never forgets the new grant: while no other engine
+/// holds the sync lock nothing is written, and a mark written while another engine held it
+/// names the old grant and is dropped by the next sync. The new link stays linked and renews.
+#[tokio::test]
+async fn a_late_revocation_never_forgets_a_grant_stored_since() {
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    linked(&d, &h).await;
+    let super::identity::Stored::Found(identity) = d.engine.identities().read().await.unwrap()
+    else {
+        panic!("no identity");
+    };
+    let linked_to = identity.hosted.unwrap();
+    let (site, old) = (linked_to.site, linked_to.grant.unwrap());
+    h.site.revoke();
+    start(&d, &h).await.unwrap();
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+
+    d.engine.revoked(&site, &old).await.unwrap();
+    assert!(!marked(&d));
+    let lock = super::session::SyncLock::take(d.engine.data_dir()).unwrap();
+    d.engine.revoked(&site, &old).await.unwrap();
+    drop(lock);
+    assert!(marked(&d));
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+    assert!(renew(&d, &h).await.unwrap().entitled);
+    super::engine_tests::sync(&d, &h.server).await;
+    assert!(!marked(&d));
+    assert!(grant_of(&d).await.is_some());
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+    assert!(renew(&d, &h).await.unwrap().entitled);
+}
+
+/// A link made again after a revocation heard once the new link had started leaves no mark of
+/// it; nor does leaving the library.
+#[tokio::test]
+async fn a_link_made_again_or_left_leaves_no_mark_of_a_revocation() {
+    let h = Hosting::new();
+    let d = device().await;
+    linked(&d, &h).await;
+    h.site.revoke();
+    start(&d, &h).await.unwrap();
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
+    assert!(marked(&d));
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    assert!(!marked(&d));
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+
+    h.site.revoke();
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
+    assert!(marked(&d));
+    d.engine.leave_sync_library().await.unwrap();
+    assert!(!marked(&d));
 }
 
 /// The reader refused: polling stops, nothing is created, and nothing is left to poll.
@@ -402,13 +481,15 @@ async fn a_revoked_link_is_linked_again() {
     assert_eq!(revoked, SyncError::LinkRevoked);
     assert!(revoked.to_string().contains("link this device again"));
     // The library goes on syncing, and the status says the link was revoked, also after a
-    // restart; a renewal has no grant to try.
+    // restart; a renewal says so again without asking the site.
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
     let d = super::engine_tests::reopen(d).await;
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
     *d.engine.sync.keychain.write().unwrap() = Some(keychain);
     assert!(d.engine.sync_installed().await.unwrap());
-    assert_eq!(sync_error(renew(&d, &h).await), SyncError::NotLinked);
+    let asked = h.site.count(SiteEndpoint::Entitlement);
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
+    assert_eq!(h.site.count(SiteEndpoint::Entitlement), asked);
 
     assert_eq!(
         sync_error(

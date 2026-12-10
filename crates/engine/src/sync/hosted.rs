@@ -141,9 +141,38 @@ pub struct HostedLinkAbandoned {
 }
 
 /// The file, beside the identity file, naming the site that answered it no longer accepts this
-/// device's grant, until a link starts or is stored again or is abandoned. The identity file has
-/// no room for it.
-const REVOKED: &str = "sync-link-revoked";
+/// device's grant and a digest of that grant, until a link starts or is stored again, is
+/// abandoned or left. The identity file has no room for it. It stands only while no grant is
+/// stored here or the one stored is the grant it names.
+pub(super) const REVOKED: &str = "sync-link-revoked";
+
+/// What [`REVOKED`] holds.
+struct RevokedMark {
+    site: String,
+    grant: String,
+}
+
+impl RevokedMark {
+    fn new(site: &Origin, grant: &Grant) -> RevokedMark {
+        RevokedMark {
+            site: site.as_str().to_owned(),
+            grant: digest(grant),
+        }
+    }
+
+    /// Whether this stands for the link to `site` holding `grant`.
+    fn stands(&self, site: &Origin, grant: Option<&Grant>) -> bool {
+        self.site == site.as_str() && grant.is_none_or(|g| digest(g) == self.grant)
+    }
+}
+
+fn digest(grant: &Grant) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(grant.expose().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// The site's account page.
 fn account_page(site: &Origin) -> String {
@@ -763,7 +792,7 @@ impl Engine {
             return Ok(None);
         };
         let installed = self.sync_installed().await?;
-        let stage = if self.revoked_site()?.as_deref() == Some(site.as_str()) {
+        let stage = if self.revocation_stands(site, header.grant_stored).await? {
             Some(HostedLinkStage::Revoked)
         } else {
             header.grant_stored.map(|stored| match (stored, installed) {
@@ -802,7 +831,6 @@ impl Engine {
         let mut stored = None;
         let mut kept = None;
         let installed = self.sync_installed().await?;
-        let revoked_site = self.revoked_site()?;
         let mut revoked = false;
         match self.identities().peek()? {
             Stored::Newer if !installed => return Err(SyncError::SchemaMismatch.into()),
@@ -812,20 +840,18 @@ impl Engine {
                     && header.hosted.is_some() =>
             {
                 let grant_stored = Box::pin(self.grant_stored()).await?;
+                if let Some((site, _)) = &header.hosted {
+                    revoked = self.revocation_stands(site, header.grant_stored).await?;
+                }
                 self.identities().remove_whole().await?;
-                revoked = header
-                    .hosted
-                    .as_ref()
-                    .is_some_and(|(site, _)| revoked_site.as_deref() == Some(site.as_str()));
                 stored = header
                     .hosted
                     .map(|(site, _)| (site, grant_stored && !revoked));
             }
             Stored::Found(header) if installed && header.hosted.is_some() => {
-                revoked = header
-                    .hosted
-                    .as_ref()
-                    .is_some_and(|(site, _)| revoked_site.as_deref() == Some(site.as_str()));
+                if let Some((site, _)) = &header.hosted {
+                    revoked = self.revocation_stands(site, header.grant_stored).await?;
+                }
                 if revoked || !Box::pin(self.grant_stored()).await? {
                     let Stored::Found(mut identity) = self.identities().read().await? else {
                         return Err(SyncError::NeedsCredentials.into());
@@ -859,37 +885,86 @@ impl Engine {
         })
     }
 
-    /// The site that answered it no longer accepts this device's grant ([`REVOKED`]).
-    fn revoked_site(&self) -> Result<Option<String>> {
+    fn revoked_mark(&self) -> Result<Option<RevokedMark>> {
         match std::fs::read_to_string(self.data_dir().join(REVOKED)) {
-            Ok(site) => Ok(Some(site)),
+            Ok(text) => Ok(text.split_once('\n').map(|(site, grant)| RevokedMark {
+                site: site.to_owned(),
+                grant: grant.trim_end().to_owned(),
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
-    fn forget_revoked_site(&self) -> Result<()> {
+    pub(super) fn forget_revoked_site(&self) -> Result<()> {
         match std::fs::remove_file(self.data_dir().join(REVOKED)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
     }
 
-    /// Records that `site` no longer accepts this device's grant, and forgets the grant now if
-    /// no other engine holds the sync lock, else when the library next opens or syncs.
-    async fn revoked(&self, site: &Origin, grant: &Grant) -> Result<()> {
-        std::fs::create_dir_all(self.data_dir())?;
-        std::fs::write(self.data_dir().join(REVOKED), site.as_str())?;
-        match self.forget_revoked_grant(grant).await {
-            Err(EngineError::Sync(SyncError::Busy)) => Ok(()),
-            forgotten => forgotten,
+    /// Whether the link to `site` stored here is one the site revoked: [`REVOKED`] names the site
+    /// and no grant is stored, or the one it names. Reads the keychain only where a grant may be
+    /// stored beside the mark.
+    async fn revocation_stands(&self, site: &Origin, grant_stored: Option<bool>) -> Result<bool> {
+        let Some(mark) = self.revoked_mark()? else {
+            return Ok(false);
+        };
+        if grant_stored == Some(false) {
+            return Ok(mark.stands(site, None));
         }
+        Ok(match self.identities().read().await? {
+            Stored::Found(identity) => mark.stands(
+                site,
+                identity.hosted.as_ref().and_then(|h| h.grant.as_ref()),
+            ),
+            _ => mark.stands(site, None),
+        })
+    }
+
+    /// Records that `site` no longer accepts `grant`, and forgets that grant, under the sync
+    /// lock and only while it is the grant stored here: a link stored since, by this engine or
+    /// another, is left as it is. While another engine holds the lock the mark is written without
+    /// it; naming the grant, it stands only while that grant is stored, and this engine's next
+    /// open or sync forgets the grant.
+    pub(super) async fn revoked(&self, site: &Origin, grant: &Grant) -> Result<()> {
+        let mark = RevokedMark::new(site, grant);
+        let _held = self.sync.held.lock().await;
+        let _lock = match self.sync_lock() {
+            Ok(lock) => lock,
+            Err(EngineError::Sync(SyncError::Busy)) => return self.write_revoked_mark(&mark),
+            Err(e) => return Err(e),
+        };
+        let Stored::Found(mut identity) = self.identities().read().await? else {
+            return Ok(());
+        };
+        let Some(hosted) = identity.hosted.as_mut().filter(|h| {
+            h.grant
+                .as_ref()
+                .is_some_and(|g| g.expose() == grant.expose())
+        }) else {
+            return Ok(());
+        };
+        // The mark first: a stop between the two leaves it beside the grant it names, which the
+        // next open or sync forgets.
+        self.write_revoked_mark(&mark)?;
+        hosted.grant = None;
+        self.identities().write(&identity).await
+    }
+
+    fn write_revoked_mark(&self, mark: &RevokedMark) -> Result<()> {
+        std::fs::create_dir_all(self.data_dir())?;
+        std::fs::write(
+            self.data_dir().join(REVOKED),
+            format!("{}\n{}\n", mark.site, mark.grant),
+        )?;
+        Ok(())
     }
 
     /// Forgets the grant a site revoked while another engine held the sync lock, when the
     /// library opens and no other engine holds it. Best effort: the next sync forgets it too.
     pub(crate) async fn forget_grant_revoked_at_open(&self) {
-        if !matches!(self.revoked_site(), Ok(Some(_))) {
+        if !matches!(self.revoked_mark(), Ok(Some(_))) {
             return;
         }
         let Ok(_held) = self.sync.held.try_lock() else {
@@ -908,44 +983,27 @@ impl Engine {
         }
     }
 
-    /// Forgets the grant a site revoked while another engine held the sync lock. Called holding
-    /// it.
+    /// Forgets the grant [`REVOKED`] names, if it is the one stored; a mark beside another grant,
+    /// stored since, is dropped. Called holding the sync lock.
     pub(super) async fn forget_grant_revoked(&self, identity: &mut Identity) -> Result<()> {
-        let Some(site) = self.revoked_site()? else {
+        let Some(mark) = self.revoked_mark()? else {
             return Ok(());
         };
         let Some(hosted) = identity
             .hosted
             .as_mut()
-            .filter(|h| h.grant.is_some() && h.site.as_str() == site)
+            .filter(|h| h.site.as_str() == mark.site)
         else {
             return Ok(());
         };
-        hosted.grant = None;
-        self.identities().write(identity).await
-    }
-
-    /// Forgets a stored grant the site no longer accepts, so the status stops saying the library
-    /// is linked, also after a restart, and the reader can link the same library again. The
-    /// site and the server the link was for are kept: the next link goes to them.
-    async fn forget_revoked_grant(&self, revoked: &Grant) -> Result<()> {
-        let _held = self.sync.held.lock().await;
-        let _lock = self.sync_lock()?;
-        let Stored::Found(mut identity) = self.identities().read().await? else {
-            return Ok(());
-        };
-        let Some(hosted) = identity.hosted.as_mut() else {
-            return Ok(());
-        };
-        if hosted
-            .grant
-            .as_ref()
-            .is_none_or(|g| g.expose() != revoked.expose())
-        {
-            return Ok(());
+        match &hosted.grant {
+            Some(grant) if mark.stands(&hosted.site, Some(grant)) => {
+                hosted.grant = None;
+                self.identities().write(identity).await
+            }
+            Some(_) => self.forget_revoked_site(),
+            None => Ok(()),
         }
-        hosted.grant = None;
-        self.identities().write(&identity).await
     }
 
     /// Whether the identity stored here holds a hosted site's grant. Reads the keychain only
@@ -1064,6 +1122,8 @@ impl Engine {
     /// instead, or link it); [`SyncError::LinkRevoked`] when the site no longer accepts it,
     /// after which the status says [`HostedLinkStage::Revoked`] and the grant is forgotten, at
     /// once or, while another engine holds the sync lock, when the library next opens or syncs.
+    /// A link the site revoked answers [`SyncError::LinkRevoked`] again without asking the site,
+    /// until it is made again or abandoned.
     pub async fn renew_hosted_library(&self) -> Result<SyncStanding> {
         self.renew_hosted_library_with(HttpTransport::new).await
     }
@@ -1073,6 +1133,11 @@ impl Engine {
         transport: impl FnOnce(Origin) -> Result<T>,
     ) -> Result<SyncStanding> {
         let identity = self.syncing().await?;
+        if let (Some(mark), Some(hosted)) = (self.revoked_mark()?, &identity.hosted)
+            && mark.stands(&hosted.site, hosted.grant.as_ref())
+        {
+            return Err(SyncError::LinkRevoked.into());
+        }
         let Some(Hosted {
             site,
             grant: Some(grant),
