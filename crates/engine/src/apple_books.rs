@@ -865,6 +865,7 @@ async fn import_asset(
             _ => None,
         })
         .collect();
+    let mut skipped = 0;
     for answer in storage
         .upsert_imported_highlights(book_id, &highlights)
         .await?
@@ -874,8 +875,18 @@ async fn import_asset(
             Ok(ImportedOutcome::Updated(_)) => summary.updated += 1,
             Ok(ImportedOutcome::Unchanged(_)) => summary.unchanged += 1,
             Err(EngineError::InvalidInput(_)) => summary.unparsed += 1,
+            Err(EngineError::NotFound(_)) => skipped += 1,
             Err(e) => return Err(e),
         }
+    }
+    if skipped > 0 {
+        summary
+            .diagnostics
+            .push(Diagnostic::book_removed_while_importing(
+                book_id,
+                entry.title.as_deref().unwrap_or("(untitled)"),
+                skipped,
+            ));
     }
 
     // Deletions follow the source: only rows Apple Books marks deleted; merely absent rows stay.

@@ -255,6 +255,13 @@ pub enum DiagnosticKind {
         book_id: i64,
         title: String,
     },
+    /// The book an import was writing highlights to was removed for good meanwhile: `skipped` of
+    /// them were not imported, and the import went on with the next book.
+    BookRemovedWhileImporting {
+        book_id: i64,
+        title: String,
+        skipped: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -646,6 +653,21 @@ impl Diagnostic {
         }
     }
 
+    pub fn book_removed_while_importing(book_id: i64, title: &str, skipped: usize) -> Self {
+        Diagnostic {
+            kind: DiagnosticKind::BookRemovedWhileImporting {
+                book_id,
+                title: title.to_string(),
+                skipped,
+            },
+            severity: Severity::Warning,
+            detail: format!(
+                "was removed while its highlights were being imported; {skipped} highlight(s) and \
+                 note(s) not imported"
+            ),
+        }
+    }
+
     pub fn kindle_notebook_unmatched(path: PathBuf, title: Option<&str>) -> Self {
         Diagnostic {
             kind: DiagnosticKind::KindleNotebookUnmatched {
@@ -773,7 +795,8 @@ impl fmt::Display for Diagnostic {
             }
             DiagnosticKind::KindleTitleUnmatched { title, .. }
             | DiagnosticKind::BookRestored { title, .. }
-            | DiagnosticKind::BookInRecentlyDeleted { title, .. } => {
+            | DiagnosticKind::BookInRecentlyDeleted { title, .. }
+            | DiagnosticKind::BookRemovedWhileImporting { title, .. } => {
                 write!(f, "{title}: {}", self.detail)
             }
         }

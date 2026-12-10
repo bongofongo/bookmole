@@ -2797,6 +2797,13 @@ pub enum DiagnosticKindDto {
         book_id: i64,
         title: String,
     },
+    /// The book an import was writing highlights to was removed for good meanwhile: `skipped` of
+    /// them were not imported, and the import went on with the next book.
+    BookRemovedWhileImporting {
+        book_id: i64,
+        title: String,
+        skipped: u32,
+    },
 }
 
 impl From<DiagnosticKind> for DiagnosticKindDto {
@@ -2994,6 +3001,15 @@ impl From<DiagnosticKind> for DiagnosticKindDto {
             K::BookInRecentlyDeleted { book_id, title } => {
                 DiagnosticKindDto::BookInRecentlyDeleted { book_id, title }
             }
+            K::BookRemovedWhileImporting {
+                book_id,
+                title,
+                skipped,
+            } => DiagnosticKindDto::BookRemovedWhileImporting {
+                book_id,
+                title,
+                skipped: u32::try_from(skipped).unwrap_or(u32::MAX),
+            },
         }
     }
 }
