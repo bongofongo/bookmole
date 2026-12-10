@@ -3,7 +3,7 @@
 //!
 //! Each source states its own row for a pair, so no source's statement overwrites another's on
 //! any device. What is shown of a pair is the reader's row; where the reader has said nothing,
-//! the row of the provider whose name sorts first. The reader takes back what a provider states
+//! a provider's, in the order of `PRECEDENCE`. The reader takes back what a provider states
 //! with a row of their own under `not-part-of`, which hides every provider's row for the pair
 //! and never the reader's own.
 //!
@@ -62,7 +62,7 @@ pub struct HiddenTie {
     pub whole: i64,
     /// Its title, or `untitled`.
     pub whole_title: String,
-    /// The provider whose statement it is: of several, the one whose name sorts first.
+    /// The provider whose statement it is: of several, the one first in `PRECEDENCE`.
     pub provider: String,
 }
 
@@ -102,17 +102,32 @@ const STANDS: &str = "r.relation = 'part-of'
          WHERE d.book_id = r.book_id AND d.other_id = r.other_id
            AND d.relation = 'not-part-of' AND d.source = 'user'))";
 
-/// Whether the row `r` is the one shown of its pair: it stands, ties two items, and is the
-/// reader's, or a provider's where the reader states nothing and no provider of an earlier name
-/// does.
+/// Whose statement of a pair shows where several state it: the reader's, then the reader's own
+/// library kept elsewhere, then a public registry, then any other source by its name. Every
+/// device orders alike.
+const PRECEDENCE: [&str; 3] = [USER, "zotero", "crossref"];
+
+/// Where the source in `column` stands in `PRECEDENCE`, as SQL.
+fn rank(column: &str) -> String {
+    let mut sql = format!("CASE {column}");
+    for (i, source) in PRECEDENCE.iter().enumerate() {
+        sql.push_str(&format!(" WHEN '{source}' THEN {i}"));
+    }
+    sql.push_str(&format!(" ELSE {} END", PRECEDENCE.len()));
+    sql
+}
+
+/// Whether the row `r` is the one shown of its pair: it stands, ties two items, and no other
+/// source's row for the pair comes before it in `PRECEDENCE`.
 fn shown() -> String {
+    let (o, r) = (rank("o.source"), rank("r.source"));
     format!(
         "{STANDS} AND r.book_id != r.other_id
          AND NOT EXISTS (
             SELECT 1 FROM item_relations o
              WHERE o.book_id = r.book_id AND o.other_id = r.other_id AND o.relation = r.relation
                AND o.source != r.source
-               AND (o.source = 'user' OR (r.source != 'user' AND o.source < r.source)))"
+               AND ({o} < {r} OR ({o} = {r} AND o.source < r.source)))"
     )
 }
 
@@ -590,7 +605,8 @@ async fn hidden_on_the_way(
     'walk: while let Some(at) = next.pop_front() {
         let wholes: Vec<(i64, String)> = sqlx::query_as(&format!(
             "SELECT r.other_id, r.source FROM item_relations r WHERE r.book_id = ? AND {STANDS}
-              ORDER BY r.other_id, r.source != 'user', r.source"
+              ORDER BY r.other_id, {}, r.source",
+            rank("r.source")
         ))
         .bind(at)
         .fetch_all(&mut *conn)
@@ -1013,7 +1029,7 @@ mod tests {
         assert_eq!(shown().await[0].position, None);
         assert_eq!(shown().await[0].locator.as_deref(), Some("98-119"));
 
-        // Two providers: the one whose name sorts first is shown, on every device.
+        // Two providers of no stated precedence: the one whose name sorts first, on every device.
         s.set_part_of(chapter, volume, Some(8), None, Source::OpenLibrary)
             .await
             .unwrap();
@@ -1059,6 +1075,56 @@ mod tests {
         let parts = shown().await;
         assert_eq!(ids(&parts), [other]);
         assert_eq!(parts[0].source, "crossref");
+    }
+
+    /// Of providers stating one pair, the reader's own library kept elsewhere (Zotero) shows
+    /// over a public registry (Crossref), whichever said it first, and both over any other.
+    #[tokio::test]
+    async fn zotero_rowhows_over_crossref_and_both_over_others_whichever_said_it_first() {
+        for zotero_first in [true, false] {
+            let s = library().await;
+            let chapter = item(&s, "Eliot and science").await;
+            let volume = item(&s, "The Cambridge Companion to George Eliot").await;
+            // No build here writes `zotero`; the row is as one that does writes it.
+            let zotero = || {
+                sqlx::query(
+                    "INSERT INTO item_relations
+                         (book_id, relation, other_id, locator, source, created_at)
+                     VALUES (?, 'part-of', ?, '98-118', 'zotero', 0)",
+                )
+                .bind(chapter)
+                .bind(volume)
+                .execute(s.pool())
+            };
+            let crossref = || s.set_part_of(chapter, volume, None, Some("99"), Source::Crossref);
+            if zotero_first {
+                zotero().await.unwrap();
+                crossref().await.unwrap();
+            } else {
+                crossref().await.unwrap();
+                zotero().await.unwrap();
+            }
+            s.set_part_of(chapter, volume, None, Some("1"), Source::Arxiv)
+                .await
+                .unwrap();
+            let said = |ties: Vec<ItemPart>| {
+                ties.into_iter()
+                    .map(|t| (t.source, t.locator))
+                    .collect::<Vec<_>>()
+            };
+            let zotero_row = vec![("zotero".to_owned(), Some("98-118".to_owned()))];
+            assert_eq!(said(s.parts_of(volume).await.unwrap()), zotero_row);
+            assert_eq!(said(s.wholes_of(chapter).await.unwrap()), zotero_row);
+
+            sqlx::query("DELETE FROM item_relations WHERE source = 'zotero'")
+                .execute(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                said(s.parts_of(volume).await.unwrap()),
+                [("crossref".to_owned(), Some("99".to_owned()))]
+            );
+        }
     }
 
     /// The reader took back a provider's tie and tied the two the other way round. The provider
