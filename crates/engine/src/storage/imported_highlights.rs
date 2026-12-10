@@ -1,6 +1,9 @@
 //! The one write path for non-KOReader highlight importers; `annotation` is never written here.
 //! Identity hashes omit `book_id` (merges keep them) and use `@n` slots for copy-scoped keys.
 
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -29,6 +32,9 @@ const IMPORT_BATCH: usize = 500;
 const IMPORT_HOLD: Duration = Duration::from_millis(250);
 const IMPORT_PAUSE: Duration = Duration::from_millis(150);
 
+/// How often an import waiting for another import's turn in another process looks again.
+const TURN_POLL: Duration = Duration::from_millis(100);
+
 /// How long imports into a library have held the write lock since they last left it free for
 /// [`IMPORT_PAUSE`], when the last of their transactions ended, and until when they leave it
 /// free. One for the library, so that an import of many books, each a few highlights, pauses as
@@ -43,18 +49,117 @@ pub(super) struct ImportPace {
     pub(super) batch: Option<usize>,
 }
 
+/// What the paced imports into one library share: their pace, the turn only one of them holds at
+/// a time, and how many wait.
+#[derive(Debug, Default)]
+pub(super) struct Imports {
+    pace: std::sync::Mutex<ImportPace>,
+    turn: tokio::sync::Mutex<()>,
+    /// The file beside the database whose lock is the turn across processes; `None` in memory.
+    beside: Option<PathBuf>,
+    waiting: AtomicUsize,
+}
+
+impl Imports {
+    pub(super) fn beside(database: Option<&Path>) -> Imports {
+        Imports {
+            beside: database.map(|db| {
+                let mut name = db.as_os_str().to_owned();
+                name.push("-import");
+                PathBuf::from(name)
+            }),
+            ..Imports::default()
+        }
+    }
+}
+
+/// An import's turn at writing to its library: while one holds it, every other paced import
+/// there, in this process or another, waits without touching the database.
+struct ImportTurn<'a> {
+    _here: tokio::sync::MutexGuard<'a, ()>,
+    _across: Option<File>,
+}
+
+/// Counts an import as waiting while it lives.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn start(count: &'a AtomicUsize, what: &str) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        tracing::info!("an import is waiting for {what}");
+        Waiting(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Storage {
+    /// Whether an import into this library is waiting, for another import or for the database.
+    pub fn import_waiting(&self) -> bool {
+        self.imports.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    /// Waits for this import's turn: imports that wrote at once would each take the write lock in
+    /// the other's pause, and none would be left free for a sync.
+    async fn import_turn(&self) -> Result<ImportTurn<'_>> {
+        let imports = &*self.imports;
+        let mut waiting = None;
+        let here = match imports.turn.try_lock() {
+            Ok(here) => here,
+            Err(_) => {
+                waiting = Some(Waiting::start(&imports.waiting, "another import to finish"));
+                imports.turn.lock().await
+            }
+        };
+        let across = match &imports.beside {
+            None => None,
+            Some(path) => match std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+            {
+                Ok(file) => {
+                    loop {
+                        match file.try_lock() {
+                            Ok(()) => break,
+                            Err(TryLockError::WouldBlock) => {
+                                waiting.get_or_insert_with(|| {
+                                    Waiting::start(&imports.waiting, "another import to finish")
+                                });
+                                tokio::time::sleep(TURN_POLL).await;
+                            }
+                            Err(TryLockError::Error(e)) => return Err(e.into()),
+                        }
+                    }
+                    Some(file)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "an import cannot take its turn across processes");
+                    None
+                }
+            },
+        };
+        if waiting.is_some() {
+            // The import before it may have ended in another process, mid-hold.
+            self.import_pace().free_until = Some(Instant::now() + IMPORT_PAUSE);
+        }
+        Ok(ImportTurn {
+            _here: here,
+            _across: across,
+        })
+    }
+
     /// Begins an import's next transaction, first leaving the write lock free where imports have
-    /// held it for [`IMPORT_HOLD`]. Immediate: each row is looked for before it is written.
+    /// held it for [`IMPORT_HOLD`]. Immediate: each row is looked for before it is written. A
+    /// database another connection holds past the busy timeout is waited for again, however long.
     async fn begin_import(&self) -> Result<(Transaction<'static, Sqlite>, Instant)> {
         let free_until = {
             let mut pace = self.import_pace();
-            if pace
-                .ended
-                .is_some_and(|ended| ended.elapsed() >= IMPORT_PAUSE)
-            {
-                pace.held = Duration::ZERO;
-            }
             if pace.held >= IMPORT_HOLD {
                 pace.held = Duration::ZERO;
                 pace.free_until = pace.ended.map(|ended| ended + IMPORT_PAUSE);
@@ -64,8 +169,27 @@ impl Storage {
         if let Some(until) = free_until {
             tokio::time::sleep_until(until.into()).await;
         }
-        let tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        Ok((tx, Instant::now()))
+        let mut waiting = None;
+        let tx = loop {
+            match self.pool().begin_with("BEGIN IMMEDIATE").await {
+                Ok(tx) => break tx,
+                Err(e) if super::sqlx_busy(&e) => {
+                    waiting.get_or_insert_with(|| {
+                        Waiting::start(&self.imports.waiting, "the library to be free")
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let began = Instant::now();
+        let mut pace = self.import_pace();
+        if pace
+            .ended
+            .is_none_or(|ended| began.duration_since(ended) >= IMPORT_PAUSE)
+        {
+            pace.held = Duration::ZERO;
+        }
+        Ok((tx, began))
     }
 
     /// Whether an import's transaction begun at `began` should end before another row.
@@ -90,7 +214,8 @@ impl Storage {
     }
 
     pub(super) fn import_pace(&self) -> std::sync::MutexGuard<'_, ImportPace> {
-        self.import_pace
+        self.imports
+            .pace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -180,16 +305,17 @@ impl Storage {
     }
 
     /// [`Storage::upsert_imported_highlight`] of each of `highlights`, in order, at most
-    /// [`IMPORT_BATCH`] to a transaction and paced as [`ImportPace`] says, answering each
-    /// highlight's outcome: `InvalidInput` for one that cannot be stored (its key held by as many
-    /// rows of other copies as a book may hold), which writes nothing and leaves the rest to be
-    /// written. Any other failure ends the import; the transactions before it stay written, and
-    /// importing again finds them.
+    /// [`IMPORT_BATCH`] to a transaction, paced as [`ImportPace`] says and in this import's turn,
+    /// answering each highlight's outcome: `InvalidInput` for one that cannot be stored (its key
+    /// held by as many rows of other copies as a book may hold), which writes nothing and leaves
+    /// the rest to be written. Any other failure ends the import; the transactions before it stay
+    /// written, and importing again finds them.
     pub async fn upsert_imported_highlights(
         &self,
         book_id: i64,
         highlights: &[ImportedHighlight],
     ) -> Result<Vec<Result<ImportedOutcome>>> {
+        let _turn = self.import_turn().await?;
         let mut answers = Vec::with_capacity(highlights.len());
         while answers.len() < highlights.len() {
             let (mut tx, began) = self.begin_import().await?;
@@ -307,6 +433,7 @@ impl Storage {
     /// [`Storage::remove_imported_highlight_row`] of each of `ids`, at most [`IMPORT_BATCH`] to a
     /// transaction and paced as an import's highlights are, answering whether each was removed.
     pub(crate) async fn remove_imported_highlight_rows(&self, ids: &[i64]) -> Result<Vec<bool>> {
+        let _turn = self.import_turn().await?;
         let mut removed = Vec::with_capacity(ids.len());
         while removed.len() < ids.len() {
             let (mut tx, began) = self.begin_import().await?;

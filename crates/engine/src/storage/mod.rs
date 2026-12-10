@@ -129,6 +129,19 @@ use crate::error::Result;
 /// several writers waiting for the same gap can each miss a few.
 pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Whether SQLite answered `code` because another connection held what it needed.
+pub(crate) fn sqlite_busy(code: i32) -> bool {
+    matches!(code & 0xff, 5 | 6)
+}
+
+/// Whether `e` is SQLite's answer that another connection held what it needed.
+pub(crate) fn sqlx_busy(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .and_then(|c| c.parse::<i32>().ok())
+        .is_some_and(sqlite_busy)
+}
+
 #[derive(Debug, Clone)]
 pub struct Storage {
     pool: SqlitePool,
@@ -136,7 +149,7 @@ pub struct Storage {
     /// let days pass. Shared by every clone, so the engine, its syncs and its listener agree.
     #[cfg(test)]
     pub(crate) clock_ahead: std::sync::Arc<std::sync::atomic::AtomicI64>,
-    import_pace: std::sync::Arc<std::sync::Mutex<imported_highlights::ImportPace>>,
+    imports: std::sync::Arc<imported_highlights::Imports>,
 }
 
 impl Storage {
@@ -156,21 +169,30 @@ impl Storage {
         db_url: &str,
         vault: Option<&std::path::Path>,
     ) -> Result<Storage> {
+        Self::open_waiting(db_url, vault, BUSY_TIMEOUT).await
+    }
+
+    /// [`Storage::open_with_vault`], each statement waiting `busy` for another connection's lock.
+    pub(crate) async fn open_waiting(
+        db_url: &str,
+        vault: Option<&std::path::Path>,
+        busy: std::time::Duration,
+    ) -> Result<Storage> {
         let opts = SqliteConnectOptions::from_str(db_url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(BUSY_TIMEOUT);
+            .busy_timeout(busy);
         // In-memory databases are per-connection: a >1 pool would migrate one
         // connection and query a fresh empty one.
-        let max = if db_url.contains(":memory:") { 1 } else { 5 };
+        let in_memory = db_url.contains(":memory:");
+        let file = (!in_memory).then(|| opts.get_filename().to_path_buf());
+        let max = if in_memory { 1 } else { 5 };
         let pool = SqlitePoolOptions::new()
             .max_connections(max)
             .connect_with(opts)
             .await?;
         {
             let mut conn = pool.acquire().await?;
-            #[cfg(test)]
-            let in_memory = db_url.contains(":memory:");
             #[cfg(test)]
             if in_memory {
                 migrated::start_from(&mut conn).await?;
@@ -191,7 +213,7 @@ impl Storage {
             pool,
             #[cfg(test)]
             clock_ahead: std::sync::Arc::default(),
-            import_pace: std::sync::Arc::default(),
+            imports: std::sync::Arc::new(imported_highlights::Imports::beside(file.as_deref())),
         })
     }
 
@@ -221,7 +243,7 @@ impl Storage {
         Ok(Storage {
             pool,
             clock_ahead: std::sync::Arc::default(),
-            import_pace: std::sync::Arc::default(),
+            imports: std::sync::Arc::default(),
         })
     }
 }

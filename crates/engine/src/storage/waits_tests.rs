@@ -311,34 +311,67 @@ async fn an_imports_highlights_wait_for_another_writer() {
 /// its transactions' highlights take to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_writer_that_waits_as_a_sync_does_gets_in_during_a_long_import() {
-    a_writer_that_waits_as_a_sync_does_gets_in(10_000, None).await;
+    a_writer_that_waits_as_a_sync_does_gets_in(10_000, None, Importers::One).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_writer_that_waits_as_a_sync_does_gets_in_during_an_import_of_many_books() {
-    a_writer_that_waits_as_a_sync_does_gets_in(50, None).await;
+    a_writer_that_waits_as_a_sync_does_gets_in(50, None, Importers::One).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_writer_that_waits_as_a_sync_does_gets_in_whatever_a_transaction_may_hold() {
-    a_writer_that_waits_as_a_sync_does_gets_in(10_000, Some(10_000)).await;
+    a_writer_that_waits_as_a_sync_does_gets_in(10_000, Some(10_000), Importers::One).await;
 }
 
-/// 10,000 highlights imported `each` at a time, as an import of books of `each` highlights does,
-/// with transactions that may take `batch` highlights where it is given.
-async fn a_writer_that_waits_as_a_sync_does_gets_in(each: usize, batch: Option<usize>) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// Two imports at once take turns, the second saying it waits, and leave the lock as free as one
+/// does: each would otherwise take the lock in the other's pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_that_waits_as_a_sync_does_gets_in_during_two_imports_at_once() {
+    a_writer_that_waits_as_a_sync_does_gets_in(5_000, None, Importers::TwoInOne).await;
+}
+
+/// As two imports at once, each from a library opened on its own, as two processes open it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_that_waits_as_a_sync_does_gets_in_during_two_imports_from_two_processes() {
+    a_writer_that_waits_as_a_sync_does_gets_in(5_000, None, Importers::TwoApart).await;
+}
+
+/// How many imports write at once, and whether each has the library open on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Importers {
+    One,
+    TwoInOne,
+    TwoApart,
+}
+
+/// 10,000 highlights of each import imported `each` at a time, as an import of books of `each`
+/// highlights does, with transactions that may take `batch` highlights where it is given.
+async fn a_writer_that_waits_as_a_sync_does_gets_in(
+    each: usize,
+    batch: Option<usize>,
+    importers: Importers,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use sqlx::ConnectOptions;
 
     use crate::highlight_origin::{HighlightOrigin, ImportedHighlight};
 
-    let (_dir, _url, s) = file_storage().await;
-    s.import_pace().batch = batch;
-    let middlemarch = s
-        .upsert_book(&book("Middlemarch", None, None), None)
-        .await
-        .unwrap();
+    let (_dir, url, s) = file_storage().await;
+    let other = match importers {
+        Importers::One => None,
+        Importers::TwoInOne => Some(s.clone()),
+        Importers::TwoApart => Some(Storage::open(&url).await.unwrap()),
+    };
+    let libraries: Vec<&Storage> = std::iter::once(&s).chain(other.as_ref()).collect();
+    for library in &libraries {
+        library.import_pace().batch = batch;
+    }
+    let mut books = Vec::new();
+    for title in ["Middlemarch", "Romola"].iter().take(libraries.len()) {
+        books.push(s.upsert_book(&book(title, None, None), None).await.unwrap());
+    }
     let marks: Vec<ImportedHighlight> = (0..10_000)
         .map(|i| {
             let mut h = ImportedHighlight::new(
@@ -350,19 +383,8 @@ async fn a_writer_that_waits_as_a_sync_does_gets_in(each: usize, batch: Option<u
             h
         })
         .collect();
-    let done = AtomicBool::new(false);
-    let import = async {
-        let mut answered = 0;
-        for some in marks.chunks(each) {
-            answered += s
-                .upsert_imported_highlights(middlemarch, some)
-                .await
-                .unwrap()
-                .len();
-        }
-        done.store(true, Ordering::SeqCst);
-        answered
-    };
+    let running = AtomicUsize::new(libraries.len());
+    let saw_waiting = AtomicBool::new(false);
     let writer = async {
         let mut conn = (*s.pool().connect_options())
             .clone()
@@ -372,7 +394,10 @@ async fn a_writer_that_waits_as_a_sync_does_gets_in(each: usize, batch: Option<u
             .unwrap();
         let mut asked = Vec::new();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        while !done.load(Ordering::SeqCst) {
+        while running.load(Ordering::SeqCst) > 0 {
+            if libraries.iter().any(|l| l.import_waiting()) {
+                saw_waiting.store(true, Ordering::SeqCst);
+            }
             let began = Instant::now();
             let wrote = async {
                 let mut tx = conn.begin().await?;
@@ -387,9 +412,86 @@ async fn a_writer_that_waits_as_a_sync_does_gets_in(each: usize, batch: Option<u
         }
         asked
     };
-    let (imported, asked) = tokio::join!(import, writer);
-    assert_eq!(imported, marks.len());
+    let imports = futures::future::join_all(
+        libraries
+            .iter()
+            .zip(&books)
+            .map(|(library, &book)| import_all(library, book, &marks, each, &running)),
+    );
+    let (imported, asked) = tokio::join!(imports, writer);
+    assert_eq!(imported, vec![marks.len(); libraries.len()]);
     assert!(asked.len() >= 3, "the import ended too soon: {asked:?}");
     let refused: Vec<_> = asked.iter().filter(|(wrote, _)| wrote.is_err()).collect();
     assert!(refused.is_empty(), "{refused:?} of {}", asked.len());
+    assert_eq!(
+        saw_waiting.load(Ordering::SeqCst),
+        importers != Importers::One
+    );
+}
+
+/// Imports `marks` into `book`, `each` at a time, counting `running` down once done.
+async fn import_all(
+    library: &Storage,
+    book: i64,
+    marks: &[crate::highlight_origin::ImportedHighlight],
+    each: usize,
+    running: &std::sync::atomic::AtomicUsize,
+) -> usize {
+    let mut answered = 0;
+    for some in marks.chunks(each) {
+        answered += library
+            .upsert_imported_highlights(book, some)
+            .await
+            .unwrap()
+            .len();
+    }
+    running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    answered
+}
+
+/// An import's transaction that finds the database held past the busy timeout waits for it
+/// again, saying so, and its highlights are written once the lock is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_waits_for_a_lock_held_past_the_busy_timeout() {
+    use sqlx::ConnectOptions;
+
+    use crate::highlight_origin::{HighlightOrigin, ImportedHighlight, ImportedOutcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("app.db").display());
+    let s = Storage::open_waiting(&url, None, Duration::from_millis(100))
+        .await
+        .unwrap();
+    let middlemarch = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let mut holder = (*s.pool().connect_options())
+        .clone()
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let marks = [ImportedHighlight::new(
+        HighlightOrigin::Preview,
+        "prelude",
+        "Who that cares much to know the history of man",
+    )];
+    let import = s.upsert_imported_highlights(middlemarch, &marks);
+    let hold = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let waiting = s.import_waiting();
+        sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
+        waiting
+    };
+    let (answers, waiting) = tokio::join!(import, hold);
+    assert!(waiting);
+    assert!(
+        matches!(answers.unwrap()[..], [Ok(ImportedOutcome::Inserted(_))]),
+        "the import failed or wrote nothing"
+    );
+    assert!(!s.import_waiting());
 }
