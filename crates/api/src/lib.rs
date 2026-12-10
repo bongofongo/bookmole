@@ -2687,6 +2687,11 @@ impl Api {
             R::ClearItemKind { book_id } => {
                 Response::Book(Some(self.clear_item_kind(book_id).await?))
             }
+            R::ExportBibliography { format, book_ids } => Response::Bibliography(
+                self.export_bibliography(format, book_ids.as_deref())
+                    .await?,
+            ),
+            R::ExportQuotes { book_id } => Response::Quotes(self.export_quotes(book_id).await?),
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2790,6 +2795,22 @@ impl Api {
 
     pub async fn remove_item_part_of(&self, part_id: i64, whole_id: i64) -> ApiResult<bool> {
         Ok(self.engine.remove_part_of(part_id, whole_id).await?)
+    }
+
+    pub async fn export_bibliography(
+        &self,
+        format: BibliographyFormatDto,
+        book_ids: Option<&[i64]>,
+    ) -> ApiResult<BibliographyDto> {
+        Ok(self
+            .engine
+            .bibliography(book_ids, format.into())
+            .await?
+            .into())
+    }
+
+    pub async fn export_quotes(&self, book_id: i64) -> ApiResult<QuotesDto> {
+        Ok(self.engine.quotes(book_id).await?.into())
     }
 
     pub async fn item_suggestions(&self, book_id: i64) -> ApiResult<Vec<ItemSuggestionDto>> {
@@ -3619,7 +3640,9 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::SetItemPartOf { .. }
         | R::RemoveItemPartOf { .. }
         | R::ClearItemField { .. }
-        | R::ClearItemKind { .. } => 8,
+        | R::ClearItemKind { .. }
+        | R::ExportBibliography { .. }
+        | R::ExportQuotes { .. } => 8,
     }
 }
 

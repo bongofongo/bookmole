@@ -193,9 +193,11 @@ fn the_subcommand_set_is_what_we_decided() {
     let expected = [
         "activity",
         "add",
+        "bib",
         "calibre",
         "cards",
         "cite",
+        "citekey",
         "config",
         "covers",
         "enrich",
@@ -215,6 +217,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "notes",
         "part",
         "progress",
+        "quotes",
         "rating",
         "reflect",
         "removed",
@@ -1207,6 +1210,134 @@ fn a_chapter_is_said_to_be_a_part_of_a_volume_and_show_lists_both_ways() {
         .has("was not a part of");
     cli.run(&["show", &volume])
         .lacks("George Eliot and Science");
+}
+
+#[test]
+fn a_bibliography_and_quotes_on_stdout_are_the_data_as_written_with_no_control() {
+    let cli = Cli::new().offline();
+    let odd = "Middle\u{1b}[31mmarch\u{7} \u{202e}a Study";
+    let csv = cli.root.path().join("goodreads.csv");
+    std::fs::write(
+        &csv,
+        format!(
+            "Book Id,Title,Author,Author l-f,Additional Authors,ISBN,ISBN13,My Rating,\
+             Average Rating,Publisher,Binding,Number of Pages,Year Published,\
+             Original Publication Year,Date Read,Date Added,Bookshelves,\
+             Bookshelves with positions,Exclusive Shelf,My Review,Spoiler,Private Notes,\
+             Read Count,Owned Copies\n\
+             2000000,{odd},George Eliot,\"Eliot, George\",,,,0,0,,,,1871,,,2024/01/01,,,\
+             to-read,,,,0,0\n"
+        ),
+    )
+    .unwrap();
+    cli.run(&["goodreads", "import", csv.to_str().unwrap()]);
+    let controls = |text: &str| text.contains(['\u{1b}', '\u{7}']);
+
+    for (name, csl) in [("refs.bib", false), ("refs.json", true)] {
+        let out = cli.data_dir().join(name);
+        let mut args = vec!["bib"];
+        if csl {
+            args.push("--csl");
+        }
+        let printed = cli.run(&args).stdout.clone();
+        args.extend(["--out", out.to_str().unwrap()]);
+        cli.run(&args);
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(printed, written);
+        assert!(!controls(&written), "{written:?}");
+        assert!(written.contains("[31mmarch \u{202e}a Study"), "{written}");
+        if csl {
+            let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+            assert_eq!(parsed[0]["title"], "Middle[31mmarch \u{202e}a Study");
+        }
+    }
+
+    let id = cli.run(&["list"]).book_id();
+    let quotes = cli.run(&["quotes", &id]);
+    assert!(!controls(&quotes.stdout), "{:?}", quotes.stdout);
+    assert!(
+        quotes.stdout.contains("\u{202e}a Study"),
+        "{}",
+        quotes.stdout
+    );
+}
+
+#[test]
+fn a_bibliography_and_quotes_cite_a_book_by_one_key() {
+    let cli = Cli::new().offline();
+    let path = cli.pdf("paper.pdf", "Provincial Life in Middlemarch", None);
+    let id = cli
+        .run(&["import", path.to_str().unwrap(), "--new"])
+        .book_id();
+
+    cli.run(&["citekey", &id])
+        .has("has no citation key of its own")
+        .has("@provincial");
+    cli.run(&["bib"])
+        .has("{provincial,")
+        .has("title = {Provincial Life in Middlemarch}");
+    cli.run(&["citekey", &id, "@Brooke1871"])
+        .has("is cited as @Brooke1871");
+    let refused = cli.try_run(&["citekey", &id, "not a key"]);
+    assert!(!refused.ok);
+
+    cli.run(&["bib", "@brooke1871"]).has("{Brooke1871,");
+    cli.run(&["bib", "--csl"])
+        .has("\"id\": \"Brooke1871\"")
+        .has("\"title\": \"Provincial Life in Middlemarch\"");
+
+    let out = cli.data_dir().join("refs.bib");
+    cli.run(&["bib", "--out", out.to_str().unwrap()])
+        .has("wrote 1 item");
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.contains("{Brooke1871,"), "{written}");
+    let again = cli.try_run(&["bib", "--out", out.to_str().unwrap()]);
+    assert!(!again.ok);
+    again.has("--force");
+    cli.run(&["bib", "--out", out.to_str().unwrap(), "--force"]);
+
+    let cited = cli.data_dir().join("cited.bib");
+    cli.run(&["quotes", &id, "--bib", cited.to_str().unwrap()])
+        .has("# Provincial Life in Middlemarch")
+        .has("[@Brooke1871]");
+    assert!(
+        std::fs::read_to_string(&cited)
+            .unwrap()
+            .contains("{Brooke1871,")
+    );
+    let into_dir = cli.try_run(&["bib", "--out", cli.data_dir().to_str().unwrap()]);
+    assert!(!into_dir.ok);
+    into_dir.has("is a directory");
+    let leftovers: Vec<_> = std::fs::read_dir(cli.data_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".bookmole-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    #[cfg(unix)]
+    {
+        let kept = cli.data_dir().join("kept.txt");
+        std::fs::write(&kept, "Dorothea's notes").unwrap();
+        let link = cli.data_dir().join("linked.bib");
+        std::os::unix::fs::symlink(&kept, &link).unwrap();
+        let refused = cli.try_run(&["bib", "--out", link.to_str().unwrap()]);
+        assert!(!refused.ok);
+        refused.has("--force");
+        cli.run(&["bib", "--out", link.to_str().unwrap(), "--force"]);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "Dorothea's notes");
+        assert!(!link.symlink_metadata().unwrap().is_symlink());
+    }
+
+    cli.run(&["rm", &id, "--yes"]);
+    let gone = cli.try_run(&["bib"]);
+    assert!(!gone.ok);
+    gone.has("every book is in Recently deleted")
+        .has(&format!("bookmole restore {id}"))
+        .lacks("the library is empty");
+    let named = cli.try_run(&["bib", &id]);
+    assert!(!named.ok);
+    named.has("bookmole removed");
 }
 
 #[test]

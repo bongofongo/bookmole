@@ -1647,6 +1647,22 @@ pub enum Request {
     ClearItemKind {
         book_id: i64,
     },
+    /// A bibliography, as text in `format`, of the books named, or of the whole library where
+    /// `book_ids` is `null`. Books in Recently deleted and ids of no book are left out. A book
+    /// is cited by the key it holds, or by one made from its author, year and title that is the
+    /// same at every export while those stay the same; nothing is stored. Answered with
+    /// `Bibliography`.
+    ExportBibliography {
+        format: BibliographyFormatDto,
+        #[serde(default)]
+        book_ids: Option<Vec<i64>>,
+    },
+    /// A book's marked passages as Markdown with Pandoc citations (`[@key, p. 194]`): each
+    /// passage's words exactly, the page as the document prints it, and what the reader wrote
+    /// beside it. The keys are the ones `ExportBibliography` writes. Answered with `Quotes`.
+    ExportQuotes {
+        book_id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1857,6 +1873,8 @@ pub enum Response {
     /// `null` where the book has no citation key.
     CitationKey(Option<String>),
     ItemParts(Vec<ItemPartDto>),
+    Bibliography(BibliographyDto),
+    Quotes(QuotesDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

@@ -139,6 +139,59 @@ impl Storage {
         .await?)
     }
 
+    /// What every book in the library, not in Recently deleted, is cited by or would be: the
+    /// key it holds, and what one is made from where it holds none.
+    pub async fn cite_key_seeds(&self) -> Result<Vec<crate::cite::KeySeed>> {
+        let rows = sqlx::query(
+            "SELECT b.id, b.title, b.authors, b.publish_year, b.created_at,
+                    b.removed_at IS NOT NULL AS removed,
+                    (SELECT f.value FROM item_fields f
+                      WHERE f.book_id = b.id AND f.field = 'citation-key') AS stored
+               FROM books b ORDER BY b.id",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let authors: String = r.try_get("authors")?;
+                Ok(crate::cite::KeySeed {
+                    book_id: r.try_get("id")?,
+                    stored: r.try_get("stored")?,
+                    authors: serde_json::from_str(&authors).unwrap_or_default(),
+                    year: r.try_get("publish_year")?,
+                    title: r.try_get("title")?,
+                    created_at: r.try_get("created_at")?,
+                    removed: r.try_get("removed")?,
+                    gid: None,
+                })
+            })
+            .collect()
+    }
+
+    /// [`Storage::item_fields`] of each of `ids`, read together.
+    pub(crate) async fn item_fields_of(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, Vec<ItemField>>> {
+        let mut out: std::collections::HashMap<i64, Vec<ItemField>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(super::IDS_PER_QUERY) {
+            let rows = sqlx::query(
+                "SELECT book_id, field, value, source, fetched_at FROM item_fields
+                  WHERE book_id IN (SELECT value FROM json_each(?)) ORDER BY book_id, field",
+            )
+            .bind(serde_json::to_string(chunk)?)
+            .fetch_all(self.pool())
+            .await?;
+            for r in &rows {
+                out.entry(r.try_get("book_id")?)
+                    .or_default()
+                    .push(row_to_field(r)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Every detail of an item, by field name.
     pub async fn item_fields(&self, book_id: i64) -> Result<Vec<ItemField>> {
         let rows = sqlx::query(

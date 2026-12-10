@@ -85,6 +85,39 @@ enum Cmd {
         #[arg(long, conflicts_with = "book")]
         dismiss: Option<i64>,
     },
+    /// Write a bibliography of the books named, or of the whole library: a .bib file, or
+    /// CSL-JSON
+    Bib {
+        /// Books (id, ISBN, @citation-key, or title fragment); none is the whole library
+        books: Vec<String>,
+        /// CSL-JSON instead of a .bib file
+        #[arg(long)]
+        csl: bool,
+        /// Write to this file instead of printing
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// Replace the file if it is there
+        #[arg(long, requires = "out")]
+        force: bool,
+    },
+    /// A book's highlights as Markdown that cites each by its printed page ([@key, p. 194])
+    Quotes {
+        /// The book (id, ISBN, @citation-key, or title fragment)
+        book: String,
+        /// Also write a .bib file of what the Markdown cites
+        #[arg(long)]
+        bib: Option<std::path::PathBuf>,
+        /// Replace the .bib file if it is there
+        #[arg(long, requires = "bib")]
+        force: bool,
+    },
+    /// Show the key a book is cited by, or give it one
+    Citekey {
+        /// The book (id, ISBN, @citation-key, or title fragment)
+        book: String,
+        /// The key to give it: letters, digits and _, with : . + - / inside
+        key: Option<String>,
+    },
     /// Say one item is a part of another: a chapter of an edited volume, a paper of an issue,
     /// a poem of a collection
     Part {
@@ -656,6 +689,18 @@ async fn main() -> Result<()> {
             accept,
             dismiss,
         } => commands::items::identify(&engine, book.as_deref(), accept, dismiss).await?,
+        Cmd::Bib {
+            books,
+            csl,
+            out,
+            force,
+        } => commands::items::bib(&engine, &books, csl, out.as_deref(), force, cli.quiet).await?,
+        Cmd::Quotes { book, bib, force } => {
+            commands::items::quotes(&engine, &book, bib.as_deref(), force, cli.quiet).await?
+        }
+        Cmd::Citekey { book, key } => {
+            commands::items::citekey(&engine, &book, key.as_deref()).await?
+        }
         Cmd::Part {
             book,
             of,

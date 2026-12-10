@@ -31,6 +31,7 @@ tempfile = "3"
 # `internals` brings the engine's in-memory sync server, which the sync tests serve on loopback for
 # two processes of the binary to sync through. A dev-dependency, so nothing that ships has it.
 bookmole = { path = "../engine", features = ["internals"] }
+serde_json.workspace = true
 
 [lints]
 workspace = true

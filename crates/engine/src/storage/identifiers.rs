@@ -130,6 +130,36 @@ impl Storage {
         Ok(linked)
     }
 
+    /// [`Storage::item_identifiers`] of each of `ids`, read together.
+    pub(crate) async fn item_identifiers_of(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, Vec<ItemIdentifier>>> {
+        let mut out: std::collections::HashMap<i64, Vec<ItemIdentifier>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(super::IDS_PER_QUERY) {
+            let rows = sqlx::query(
+                "SELECT book_id, scheme, value, source, created_at FROM item_identifiers
+                  WHERE book_id IN (SELECT value FROM json_each(?))
+                  ORDER BY book_id, scheme, value",
+            )
+            .bind(serde_json::to_string(chunk)?)
+            .fetch_all(self.pool())
+            .await?;
+            for r in &rows {
+                out.entry(r.try_get("book_id")?)
+                    .or_default()
+                    .push(ItemIdentifier {
+                        scheme: r.try_get("scheme")?,
+                        value: r.try_get("value")?,
+                        source: r.try_get("source")?,
+                        created_at: r.try_get("created_at")?,
+                    });
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn item_identifiers(&self, book_id: i64) -> Result<Vec<ItemIdentifier>> {
         let rows = sqlx::query(
             "SELECT scheme, value, source, created_at FROM item_identifiers

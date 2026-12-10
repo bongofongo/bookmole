@@ -287,3 +287,5 @@ SetItemPartOf part_id whole_id position locator
 RemoveItemPartOf part_id whole_id
 ClearItemField book_id field
 ClearItemKind book_id
+ExportBibliography format book_ids
+ExportQuotes book_id

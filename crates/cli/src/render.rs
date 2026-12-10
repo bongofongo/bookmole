@@ -130,3 +130,66 @@ pub fn search_result_line(i: usize, r: &RankedResult) -> String {
         r.score
     )
 }
+
+/// A highlight's words in quotation marks, or what it is where it marks none: a note pinned to
+/// the page, or a mark whose words could not be read.
+pub fn highlight_words(h: &bookmole::Highlight) -> String {
+    if !h.text.trim().is_empty() {
+        return format!("“{}”", h.text);
+    }
+    match h.mark {
+        Some(bookmole::HighlightMark::Note | bookmole::HighlightMark::Text) => "(a note)".into(),
+        _ if h.text_unavailable => "(a mark whose words could not be read)".into(),
+        _ => "(a mark with no words)".into(),
+    }
+}
+
+#[cfg(test)]
+mod highlight_words_tests {
+    use bookmole::{Highlight, HighlightMark, HighlightOrigin};
+
+    fn mark(text: &str, mark: Option<HighlightMark>, unread: bool) -> Highlight {
+        Highlight {
+            id: 1,
+            book_id: 1,
+            text: text.into(),
+            chapter: None,
+            page: None,
+            origin_note: None,
+            annotation: None,
+            ko_datetime: None,
+            reading_id: None,
+            source: "preview".into(),
+            origin: HighlightOrigin::Preview,
+            copy_id: None,
+            origin_id: None,
+            pos_kind: None,
+            text_unavailable: unread,
+            created_at: 0,
+            page_label: None,
+            mark,
+        }
+    }
+
+    #[test]
+    fn a_mark_with_no_words_is_named_not_quoted_empty() {
+        let shown = |h: Highlight| super::highlight_words(&h);
+        assert_eq!(
+            shown(mark("the roar", Some(HighlightMark::Highlight), false)),
+            "“the roar”"
+        );
+        assert_eq!(
+            shown(mark("", Some(HighlightMark::Note), false)),
+            "(a note)"
+        );
+        assert_eq!(
+            shown(mark(" ", Some(HighlightMark::Text), false)),
+            "(a note)"
+        );
+        assert_eq!(
+            shown(mark("", Some(HighlightMark::Underline), true)),
+            "(a mark whose words could not be read)"
+        );
+        assert_eq!(shown(mark("", None, false)), "(a mark with no words)");
+    }
+}
