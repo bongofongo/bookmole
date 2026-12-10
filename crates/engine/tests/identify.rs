@@ -13,6 +13,7 @@ use bookmole::pdf::{SyntheticPdf, SyntheticText};
 use bookmole::providers::{
     ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest,
 };
+use bookmole::storage::{FIRST_RETRY_WAIT, LONGEST_RETRY_WAIT};
 use bookmole::{Book, Engine, EngineError, FileImportOptions, FileMatch, Source};
 use common::engine;
 
@@ -222,6 +223,15 @@ fn paper(dir: &Path, name: &str, doi: &str, title: Option<&str>) -> PathBuf {
     p
 }
 
+/// As if the first wait after a provider failed on an identifier were over.
+async fn an_hour_passes(engine: &Engine) {
+    engine
+        .storage()
+        .age_item_candidates(FIRST_RETRY_WAIT)
+        .await
+        .unwrap();
+}
+
 async fn import(engine: &Engine, path: &Path) -> i64 {
     let r = engine
         .import_file(path, FileImportOptions::default())
@@ -425,8 +435,14 @@ async fn offline_the_file_is_added_and_a_later_call_identifies_it() {
             .len(),
         1
     );
+    let report = engine.identify_pending().await.unwrap();
+    assert!(
+        report.warnings.is_empty(),
+        "not asked again within the hour"
+    );
 
     owners.down.store(false, Ordering::SeqCst);
+    an_hour_passes(&engine).await;
     let report = engine.identify_pending().await.unwrap();
     assert_eq!(report.identified, [book_id]);
     let book = engine.get_book(book_id).await.unwrap().unwrap();
@@ -1522,6 +1538,7 @@ async fn an_isbn_one_provider_could_not_answer_for_is_asked_again() {
         "still failing"
     );
     down.store(false, Ordering::SeqCst);
+    an_hour_passes(&engine).await;
     engine.identify_pending().await.unwrap();
     assert!(
         engine
@@ -1817,6 +1834,7 @@ async fn a_doi_waits_while_its_owner_is_down_and_openalex_is_not_asked() {
     each[&ProviderId::Crossref]
         .down
         .store(false, Ordering::SeqCst);
+    an_hour_passes(&engine).await;
     let report = engine.identify_pending().await.unwrap();
     assert_eq!(report.identified, [waiting]);
     assert_eq!(
@@ -1974,4 +1992,176 @@ async fn a_doi_whose_owner_the_reader_switched_off_is_asked_of_nobody() {
             .is_empty()
     );
     assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+}
+
+/// A DOI its owner fails on every time it is asked waits longer after each failure, from an hour
+/// to 30 days: over a month of hourly calls it is asked ten times, not 720, and then once a month.
+#[tokio::test]
+async fn an_identifier_a_provider_always_fails_on_is_asked_ever_less_often() {
+    let (tmp, engine) = engine().await;
+    let owners = install(&engine, vec![crossref("10.5555/own.30", TITLE)]);
+    owners.down.store(true, Ordering::SeqCst);
+    let book = import(
+        &engine,
+        &paper(tmp.path(), "down.pdf", "10.5555/own.30", Some(TITLE)),
+    )
+    .await;
+    let at_import = owners.asked.load(Ordering::SeqCst);
+    let wait = || async {
+        engine
+            .storage()
+            .item_candidate_wait(book, "doi", "10.5555/own.30")
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        wait().await,
+        None,
+        "asking as the file came in starts no wait"
+    );
+
+    let mut asked_at = Vec::new();
+    for hour in 0..30 * 24 {
+        let before = owners.asked.load(Ordering::SeqCst);
+        engine.identify_pending().await.unwrap();
+        if owners.asked.load(Ordering::SeqCst) > before {
+            asked_at.push(hour);
+        }
+        an_hour_passes(&engine).await;
+    }
+    assert_eq!(asked_at, [0, 1, 3, 7, 15, 31, 63, 127, 255, 511]);
+    assert_eq!(
+        owners.asked.load(Ordering::SeqCst) - at_import,
+        asked_at.len()
+    );
+    assert_eq!(wait().await, Some(512 * FIRST_RETRY_WAIT));
+
+    for _ in 0..3 {
+        engine
+            .storage()
+            .age_item_candidates(LONGEST_RETRY_WAIT)
+            .await
+            .unwrap();
+        engine.identify_pending().await.unwrap();
+        assert_eq!(wait().await, Some(LONGEST_RETRY_WAIT));
+    }
+    assert_eq!(engine.pending_identifiers(book).await.unwrap().len(), 1);
+
+    owners.down.store(false, Ordering::SeqCst);
+    engine
+        .storage()
+        .age_item_candidates(LONGEST_RETRY_WAIT)
+        .await
+        .unwrap();
+    assert_eq!(engine.identify_pending().await.unwrap().identified, [book]);
+    assert!(engine.pending_identifiers(book).await.unwrap().is_empty());
+}
+
+/// Asking nobody is no failure: while the owner has asked to be left alone, or no provider is
+/// switched on, an identifier's wait stays as it was, however long that goes on.
+#[tokio::test]
+async fn a_provider_closed_or_switched_off_does_not_lengthen_the_wait() {
+    let (tmp, engine) = engine().await;
+    let manners = Arc::new(Manners::unlimited());
+    let owners = install_with(
+        &engine,
+        vec![crossref("10.5555/own.31", TITLE)],
+        Some(manners.clone()),
+    );
+    owners.down.store(true, Ordering::SeqCst);
+    let failed = import(
+        &engine,
+        &paper(tmp.path(), "failed.pdf", "10.5555/own.31", Some(TITLE)),
+    )
+    .await;
+    engine.identify_pending().await.unwrap();
+    manners.close_for(std::time::Duration::from_secs(600));
+    let closed = import(
+        &engine,
+        &paper(tmp.path(), "closed.pdf", "10.5555/own.32", Some(TITLE)),
+    )
+    .await;
+    let waits = || async {
+        let s = engine.storage();
+        (
+            s.item_candidate_wait(failed, "doi", "10.5555/own.31")
+                .await
+                .unwrap(),
+            s.item_candidate_wait(closed, "doi", "10.5555/own.32")
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eq!(waits().await, (Some(FIRST_RETRY_WAIT), None));
+
+    let asked = owners.asked.load(Ordering::SeqCst);
+    for _ in 0..40 {
+        engine
+            .storage()
+            .age_item_candidates(LONGEST_RETRY_WAIT)
+            .await
+            .unwrap();
+        let report = engine.identify_pending().await.unwrap();
+        assert!(
+            !report.warnings.is_empty(),
+            "each call says it was not asked"
+        );
+    }
+    assert_eq!(
+        owners.asked.load(Ordering::SeqCst),
+        asked,
+        "nobody was asked"
+    );
+    assert_eq!(waits().await, (Some(FIRST_RETRY_WAIT), None));
+
+    engine.replace_providers(Vec::new());
+    for _ in 0..40 {
+        engine
+            .storage()
+            .age_item_candidates(LONGEST_RETRY_WAIT)
+            .await
+            .unwrap();
+        engine.identify_pending().await.unwrap();
+    }
+    assert_eq!(waits().await, (Some(FIRST_RETRY_WAIT), None));
+}
+
+/// An ISBN's wait is held to the same rule: a book provider that failed on it lengthens it, one
+/// that asked to be left alone does not.
+#[tokio::test]
+async fn an_isbn_waits_longer_only_after_a_provider_failed_on_it() {
+    let (tmp, engine) = engine().await;
+    let down = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let manners = Arc::new(Manners::unlimited());
+    engine.replace_providers(vec![Box::new(Shelf {
+        id: ProviderId::GoogleBooks,
+        down: down.clone(),
+        asked: asked.clone(),
+        manners: manners.clone(),
+    })]);
+    let book = import(&engine, &book_with_isbn(tmp.path(), "book.pdf")).await;
+    let wait = || async {
+        engine
+            .storage()
+            .item_candidate_wait(book, "isbn", "9781900000178")
+            .await
+            .unwrap()
+    };
+    assert_eq!(wait().await, None);
+    engine.identify_pending().await.unwrap();
+    assert_eq!(wait().await, Some(FIRST_RETRY_WAIT));
+
+    manners.close_for(std::time::Duration::from_secs(600));
+    let before = asked.load(Ordering::SeqCst);
+    for _ in 0..10 {
+        engine
+            .storage()
+            .age_item_candidates(LONGEST_RETRY_WAIT)
+            .await
+            .unwrap();
+        engine.identify_pending().await.unwrap();
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), before, "nobody was asked");
+    assert_eq!(wait().await, Some(FIRST_RETRY_WAIT));
 }

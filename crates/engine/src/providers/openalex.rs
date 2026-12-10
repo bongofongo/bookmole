@@ -1,11 +1,12 @@
 //! OpenAlex, asked for one work by its DOI or arXiv id when the identifier's owner has no record
 //! of it. It answers nothing else: a search finds nothing here.
 
-use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use reqwest::{Client, ClientBuilder};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::{
@@ -40,16 +41,26 @@ const MAX_NUMBER_BYTES: usize = 64;
 const MAX_TYPE_BYTES: usize = 64;
 /// Longest OpenAlex work id kept as a record's key.
 const MAX_WORK_ID_BYTES: usize = 32;
+/// The least a 429 closes the provider for, whatever its `Retry-After` says (`0` included): a
+/// 429 asks for fewer requests, and asking again at once would not be fewer.
+const LEAST_CLOSED_BY_429: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a 429 that does not say how long to wait closes the provider. Long enough that a
 /// batch of lookups stops asking (one request a minute instead of ten a second) and short
 /// enough that a limit per second has long cleared; what was asked waits as pending meanwhile.
 const CLOSED_WITHOUT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// Redirects followed, all within the API's own host.
 const MAX_REDIRECTS: usize = 5;
+/// The one header that names the program; nothing in a request names the reader.
+const USER_AGENT: &str = concat!("bookmole/", env!("CARGO_PKG_VERSION"));
+
+/// The scheme, host and port of an address.
+type Origin = (String, Option<String>, Option<u16>);
 
 pub struct OpenAlexProvider {
     client: Client,
     base: String,
+    /// Where a redirect may be followed: the API's own origin.
+    home: Option<Origin>,
     manners: Arc<Manners>,
 }
 
@@ -76,36 +87,30 @@ impl Asked<'_> {
 
 impl OpenAlexProvider {
     pub fn new() -> Result<Self> {
-        Self::with_base(
-            Client::builder().user_agent(concat!("bookmole/", env!("CARGO_PKG_VERSION"))),
-            DEFAULT_BASE,
-        )
+        Self::at(DEFAULT_BASE)
     }
 
-    /// Builds its own client from `client`: a redirect is followed only within the API's own
-    /// scheme, host and port, and no request carries a `Referer`, which would name the work
-    /// asked about to wherever it went.
+    /// The provider exactly as [`OpenAlexProvider::new`] makes it, asking `base` instead of the
+    /// API: the same client, headers and redirect rule.
+    pub fn at(base: impl Into<String>) -> Result<Self> {
+        Self::with_base(Client::builder().user_agent(USER_AGENT), base)
+    }
+
+    /// Builds its own client from `client`. It follows no redirect itself: [`Self::get`] follows
+    /// one only within the API's own scheme, host and port, each as a request of its own. No
+    /// request carries a `Referer`, which would name the work asked about to wherever it went.
     pub fn with_base(client: ClientBuilder, base: impl Into<String>) -> Result<Self> {
         let base = base.into().trim_end_matches('/').to_string();
         let home = url::Url::parse(&base).ok().map(|u| origin_of(&u));
-        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-            let home_again = home
-                .as_ref()
-                .is_some_and(|home| *home == origin_of(attempt.url()));
-            if home_again && attempt.previous().len() <= MAX_REDIRECTS {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        });
         let client = client
-            .redirect(redirects)
+            .redirect(reqwest::redirect::Policy::none())
             .referer(false)
             .build()
             .map_err(reqwest::Error::without_url)?;
         Ok(OpenAlexProvider {
             client,
             base,
+            home,
             manners: Arc::new(Manners::openalex()),
         })
     }
@@ -131,45 +136,69 @@ impl OpenAlexProvider {
         Ok(url)
     }
 
-    /// Never carries the URL in an error: it holds the identifier asked about.
-    async fn get(&self, url: url::Url) -> Result<reqwest::Response> {
-        if self.manners.closed_for().is_some() {
-            return Err(EngineError::Provider {
-                provider: ProviderId::OpenAlex,
-                message: "asked to wait; not asked again yet".into(),
-            });
-        }
-        self.manners.turn(ProviderId::OpenAlex).await?;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        {
-            match retry_after(resp.headers()) {
-                Some(after) => self.manners.close_for(after),
-                None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    self.manners.close_for(CLOSED_WITHOUT_RETRY_AFTER);
-                }
-                None => {}
+    /// Never carries the URL in an error: it holds the identifier asked about. A redirect within
+    /// the API is followed, at most [`MAX_REDIRECTS`] times, and each request it makes takes a
+    /// turn of its own, so following one never asks faster than the provider's rate.
+    async fn get(&self, mut url: url::Url) -> Result<reqwest::Response> {
+        let failed = |message: String| EngineError::Provider {
+            provider: ProviderId::OpenAlex,
+            message,
+        };
+        let mut followed = 0;
+        loop {
+            if self.manners.closed_for().is_some() {
+                return Err(failed("asked to wait; not asked again yet".into()));
             }
-            return Err(EngineError::Provider {
-                provider: ProviderId::OpenAlex,
-                message: format!("HTTP {status}"),
-            });
+            self.manners.turn(ProviderId::OpenAlex).await?;
+            let resp = self
+                .client
+                .get(url.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            {
+                let too_many = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                match retry_after(resp.headers()) {
+                    Some(after) if too_many => {
+                        self.manners.close_for(after.max(LEAST_CLOSED_BY_429))
+                    }
+                    Some(after) => self.manners.close_for(after),
+                    None if too_many => self.manners.close_for(CLOSED_WITHOUT_RETRY_AFTER),
+                    None => {}
+                }
+                return Err(failed(format!("HTTP {status}")));
+            }
+            if !status.is_redirection() {
+                return Ok(resp);
+            }
+            let next = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .and_then(|l| url.join(l).ok());
+            let Some(next) = next else {
+                return Err(failed(format!(
+                    "HTTP {status}: a redirect that names nowhere to go; not followed"
+                )));
+            };
+            if self.home.as_ref() != Some(&origin_of(&next)) {
+                return Err(failed(format!(
+                    "HTTP {status}: sent away from the API; not followed"
+                )));
+            }
+            if followed == MAX_REDIRECTS {
+                return Err(failed(format!(
+                    "HTTP {status}: redirected more than {MAX_REDIRECTS} times within the API; \
+                     not followed further"
+                )));
+            }
+            followed += 1;
+            url = next;
         }
-        if status.is_redirection() {
-            return Err(EngineError::Provider {
-                provider: ProviderId::OpenAlex,
-                message: format!("HTTP {status}: sent away from the API; not followed"),
-            });
-        }
-        Ok(resp)
     }
 
     /// `Ok(None)` only where OpenAlex says it has no such work (404). An answer that is not a
@@ -188,12 +217,7 @@ impl OpenAlexProvider {
             provider: ProviderId::OpenAlex,
             message: format!("work decode: {why}"),
         };
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| malformed(e.to_string()))?;
-        if !value.is_object() {
-            return Err(malformed("the answer is not a work".into()));
-        }
-        let work = Work::deserialize(value).map_err(|e| malformed(e.to_string()))?;
+        let work = decode(&text).map_err(malformed)?;
         let record = record_of(work, &asked);
         if record.book.title.is_none() {
             return Err(malformed("the work has no title".into()));
@@ -202,8 +226,18 @@ impl OpenAlexProvider {
     }
 }
 
+/// The work an answer is, read straight from its text: no field is held whole in between, so
+/// what a field of the wrong shape or a long list costs is skipping it. An answer that is not an
+/// object, or not JSON, or that names one field twice, is no work.
+fn decode(text: &str) -> std::result::Result<Work, String> {
+    if !text.trim_start().starts_with('{') {
+        return Err("the answer is not a work".into());
+    }
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
 /// The scheme, host and port of an address: a redirect is followed only to the API's own.
-fn origin_of(url: &url::Url) -> (String, Option<String>, Option<u16>) {
+fn origin_of(url: &url::Url) -> Origin {
     (
         url.scheme().to_string(),
         url.host_str().map(str::to_string),
@@ -211,31 +245,276 @@ fn origin_of(url: &url::Url) -> (String, Option<String>, Option<u16>) {
     )
 }
 
-/// A field read as its type where it is one, else left out: one field of an unexpected shape
-/// (a year as text, a volume as a number) costs that field, not the record.
-fn lenient<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).ok())
+/// A value of one shape a work's fields take. Read as [`lenient`] reads it: a value of another
+/// shape is skipped as it is read, keeping nothing of it, so one field of an unexpected shape (a
+/// year as text, a volume as a number) costs that field and no memory, and the record is kept.
+trait Shape: Sized {
+    fn from_str(_: &str) -> Option<Self> {
+        None
+    }
+
+    fn from_i64(_: i64) -> Option<Self> {
+        None
+    }
+
+    fn from_map<'de, A: MapAccess<'de>>(map: A) -> std::result::Result<Option<Self>, A::Error> {
+        skip_map(map).map(|()| None)
+    }
+
+    fn from_seq<'de, A: SeqAccess<'de>>(seq: A) -> std::result::Result<Option<Self>, A::Error> {
+        skip_seq(seq).map(|()| None)
+    }
 }
 
-/// A list read item by item as [`lenient`] reads a field; `null` or anything not a list is
-/// none.
-fn lenient_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::Array(items) => items
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect(),
-        _ => Vec::new(),
-    })
+fn skip_map<'de, A: MapAccess<'de>>(mut map: A) -> std::result::Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> std::result::Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+impl Shape for String {
+    fn from_str(s: &str) -> Option<Self> {
+        Some(s.to_owned())
+    }
+}
+
+impl Shape for i64 {
+    fn from_i64(n: i64) -> Option<Self> {
+        Some(n)
+    }
+}
+
+/// An object read field by field, each field lenient in its turn.
+macro_rules! object_shape {
+    ($($t:ty),*) => {$(
+        impl Shape for $t {
+            fn from_map<'de, A: MapAccess<'de>>(
+                map: A,
+            ) -> std::result::Result<Option<Self>, A::Error> {
+                Self::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+            }
+        }
+    )*};
+}
+
+object_shape!(Authorship, Author, Location, Venue, Biblio);
+
+/// Reads one value as `T` where it has `T`'s shape, else skips it ([`Shape`]).
+struct Lenient<T>(PhantomData<T>);
+
+impl<T> Lenient<T> {
+    fn new() -> Self {
+        Lenient(PhantomData)
+    }
+}
+
+impl<'de, T: Shape> Visitor<'de> for Lenient<T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Self::Value, E> {
+        Ok(T::from_i64(n))
+    }
+
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self::Value, E> {
+        Ok(i64::try_from(n).ok().and_then(T::from_i64))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+        Ok(T::from_str(s))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+        T::from_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        T::from_map(map)
+    }
+}
+
+impl<'de, T: Shape> DeserializeSeed<'de> for Lenient<T> {
+    type Value = Option<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+/// A field read as its type where it is one, else left out ([`Shape`]).
+fn lenient<'de, D: Deserializer<'de>, T: Shape>(d: D) -> std::result::Result<Option<T>, D::Error> {
+    d.deserialize_any(Lenient::<T>::new())
+}
+
+/// The first [`MAX_AUTHORS`] authorships that are objects; the rest of the list is skipped as it
+/// is read, as is anything in it that is not one, and anything not a list is none.
+struct Authorships(Vec<Authorship>);
+
+impl Shape for Authorships {
+    fn from_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> std::result::Result<Option<Self>, A::Error> {
+        let mut kept = Vec::new();
+        while kept.len() < MAX_AUTHORS {
+            match seq.next_element_seed(Lenient::<Authorship>::new())? {
+                Some(Some(a)) => kept.push(a),
+                Some(None) => {}
+                None => return Ok(Some(Authorships(kept))),
+            }
+        }
+        skip_seq(seq)?;
+        Ok(Some(Authorships(kept)))
+    }
+}
+
+fn authorships<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Authorship>, D::Error> {
+    Ok(d.deserialize_any(Lenient::<Authorships>::new())?
+        .map_or_else(Vec::new, |a| a.0))
+}
+
+/// An abstract as OpenAlex indexes it, each word with the positions it stands at, placed as it
+/// is read: the first [`MAX_INDEX_WORDS`] words, the first [`MAX_ABSTRACT_WORDS`] positions of
+/// each, and only positions below [`MAX_ABSTRACT_WORDS`]; whatever lies beyond is skipped as it
+/// is read. A position that is not a whole number, or a word not given a list, makes the index
+/// of a shape it is not read in, and it is left out.
+#[derive(Debug, Default)]
+struct Placed {
+    /// The words placed, each once.
+    words: Vec<String>,
+    /// For each position, the word placed there last.
+    at: Vec<Option<usize>>,
+}
+
+impl Shape for Placed {
+    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> std::result::Result<Option<Self>, A::Error> {
+        let mut placed = Placed::default();
+        let (mut read, mut odd) = (0usize, false);
+        loop {
+            if read >= MAX_INDEX_WORDS {
+                skip_map(map)?;
+                break;
+            }
+            let Some(word) = map.next_key::<String>()? else {
+                break;
+            };
+            read += 1;
+            let positions = Positions {
+                placed: &mut placed.at,
+                word: placed.words.len(),
+                odd: &mut odd,
+            };
+            if map.next_value_seed(positions)? {
+                placed.words.push(word);
+            }
+        }
+        Ok((!odd).then_some(placed))
+    }
+}
+
+/// One word's positions, placed in `placed` as they are read; whether any was.
+struct Positions<'a> {
+    placed: &'a mut Vec<Option<usize>>,
+    word: usize,
+    odd: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Positions<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Positions<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of positions")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+        let mut used = false;
+        for _ in 0..MAX_ABSTRACT_WORDS {
+            match seq.next_element_seed(Lenient::<i64>::new())? {
+                Some(Some(p)) => {
+                    let Some(p) = usize::try_from(p).ok().filter(|p| *p < MAX_ABSTRACT_WORDS)
+                    else {
+                        continue;
+                    };
+                    if self.placed.len() <= p {
+                        self.placed.resize(p + 1, None);
+                    }
+                    self.placed[p] = Some(self.word);
+                    used = true;
+                }
+                Some(None) => *self.odd = true,
+                None => return Ok(used),
+            }
+        }
+        skip_seq(seq)?;
+        Ok(used)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<bool, A::Error> {
+        *self.odd = true;
+        skip_map(map).map(|()| false)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<bool, E> {
+        *self.odd = true;
+        Ok(false)
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -255,14 +534,14 @@ struct Work {
     language: Option<String>,
     #[serde(rename = "type", deserialize_with = "lenient")]
     kind: Option<String>,
-    #[serde(deserialize_with = "lenient_list")]
+    #[serde(deserialize_with = "authorships")]
     authorships: Vec<Authorship>,
     #[serde(deserialize_with = "lenient")]
     primary_location: Option<Location>,
     #[serde(deserialize_with = "lenient")]
     biblio: Option<Biblio>,
     #[serde(deserialize_with = "lenient")]
-    abstract_inverted_index: Option<BTreeMap<String, Vec<i64>>>,
+    abstract_inverted_index: Option<Placed>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -320,24 +599,16 @@ fn plain(s: Option<&str>, max: usize) -> Option<String> {
     bounded(s?, max)
 }
 
-/// An abstract from OpenAlex's index of each word's positions, at most [`MAX_ABSTRACT_BYTES`].
-fn abstract_of(index: &BTreeMap<String, Vec<i64>>) -> Option<String> {
-    let mut placed: Vec<Option<&str>> = Vec::new();
-    for (word, positions) in index.iter().take(MAX_INDEX_WORDS) {
-        for &p in positions.iter().take(MAX_ABSTRACT_WORDS) {
-            let Some(p) = usize::try_from(p).ok().filter(|p| *p < MAX_ABSTRACT_WORDS) else {
-                continue;
-            };
-            if placed.len() <= p {
-                placed.resize(p + 1, None);
-            }
-            if let Some(slot) = placed.get_mut(p) {
-                *slot = Some(word.as_str());
-            }
-        }
-    }
+/// An abstract from the words placed at their positions ([`Placed`]), at most
+/// [`MAX_ABSTRACT_BYTES`].
+fn abstract_of(placed: &Placed) -> Option<String> {
     let mut text = String::new();
-    for word in placed.into_iter().flatten() {
+    for word in placed
+        .at
+        .iter()
+        .flatten()
+        .filter_map(|&w| placed.words.get(w))
+    {
         if text.len() > MAX_ABSTRACT_BYTES {
             break;
         }
@@ -678,21 +949,84 @@ mod tests {
         assert_eq!(types_of(None, Some("journal")), (None, None));
     }
 
+    /// The index an answer gives, read as a work's is.
+    fn index(json: &str) -> Option<Placed> {
+        decode(&format!(r#"{{"abstract_inverted_index": {json}}}"#))
+            .unwrap()
+            .abstract_inverted_index
+    }
+
     #[test]
     fn an_abstract_is_bounded_where_it_is_read() {
-        let mut index: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-        index.insert("far".into(), vec![-1, i64::MAX, MAX_ABSTRACT_WORDS as i64]);
-        index.insert("word".into(), (0..20_000).collect());
-        let text = abstract_of(&index).unwrap();
+        let positions: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        let placed = index(&format!(
+            r#"{{"far": [-1, {}, {MAX_ABSTRACT_WORDS}], "word": [{}]}}"#,
+            i64::MAX,
+            positions.join(",")
+        ))
+        .unwrap();
+        assert!(placed.at.len() <= MAX_ABSTRACT_WORDS);
+        let text = abstract_of(&placed).unwrap();
         assert!(!text.contains("far"));
         assert!(text.len() <= MAX_ABSTRACT_BYTES, "{}", text.len());
-        assert_eq!(abstract_of(&BTreeMap::new()), None);
+        assert_eq!(abstract_of(&index("{}").unwrap()), None);
 
-        let many: BTreeMap<String, Vec<i64>> = (0..MAX_INDEX_WORDS as i64 + 10)
-            .map(|i| (format!("w{i:06}"), vec![i]))
+        let many: Vec<String> = (0..MAX_INDEX_WORDS + 10)
+            .map(|i| format!(r#""w{i:06}": [{i}]"#))
             .collect();
-        let text = abstract_of(&many).unwrap();
+        let placed = index(&format!("{{{}}}", many.join(","))).unwrap();
+        assert!(placed.words.len() <= MAX_INDEX_WORDS);
+        let text = abstract_of(&placed).unwrap();
         assert!(text.len() <= MAX_ABSTRACT_BYTES);
+    }
+
+    /// A position that is not a whole number, or a word given something other than a list,
+    /// leaves the whole index out, as one field of the wrong shape.
+    #[test]
+    fn an_index_of_another_shape_is_left_out() {
+        for odd in [
+            r#"{"A": [0.5], "study": [1]}"#,
+            r#"{"A": [0], "study": 1}"#,
+            r#"{"A": "0"}"#,
+            r#"{"A": null}"#,
+            r#"{"A": {"0": 1}}"#,
+            r#"{"A": ["0"]}"#,
+        ] {
+            assert!(index(odd).is_none(), "{odd}");
+        }
+        for not_an_index in ["[[0]]", r#""A study""#, "7", "null"] {
+            assert!(index(not_an_index).is_none(), "{not_an_index}");
+        }
+        let placed = index(r#"{"A": [0], "study": [1, 1]}"#).unwrap();
+        assert_eq!(abstract_of(&placed).as_deref(), Some("A study"));
+    }
+
+    /// The first authorships that are objects are kept, to [`MAX_AUTHORS`]; anything else in
+    /// the list is passed over, and a list of something else is none.
+    #[test]
+    fn authorships_are_read_to_a_bound() {
+        let mut list: Vec<String> = vec!["7".into(), "[1, 2]".into(), "null".into()];
+        list.extend((0..MAX_AUTHORS + 50).map(|i| format!(r#"{{"raw_author_name": "A{i}"}}"#)));
+        let work = decode(&format!(r#"{{"authorships": [{}]}}"#, list.join(","))).unwrap();
+        assert_eq!(work.authorships.len(), MAX_AUTHORS);
+        assert_eq!(work.authorships[0].raw_author_name.as_deref(), Some("A0"));
+        for odd in [r#""Dorothea Brooke""#, "{}", "3"] {
+            let work = decode(&format!(r#"{{"authorships": {odd}}}"#)).unwrap();
+            assert!(work.authorships.is_empty(), "{odd}");
+        }
+    }
+
+    /// What is not a single object is no work: no other shape is read as one, and an object that
+    /// names one field twice says two things about it.
+    #[test]
+    fn only_one_object_naming_each_field_once_is_a_work() {
+        for not_a_work in ["[]", "null", r#""work""#, "  7", "", "{", "{} {}"] {
+            assert!(decode(not_a_work).is_err(), "{not_a_work:?}");
+        }
+        let twice = r#"{"title": "Middlemarch", "title": "Provincial life"}"#;
+        assert!(decode(twice).is_err());
+        let work = decode(" \n {\"title\": \"Middlemarch\", \"unknown\": [[{}]]}").unwrap();
+        assert_eq!(work.title.as_deref(), Some("Middlemarch"));
     }
 
     #[test]
@@ -898,6 +1232,190 @@ mod tests {
                 req.url,
                 req.headers.get("referer")
             );
+        }
+    }
+
+    /// A 429 closes it for five seconds at least, whatever its `Retry-After` says.
+    #[tokio::test]
+    async fn a_429_closes_it_for_five_seconds_at_least() {
+        for after in ["0", "2"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", after))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let p = provider(&server);
+            assert!(p.by_doi("10.5555/a").await.is_err());
+            let closed = p.manners().unwrap().closed_for().expect("closed");
+            assert!(
+                closed > std::time::Duration::from_secs(4) && closed <= LEAST_CLOSED_BY_429,
+                "Retry-After {after}: {closed:?}"
+            );
+            assert!(
+                p.by_doi("10.5555/b").await.is_err(),
+                "not asked while closed"
+            );
+        }
+    }
+
+    /// A redirect that keeps coming back within the API is followed five times and then said
+    /// as that, not as one sent elsewhere.
+    #[tokio::test]
+    async fn a_redirect_loop_within_the_api_stops_and_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/works/W1", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        let e = provider(&server)
+            .by_doi("10.5555/round")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("redirected more than 5 times"), "{e}");
+        assert!(!e.contains("sent away") && !e.contains("10.5555"), "{e}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            MAX_REDIRECTS + 1
+        );
+    }
+
+    /// Each request a redirect makes takes a turn of its own: two turns are spent on a lookup
+    /// redirected once, and a lookup whose redirects want more turns than are free stops at
+    /// the turn it cannot have, without asking.
+    #[tokio::test]
+    async fn each_redirect_followed_takes_a_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/works/doi:10.5555%2Fonce"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/works/W1", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/doi:10.5555%2Ftwice"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/works/W2", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/W2"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/works/W1", server.uri()).as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/works/W1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"title": "Moved"}"#))
+            .mount(&server)
+            .await;
+        // Two turns at once, and another only after a long while.
+        let two_turns = || {
+            OpenAlexProvider::with_base(Client::builder().no_proxy(), server.uri())
+                .unwrap()
+                .with_manners(Arc::new(Manners::new(0.001, 2)))
+        };
+
+        let p = two_turns();
+        assert!(p.by_doi("10.5555/once").await.unwrap().is_some());
+        assert!(
+            p.manners().unwrap().wait_before_turn() > std::time::Duration::from_secs(1),
+            "a redirect followed took no turn"
+        );
+
+        let p = two_turns();
+        let e =
+            crate::providers::with_patience(std::time::Duration::ZERO, p.by_doi("10.5555/twice"))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(e.contains("turn is not free"), "{e}");
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "/works/doi:10.5555%2Fonce",
+                "/works/W1",
+                "/works/doi:10.5555%2Ftwice",
+                "/works/W2"
+            ]
+        );
+    }
+
+    /// What a request carries, made by the provider exactly as the library makes it: the
+    /// address of the work and three headers, `accept`, `user-agent` and `host`; no query, and
+    /// nothing that names the reader or where the question came from.
+    #[tokio::test]
+    async fn a_request_carries_the_work_asked_for_and_three_headers_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let heard = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let p = OpenAlexProvider::at(format!("http://{at}")).unwrap();
+        assert!(
+            p.by_doi("10.5555/middlemarch.1871")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let request = heard.await.unwrap();
+
+        let mut lines = request.split("\r\n");
+        assert_eq!(
+            lines.next(),
+            Some("GET /works/doi:10.5555%2Fmiddlemarch.1871 HTTP/1.1")
+        );
+        let mut headers: Vec<(String, String)> = lines
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (name, value) = l.split_once(':').expect("a header");
+                (name.to_ascii_lowercase(), value.trim().to_string())
+            })
+            .collect();
+        headers.sort();
+        assert_eq!(
+            headers,
+            [
+                ("accept".to_string(), "application/json".to_string()),
+                ("host".into(), at.to_string()),
+                ("user-agent".into(), USER_AGENT.to_string()),
+            ]
+        );
+        assert!(USER_AGENT.starts_with("bookmole/"));
+        let lower = request.to_ascii_lowercase();
+        for never in ["?", "mailto", "referer", "@"] {
+            assert!(!lower.contains(never), "{never:?} in {request:?}");
         }
     }
 

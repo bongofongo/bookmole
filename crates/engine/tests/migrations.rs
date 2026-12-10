@@ -740,6 +740,52 @@ async fn plain_book(conn: &mut SqliteConnection, title: &str) -> i64 {
     .unwrap()
 }
 
+/// A candidate last tried before waits were kept has none, and is asked about at once, as it
+/// was before.
+#[tokio::test]
+async fn a_candidate_tried_before_waits_were_kept_is_asked_about_at_once() {
+    let waits = MIGRATIONS
+        .iter()
+        .find(|m| m.description == "item candidate waits")
+        .expect("the migration that keeps waits")
+        .version;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("app.db").display());
+    let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for m in MIGRATIONS.iter().filter(|m| m.version < waits) {
+        conn.apply(m).await.expect("apply migration");
+    }
+    let book = plain_book(&mut conn, "Middlemarch").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    sqlx::query(
+        "INSERT INTO item_candidates (book_id, scheme, value, found_in, titles, tried_at)
+         VALUES (?, 'doi', '10.5555/own.1', 'info', '[\"Middlemarch\"]', ?)",
+    )
+    .bind(book)
+    .bind(i64::try_from(now).unwrap())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let storage = bookmole::Storage::connect(&url).await.unwrap();
+    assert_eq!(
+        storage
+            .item_candidate_wait(book, "doi", "10.5555/own.1")
+            .await
+            .unwrap(),
+        None
+    );
+    let pending = storage.pending_items(16).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].book_id, book);
+    assert_eq!(pending[0].candidates[0].value, "10.5555/own.1");
+}
+
 type CopyShape = (Option<String>, String, String, Vec<String>);
 
 async fn copy_shape(conn: &mut SqliteConnection, book_id: i64) -> CopyShape {
