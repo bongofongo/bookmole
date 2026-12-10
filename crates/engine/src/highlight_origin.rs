@@ -44,6 +44,9 @@ string_enum! {
         KindleLocation => "kindle_location",
         EpubCfi => "epub_cfi",
         PdfRect => "pdf_rect",
+        /// A page and a point on it, `page:x,y`, or `page:x,y@turn` where KOReader wrote a turn,
+        /// in a document KOReader pages (PDF, DjVu). The boxes KOReader keeps beside it are not.
+        KoreaderPage => "koreader_page",
     }
 }
 

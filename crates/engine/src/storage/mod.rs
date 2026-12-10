@@ -67,7 +67,7 @@ pub use duplicates::{
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};
-pub(crate) use highlights::DeviceDigest;
+pub(crate) use highlights::{DeviceDigest, Revision};
 pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
 pub use identifiers::{ItemCandidate, ItemIdentifier, PendingItem};
@@ -1255,7 +1255,21 @@ mod tests {
             .map(|c| c.field.as_str())
             .collect();
         fields.sort_unstable();
-        assert_eq!(fields, ["mark", "origin", "page_label", "pos_kind"]);
+        // `pos_kind` is one of the fields that make a highlight's place, which go together.
+        assert_eq!(
+            fields,
+            [
+                "identity_hash",
+                "ko_datetime_updated",
+                "mark",
+                "origin",
+                "page_label",
+                "pos0",
+                "pos1",
+                "pos_kind",
+                "text"
+            ]
+        );
     }
 
     /// A synced library's update to the build that ties parts to wholes sends nothing by

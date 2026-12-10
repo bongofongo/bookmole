@@ -7,7 +7,7 @@ use crate::koreader::{
     parse_sidecar,
 };
 use crate::storage::DeviceDigest;
-use crate::storage::{NewHighlight, SidecarFacts, Storage};
+use crate::storage::{Revision, SidecarFacts, Storage};
 
 /// Kindle keeps KOReader at the volume root, Kobo in `.adds/koreader`, PocketBook in
 /// `applications/koreader`.
@@ -274,7 +274,7 @@ async fn scan_one(
         .await?
         .filter(|f| f.size == size && f.mtime == mtime);
 
-    let mut highlights: Option<Vec<NewHighlight>> = None;
+    let mut parsed: Option<KoSidecar> = None;
     let facts = match fresh {
         Some(f) => {
             counts.1 += 1;
@@ -290,7 +290,7 @@ async fn scan_one(
             };
             let f = facts_of(&sc, size, mtime);
             storage.record_sidecar_facts(&key, &f, seen_at).await?;
-            highlights = Some(sc.highlights);
+            parsed = Some(sc);
             f
         }
     };
@@ -348,7 +348,7 @@ async fn scan_one(
 
     // A row count would miss a note rewritten on the device; the digest covers the device-owned
     // payload.
-    if highlights.is_none()
+    if parsed.is_none()
         && !reading_moved
         && storage.device_highlight_digest(book_id).await? == facts.entry_digest
     {
@@ -356,26 +356,18 @@ async fn scan_one(
         return Ok(book);
     }
 
-    let highlights = match highlights {
-        Some(h) => h,
+    let sc = match parsed {
+        Some(sc) => sc,
         None => {
             counts.0 += 1;
             match read_sidecar(path) {
-                Ok(sc) => sc.highlights,
+                Ok(sc) => sc,
                 Err(diag) => return Ok(unreadable(path, diag)),
             }
         }
     };
 
-    let mut new_highlights = 0;
-    let mut refreshed = 0;
-    for h in &highlights {
-        if !storage.highlight_exists(book_id, h).await? {
-            new_highlights += 1;
-        } else if storage.device_fields_differ(book_id, h).await? {
-            refreshed += 1;
-        }
-    }
+    let (new_highlights, refreshed) = count_changes(storage, book_id, &sc).await?;
     book.state = if new_highlights == 0 && refreshed == 0 && !reading_moved {
         DeviceState::Unchanged
     } else {
@@ -385,6 +377,30 @@ async fn scan_one(
         }
     };
     Ok(book)
+}
+
+/// How many of a sidecar's highlights an import would add, and how many of the book's it would
+/// refresh (a note, colour, style or place changed on the device), as the import counts them.
+async fn count_changes(storage: &Storage, book_id: i64, sc: &KoSidecar) -> Result<(usize, usize)> {
+    let (mut new_highlights, mut refreshed) = (0, 0);
+    let alone = koreader::made_alone(&sc.highlights);
+    for h in &sc.highlights {
+        if storage.highlight_exists(book_id, h).await? {
+            let mark = sc.marks.get(&h.identity_hash()).copied();
+            if storage.device_fields_differ(book_id, h).await?
+                || storage.device_mark_differs(book_id, h, mark).await?
+            {
+                refreshed += 1;
+            }
+            continue;
+        }
+        match koreader::revision_of(storage, book_id, h, &alone).await? {
+            Revision::Later(_) => refreshed += 1,
+            Revision::Earlier => {}
+            Revision::Unrelated => new_highlights += 1,
+        }
+    }
+    Ok((new_highlights, refreshed))
 }
 
 fn unreadable(path: &Path, diagnostic: Diagnostic) -> DeviceBook {
@@ -421,7 +437,7 @@ fn facts_of(sc: &KoSidecar, size: i64, mtime: i64) -> SidecarFacts {
         mtime,
         partial_md5: sc.partial_md5.clone(),
         entry_count: sc.highlights.len() as i64,
-        entry_digest: digest_of(&sc.highlights),
+        entry_digest: digest_of(sc),
         // Must equal `doc_props.title` exactly: the matcher must reach the same verdict from cache or
         // parse.
         title: sc.title.clone(),
@@ -437,10 +453,10 @@ fn facts_of(sc: &KoSidecar, size: i64, mtime: i64) -> SidecarFacts {
 
 /// Must share `DeviceDigest` with `Storage::device_highlight_digest`, or the scan stops noticing
 /// device edits.
-fn digest_of(highlights: &[NewHighlight]) -> String {
+fn digest_of(sc: &KoSidecar) -> String {
     let mut digest = DeviceDigest::new();
-    for h in highlights {
-        digest.add(h.device_entry());
+    for h in &sc.highlights {
+        digest.add(h.device_entry(sc.marks.get(&h.identity_hash()).copied()));
     }
     digest.finish()
 }

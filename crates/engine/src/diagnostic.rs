@@ -401,8 +401,8 @@ impl Diagnostic {
             kind: DiagnosticKind::SidecarAnchorsUnsupported { path, entries },
             severity: Severity::Warning,
             detail: format!(
-                "{entries} highlight(s) anchored to a page and coordinates, which KOReader \
-                 writes on PDF and this build cannot store; nothing else in the file was affected"
+                "{entries} highlight(s) whose place is not a page and a point on it, so this \
+                 build cannot store them; nothing else in the file was affected"
             ),
         }
     }

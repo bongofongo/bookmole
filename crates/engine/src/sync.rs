@@ -127,7 +127,18 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("created_at")
             .field("page_label")
             .field("mark")
+            .field("ko_datetime_updated")
             .identity(&["book_id", "identity_hash"])
+            // A highlight's words and place are one version of it: two devices that each moved
+            // its boundaries keep one device's whole, never one's start with the other's words.
+            .together(&[
+                "text",
+                "pos0",
+                "pos1",
+                "pos_kind",
+                "identity_hash",
+                "ko_datetime_updated",
+            ])
             .local_dependent("annotation_alternatives", "highlight_id"),
         Collection::minted("notes", "notes", "id")
             .reference("book_id", "books")
@@ -321,8 +332,8 @@ pub(crate) async fn replica_of_tables(conn: &mut SqliteConnection) -> Replica {
     replica_of_columns(conn, collections).await
 }
 
-/// The replica of `collections` with only the fields and local dependents whose columns and
-/// tables exist here, as an older build declared them.
+/// The replica of `collections` with only the fields, sets of fields written together and local
+/// dependents whose columns and tables exist here, as an older build declared them.
 #[cfg(test)]
 pub(crate) async fn replica_of_columns(
     conn: &mut SqliteConnection,
@@ -341,6 +352,9 @@ pub(crate) async fn replica_of_columns(
             .await
             .unwrap();
         c.fields.retain(|f| columns.contains(&f.name));
+        // A set naming a column this library lacks came with that column: no older build had it.
+        c.together
+            .retain(|set| set.iter().all(|f| columns.contains(f)));
         c.local_dependents.retain(|(t, _)| tables.contains(t));
     }
     Replica::new(Registry::new(collections).unwrap())
@@ -1160,6 +1174,8 @@ mod hosted_tests;
 mod item_tests;
 #[cfg(test)]
 mod kept_notice_tests;
+#[cfg(test)]
+mod koreader_tests;
 #[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]

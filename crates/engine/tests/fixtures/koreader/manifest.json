@@ -57,7 +57,7 @@
       "books": [{ "title": "A Scanned Book", "authors": ["Pdf Author"] }]
     },
     "Gen-Pdf-Anchors.sdr": {
-      "_note": "pos0 is a TABLE (page + coordinates), which is what KOReader writes on a paging document. Nothing imports; the golden's `warnings` must name SidecarAnchorsUnsupported with a count of 3 — the bookmark at [4] is not one of them. A golden that merely showed zero highlights would be the bug written down.",
+      "_note": "pos0 is a TABLE (a page and a point on it), which is what KOReader writes on a paging document. [1] to [3] import at their page and point; [5] has no point, and the golden's `warnings` must name SidecarAnchorsUnsupported with a count of 1 — the bookmark at [4] is not one of them.",
       "books": [{ "title": "A Scanned Monograph", "authors": ["P. D. Fauthor"] }]
     },
 

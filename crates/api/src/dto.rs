@@ -6251,7 +6251,7 @@ wire_enum! {
     /// The unit a highlight's stored position is in (never converted).
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     PosKindDto <=> bookmole::PosKind {
-        KoreaderXpointer, KindleLocation, EpubCfi, PdfRect
+        KoreaderXpointer, KindleLocation, EpubCfi, PdfRect, KoreaderPage
     }
 }
 

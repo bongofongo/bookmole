@@ -4,8 +4,30 @@
       "book_title": "A Scanned Monograph",
       "flashcard_words": [],
       "flashcards": 0,
-      "highlights": [],
-      "inserted": 0,
+      "highlights": [
+        {
+          "chapter": "II. Of Scanned Things",
+          "ko_datetime": "2026-05-02 11:15:00",
+          "note": null,
+          "page": 3,
+          "text": "a passage on a scanned page"
+        },
+        {
+          "chapter": "II. Of Scanned Things",
+          "ko_datetime": "2026-05-02 11:22:41",
+          "note": "a note on a PDF highlight goes with it",
+          "page": 4,
+          "text": "a second passage, this one annotated"
+        },
+        {
+          "chapter": "III. Of Coordinates",
+          "ko_datetime": "2026-05-03 09:04:12",
+          "note": null,
+          "page": 9,
+          "text": "a third passage"
+        }
+      ],
+      "inserted": 3,
       "matched_by": "title",
       "percent_finished": 0.31,
       "rating": null,
@@ -16,6 +38,6 @@
   ],
   "unmatched": [],
   "warnings": [
-    "SidecarAnchorsUnsupported(3)"
+    "SidecarAnchorsUnsupported(1)"
   ]
 }
