@@ -109,7 +109,7 @@ impl Storage {
                 "a scale needs min < max and a positive step (got {min}..{max} step {step})"
             )));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<i64> =
             sqlx::query_scalar("SELECT id FROM rating_scales WHERE name = ?")
                 .bind(name)

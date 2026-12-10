@@ -73,3 +73,62 @@ async fn a_book_saved_with_its_first_copy_waits_for_another_writer() {
     .await;
     assert_eq!(s.copies_for_book(id).await.unwrap().len(), 1);
 }
+
+/// A reader's writes that read first: adding to a list, removing a book, writing and deleting a
+/// note, giving a book an identifier, making one item a part of another and taking it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readers_writes_that_read_first_wait_for_another_writer() {
+    let (_dir, url, s) = file_storage().await;
+    let middlemarch = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let list = s.create_list("To read", None).await.unwrap();
+    waits(
+        &url,
+        "adding to a list",
+        s.add_to_list(list.id, middlemarch, None),
+    )
+    .await;
+    waits(
+        &url,
+        "giving an identifier",
+        s.link_item_identifier(middlemarch, "doi", "10.1000/182", super::Source::User),
+    )
+    .await;
+    let note = waits(
+        &url,
+        "writing a note",
+        s.insert_note(
+            super::NewNoteMeta {
+                book_id: Some(middlemarch),
+                reading_id: None,
+                highlight_id: None,
+                page: None,
+                location: None,
+                file_path: "Middlemarch/Prelude.md",
+                title: "Prelude",
+                kind: "note",
+            },
+            "Saint Theresa.",
+            &[],
+        ),
+    )
+    .await;
+    waits(&url, "deleting a note", s.delete_note(note)).await;
+    let prelude = s
+        .upsert_book(&book("Middlemarch: Prelude", None, None), None)
+        .await
+        .unwrap();
+    let part = |source| s.set_part_of(prelude, middlemarch, Some(0), None, source);
+    assert!(waits(&url, "making a part", part(super::Source::User)).await);
+    assert!(
+        waits(
+            &url,
+            "taking a part back",
+            s.remove_part_of(prelude, middlemarch)
+        )
+        .await
+    );
+    assert!(waits(&url, "removing a book", s.remove_book(middlemarch, 1_000)).await);
+}

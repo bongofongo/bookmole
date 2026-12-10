@@ -386,7 +386,7 @@ impl Storage {
 
     /// By row id, for sources keyed by `identity`. Same guard: kept, KOReader and user rows survive.
     pub async fn remove_imported_highlight_row(&self, highlight_id: i64) -> Result<bool> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let sql = format!(
             "SELECT h.id FROM highlights h WHERE h.id = ?
                AND h.origin NOT IN ('koreader', 'user') AND NOT {ATTACHED_SQL}"
