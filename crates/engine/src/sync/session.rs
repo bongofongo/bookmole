@@ -2030,6 +2030,9 @@ pub(super) fn engine_error(e: ClientError) -> EngineError {
         return error.into();
     }
     match e {
+        ClientError::Transport(e) if super::http::answered_too_much(&e) => {
+            SyncError::ServerFault(e.to_string()).into()
+        }
         ClientError::Transport(_) => SyncError::Unreachable.into(),
         e if e.is_temporary() => SyncError::Interrupted.into(),
         ClientError::NotOffered(feature) => match feature {
