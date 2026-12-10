@@ -28,8 +28,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const PAGE_LIMIT: usize = 128 << 20;
 /// The largest answer to a read of a stored file's chunk: one sealed chunk.
 const CHUNK_LIMIT: usize = SEALED_CHUNK_LEN;
-/// The largest answer to anything else: capabilities, a device list, an append's sequence
-/// number, an error. All are small JSON.
+/// The largest answer to a read of the device list. A record, removed ones included, is about 440
+/// bytes, so this holds some 38,000.
+const DEVICES_LIMIT: usize = 16 << 20;
+/// What the answer to a query or a claim of blob ids, which lists some of the ids sent, may hold
+/// beyond the length of the request.
+const ID_LIST_SLACK: usize = 1 << 10;
+/// The largest answer to anything else, and the least to a query or a claim of blob ids:
+/// capabilities, an append's sequence number, an error. All are small JSON.
 const JSON_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +223,13 @@ impl HttpFailure {
     }
 }
 
+/// Whether a request failed because the server's answer was longer than any it should send: the
+/// server was reached, and answered wrongly.
+pub(super) fn answered_too_much(error: &TransportError) -> bool {
+    std::error::Error::source(error).and_then(|e| e.downcast_ref::<HttpFailure>())
+        == Some(&HttpFailure::TooLarge)
+}
+
 /// The endpoint a target names, for logs: never its library id or query.
 fn endpoint(target: &str) -> &'static str {
     match Route::parse(target) {
@@ -268,6 +281,7 @@ impl Transport for HttpTransport {
         for (name, value) in &request.headers {
             builder = builder.header(*name, value);
         }
+        let sent = request.body.len();
         if request.method == Method::Post {
             builder = builder.body(request.body);
         }
@@ -288,6 +302,10 @@ impl Transport for HttpTransport {
         let limit = match (Route::parse(&request.target), request.method) {
             (Some((Route::Batches(_), _)), Method::Get) => self.limits.page,
             (Some((Route::BlobChunk(..), _)), Method::Get) => CHUNK_LIMIT,
+            (Some((Route::Devices(_), _)), Method::Get) => DEVICES_LIMIT,
+            (Some((Route::BlobsQuery(_) | Route::BlobsClaim(_), _)), Method::Post) => {
+                self.limits.json.max(sent + ID_LIST_SLACK)
+            }
             _ => self.limits.json,
         };
         let body = read_body(response, limit).await.map_err(|failure| {
@@ -614,6 +632,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(appended.body.len(), JSON);
+    }
+
+    fn sized(total: usize) -> Vec<u8> {
+        let mut out =
+            format!("HTTP/1.1 200 OK\r\ncontent-length: {total}\r\nconnection: close\r\n\r\n")
+                .into_bytes();
+        out.extend(std::iter::repeat_n(b'x', total));
+        out
+    }
+
+    fn get(target: String) -> Request {
+        Request {
+            method: Method::Get,
+            target,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn post(target: String, body: Vec<u8>) -> Request {
+        Request {
+            method: Method::Post,
+            target,
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    /// A list of blob ids may come back as long as the ids sent, a device list up to 16 MiB and a
+    /// stored file's chunk as one sealed chunk.
+    #[tokio::test]
+    async fn an_answer_that_can_honestly_be_long_has_a_bound_of_its_own() {
+        let sent = 4 * JSON;
+        let server = MockServer::start().await;
+        for (route, body, size) in [
+            ("query", b'a', sent + ID_LIST_SLACK),
+            ("claim", b'b', sent + ID_LIST_SLACK + 1),
+            ("retire", b'c', JSON + 1),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/libraries/{LIBRARY}/blobs/{route}")))
+                .and(body_bytes(vec![body; sent]))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; size]))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(body_bytes(vec![b'd']))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 8 * JSON]))
+            .mount(&server)
+            .await;
+        let t = HttpTransport::with_limits(Origin::parse(&server.uri()).unwrap(), PAGE, JSON);
+        let ids = |route: &str, body: Vec<u8>| {
+            post(format!("/v1/libraries/{LIBRARY}/blobs/{route}"), body)
+        };
+        let at_limit = t.send(ids("query", vec![b'a'; sent])).await.unwrap();
+        assert_eq!(at_limit.body.len(), sent + ID_LIST_SLACK);
+        assert!(too_large(t.send(ids("claim", vec![b'b'; sent])).await));
+        assert!(too_large(t.send(ids("retire", vec![b'c'; sent])).await));
+        let roomy =
+            HttpTransport::with_limits(Origin::parse(&server.uri()).unwrap(), PAGE, 8 * JSON);
+        let small = roomy.send(ids("query", vec![b'd'])).await.unwrap();
+        assert_eq!(
+            small.body.len(),
+            8 * JSON,
+            "a short list may be answered at the JSON bound"
+        );
+
+        let t = |origin| HttpTransport::with_limits(origin, PAGE, JSON);
+        let devices = format!("/v1/libraries/{LIBRARY}/devices");
+        let chunk = format!("/v1/libraries/{LIBRARY}/blobs/{}/chunks/0", "ab".repeat(32));
+        for (target, limit) in [(devices, DEVICES_LIMIT), (chunk, CHUNK_LIMIT)] {
+            let at_limit = t(answering_with(sized(limit)))
+                .send(get(target.clone()))
+                .await;
+            assert_eq!(at_limit.unwrap().body.len(), limit, "{target}");
+            let past = t(answering_with(chunked(limit + 1)))
+                .send(get(target))
+                .await;
+            assert!(too_large(past));
+        }
+    }
+
+    #[test]
+    fn an_answer_too_long_is_a_fault_of_the_server_and_no_answer_is_unreachable() {
+        use super::super::session::{SyncError, engine_error};
+        use crate::error::EngineError;
+
+        let error = |failure| {
+            engine_error(fongo_sync_client::Error::Transport(TransportError::new(
+                failure,
+            )))
+        };
+        assert!(
+            matches!(
+                error(HttpFailure::TooLarge),
+                EngineError::Sync(SyncError::ServerFault(_))
+            ),
+            "{}",
+            error(HttpFailure::TooLarge)
+        );
+        for failure in [
+            HttpFailure::Timeout,
+            HttpFailure::Connect,
+            HttpFailure::Request,
+            HttpFailure::Body,
+        ] {
+            assert!(
+                matches!(error(failure), EngineError::Sync(SyncError::Unreachable)),
+                "{failure}"
+            );
+        }
     }
 
     #[tokio::test]
