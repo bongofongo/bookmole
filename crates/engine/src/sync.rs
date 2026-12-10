@@ -1183,6 +1183,8 @@ mod note_file_tests;
 #[cfg(test)]
 mod notice_tests;
 #[cfg(test)]
+mod part_scenario_tests;
+#[cfg(test)]
 mod relation_tests;
 #[cfg(test)]
 mod removal_tests;
