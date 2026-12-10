@@ -14,7 +14,7 @@ use crate::copies::{LearnedFrom, NewCopy, Tenure};
 use crate::diagnostic::Diagnostic;
 use crate::error::{EngineError, Result};
 use crate::identifiers;
-use crate::providers::{ItemRecord, MetadataProvider, ProviderId};
+use crate::providers::{ItemRecord, ProviderId};
 use crate::search::{self, FieldClaim};
 use crate::storage::item_records::RecordWrite;
 use crate::storage::{ItemCandidate, ItemSuggestion, Source};
@@ -760,7 +760,11 @@ pub struct IdentifyReport {
 
 impl Engine {
     /// Asks one identifier's owner about it: Crossref a DOI, arXiv an arXiv id (and a DOI arXiv
-    /// registered), the book providers an ISBN.
+    /// registered), the book providers an ISBN. OpenAlex is asked a DOI or an arXiv id only once
+    /// its owner answered that it has no record of it. An owner that failed or whose turn is not
+    /// free is asked again later, and OpenAlex is not asked meanwhile; an owner the reader
+    /// switched off is not asked, and nor is OpenAlex, so switching a provider off keeps its
+    /// identifiers from going anywhere else.
     pub(crate) async fn ask_identifier(
         &self,
         scheme: &str,
@@ -816,22 +820,17 @@ impl Engine {
             ProviderId::Crossref
         };
         let providers = self.item_providers();
-        let asked: Vec<&Box<dyn MetadataProvider>> =
-            providers.iter().filter(|p| p.id() == owner).collect();
-        if asked.is_empty() {
+        let Some(owner) = providers.iter().find(|p| p.id() == owner) else {
             return (Asked::Nobody, Vec::new());
-        }
-        let mut warnings = Vec::new();
-        let mut answered = false;
-        let mut skipped = false;
-        for p in asked {
+        };
+        let after = providers.iter().find(|p| p.id() == ProviderId::OpenAlex);
+        for p in std::iter::once(owner).chain(after) {
             let off = p.manners().map_or(
                 std::time::Duration::ZERO,
                 crate::providers::Manners::wait_before_turn,
             );
             if patience == Patience::NoWait && off > IMPATIENT_WAIT {
-                skipped = true;
-                continue;
+                return (Asked::Unanswered, Vec::new());
             }
             let call = async {
                 match &arxiv {
@@ -842,20 +841,13 @@ impl Engine {
             match search::ask_provider(p.as_ref(), search::provider_deadline(), call).await {
                 Ok(Some(mut record)) => {
                     record.hold_own_identifiers_to_one();
-                    return (Asked::Found(Box::new(record)), warnings);
+                    return (Asked::Found(Box::new(record)), Vec::new());
                 }
-                Ok(None) => answered = true,
-                Err(d) => warnings.push(d),
+                Ok(None) => {}
+                Err(d) => return (Asked::Unanswered, vec![d]),
             }
         }
-        (
-            if answered && !skipped && warnings.is_empty() {
-                Asked::Unknown
-            } else {
-                Asked::Unanswered
-            },
-            warnings,
-        )
+        (Asked::Unknown, Vec::new())
     }
 
     /// Asks about a file's identifiers, strongest first, and checks each record found against
@@ -1157,9 +1149,10 @@ impl Engine {
     }
 
     /// Looks an identifier up with its owner: an ISBN as [`Engine::lookup_isbn_result`] does, a
-    /// DOI with Crossref (or arXiv, for a DOI arXiv registered), an arXiv id with arXiv. An
-    /// identifier no provider knows is an empty answer: nothing is searched for by title. A
-    /// result for an item the library holds says so in `shelf_id`.
+    /// DOI with Crossref (or arXiv, for a DOI arXiv registered), an arXiv id with arXiv, and a DOI
+    /// or arXiv id its owner has no record of with OpenAlex. An identifier no provider knows is
+    /// an empty answer: nothing is searched for by title. A result for an item the library holds
+    /// says so in `shelf_id`.
     #[tracing::instrument(skip_all)]
     pub async fn lookup_identifier(&self, text: &str) -> Result<ItemLookup> {
         let (scheme, value) = identifiers::classify(text)

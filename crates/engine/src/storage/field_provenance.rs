@@ -21,6 +21,7 @@ pub enum Source {
     Goodreads,
     Crossref,
     Arxiv,
+    OpenAlex,
     /// The user typed it. Outranks everything: the no-clobber `COALESCE` cannot tell a hand correction
     /// from a guess.
     User,
@@ -38,11 +39,12 @@ impl Source {
             Source::Goodreads => "goodreads",
             Source::Crossref => "crossref",
             Source::Arxiv => "arxiv",
+            Source::OpenAlex => "openalex",
             Source::User => USER,
         }
     }
 
-    pub const ALL: [Source; 10] = [
+    pub const ALL: [Source; 11] = [
         Source::OpenLibrary,
         Source::GoogleBooks,
         Source::Calibre,
@@ -52,6 +54,7 @@ impl Source {
         Source::Goodreads,
         Source::Crossref,
         Source::Arxiv,
+        Source::OpenAlex,
         Source::User,
     ];
 }

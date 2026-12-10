@@ -252,19 +252,29 @@ fn a_files_identifiers_and_names_a_client_does_not_know_read_safely() {
     assert_eq!(from_older.identifiers, None);
     assert_eq!(from_older.matched_by, Some(FileMatchDto::Other));
 
-    let names: Vec<ProviderIdDto> =
-        serde_json::from_value(serde_json::json!(["crossref", "arxiv", "somewhere_new"])).unwrap();
+    let names: Vec<ProviderIdDto> = serde_json::from_value(serde_json::json!([
+        "crossref",
+        "arxiv",
+        "openalex",
+        "somewhere_new"
+    ]))
+    .unwrap();
     assert_eq!(
         names,
         [
             ProviderIdDto::Crossref,
             ProviderIdDto::Arxiv,
+            ProviderIdDto::Openalex,
             ProviderIdDto::Other
         ]
     );
     let sources: Vec<SourceDto> =
-        serde_json::from_value(serde_json::json!(["crossref", "somewhere_new"])).unwrap();
-    assert_eq!(sources, [SourceDto::Crossref, SourceDto::Other]);
+        serde_json::from_value(serde_json::json!(["crossref", "openalex", "somewhere_new"]))
+            .unwrap();
+    assert_eq!(
+        sources,
+        [SourceDto::Crossref, SourceDto::Openalex, SourceDto::Other]
+    );
 
     let claim = FieldClaimDto {
         field: "title".into(),
