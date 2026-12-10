@@ -21,6 +21,7 @@ use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, 
 use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
+use crate::storage::{sqlite_busy, sqlx_busy};
 
 /// Why sync could not do what was asked. None carries a secret or an address with a query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1973,17 +1974,6 @@ fn add(outcome: &mut SyncOutcome, report: SyncReport) {
     if let Some(failed) = &report.files.failed {
         tracing::warn!(%failed, "sync exchanged its rows, but its work on files stopped");
     }
-}
-
-fn sqlite_busy(code: i32) -> bool {
-    matches!(code & 0xff, 5 | 6)
-}
-
-fn sqlx_busy(e: &sqlx::Error) -> bool {
-    e.as_database_error()
-        .and_then(|d| d.code())
-        .and_then(|c| c.parse::<i32>().ok())
-        .is_some_and(sqlite_busy)
 }
 
 fn kernel_busy(e: &fongo_sync_sqlite::Error) -> bool {

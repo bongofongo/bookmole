@@ -4425,6 +4425,12 @@ impl Engine {
         apple_books::link_apple_books_asset(&self.storage, asset_id, book_id).await
     }
 
+    /// Whether an import of highlights into this library is waiting for another import or for
+    /// the database to be free; it goes on once it is.
+    pub fn import_waiting(&self) -> bool {
+        self.storage.import_waiting()
+    }
+
     pub fn find_kindle_clippings(&self) -> Vec<PathBuf> {
         device::kindle_clippings_on(&mount_roots())
     }
