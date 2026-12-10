@@ -732,14 +732,17 @@ pub async fn kindle_copy(storage: &Storage, book_id: i64) -> Result<Option<i64>>
     })
 }
 
+/// Stores `highlights` of `book_id`, answering how many were inserted, updated, unchanged and
+/// not stored: one whose key is held by as many rows of other copies as a book may hold is not,
+/// and the rest are.
 pub(crate) async fn store_highlights(
     storage: &Storage,
     book_id: i64,
     copy_id: Option<i64>,
     highlights: Vec<ImportedHighlight>,
     dry_run: bool,
-) -> Result<(usize, usize, usize)> {
-    let (mut inserted, mut updated, mut unchanged) = (0, 0, 0);
+) -> Result<(usize, usize, usize, usize)> {
+    let (mut inserted, mut updated, mut unchanged, mut unstored) = (0, 0, 0, 0);
     let highlights: Vec<_> = highlights
         .into_iter()
         .map(|mut h| {
@@ -759,7 +762,11 @@ pub(crate) async fn store_highlights(
             .upsert_imported_highlights(book_id, &highlights)
             .await?
         {
-            outcomes.push(Some(answer?));
+            match answer {
+                Ok(outcome) => outcomes.push(Some(outcome)),
+                Err(EngineError::InvalidInput(_)) => unstored += 1,
+                Err(e) => return Err(e),
+            }
         }
         outcomes
     };
@@ -770,7 +777,7 @@ pub(crate) async fn store_highlights(
             Some(ImportedOutcome::Unchanged(_)) => unchanged += 1,
         }
     }
-    Ok((inserted, updated, unchanged))
+    Ok((inserted, updated, unchanged, unstored))
 }
 
 /// Matches each title through the shared matcher (auto band only); an unmatched title creates no
@@ -874,8 +881,9 @@ pub(crate) async fn import_parsed(
             }
         };
         let copy_id = kindle_copy(storage, book_id).await?;
-        let (inserted, updated, unchanged) =
+        let (inserted, updated, unchanged, unstored) =
             store_highlights(storage, book_id, copy_id, book.highlights, dry_run).await?;
+        report.summary.unparsed += unstored;
         report.summary.inserted += inserted;
         report.summary.updated += updated;
         report.summary.unchanged += unchanged;
@@ -986,6 +994,34 @@ pub fn render_clippings(entries: &[ClippingEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A highlight that cannot be stored is counted among those not read, and the rest of the
+    /// book's highlights are stored: the import goes on to its other books.
+    #[tokio::test]
+    async fn a_highlight_that_cannot_be_stored_is_counted_and_the_rest_stored() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let book = crate::book::Book {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        };
+        let book = s.upsert_book(&book, None).await.unwrap();
+        let mut marks: Vec<ImportedHighlight> = (0..3)
+            .map(|i| {
+                ImportedHighlight::new(
+                    HighlightOrigin::Kindle,
+                    format!("mark {i}"),
+                    format!("Prelude {i}"),
+                )
+            })
+            .collect();
+        marks[1].origin = HighlightOrigin::User;
+        assert_eq!(
+            store_highlights(&s, book, None, marks, false)
+                .await
+                .unwrap(),
+            (2, 0, 0, 1)
+        );
+    }
 
     fn meta(line: &str) -> Option<Meta> {
         parse_meta(line, &ENGLISH)
