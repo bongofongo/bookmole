@@ -179,7 +179,20 @@ impl Engine {
         let body = next.trim_end();
         notes::check_body_growth(body, Some(&was))?;
         let written = notes::with_body(&content, body);
-        std::fs::write(&file, &written)?;
+        let own = sha256_hex(content.as_bytes());
+        if !crate::note_files::replace_note_file(
+            &self.config.vault_dir,
+            &note.file_path,
+            &own,
+            written.as_bytes(),
+        )? {
+            // Written over outside the app since it was read here: the reader is shown that.
+            let now = std::fs::read_to_string(&file)?;
+            return Err(EngineError::ChangedSinceRead {
+                what: format!("note {}", note.id),
+                now: Box::new(StoredNow::NoteBody(BasedBody::of(&notes::note_body(&now)))),
+            });
+        }
         reindex_note_in(
             &mut tx,
             note.id,

@@ -1180,3 +1180,119 @@ async fn a_vault_that_cannot_be_written_or_is_gone_fails_nothing_and_is_said_at_
     assert!(vault.is_dir());
     assert!(files_under(&vault).is_empty(), "{:?}", files_under(&vault));
 }
+
+fn refused_with(e: crate::error::EngineError) -> crate::BasedBody {
+    match e {
+        crate::error::EngineError::ChangedSinceRead { now, .. } => match *now {
+            crate::based::StoredNow::NoteBody(b) => b,
+            other => panic!("expected a note body, got {other:?}"),
+        },
+        other => panic!("expected changed_since_read, got {other:?}"),
+    }
+}
+
+/// A save from a base never writes over the file as another program left it after the save read
+/// it: the save is refused with what the file now holds, which stays.
+#[tokio::test]
+async fn a_save_from_a_base_keeps_an_edit_made_outside_after_it_read_the_file() {
+    let d = device().await;
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let path = file(&d, &note.file_path);
+    let given = d.engine.note_body_based(&note).await.unwrap();
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::based::SAVE_PAUSE.lock().unwrap() =
+        Some((note.file_path.clone(), reached_tx, release_rx));
+
+    let save = d
+        .engine
+        .update_note_body_from(&note, &given.base, EDITED_HERE);
+    let outside = async {
+        reached.await.unwrap();
+        let edited = read(&path).replace(PRELUDE, EDITED_THERE);
+        std::fs::write(&path, edited).unwrap();
+        release.send(()).unwrap();
+    };
+    let (saved, ()) = tokio::join!(save, outside);
+    let now = refused_with(saved.unwrap_err());
+    assert_eq!(now.body, EDITED_THERE);
+    assert_eq!(body_of(&path), EDITED_THERE);
+    d.engine
+        .update_note_body_from(&note, &now.base, EDITED_HERE)
+        .await
+        .unwrap();
+    assert_eq!(body_of(&path), EDITED_HERE);
+}
+
+/// Text from another device written to a note's file and a save from a base here never
+/// interleave: a save started while the file is being written waits for it, and is then refused
+/// with the text that arrived, which the file and the index both hold; neither text is lost.
+#[tokio::test]
+async fn a_save_waits_while_a_sync_writes_the_note_file_and_neither_is_lost() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let path = file(&b, &on_b.file_path);
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    // Delivered three times.
+    server.repeat_last(2);
+
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::note_files::REPLACE_PAUSE.lock().unwrap() =
+        Some((on_b.file_path.clone(), reached_tx, release_rx));
+    // The base a reader is given once told that text arrived: both texts.
+    let both = crate::notes::sha256_hex(
+        format!(
+            "{}\n{}",
+            crate::notes::body_sha256(PRELUDE),
+            crate::notes::body_sha256(EDITED_THERE)
+        )
+        .as_bytes(),
+    );
+    let synced = sync(&b, &server);
+    let saving = async {
+        reached.await.unwrap();
+        let save = b.engine.update_note_body_from(&on_b, &both, EDITED_HERE);
+        tokio::pin!(save);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut save).await;
+        assert!(
+            waited.is_err(),
+            "the save ran while the file was being written"
+        );
+        release.send(()).unwrap();
+        save.await
+    };
+    let (got, saved) = tokio::join!(synced, saving);
+    assert_eq!(
+        got.note_files.as_ref().map(|n| n.written.clone()),
+        Some(vec![on_b.id])
+    );
+    let now = refused_with(saved.unwrap_err());
+    assert_eq!(now.body, EDITED_THERE);
+    assert_eq!(body_of(&path), EDITED_THERE);
+    assert_eq!(indexed_body(&b, on_b.id).await, EDITED_THERE);
+
+    // From what it was shown, the reader's save lands, and reaches the other device.
+    b.engine
+        .update_note_body_from(&on_b, &now.base, EDITED_HERE)
+        .await
+        .unwrap();
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    assert_eq!(body_of(&path), EDITED_HERE);
+    assert_eq!(body_of(&file(&a, &on_a.file_path)), EDITED_HERE);
+}
