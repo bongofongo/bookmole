@@ -231,6 +231,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "sort-keys",
         "sync",
         "toc",
+        "zotero",
     ];
     assert_eq!(
         found, expected,
@@ -1545,7 +1546,7 @@ const ZOTERO_ITEMS: &str = r##"[
 
 #[test]
 fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let cli = Cli::new().offline();
@@ -1569,10 +1570,22 @@ fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/users/0/items"))
+            .and(query_param("format", "versions"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Last-Modified-Version", "40")
-                    .insert_header("Total-Results", "4")
+                    .set_body_string(
+                        r#"{"BOOKKEY4": 7, "PDFATTA3": 8, "ANNOTAT1": 9, "ARTICLE2": 10}"#,
+                    ),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified-Version", "40")
                     .set_body_string(ZOTERO_ITEMS),
             )
             .mount(&server)

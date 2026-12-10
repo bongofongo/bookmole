@@ -1217,6 +1217,8 @@ pub mod test_server;
 pub mod test_site;
 #[cfg(test)]
 mod upgrade_tests;
+#[cfg(test)]
+mod zotero_tests;
 
 #[cfg(test)]
 mod tests {
