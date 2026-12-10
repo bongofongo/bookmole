@@ -1423,8 +1423,7 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
     join(&b, &server, &code).await;
     let joined = b.engine.sync.held.lock().await.last.unwrap().0;
 
-    let limit = super::PACE_APPLY;
-    assert_eq!(Receiver::default().pace().apply, limit);
+    assert_eq!(Receiver::default().pace().apply, super::PACE_APPLY_FIRST);
     let timings = Arc::new(Mutex::new(Vec::new()));
     let paces = Arc::new(Mutex::new(Vec::new()));
     let (opened, wait) = tokio::sync::oneshot::channel();
@@ -1501,6 +1500,165 @@ async fn a_long_pull_takes_turns_with_the_readers_writes() {
         "the first call starts from what joining held"
     );
     assert!(paces[1] > paces[0], "{paces:?}");
+}
+
+/// `n` highlights of `book` on `d`, written as an import writes them.
+async fn many_marks(d: &Device, book: i64, n: usize) {
+    use crate::highlight_origin::{HighlightOrigin, ImportedHighlight};
+
+    let marks: Vec<ImportedHighlight> = (0..n)
+        .map(|i| {
+            let mut h = ImportedHighlight::new(
+                HighlightOrigin::Preview,
+                format!("mark {i}"),
+                format!("Passage {i}: who that cares much to know the history of man"),
+            );
+            h.page = Some(i64::try_from(i).unwrap());
+            h
+        })
+        .collect();
+    d.engine
+        .storage()
+        .upsert_imported_highlights(book, &marks)
+        .await
+        .unwrap();
+}
+
+/// How many of what took `took` fit in a step: as many as fit in its time, never more than twice
+/// the step before, and from the least to the most.
+#[test]
+fn a_step_takes_what_the_last_one_says_fits() {
+    use std::time::Duration;
+
+    use super::{STEP_HOLD, fitting};
+
+    assert_eq!(fitting(500, STEP_HOLD * 10, 500, (1, 500)), 50);
+    assert_eq!(fitting(50, STEP_HOLD / 100, 50, (1, 500)), 100);
+    assert_eq!(fitting(400, STEP_HOLD / 100, 400, (1, 500)), 500);
+    assert_eq!(fitting(10, Duration::from_secs(60), 10, (1, 500)), 1);
+    assert_eq!(fitting(10, Duration::from_secs(60), 10, (25, 500)), 25);
+    assert_eq!(fitting(0, Duration::ZERO, 70, (1, 500)), 70);
+}
+
+/// A sync collects a backlog in steps each taking the rows the step before says fit in its time,
+/// however long a row takes, but never fewer than the least: so each holds the write lock about
+/// as long, and a step that finds rows quick grows the next.
+#[tokio::test]
+async fn a_sync_collects_in_steps_the_time_of_the_last_says_fit() {
+    use std::sync::{Arc, Mutex};
+
+    use super::{PACE_COLLECT, PACE_COLLECT_LEAST, fitting};
+
+    let server = TestServer::default();
+    let a = device().await;
+    create(&a, &server).await;
+    let middlemarch = add_book(&a, "Middlemarch").await;
+    sync(&a, &server).await;
+    many_marks(&a, middlemarch, 1_500).await;
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let mut receiver = Receiver::default();
+    receiver.faults.steps = Some(steps.clone());
+    sync_with(&a, &server, receiver).await.unwrap();
+
+    let steps = steps.lock().unwrap().clone();
+    let rows: usize = steps.iter().map(|(_, c)| c.rows).sum();
+    assert!(rows >= 1_500 - PACE_COLLECT, "{rows} rows in steps");
+    let mut now = PACE_COLLECT_LEAST;
+    for (timing, collected) in &steps {
+        assert!(
+            collected.rows <= now,
+            "{} rows where {now} fit",
+            collected.rows
+        );
+        now = fitting(
+            collected.rows,
+            timing.kernel + timing.repair,
+            now,
+            (PACE_COLLECT_LEAST, PACE_COLLECT),
+        );
+    }
+}
+
+/// A sync's first round gives each apply at most the changes of the first pace, or of one
+/// envelope where that holds more: none has been timed yet. The sender sealed envelopes small
+/// enough for that.
+#[tokio::test]
+async fn a_first_round_applies_few_changes_at_a_time() {
+    use std::sync::{Arc, Mutex};
+
+    use super::PACE_APPLY_FIRST;
+
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    let middlemarch = add_book(&a, "Middlemarch").await;
+    many_marks(&a, middlemarch, 400).await;
+    sync(&a, &server).await;
+    join(&b, &server, &code).await;
+    let timings = Arc::new(Mutex::new(Vec::new()));
+    let mut receiver = Receiver::default();
+    receiver.faults.timings = Some(timings.clone());
+    sync_with(&b, &server, receiver).await.unwrap();
+
+    let sizes: Vec<usize> = timings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|t| t.changes)
+        .filter(|&n| n > 0)
+        .collect();
+    let envelope = super::SEAL as usize;
+    assert!(sizes.len() >= 3, "{sizes:?}");
+    assert!(
+        sizes.iter().all(|&n| n <= PACE_APPLY_FIRST.max(envelope)),
+        "{sizes:?}"
+    );
+}
+
+/// An import waits for a sync's round to end, without touching the database, and says it waits:
+/// what it wrote while the round collected in steps would be left for the round's apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_waits_for_a_sync_round_to_end() {
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    let code = create(&a, &server).await;
+    add_book(&a, "Middlemarch").await;
+    sync(&a, &server).await;
+    join(&b, &server, &code).await;
+    let romola = add_book(&b, "Romola").await;
+    add_book(&a, "Felix Holt").await;
+    sync(&a, &server).await;
+
+    let (parked, park) = tokio::sync::oneshot::channel();
+    let (go, release) = tokio::sync::oneshot::channel::<()>();
+    let mut receiver = Receiver::default();
+    receiver.faults.in_first_apply = Some(Box::new(|| {}));
+    receiver.faults.after_first_apply = Some(Box::pin(async move {
+        parked.send(()).unwrap();
+        release.await.unwrap();
+    }));
+    let syncing = sync_with(&b, &server, receiver);
+    let importing = async {
+        park.await.unwrap();
+        let import = many_marks(&b, romola, 1);
+        tokio::pin!(import);
+        let waited = tokio::select! {
+            () = &mut import => false,
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => true,
+        };
+        let waiting = b.engine.import_waiting();
+        let written = rows(&b, "SELECT text FROM highlights").await.len();
+        go.send(()).unwrap();
+        import.await;
+        (waited, waiting, written)
+    };
+    let (synced, (waited, waiting, written)) = tokio::join!(syncing, importing);
+    synced.unwrap();
+    assert!(waited, "the import did not wait for the round");
+    assert!(waiting);
+    assert_eq!(written, 0);
+    assert_eq!(rows(&b, "SELECT text FROM highlights").await.len(), 1);
+    assert!(!b.engine.import_waiting());
 }
 
 /// Calls `op` every 20 ms until `stop`; the longest call, the failures and the calls made.

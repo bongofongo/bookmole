@@ -18,7 +18,7 @@ use super::http::{HttpTransport, Origin};
 use super::identity::{Hosted, Identities, Identity, Purpose, Registration, Stored};
 use super::keychain::{Keychain, KeychainError};
 use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, SyncRowTooLarge};
-use super::{PACE_COLLECT, Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
+use super::{Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
 use crate::storage::{sqlite_busy, sqlx_busy};
@@ -461,7 +461,7 @@ pub(crate) struct Held {
     /// Stop installing after this many steps, as a process that stops part-way would.
     #[cfg(test)]
     pub(crate) stop_after_steps: Option<usize>,
-    /// Rows each step of installing takes, in place of [`PACE_COLLECT`].
+    /// Rows each step of installing takes, in place of the receiver's.
     #[cfg(test)]
     pub(crate) step_rows: Option<usize>,
     /// Told in each gap between steps of installing, which waits until the test answers.
@@ -1004,13 +1004,14 @@ impl Engine {
         }
         let mut conn = SyncConnection::open(self, held).await?;
         let began = std::time::Instant::now();
-        let first = match install_step(conn.get(), &replica, Step::Install, held, &receiver).await {
-            Ok(first) => first,
-            Err(e) => {
-                conn.close().await;
-                return Err(engine_error(e));
-            }
-        };
+        let first =
+            match install_step(conn.get(), &replica, Step::Install, held, &mut receiver).await {
+                Ok(first) => first,
+                Err(e) => {
+                    conn.close().await;
+                    return Err(engine_error(e));
+                }
+            };
         receiver.held = began.elapsed();
         if first.more
             && let Err(error) = adopt_found(conn.get(), &replica, held, &mut receiver).await
@@ -1474,8 +1475,7 @@ impl Engine {
         let mut outcome = SyncOutcome::default();
         let carried = report::read(self.data_dir()).conflicts;
         let mut conflicts: Vec<Vec<Conflict>> = Vec::new();
-        let mut busy = 0;
-        let mut elsewhere = 0;
+        let (mut busy, mut elsewhere) = (0, 0);
         let mut prepared_wrote = false;
         let mut too_large: Vec<TooLarge>;
         let mut prepared_too_large = Vec::new();
@@ -1495,6 +1495,7 @@ impl Engine {
                 paces.lock().unwrap().push(receiver.held);
             }
             let round = async {
+                let _turn = self.storage.sync_turn().await;
                 let pace = receiver.pace();
                 if !pace.pause.is_zero() && !receiver.held.is_zero() && receiver.held >= pace.hold {
                     tokio::time::sleep(pace.pause).await;
@@ -1797,13 +1798,12 @@ pub(super) async fn prepare(
     )
     .await?;
     tx.commit().await?;
+    receiver.collected(collected.rows, &timing);
     receiver.arrived.extend(arrived);
     #[cfg(test)]
     if let Some(steps) = &receiver.faults.steps {
         steps.lock().unwrap().push((timing, collected.clone()));
     }
-    #[cfg(not(test))]
-    let _ = timing;
     Ok(collected)
 }
 
@@ -1856,15 +1856,15 @@ async fn install_step(
     replica: &Replica,
     step: Step,
     held: &mut Held,
-    receiver: &Receiver,
+    receiver: &mut Receiver,
 ) -> std::result::Result<Collected, ClientError> {
     #[cfg(test)]
-    let rows = held.step_rows.unwrap_or(PACE_COLLECT);
+    let rows = held.step_rows.unwrap_or_else(|| receiver.collect_rows());
     #[cfg(not(test))]
-    let rows = PACE_COLLECT;
+    let rows = receiver.collect_rows();
     let began = std::time::Instant::now();
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-    let (collected, _, _) = step_and_repair(
+    let (collected, timing, _) = step_and_repair(
         &mut tx,
         replica,
         step,
@@ -1874,6 +1874,7 @@ async fn install_step(
     )
     .await?;
     tx.commit().await?;
+    receiver.collected(collected.rows, &timing);
     #[cfg(test)]
     held.install_steps
         .push((began.elapsed(), std::time::Instant::now()));
