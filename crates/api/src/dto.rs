@@ -2196,6 +2196,7 @@ impl From<FileImportReport> for FileImportReportDto {
             store_error,
             restored,
             identified_by,
+            marks_unread: _,
         } = r;
         FileImportReportDto {
             identified_by: identified_by.map(Into::into),

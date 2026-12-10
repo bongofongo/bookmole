@@ -151,8 +151,8 @@ fn xmp_of(doc: &Document) -> Option<String> {
     let stream = deref(doc, catalog.get(b"Metadata").ok()?)?
         .as_stream()
         .ok()?;
-    let bytes = stream.decompressed_content_with_limit(MAX_XMP_BYTES).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let (bytes, _) = crate::pdf_measure::decode_layers(stream, MAX_XMP_BYTES, 4 * MAX_XMP_BYTES)?;
+    Some(String::from_utf8_lossy(&bytes.ok()?).into_owned())
 }
 
 /// Each `rdf:li` of a property, or its text where it has none.

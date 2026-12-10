@@ -361,10 +361,17 @@ pub async fn highlights(engine: &Engine, selector: &str) -> Result<()> {
     let id = book.id.expect("stored book has id");
     let hs = engine.list_highlights(id).await?;
     if hs.is_empty() {
-        println!(
-            "no highlights for {} — try `bookmole ko import`",
-            book.display_title()
-        );
+        match engine.pdf_marks_unread(id).await? {
+            Some(why) => println!(
+                "no highlights for {} — its PDF was not read: {}",
+                book.display_title(),
+                why.detail
+            ),
+            None => println!(
+                "no highlights for {} — try `bookmole ko import`",
+                book.display_title()
+            ),
+        }
         return Ok(());
     }
     println!("{} — {} highlights\n", book.display_title(), hs.len());
@@ -405,13 +412,13 @@ fn print_highlight(h: &bookmole::Highlight, indent: &str) {
     let chapter = h
         .chapter
         .as_deref()
-        .map(|c| format!("[{c}] "))
+        .map(|c| format!("[{}] ", render::shown(c)))
         .unwrap_or_default();
     println!("{indent}{page}{chapter}{}", render::highlight_words(h));
     if let Some(note) = &h.origin_note {
-        println!("{indent}    ↳ {note}");
+        println!("{indent}    ↳ {}", render::shown(note));
     }
     if let Some(annotation) = &h.annotation {
-        println!("{indent}    » {annotation}");
+        println!("{indent}    » {}", render::shown(annotation));
     }
 }

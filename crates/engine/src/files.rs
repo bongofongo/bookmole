@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::book::Book;
 use crate::copies::{CopyForm, LearnedFrom, NewCopy, NewPlace, PlaceAttach, PlaceKind, Tenure};
+use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::error::{EngineError, Result};
 use crate::identify::FoundIdentifier;
 use crate::koreader::MatchCandidate;
@@ -98,6 +99,8 @@ pub struct FileImportReport {
     pub restored: bool,
     /// The identifier the file names whose provider's record was taken as the item's.
     pub identified_by: Option<FoundIdentifier>,
+    /// Why the marks of the PDF were not read, where none were: the file is added all the same.
+    pub marks_unread: Option<Diagnostic>,
 }
 
 /// `<files_dir>/<first two hex>/<sha>.<ext>`.
@@ -275,19 +278,9 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         ),
         (None, "pdf") => {
             let owned = path.to_path_buf();
-            match tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned)).await {
-                Ok(Ok(ev)) => (ev.identifiers, ev.titles),
-                Ok(Err(d)) => {
-                    tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
-                    (Vec::new(), Vec::new())
-                }
-                // The reading catches its own panics, so one here is a crash.
-                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                Err(e) => {
-                    tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
-                    (Vec::new(), Vec::new())
-                }
-            }
+            evidence_read(
+                tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned)).await,
+            )
         }
         _ => (Vec::new(), Vec::new()),
     };
@@ -362,6 +355,28 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
 
 /// The library's books scored against a file's title, a reply or an erratum not counting as a
 /// near miss of the work it answers.
+type EvidenceRead = std::result::Result<
+    std::result::Result<crate::pdf::PdfEvidence, crate::diagnostic::Diagnostic>,
+    tokio::task::JoinError,
+>;
+
+/// What reading a pdf's own identifiers and titles on the blocking pool gave.
+fn evidence_read(read: EvidenceRead) -> (Vec<FoundIdentifier>, Vec<String>) {
+    match read {
+        Ok(Ok(ev)) => (ev.identifiers, ev.titles),
+        Ok(Err(d)) => {
+            tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
+            (Vec::new(), Vec::new())
+        }
+        // The reading catches its own panics, so one here is a crash.
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => {
+            tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
 async fn scored_by_title(
     storage: &Storage,
     title: Option<&str>,
@@ -418,10 +433,16 @@ enum Annotations {
 
 /// Reads the annotations already in a PDF, which would otherwise never be read since rescans
 /// trigger only on mtime change.
-/// Never fails the import; failures are logged as paths and kinds only.
-async fn read_pdf_annotations(storage: &Storage, book_id: i64, copy_id: i64, id: &FileIdentity) {
+/// Never fails the import; failures are logged as paths and kinds only. Why the file's marks
+/// could not be read at all, where they could not.
+async fn read_pdf_annotations(
+    storage: &Storage,
+    book_id: i64,
+    copy_id: i64,
+    id: &FileIdentity,
+) -> Option<Diagnostic> {
     if id.format != "pdf" {
-        return;
+        return None;
     }
     match crate::preview::import_pdf_annotations(storage, book_id, Some(copy_id), &id.path).await {
         Ok(summary) => {
@@ -434,9 +455,16 @@ async fn read_pdf_annotations(storage: &Storage, book_id: i64, copy_id: i64, id:
                 unchanged = summary.unchanged,
                 "read a pdf's annotations on import"
             );
+            summary.diagnostics.into_iter().find(|d| {
+                matches!(
+                    d.kind,
+                    DiagnosticKind::PdfUnreadable { .. } | DiagnosticKind::PdfEncrypted { .. }
+                )
+            })
         }
         Err(e) => {
             tracing::warn!(error = %e, path = %id.path.display(), "a pdf's annotations could not be stored on import");
+            None
         }
     }
 }
@@ -472,6 +500,7 @@ fn report_for(
         store_error: None,
         restored: false,
         identified_by: None,
+        marks_unread: None,
     }
 }
 
@@ -505,10 +534,11 @@ async fn known_place(
         .await?;
     // New bytes at a known place: the refresh recorded the new mtime, so the rescan would skip; read
     // the changes here.
+    let mut unread = None;
     if !unchanged && annotations == Annotations::Read {
-        read_pdf_annotations(storage, copy.book_id, copy.id, id).await;
+        unread = read_pdf_annotations(storage, copy.book_id, copy.id, id).await;
     }
-    Ok(Some(report_for(
+    let mut report = report_for(
         if unchanged {
             FileOutcome::AlreadyOwned
         } else {
@@ -519,7 +549,9 @@ async fn known_place(
         false,
         id,
         at,
-    )))
+    );
+    report.marks_unread = unread;
+    Ok(Some(report))
 }
 
 async fn attach_identified(
@@ -582,8 +614,9 @@ async fn attach_identified(
     place.last_hash = Some(id.sha256.clone());
     place.last_mtime = mtime_of(&id.path);
     storage.attach_place(copy_id, &place).await?;
+    let mut unread = None;
     if annotations == Annotations::Read {
-        read_pdf_annotations(storage, book_id, copy_id, id).await;
+        unread = read_pdf_annotations(storage, book_id, copy_id, id).await;
     }
 
     // `link_device_book`, never `set_device_link`: importing is scan-shaped and must not relabel a link
@@ -608,7 +641,7 @@ async fn attach_identified(
             .await?;
     }
 
-    Ok(report_for(
+    let mut report = report_for(
         if already {
             FileOutcome::AlreadyOwned
         } else {
@@ -623,7 +656,9 @@ async fn attach_identified(
         created_book,
         id,
         at,
-    ))
+    );
+    report.marks_unread = unread;
+    Ok(report)
 }
 
 #[derive(Debug, Clone)]
@@ -723,6 +758,7 @@ pub async fn import(
             store_error: None,
             restored: false,
             identified_by: None,
+            marks_unread: None,
         });
     }
 
@@ -853,6 +889,20 @@ async fn create_book_for(engine: &crate::Engine, id: &FileIdentity) -> Result<i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_panic_reading_a_pdf_s_evidence_is_raised_again() {
+        let read = tokio::task::spawn_blocking(|| -> std::result::Result<_, _> {
+            panic!("not caught by the reading")
+        })
+        .await;
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evidence_read(read)));
+        let payload = raised.expect_err("a crash is not swallowed");
+        assert_eq!(
+            crate::crash::panic_message(payload.as_ref()),
+            "not caught by the reading"
+        );
+    }
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().expect("tempdir")

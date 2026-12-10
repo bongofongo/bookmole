@@ -135,7 +135,7 @@ pub fn search_result_line(i: usize, r: &RankedResult) -> String {
 /// the page, or a mark whose words could not be read.
 pub fn highlight_words(h: &bookmole::Highlight) -> String {
     if !h.text.trim().is_empty() {
-        return format!("“{}”", h.text);
+        return format!("“{}”", shown(&h.text));
     }
     match h.mark {
         Some(bookmole::HighlightMark::Note | bookmole::HighlightMark::Text) => "(a note)".into(),
@@ -191,5 +191,36 @@ mod highlight_words_tests {
             "(a mark whose words could not be read)"
         );
         assert_eq!(shown(mark("", None, false)), "(a mark with no words)");
+    }
+}
+
+/// Text a file brought in, as it may be printed to a terminal: a control, or a character that
+/// turns the text around it, is written as its code point (`\u{1b}`), so it can neither move
+/// the cursor nor reorder what is printed after it. A line break and a tab stay.
+pub fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let turns = matches!(u32::from(ch), 0x202A..=0x202E | 0x2066..=0x2069);
+        if (ch.is_control() && ch != '\n' && ch != '\t') || turns {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown;
+
+    #[test]
+    fn controls_and_turns_print_as_their_code_points() {
+        assert_eq!(
+            shown("Dorothea\u{1b}[2J\0 said \u{202e}olleh\u{2066}x\u{9b}"),
+            "Dorothea\\u{1b}[2J\\u{0} said \\u{202e}olleh\\u{2066}x\\u{9b}"
+        );
+        assert_eq!(shown("a line\n\tand the next"), "a line\n\tand the next");
+        assert_eq!(shown("Middlemarch — ﬁne"), "Middlemarch — ﬁne");
     }
 }

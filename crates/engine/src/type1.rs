@@ -4,7 +4,7 @@
 
 use lopdf::{Dictionary, Document};
 
-use crate::preview::{Budget, MAX_FONT_BYTES, deref, number};
+use crate::preview::{Budget, MAX_FONT_BYTES, decode_charged, deref, number, take};
 
 /// Tokens read after `/Encoding`; a table of 256 codes takes about a thousand.
 const MAX_ENCODING_TOKENS: usize = 4096;
@@ -43,12 +43,9 @@ pub(crate) fn built_in_encoding(doc: &Document, dict: &Dictionary, budget: &mut 
     };
     // The encoding is near the start of the program, so only that much is inflated: a whole
     // program may be megabytes of outlines.
-    let limit = MAX_FONT_BYTES.min(budget.font_bytes);
-    let Some(bytes) = start_of(doc, file, limit) else {
-        budget.font_bytes -= limit;
+    let Some(bytes) = start_of(doc, file, &mut budget.font_bytes) else {
         return BuiltIn::Unread;
     };
-    budget.font_bytes -= bytes.len().min(budget.font_bytes);
     // `/Length1` is the part written in the clear; the encoding is always in it.
     let clear = file
         .dict
@@ -60,28 +57,47 @@ pub(crate) fn built_in_encoding(doc: &Document, dict: &Dictionary, budget: &mut 
     parse(&bytes[..clear])
 }
 
-/// The first `limit` bytes of a stream as written before its filter, or all of it when it is
-/// shorter. `None` where the filter is not one this module inflates part of and the whole is
-/// over the limit.
-fn start_of(doc: &Document, stream: &lopdf::Stream, limit: usize) -> Option<Vec<u8>> {
+/// The first [`MAX_FONT_BYTES`] of a stream as written before its filter, or all of it when it
+/// is shorter, each byte read or written charged to `left`, as
+/// [`crate::preview::decode_charged`] charges a stream: a program that inflates to little still
+/// takes its whole length to inflate. `None` where the filter is not one this module inflates
+/// part of and the whole is over the cap, or `left` runs out.
+fn start_of(doc: &Document, stream: &lopdf::Stream, left: &mut usize) -> Option<Vec<u8>> {
+    let limit = MAX_FONT_BYTES.min(*left);
+    if limit == 0 {
+        return None;
+    }
     let filter = stream.dict.get(b"Filter").ok().and_then(|o| deref(doc, o));
     let filter = match filter {
-        Some(lopdf::Object::Array(a)) if a.len() == 1 => deref(doc, &a[0]),
+        Some(lopdf::Object::Array(a)) if a.len() == 1 => a.first().and_then(|f| deref(doc, f)),
         other => other,
     };
     let plain = !stream.dict.has(b"DecodeParms") && !stream.dict.has(b"DP");
     match filter {
-        None => Some(stream.content[..stream.content.len().min(limit)].to_vec()),
+        None => {
+            let out = stream
+                .content
+                .get(..limit)
+                .unwrap_or(&stream.content)
+                .to_vec();
+            take(left, out.len());
+            Some(out)
+        }
         Some(lopdf::Object::Name(n)) if n == b"FlateDecode" && plain => {
             use std::io::Read;
+            let written = stream.content.get(..*left).unwrap_or(&stream.content);
+            let mut inflate = flate2::read::ZlibDecoder::new(written);
             let mut out = Vec::new();
             // What inflates before a fault is still the start of the program.
-            let _ = flate2::read::ZlibDecoder::new(stream.content.as_slice())
-                .take(limit as u64)
-                .read_to_end(&mut out);
+            let _ = (&mut inflate).take(limit as u64).read_to_end(&mut out);
+            let read = usize::try_from(inflate.total_in()).unwrap_or(usize::MAX);
+            take(left, read.max(out.len()));
             (!out.is_empty()).then_some(out)
         }
-        _ => stream.get_plain_content_with_limit(limit).ok(),
+        _ => match decode_charged(stream, MAX_FONT_BYTES, left) {
+            Some(Ok(out)) => Some(out),
+            _ => None,
+        },
     }
 }
 

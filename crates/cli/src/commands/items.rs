@@ -79,6 +79,9 @@ pub async fn import(engine: &Engine, path: &Path, new: bool) -> Result<()> {
     if let Some(at) = report.store_file.as_ref().and_then(|f| f.path.as_ref()) {
         println!("  kept in the book store at {}", at.display());
     }
+    if let Some(why) = &report.marks_unread {
+        println!("  its marks were not read: {}", why.detail);
+    }
 
     let offered = engine.item_suggestions(id).await?;
     let waiting = engine.pending_identifiers(id).await?;
