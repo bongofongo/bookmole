@@ -2009,9 +2009,8 @@ impl Engine {
         self.storage.book_files(book_id).await
     }
 
-    /// Why the marks of the book's PDF cannot be read, where they cannot: what reading it would
-    /// find before it parses the file, found again without parsing it. `None` with no PDF at
-    /// hand.
+    /// Why the marks of the book's PDF cannot be read, where they cannot: the file is too complex,
+    /// encrypted or not readable as a PDF. `None` with no PDF at hand.
     pub async fn pdf_marks_unread(&self, book_id: i64) -> Result<Option<Diagnostic>> {
         let Some(file) = self.readable_file(book_id, |f| f == "pdf").await? else {
             return Ok(None);

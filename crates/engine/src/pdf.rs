@@ -24,19 +24,49 @@ pub struct PdfInfo {
     pub title: Option<String>,
 }
 
-/// Reads a PDF's metadata. `Err` means unparseable; `Ok` with nothing set means it parsed and
-/// would not say (encrypted included). Only xref, catalog and `/Info` are read, not page contents.
+/// Reads a PDF's page count and `/Info` title from the document as [`preview::load_untrusted`]
+/// loads it, so a file it refuses (too complex, encrypted) is `Err`, as one that does not parse
+/// is. `Ok` with nothing set means it would not say.
 #[tracing::instrument(fields(path = %path.display()))]
 pub fn pdf_info(path: &Path) -> Result<PdfInfo> {
-    let meta = lopdf::Document::load_metadata(path)
-        .map_err(|e| EngineError::Pdf(format!("{}: {e}", path.display())))?;
+    let doc = preview::load_untrusted(path)
+        .map_err(|d| EngineError::Pdf(format!("{}: {}", path.display(), d.detail)))?;
+    crate::crash::catch(|| info_of_document(&doc))
+        .map_err(|_| EngineError::Pdf(format!("{}: malformed PDF", path.display())))
+}
 
-    // lopdf reports 0 for every way of not knowing, so 0 is absence, not an empty document.
-    let page_count = (meta.page_count > 0).then_some(i64::from(meta.page_count));
-    let title = meta.title.as_deref().and_then(title_or_none);
+/// [`pdf_info`] and [`pdf_evidence`] from one load of the file.
+pub(crate) fn pdf_identity(path: &Path) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
+    let doc = preview::load_untrusted(path)?;
+    crate::crash::catch(|| (info_of_document(&doc), evidence_of(&doc))).map_err(|_| {
+        Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
+    })
+}
 
+/// Most pages counted: more than the entries a measured file may have.
+const MAX_COUNTED_PAGES: usize = 2_000_000;
+
+fn info_of_document(doc: &Document) -> PdfInfo {
+    // Pages are counted as lopdf walks the tree, without recursion, never taken from `/Count`.
+    let pages = doc.page_iter().take(MAX_COUNTED_PAGES).count();
+    let page_count = i64::try_from(pages).ok().filter(|n| *n > 0);
+    let title = info_of(doc)
+        .and_then(|info| info.get(b"Title").ok())
+        .and_then(|o| deref(doc, o))
+        .and_then(string_of)
+        .map(|b| doc_text(head(b, MAX_INFO_BYTES)))
+        .as_deref()
+        .and_then(title_or_none);
     tracing::debug!(page_count, has_title = title.is_some(), "read pdf metadata");
-    Ok(PdfInfo { page_count, title })
+    PdfInfo { page_count, title }
+}
+
+/// A text string as lopdf decodes one, PDFDocEncoding included.
+fn doc_text(b: &[u8]) -> String {
+    if b.starts_with(&[0xFE, 0xFF]) || b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return pdf_text(b);
+    }
+    lopdf::decode_text_string(&Object::string_literal(b)).unwrap_or_else(|_| pdf_text(b))
 }
 
 /// Extensions that show up in `/Info /Title` when a producer echoed a source filename.
@@ -894,6 +924,23 @@ mod tests {
         let full = synthetic_pdf(5, Some(b"Cut Short"));
         let (_d, p) = write(&full[..full.len() / 2], "d.pdf");
         assert!(matches!(pdf_info(&p), Err(EngineError::Pdf(_))));
+    }
+
+    #[test]
+    fn a_title_in_the_pdf_s_own_encoding_is_read_in_it() {
+        let (_d, p) = write(
+            &synthetic_pdf(1, Some(b"Middlemarch \x84 a Study")),
+            "doc.pdf",
+        );
+        let title = pdf_info(&p).unwrap().title;
+        assert_eq!(title.as_deref(), Some("Middlemarch \u{2014} a Study"));
+    }
+
+    #[test]
+    fn pages_are_counted_as_the_tree_holds_them_and_not_as_it_says() {
+        let s = String::from_utf8(synthetic_pdf(3, None)).unwrap();
+        let (_d, p) = write(s.replace("/Count 3", "/Count 7").as_bytes(), "count.pdf");
+        assert_eq!(pdf_info(&p).unwrap().page_count, Some(3));
     }
 
     #[test]

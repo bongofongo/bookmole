@@ -77,6 +77,9 @@ const OBJECT_BYTES: usize = 4 * SLOT_BYTES;
 const PACKED_BYTES: usize = 3 * SLOT_BYTES;
 /// One cross-reference entry: lopdf lists a section's entries, maps them, then merges the maps.
 const XREF_ENTRY_BYTES: usize = 128;
+/// One entry of a cross-reference table, free or not, in the list lopdf reads before it maps the
+/// entries in use: twelve bytes, in a list that may have doubled.
+const LISTED_ENTRY_BYTES: usize = 24;
 /// One number of an object stream's index: lopdf lists them, eight bytes each, in a list
 /// grown by doubling.
 const INDEX_NUMBER_BYTES: usize = 24;
@@ -831,6 +834,7 @@ impl Measure<'_> {
             let mut id = start;
             while let Some((offset, generation, kind, next)) = table_entry(buf, p) {
                 self.count_entry()?;
+                self.hold(LISTED_ENTRY_BYTES)?;
                 if kind == b'n'
                     && let Ok(generation) = u16::try_from(generation)
                 {
@@ -1897,6 +1901,23 @@ mod tests {
         );
         out.extend_from_slice(format!("startxref\n{xref}\n%%EOF\n").as_bytes());
         assert_eq!(measured(&out).0, Err(Unmeasured::TooLarge));
+    }
+
+    #[test]
+    fn free_entries_of_a_table_are_held_as_lopdf_lists_them() {
+        const FREE: u32 = 100_000;
+        let with = |number: u32| {
+            let mut objects = page_objects();
+            objects.push((number, b"<< >>".to_vec()));
+            let (result, held, _) = measured(&file(&objects, &[]));
+            assert_eq!(result, Ok(()));
+            held
+        };
+        let (few, many) = (with(20), with(20 + FREE));
+        assert!(
+            many - few >= FREE as usize * LISTED_ENTRY_BYTES,
+            "{few} bytes, then {many}"
+        );
     }
 
     fn zlib(data: &[u8]) -> Vec<u8> {
