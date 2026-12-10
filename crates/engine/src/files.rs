@@ -281,6 +281,8 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
                     tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
                     (Vec::new(), Vec::new())
                 }
+                // The reading catches its own panics, so one here is a crash.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 Err(e) => {
                     tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
                     (Vec::new(), Vec::new())

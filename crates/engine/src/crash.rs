@@ -1,11 +1,33 @@
 //! The engine installs nothing itself; a frontend calls [`install_hook`].
 
 use std::backtrace::Backtrace;
+use std::cell::Cell;
 use std::io::Write;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+thread_local! {
+    /// How many [`catch`] calls this thread is inside.
+    static CATCHING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `read`, which reads a file nobody vouches for, and turns a panic in it into `Err`. The
+/// panic is the file failing to read, not the program ending: the hook writes its report and
+/// prints nothing (a terminal screen may be up), and the caller reports the file as unreadable.
+pub(crate) fn catch<R>(read: impl FnOnce() -> R) -> std::thread::Result<R> {
+    CATCHING.with(|c| c.set(c.get().saturating_add(1)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    CATCHING.with(|c| c.set(c.get().saturating_sub(1)));
+    result
+}
+
+/// Whether a panic on this thread now would be caught by [`catch`]: a frontend's own panic hook
+/// leaves the terminal as it is.
+pub fn caught_here() -> bool {
+    CATCHING.with(|c| c.get() > 0)
+}
 
 #[derive(Debug, Clone)]
 pub struct CrashContext {
@@ -103,7 +125,13 @@ pub fn install_hook(ctx: CrashContext) {
         let ts = timestamp();
 
         let report = format_report(&ts, &msg, info.location(), &bt, &thread, &ctx);
-        if let Some(path) = append_report(&ctx.log_dir, &report) {
+        let written = append_report(&ctx.log_dir, &report);
+        // A caught panic is no crash, and the program goes on: saying it crashed, or printing
+        // the panic as the default hook does, would tell the reader it ended.
+        if caught_here() {
+            return;
+        }
+        if let Some(path) = written {
             // Without this line the report is written and never found; it runs after the TUI has restored the
             // terminal.
             announce(&path);

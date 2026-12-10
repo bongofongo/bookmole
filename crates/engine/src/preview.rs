@@ -18,7 +18,9 @@ use crate::highlight_origin::{
 use crate::pdf_content::ContentOps;
 use crate::storage::Storage;
 
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest file read. lopdf holds the whole file and every object it parses at once; a paper
+/// is a few megabytes, and a book scanned page by page may be past this and is not read.
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Most one content stream, a page's or a form's, may inflate to.
 pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
@@ -46,7 +48,13 @@ pub(crate) const MAX_FORM_DEPTH: usize = 8;
 /// Forms one page may draw, counting each time one is drawn. What they inflate is bounded by
 /// [`MAX_PAGE_TOTAL_CONTENT_BYTES`]; this bounds forms that draw nothing.
 pub(crate) const MAX_PAGE_FORMS: usize = 16_384;
-const MAX_FORM_FONTS: usize = 4096;
+/// What each drawing of a form is charged against the page's and the file's content bytes, on
+/// top of what it inflates, so no number of forms that draw nothing is free.
+pub(crate) const FORM_DRAW_BYTES: usize = 1024;
+/// Fonts read in one file. Text in a font past it is text whose words are not known.
+pub(crate) const MAX_FILE_FONTS: usize = 4096;
+/// Glyph names looked up in lopdf's list in one file, past the ones this crate knows itself.
+const MAX_LOOKED_UP_NAMES: usize = 4096;
 /// Widths a composite font lists glyph by glyph.
 const MAX_GLYPH_WIDTHS: usize = 65_536;
 /// Entries read of a composite font's `/W`, and so the runs of glyphs it gives one width.
@@ -165,7 +173,7 @@ impl PdfScan {
 /// `Err` is a typed [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
 pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
     let doc = load_untrusted(path)?;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_document(&doc))) {
+    match crate::crash::catch(|| scan_document(&doc)) {
         Ok(scan) => Ok(scan),
         Err(_) => Err(Diagnostic::pdf_unreadable(
             path.to_path_buf(),
@@ -194,7 +202,7 @@ pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagn
         ..Default::default()
     };
     // lopdf parses untrusted bytes; a panic inside it becomes a diagnostic.
-    let loaded = std::panic::catch_unwind(|| Document::load_with_options(path, options));
+    let loaded = crate::crash::catch(|| Document::load_with_options(path, options));
     let doc = match loaded {
         Ok(Ok(doc)) => doc,
         Ok(Err(e)) => {
@@ -722,14 +730,15 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
     .ok()?;
     let mut at = time::PrimitiveDateTime::new(date, clock);
     if let Some(tz) = s.get(14..).filter(|t| !t.is_empty()) {
-        let sign = match tz.as_bytes()[0] {
-            b'+' => 1,
-            b'-' => -1,
-            b'Z' | b'z' => 0,
+        let sign = match tz.as_bytes().first() {
+            Some(b'+') => 1,
+            Some(b'-') => -1,
+            Some(b'Z' | b'z') => 0,
             _ => return None,
         };
         if sign != 0 {
-            let nums: Vec<i64> = tz[1..]
+            let nums: Vec<i64> = tz
+                .get(1..)?
                 .split(|c: char| !c.is_ascii_digit())
                 .filter(|p| !p.is_empty())
                 .filter_map(|p| p.parse().ok())
@@ -743,7 +752,8 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
             if oh > 23 || om > 59 {
                 return None;
             }
-            at -= time::Duration::minutes(sign * (oh * 60 + om));
+            // A zone that carries the time past the calendar's ends is no date.
+            at = at.checked_sub(time::Duration::minutes(sign * (oh * 60 + om)))?;
         }
     }
     Some(format!(
@@ -862,21 +872,43 @@ enum Reads<'a> {
     Encoding(lopdf::Encoding<'a>),
     /// A simple font's own table, read from its program.
     Table(Box<[Option<char>; 256]>),
+    /// A simple font's map to Unicode, and for the codes it leaves out the encoding the font
+    /// names.
+    Mapped(lopdf::Encoding<'static>, Box<[Option<char>; 256]>),
 }
 
 impl Reads<'_> {
     /// Writes what `code` reads as; `false` where the font does not say.
     fn write(&self, code: &[u8], out: &mut String) -> bool {
+        let mapped = |e: &lopdf::Encoding<'_>, out: &mut String| {
+            e.write_to_string(code, out).is_ok() && !out.is_empty() && !out.contains('\u{FFFD}')
+        };
+        let table = |t: &[Option<char>; 256], out: &mut String| match code {
+            [c] => t[usize::from(*c)].map(|ch| out.push(ch)).is_some(),
+            _ => false,
+        };
         match self {
-            Reads::Encoding(e) => {
-                e.write_to_string(code, out).is_ok() && !out.is_empty() && !out.contains('\u{FFFD}')
+            Reads::Encoding(e) => mapped(e, out),
+            Reads::Table(t) => table(t, out),
+            Reads::Mapped(e, t) => {
+                mapped(e, out) || {
+                    out.clear();
+                    table(t, out)
+                }
             }
-            Reads::Table(t) => match code {
-                [c] => t[usize::from(*c)].map(|ch| out.push(ch)).is_some(),
-                _ => false,
-            },
         }
     }
+}
+
+/// Whether `ch` may stand in a mark's words. A control, a mark that turns text around, a private
+/// code point, a noncharacter and the replacement character say nothing a reader could read, and
+/// a font that gives one for a code is read as giving none.
+fn readable_char(ch: char) -> bool {
+    let c = u32::from(ch);
+    !(ch.is_control()
+        || matches!(c, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+        || matches!(c, 0xE000..=0xF8FF | 0xF_0000..=0x10_FFFF | 0xFDD0..=0xFDEF | 0xFFFD)
+        || c & 0xFFFE == 0xFFFE)
 }
 
 struct FontInfo<'a> {
@@ -884,6 +916,9 @@ struct FontInfo<'a> {
     widths: Option<Widths>,
     /// Two bytes a glyph: a composite font whose codes are glyph numbers.
     wide: bool,
+    /// What one unit of a width is along the line, in units of the font's size: a thousandth,
+    /// or for a Type 3 font what its `/FontMatrix` makes it.
+    scale: f64,
 }
 
 impl FontInfo<'_> {
@@ -891,6 +926,7 @@ impl FontInfo<'_> {
         reads: None,
         widths: None,
         wide: false,
+        scale: 0.001,
     };
 }
 
@@ -951,11 +987,15 @@ impl Widths {
     }
 }
 
-/// Fonts read once per file, keyed by the font dictionary's address (pages share font objects).
+/// Fonts read once per file, keyed by the font dictionary's address (pages share font objects),
+/// at most [`MAX_FILE_FONTS`] of them.
 #[derive(Default)]
 struct FontCache<'a> {
     infos: Vec<FontInfo<'a>>,
     by_dict: HashMap<usize, usize>,
+    /// The one font every font past the cap is read as: one whose text is not known.
+    past_cap: Option<usize>,
+    names: GlyphNames,
 }
 
 impl<'a> FontCache<'a> {
@@ -964,14 +1004,93 @@ impl<'a> FontCache<'a> {
         if let Some(&i) = self.by_dict.get(&key) {
             return i;
         }
-        let info = font_info(doc, dict, budget);
+        if self.by_dict.len() >= MAX_FILE_FONTS {
+            let infos = &mut self.infos;
+            return *self.past_cap.get_or_insert_with(|| {
+                infos.push(FontInfo::UNMEASURED);
+                infos.len() - 1
+            });
+        }
+        let info = font_info(doc, dict, budget, &mut self.names);
         self.infos.push(info);
         self.by_dict.insert(key, self.infos.len() - 1);
         self.infos.len() - 1
     }
 }
 
-fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -> FontInfo<'a> {
+/// The codes a `/Differences` array names, and what each reads as.
+type Differences = Vec<(u8, Option<char>)>;
+
+/// What glyph names and `/Differences` arrays read as, kept for a file: fonts share both.
+#[derive(Default)]
+struct GlyphNames {
+    /// Names this crate does not know, as lopdf's list reads them.
+    looked_up: HashMap<Vec<u8>, Option<char>>,
+    /// Each `/Differences` array read, by its address: the codes it names and what they read as,
+    /// or `None` where it is not one this module reads.
+    differences: HashMap<usize, Option<Differences>>,
+}
+
+impl GlyphNames {
+    /// The character a glyph name stands for: this crate's names first, then lopdf's list, asked
+    /// once per name and for at most [`MAX_LOOKED_UP_NAMES`] names a file.
+    fn char_of(&mut self, name: &[u8]) -> Option<char> {
+        if let Some(ch) = crate::type1::glyph_char(name) {
+            return Some(ch);
+        }
+        if name.len() > crate::type1::MAX_GLYPH_NAME_BYTES {
+            return None;
+        }
+        if let Some(&ch) = self.looked_up.get(name) {
+            return ch;
+        }
+        if self.looked_up.len() >= MAX_LOOKED_UP_NAMES {
+            return None;
+        }
+        let ch = listed_glyph(name);
+        self.looked_up.insert(name.to_vec(), ch);
+        ch
+    }
+
+    /// The codes `/Differences` names, each with what it reads as. `None` where an entry is
+    /// neither a code below 256 nor a name, or the array is longer than [`MAX_DIFFERENCES`].
+    fn differences(&mut self, doc: &Document, array: &[Object]) -> Option<Differences> {
+        let key = array.as_ptr() as usize;
+        if let Some(read) = self.differences.get(&key) {
+            return read.clone();
+        }
+        let read = (|| {
+            if array.len() > MAX_DIFFERENCES {
+                return None;
+            }
+            let mut out = Vec::with_capacity(array.len());
+            let mut code = 0usize;
+            for item in array {
+                match deref(doc, item)? {
+                    Object::Integer(n) => {
+                        code = usize::try_from(*n).ok().filter(|n| *n < 256)?;
+                    }
+                    Object::Name(name) => {
+                        out.push((u8::try_from(code).ok()?, self.char_of(name)));
+                        code += 1;
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        })();
+        // Fonts past the file's cap are not read, so this holds at most that many arrays.
+        self.differences.insert(key, read.clone());
+        read
+    }
+}
+
+fn font_info<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    budget: &mut Budget,
+    names: &mut GlyphNames,
+) -> FontInfo<'a> {
     let name = |key: &[u8]| {
         dict.get(key)
             .ok()
@@ -984,6 +1103,9 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
     if wide && name(b"Encoding") != Some(b"Identity-H") {
         return FontInfo::UNMEASURED;
     }
+    let Some(scale) = width_scale(doc, dict) else {
+        return FontInfo::UNMEASURED;
+    };
     let widths = if wide {
         glyph_widths(doc, dict)
     } else {
@@ -998,15 +1120,35 @@ fn font_info<'a>(doc: &'a Document, dict: &'a Dictionary, budget: &mut Budget) -
             _ => None,
         }
     } else {
-        simple_reads(doc, dict, budget)
+        simple_reads(doc, dict, budget, names)
     };
     match reads {
         Some(reads) => FontInfo {
             reads: Some(reads),
             widths: Some(widths),
             wide,
+            scale,
         },
         None => FontInfo::UNMEASURED,
+    }
+}
+
+/// What one unit of the font's widths is along the line, in units of its size: a thousandth, and
+/// for a Type 3 font what its `/FontMatrix` makes it. `None` for a matrix that turns or slants
+/// the glyphs, or none: such a font is not measured here.
+pub(crate) fn width_scale(doc: &Document, dict: &Dictionary) -> Option<f64> {
+    let subtype = dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_name().ok());
+    if subtype != Some(b"Type3") {
+        return Some(0.001);
+    }
+    let matrix = number_array(doc, dict.get(b"FontMatrix").ok()?, 6)?;
+    match matrix.as_slice() {
+        [a, b, c, ..] if *a > 0.0 && *b == 0.0 && *c == 0.0 => Some(*a),
+        _ => None,
     }
 }
 
@@ -1015,14 +1157,26 @@ const MAX_DIFFERENCES: usize = 512;
 
 type CodeTable = Box<[Option<char>; 256]>;
 
-/// The table lopdf keeps for a named encoding, read out through a font that names only it.
+/// The encodings a font may name.
+const NAMED_ENCODINGS: [&[u8]; 4] = [
+    b"StandardEncoding",
+    b"WinAnsiEncoding",
+    b"MacRomanEncoding",
+    b"MacExpertEncoding",
+];
+
+/// The table for a named encoding; read out of lopdf once a process.
 fn named_table(name: &[u8]) -> Option<CodeTable> {
-    if !matches!(
-        name,
-        b"StandardEncoding" | b"WinAnsiEncoding" | b"MacRomanEncoding" | b"MacExpertEncoding"
-    ) {
-        return None;
-    }
+    static TABLES: std::sync::OnceLock<Vec<Option<CodeTable>>> = std::sync::OnceLock::new();
+    let at = NAMED_ENCODINGS.iter().position(|n| *n == name)?;
+    TABLES
+        .get_or_init(|| NAMED_ENCODINGS.iter().map(|n| lopdf_table(n)).collect())
+        .get(at)?
+        .clone()
+}
+
+/// The table lopdf keeps for a named encoding, read out through a font that names only it.
+fn lopdf_table(name: &[u8]) -> Option<CodeTable> {
     let doc = Document::new();
     let mut font = Dictionary::new();
     font.set("Type", Object::Name(b"Font".to_vec()));
@@ -1044,13 +1198,10 @@ fn named_table(name: &[u8]) -> Option<CodeTable> {
     Some(table)
 }
 
-/// The character a glyph name stands for, from this crate's names and then from lopdf's list,
-/// asked through an encoding that names only that glyph. `None` for a name neither knows.
-fn named_glyph(name: &[u8]) -> Option<char> {
-    if let Some(ch) = crate::type1::glyph_char(name) {
-        return Some(ch);
-    }
-    let doc = Document::new();
+/// The character lopdf's list gives a glyph name, asked through an encoding that names only that
+/// glyph. `None` for a name it does not know.
+fn listed_glyph(name: &[u8]) -> Option<char> {
+    thread_local!(static EMPTY: Document = Document::new());
     let mut encoding = Dictionary::new();
     encoding.set("Type", Object::Name(b"Encoding".to_vec()));
     encoding.set(
@@ -1060,17 +1211,19 @@ fn named_glyph(name: &[u8]) -> Option<char> {
     let mut font = Dictionary::new();
     font.set("Type", Object::Name(b"Font".to_vec()));
     font.set("Encoding", Object::Dictionary(encoding));
-    // lopdf answers a name it does not know with the standard encoding, which is not this.
-    let Ok(read @ lopdf::Encoding::Differences(_)) = font.get_font_encoding(&doc) else {
-        return None;
-    };
-    let mut one = String::new();
-    read.write_to_string(&[0], &mut one).ok()?;
-    let mut chars = one.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) => Some(ch),
-        _ => None,
-    }
+    EMPTY.with(|doc| {
+        // lopdf answers a name it does not know with the standard encoding, which is not this.
+        let Ok(read @ lopdf::Encoding::Differences(_)) = font.get_font_encoding(doc) else {
+            return None;
+        };
+        let mut one = String::new();
+        read.write_to_string(&[0], &mut one).ok()?;
+        let mut chars = one.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) => Some(ch),
+            _ => None,
+        }
+    })
 }
 
 /// Whether the font's own codes are not letters in the standard order: its descriptor says it
@@ -1100,34 +1253,29 @@ fn symbolic(doc: &Document, dict: &Dictionary) -> bool {
 
 /// What a simple font's codes read as, where the file says so exactly. A code it does not say
 /// is left unread rather than taken from the standard encoding; `None` where nothing is said.
+/// A map to Unicode is read first, and the encoding the font names for the codes it leaves out
+/// or where the map cannot be read.
 fn simple_reads<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
     budget: &mut Budget,
+    names: &mut GlyphNames,
 ) -> Option<Reads<'a>> {
-    use crate::type1::BuiltIn;
     let declared = match dict.get(b"Encoding").ok() {
         // An entry that points nowhere is not an absent one.
         Some(o) => Some(deref(doc, o)?),
         None => None,
     };
-    match declared {
-        None if dict.has(b"ToUnicode") => match probed_encoding(doc, dict, budget) {
+    if declared.is_none() && dict.has(b"ToUnicode") {
+        return match probed_encoding(doc, dict, budget) {
             Ok(Some(e @ lopdf::Encoding::UnicodeMapEncoding(_))) => Some(Reads::Encoding(e)),
             _ => None,
-        },
-        // A font that names no encoding and no map to Unicode reads as its program says, and
-        // a program that cannot be read says nothing.
-        None => match crate::type1::built_in_encoding(doc, dict, budget) {
-            BuiltIn::Table(table) => Some(Reads::Table(table)),
-            BuiltIn::Standard => named_table(b"StandardEncoding").map(Reads::Table),
-            BuiltIn::Absent if !symbolic(doc, dict) => {
-                named_table(b"StandardEncoding").map(Reads::Table)
-            }
-            BuiltIn::Absent | BuiltIn::Unread => None,
-        },
-        Some(Object::Name(name)) => named_table(name).map(Reads::Table),
-        Some(Object::Dictionary(encoding)) => {
+        };
+    }
+    let table = match declared {
+        None => built_in_table(doc, dict, budget, false),
+        Some(Object::Name(name)) => named_table(name),
+        Some(Object::Dictionary(encoding)) => (|| {
             let base = encoding
                 .get(b"BaseEncoding")
                 .ok()
@@ -1135,38 +1283,70 @@ fn simple_reads<'a>(
             let mut table = match base {
                 Some(name) => named_table(name?)?,
                 // With no base named, the base is what the font's own program says.
-                None => match crate::type1::built_in_encoding(doc, dict, budget) {
-                    BuiltIn::Table(table) => table,
-                    BuiltIn::Standard => named_table(b"StandardEncoding")?,
-                    BuiltIn::Absent | BuiltIn::Unread if !symbolic(doc, dict) => {
-                        named_table(b"StandardEncoding")?
-                    }
-                    BuiltIn::Absent | BuiltIn::Unread => Box::new([None; 256]),
-                },
+                None => {
+                    built_in_table(doc, dict, budget, true).unwrap_or_else(|| Box::new([None; 256]))
+                }
             };
             if let Ok(differences) = encoding.get(b"Differences") {
                 let differences = deref(doc, differences)?.as_array().ok()?;
-                if differences.len() > MAX_DIFFERENCES {
-                    return None;
-                }
-                let mut code = 0usize;
-                for item in differences {
-                    match deref(doc, item)? {
-                        Object::Integer(n) => {
-                            code = usize::try_from(*n).ok().filter(|n| *n < 256)?
-                        }
-                        Object::Name(name) => {
-                            *table.get_mut(code)? = named_glyph(name);
-                            code += 1;
-                        }
-                        _ => return None,
-                    }
+                for (code, ch) in names.differences(doc, differences)? {
+                    table[usize::from(code)] = ch;
                 }
             }
-            Some(Reads::Table(table))
-        }
+            Some(table)
+        })(),
         Some(_) => None,
+    };
+    if !dict.has(b"ToUnicode") {
+        return table.map(Reads::Table);
     }
+    // lopdf reads a map to Unicode only for a font that names no encoding, so it is asked
+    // through a font that names only the map.
+    let mut mapped = Dictionary::new();
+    mapped.set("Type", Object::Name(b"Font".to_vec()));
+    mapped.set("ToUnicode", dict.get(b"ToUnicode").ok()?.clone());
+    match probed_encoding(doc, &mapped, budget) {
+        Ok(Some(lopdf::Encoding::UnicodeMapEncoding(map))) => Some(Reads::Mapped(
+            lopdf::Encoding::UnicodeMapEncoding(map),
+            table.unwrap_or_else(|| Box::new([None; 256])),
+        )),
+        // A map that cannot be read says nothing, and the encoding the font names stands.
+        _ => table.map(Reads::Table),
+    }
+}
+
+/// The table a simple font's own program gives, where the file says it: the program's table
+/// where it is a Type 1 program this crate reads, and the standard encoding where the program
+/// says so. With no program in the file, a font not flagged symbolic is in the standard order
+/// below a `/Differences` (`under_differences`), as the format says, and otherwise only where it
+/// is a Type 1 font, which is one of the standard fonts a reader has. Otherwise `None`: what the
+/// codes are is in a program this crate does not read, or in none.
+fn built_in_table(
+    doc: &Document,
+    dict: &Dictionary,
+    budget: &mut Budget,
+    under_differences: bool,
+) -> Option<CodeTable> {
+    use crate::type1::BuiltIn;
+    match crate::type1::built_in_encoding(doc, dict, budget) {
+        BuiltIn::Table(table) => Some(table),
+        BuiltIn::Standard => named_table(b"StandardEncoding"),
+        BuiltIn::Absent
+            if !symbolic(doc, dict) && (under_differences || subtype(doc, dict) == b"Type1") =>
+        {
+            named_table(b"StandardEncoding")
+        }
+        BuiltIn::Absent | BuiltIn::Unread => None,
+    }
+}
+
+/// The font's `/Subtype`; `Type1` where it names none.
+fn subtype<'a>(doc: &'a Document, dict: &'a Dictionary) -> &'a [u8] {
+    dict.get(b"Subtype")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(|o| o.as_name().ok())
+        .unwrap_or(b"Type1")
 }
 
 /// A composite font's advance widths, from its descendant's `/W` and `/DW`; `None` when it has
@@ -1504,45 +1684,42 @@ pub(crate) trait TextSink<'a> {
     fn done(&mut self, operations: usize) -> bool;
 }
 
-/// Where a content stream finds what it names: its fonts, and the dictionaries its forms are in.
+/// Resource dictionaries a page takes from the page tree above it that are looked in.
+const MAX_INHERITED_RESOURCES: usize = 32;
+
+/// Where a content stream finds what it names: the resource dictionaries it may look in, the
+/// nearest first. A name is looked up when it is used, so a dictionary naming thousands of fonts
+/// costs nothing for those a page never sets.
 pub(crate) struct Resources<'a> {
-    pub(crate) fonts: HashMap<Vec<u8>, &'a Dictionary>,
     dicts: Vec<&'a Dictionary>,
 }
 
 impl<'a> Resources<'a> {
     pub(crate) fn of_page(doc: &'a Document, page_id: ObjectId) -> Resources<'a> {
-        let fonts = doc
-            .get_page_fonts(page_id)
-            .map(|f| f.into_iter().collect())
-            .unwrap_or_default();
         let mut dicts = Vec::new();
         if let Ok((own, inherited)) = doc.get_page_resources(page_id) {
             dicts.extend(own);
             dicts.extend(
                 inherited
                     .into_iter()
-                    .take(32)
+                    .take(MAX_INHERITED_RESOURCES)
                     .filter_map(|id| doc.get_dictionary(id).ok()),
             );
         }
-        Resources { fonts, dicts }
+        Resources { dicts }
     }
 
-    pub(crate) fn of_form(doc: &'a Document, dict: &'a Dictionary) -> Resources<'a> {
-        let mut fonts = HashMap::new();
-        if let Some(Object::Dictionary(named)) = dict.get(b"Font").ok().and_then(|o| deref(doc, o))
-        {
-            for (name, o) in named.iter().take(MAX_FORM_FONTS) {
-                if let Some(Object::Dictionary(font)) = deref(doc, o) {
-                    fonts.insert(name.clone(), font);
-                }
-            }
-        }
-        Resources {
-            fonts,
-            dicts: vec![dict],
-        }
+    pub(crate) fn of_form(dict: &'a Dictionary) -> Resources<'a> {
+        Resources { dicts: vec![dict] }
+    }
+
+    /// The font dictionary `name` stands for, from the nearest dictionary that has one by it.
+    pub(crate) fn font(&self, doc: &'a Document, name: &[u8]) -> Option<&'a Dictionary> {
+        self.dicts.iter().find_map(|d| {
+            let named = d.get(b"Font").ok().and_then(|o| deref(doc, o))?;
+            let o = named.as_dict().ok()?.get(name).ok()?;
+            deref(doc, o)?.as_dict().ok()
+        })
     }
 
     pub(crate) fn form(&self, doc: &'a Document, name: &[u8]) -> Option<&'a lopdf::Stream> {
@@ -1647,6 +1824,15 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
             .map_or(Mat::ID, |m| Mat([m[0], m[1], m[2], m[3], m[4], m[5]]));
         let placed = matrix.then(self.gs.ctm);
         self.forms += 1;
+        // Every drawing is charged, whatever it inflates. Once the file has nothing left to
+        // charge, nothing further on this page or after it is read.
+        if self.budget.content_bytes < FORM_DRAW_BYTES {
+            self.budget.content_bytes = 0;
+            self.sink.lost();
+            return;
+        }
+        self.budget.content_bytes -= FORM_DRAW_BYTES;
+        self.page_bytes = self.page_bytes.saturating_sub(FORM_DRAW_BYTES);
         let limit = MAX_PAGE_CONTENT_BYTES
             .min(self.budget.content_bytes)
             .min(self.page_bytes);
@@ -1668,7 +1854,7 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
             .ok()
             .and_then(|o| deref(self.doc, o))
             .and_then(|o| o.as_dict().ok())
-            .map(|d| Resources::of_form(self.doc, d));
+            .map(Resources::of_form);
         let (gs, tm, tlm, held) = (self.gs, self.tm, self.tlm, self.stack.len());
         self.gs.ctm = placed;
         self.run(&bytes, own.as_ref().unwrap_or(res), depth + 1);
@@ -1723,7 +1909,7 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                     self.gs.font = a[0]
                         .as_name()
                         .ok()
-                        .and_then(|n| res.fonts.get(n))
+                        .and_then(|n| res.font(self.doc, n))
                         .map(|d| self.sink.font(self.doc, d, self.budget));
                     self.gs.size = operand(a, 1);
                 }
@@ -1784,6 +1970,9 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
                 _ => {}
             }
         }
+        if ops.incomplete {
+            self.sink.lost();
+        }
     }
 }
 
@@ -1829,12 +2018,12 @@ impl<'a> TextSink<'a> for GlyphSink<'a, '_> {
 
     fn show(&mut self, bytes: &[u8], gs: &Gs, tm: &mut Mat) {
         let render = tm.then(gs.ctm);
-        let font = gs.font.map(|i| &self.cache.infos[i]);
-        let Some((reads, widths, wide)) = font.and_then(|f| {
+        let font = gs.font.and_then(|i| self.cache.infos.get(i));
+        let Some((reads, widths, wide, scale)) = font.and_then(|f| {
             f.reads
                 .as_ref()
                 .zip(f.widths.as_ref())
-                .map(|(r, w)| (r, w, f.wide))
+                .map(|(r, w)| (r, w, f.wide, f.scale))
         }) else {
             if !bytes.is_empty() {
                 self.out.unread(render, gs.size, 0.0);
@@ -1868,13 +2057,14 @@ impl<'a> TextSink<'a> for GlyphSink<'a, '_> {
         let mut word = String::new();
         for code in bytes.chunks(step) {
             let n = code.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b));
-            let mut adv = widths.of(n) / 1000.0 * gs.size + gs.char_space;
+            let mut adv = widths.of(n) * scale * gs.size + gs.char_space;
             if !wide && n == 32 {
                 adv += gs.word_space;
             }
             adv *= gs.stretch;
             word.clear();
-            if code.len() == step && reads.write(code, &mut word) {
+            if code.len() == step && reads.write(code, &mut word) && word.chars().all(readable_char)
+            {
                 let parts = word.chars().count() as f64;
                 for (i, ch) in word.chars().enumerate() {
                     // A code that reads as several letters shares its advance among them.
@@ -2740,6 +2930,12 @@ mod tests {
         assert_eq!(pdf_date("D:2026"), "2026-01-01 00:00:00");
         assert_eq!(pdf_date("last tuesday"), "last tuesday");
         assert_eq!(pdf_date("D:20261399"), "D:20261399");
+        // A zone that carries the time past the calendar's end is kept as written.
+        assert_eq!(
+            pdf_date("D:99991231235959-23'59'"),
+            "D:99991231235959-23'59'"
+        );
+        assert!(!pdf_date("D:00000101000000+23'59'").is_empty());
     }
 
     #[test]
@@ -2777,24 +2973,26 @@ mod tests {
         };
 
         // With no encoding named, the map to Unicode is what lopdf inflates.
+        let names = &mut GlyphNames::default();
         let identity = font(None);
         let mut budget = Budget::new();
-        let _ = font_info(&doc, &identity, &mut budget);
+        let _ = font_info(&doc, &identity, &mut budget, names);
+        assert_eq!(MAX_FILE_FONT_BYTES - budget.font_bytes, 2 * N);
+
+        // A map beside a named encoding is read first, and so charged the same.
+        let mut budget = Budget::new();
+        let _ = font_info(&doc, &font(Some(b"WinAnsiEncoding")), &mut budget, names);
         assert_eq!(MAX_FILE_FONT_BYTES - budget.font_bytes, 2 * N);
 
         let mut budget = Budget::new();
-        let _ = font_info(&doc, &font(Some(b"WinAnsiEncoding")), &mut budget);
-        assert_eq!(budget.font_bytes, MAX_FILE_FONT_BYTES);
-
-        let mut budget = Budget::new();
         budget.font_bytes = N / 2;
-        let info = font_info(&doc, &identity, &mut budget);
+        let info = font_info(&doc, &identity, &mut budget, names);
         assert!(info.reads.is_none() && info.widths.is_none());
         assert_eq!(budget.font_bytes, 0);
 
         let mut budget = Budget::new();
         budget.font_bytes = N + N / 2;
-        let info = font_info(&doc, &identity, &mut budget);
+        let info = font_info(&doc, &identity, &mut budget, names);
         assert!(info.reads.is_none());
         assert_eq!(budget.font_bytes, 0);
     }
@@ -2890,6 +3088,37 @@ mod tests {
         assert!(!sound(&format!("17 beginbfrange {many} endbfrange")));
         assert!(!sound("1 beginbfrange <0000> junk <0041> endbfrange"));
         assert!(cmap_ranges_are_sound(b"not a map at all"));
+
+        // The check stands where lopdf is handed the map: a font whose map lopdf would count
+        // past `FFFF` with reads as none, and one whose map is sound reads by it.
+        let mut doc = Document::with_version("1.4");
+        let mut font = |ranges: &str| {
+            let text = format!(
+                "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                 /CMapName /Body def /CMapType 2 def \
+                 1 begincodespacerange <0000> <FFFF> endcodespacerange {ranges} \
+                 endcmap CMapName currentdict /CMap defineresource pop end end"
+            );
+            let map = doc.add_object(lopdf::Stream::new(Dictionary::new(), text.into_bytes()));
+            let mut f = Dictionary::new();
+            f.set("Type", Object::Name(b"Font".to_vec()));
+            f.set("Subtype", Object::Name(b"Type0".to_vec()));
+            f.set("Encoding", Object::Name(b"Identity-H".to_vec()));
+            f.set("ToUnicode", Object::Reference(map));
+            f
+        };
+        let unsound = font("1 beginbfrange <0000> <FFFF> <FFFFFFF0> endbfrange");
+        let sound = font("1 beginbfrange <0041> <005A> <0061> endbfrange");
+        assert!(matches!(
+            probed_encoding(&doc, &unsound, &mut Budget::new()),
+            Ok(None)
+        ));
+        let Ok(Some(read)) = probed_encoding(&doc, &sound, &mut Budget::new()) else {
+            panic!("a sound map is read");
+        };
+        let mut out = String::new();
+        read.write_to_string(&[0, 0x42], &mut out).unwrap();
+        assert_eq!(out, "b");
     }
 
     /// A sink that counts what it is shown and keeps where unread forms would have drawn.
@@ -2897,6 +3126,7 @@ mod tests {
     struct Counted {
         shown: Vec<Vec<u8>>,
         unread: Vec<Option<[f64; 4]>>,
+        lost: usize,
     }
 
     impl<'a> TextSink<'a> for Counted {
@@ -2908,6 +3138,9 @@ mod tests {
         }
         fn form_unread(&mut self, area: Option<[f64; 4]>) {
             self.unread.push(area);
+        }
+        fn lost(&mut self) {
+            self.lost += 1;
         }
         fn done(&mut self, _: usize) -> bool {
             false
@@ -2979,6 +3212,191 @@ mod tests {
         assert_eq!(read, MAX_PAGE_TOTAL_CONTENT_BYTES / (EACH + 64));
         assert_eq!(sink.unread, [Some([100.0, 200.0, 110.0, 210.0])]);
         assert_eq!(sink.shown.last().unwrap(), b"after");
+    }
+
+    /// Each drawing of a form costs the page and the file, though the form draws next to
+    /// nothing, so no number of drawings is free; past the file's budget the page is lost.
+    #[test]
+    fn every_drawing_of_a_form_is_charged() {
+        let (mut doc, page) = nested_forms(1, 16);
+        let contents = doc
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Contents")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let mut drawn = b"/Fm Do ".repeat(200);
+        drawn.extend_from_slice(b"(after) Tj");
+        doc.get_object_mut(contents)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .set_content(drawn);
+
+        let mut budget = Budget::new();
+        let mut sink = Counted::default();
+        assert!(read_page_text(&doc, page, &mut budget, &mut sink));
+        assert!(MAX_FILE_CONTENT_BYTES - budget.content_bytes >= 200 * (FORM_DRAW_BYTES + 16));
+        assert_eq!(sink.lost, 0);
+        assert_eq!(sink.shown.last().unwrap(), b"after");
+
+        let mut budget = Budget::new();
+        budget.content_bytes = 100 * FORM_DRAW_BYTES;
+        let mut sink = Counted::default();
+        read_page_text(&doc, page, &mut budget, &mut sink);
+        assert!(sink.lost > 0);
+        assert!(sink.shown.iter().filter(|s| *s == b"form").count() < 100);
+        assert_eq!(budget.content_bytes, 0);
+    }
+
+    fn named_font(name: String, rest: &[(&str, Object)]) -> Dictionary {
+        let mut f = Dictionary::new();
+        f.set("Type", Object::Name(b"Font".to_vec()));
+        f.set("Subtype", Object::Name(b"Type1".to_vec()));
+        f.set("BaseFont", Object::Name(name.into_bytes()));
+        f.set("FirstChar", Object::Integer(65));
+        f.set("Widths", Object::Array(vec![Object::Integer(600)]));
+        for (key, value) in rest {
+            f.set(key.as_bytes(), value.clone());
+        }
+        f
+    }
+
+    /// Fonts past the file's cap are read as one font whose words are not known, and cost
+    /// nothing more each.
+    #[test]
+    fn fonts_past_the_file_s_cap_are_one_unread_font() {
+        let doc = Document::with_version("1.4");
+        let winansi = ("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        let fonts: Vec<Dictionary> = (0..MAX_FILE_FONTS + 3)
+            .map(|i| named_font(format!("F{i}"), std::slice::from_ref(&winansi)))
+            .collect();
+        let mut cache = FontCache::default();
+        let mut budget = Budget::new();
+        let at: Vec<usize> = fonts
+            .iter()
+            .map(|f| cache.index(&doc, f, &mut budget))
+            .collect();
+        assert!(cache.infos[at[0]].reads.is_some());
+        assert!(cache.infos[at[MAX_FILE_FONTS - 1]].reads.is_some());
+        let past = at[MAX_FILE_FONTS];
+        assert!(at[MAX_FILE_FONTS..].iter().all(|i| *i == past));
+        assert!(cache.infos[past].reads.is_none() && cache.infos[past].widths.is_none());
+        assert_eq!(cache.infos.len(), MAX_FILE_FONTS + 1);
+        assert_eq!(cache.index(&doc, &fonts[0], &mut budget), at[0]);
+    }
+
+    /// A glyph name is looked up in lopdf's list once a file and only for so many names, and
+    /// `/Differences` that fonts share are read once.
+    #[test]
+    fn glyph_names_and_differences_are_read_once_a_file() {
+        let mut names = GlyphNames::default();
+        assert_eq!(names.char_of(b"A"), Some('A'));
+        assert!(
+            names.looked_up.is_empty(),
+            "a name this crate knows is not looked up"
+        );
+        assert_eq!(names.char_of(b"not-a-glyph"), None);
+        assert_eq!(names.char_of(b"not-a-glyph"), None);
+        assert_eq!(names.looked_up.len(), 1);
+        assert_eq!(
+            names.char_of(&[b'x'; crate::type1::MAX_GLYPH_NAME_BYTES + 1]),
+            None
+        );
+        assert_eq!(names.looked_up.len(), 1, "a name too long is not looked up");
+        for i in 0..MAX_LOOKED_UP_NAMES + 10 {
+            names.char_of(format!("junk{i}").as_bytes());
+        }
+        assert_eq!(names.looked_up.len(), MAX_LOOKED_UP_NAMES);
+
+        let doc = Document::with_version("1.4");
+        let mut encoding = Dictionary::new();
+        encoding.set(
+            "Differences",
+            Object::Array(vec![
+                Object::Integer(65),
+                Object::Name(b"B".to_vec()),
+                Object::Name(b"C".to_vec()),
+            ]),
+        );
+        let shared = Object::Dictionary(encoding);
+        let one = named_font("One".into(), &[("Encoding", shared.clone())]);
+        let mut cache = FontCache::default();
+        let mut budget = Budget::new();
+        let first = cache.index(&doc, &one, &mut budget);
+        assert_eq!(cache.names.differences.len(), 1);
+        let mut out = String::new();
+        let reads = cache.infos[first].reads.as_ref().unwrap();
+        assert!(reads.write(b"A", &mut out));
+        assert_eq!(out, "B");
+        // The same array read through the same font again is not read again.
+        let array = one
+            .get(b"Encoding")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Differences")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            cache.names.differences(&doc, array),
+            Some(vec![(65, Some('B')), (66, Some('C'))])
+        );
+        assert_eq!(cache.names.differences.len(), 1);
+    }
+
+    /// A character that says nothing a reader could read is no character of a mark's words.
+    #[test]
+    fn controls_turns_and_private_characters_are_not_words() {
+        for ch in [
+            '\0',
+            '\u{7}',
+            '\t',
+            '\u{9F}',
+            '\u{200E}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{061C}',
+            '\u{E000}',
+            '\u{F8FF}',
+            '\u{FDD0}',
+            '\u{FFFE}',
+            '\u{1FFFF}',
+            '\u{10FFFD}',
+            '\u{FFFD}',
+        ] {
+            assert!(!readable_char(ch), "{:X}", u32::from(ch));
+        }
+        for ch in ['a', ' ', 'é', 'Д', 'ﬁ', '∞', '\u{200B}', '\u{1D400}'] {
+            assert!(readable_char(ch), "{:X}", u32::from(ch));
+        }
+    }
+
+    /// A Type 3 font's widths are in its own units, which its matrix sizes; a matrix that turns
+    /// or slants the glyphs is not measured.
+    #[test]
+    fn a_type3_font_s_widths_are_sized_by_its_matrix() {
+        let doc = Document::with_version("1.4");
+        let matrix = |m: [f64; 6]| {
+            let mut f = Dictionary::new();
+            f.set("Subtype", Object::Name(b"Type3".to_vec()));
+            f.set(
+                "FontMatrix",
+                Object::Array(m.iter().map(|n| Object::Real(*n as f32)).collect()),
+            );
+            f
+        };
+        let scale = |m| width_scale(&doc, &matrix(m));
+        assert!((scale([0.01, 0.0, 0.0, 0.01, 0.0, 0.0]).unwrap() - 0.01).abs() < 1e-6);
+        assert_eq!(scale([0.01, 0.002, 0.0, 0.01, 0.0, 0.0]), None);
+        assert_eq!(scale([-0.01, 0.0, 0.0, 0.01, 0.0, 0.0]), None);
+        assert_eq!(scale([0.0, 0.0, 0.0, 0.01, 0.0, 0.0]), None);
+        let mut none = matrix([0.0; 6]);
+        none.remove(b"FontMatrix");
+        assert_eq!(width_scale(&doc, &none), None);
+        assert_eq!(width_scale(&doc, &named_font("F".into(), &[])), Some(0.001));
     }
 
     #[test]
