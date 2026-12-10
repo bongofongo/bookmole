@@ -5568,6 +5568,50 @@ async fn the_reader_s_kind_details_and_identifiers_cross_the_seam() {
 
 /// A file whose record its title does not bear out is offered the record; the offer is read,
 /// dismissed or accepted across the seam, and a retry pass reports what it did.
+/// A DjVu comes in as an unidentified item; a text file is refused as invalid input, its
+/// message naming it and the files taken, and nothing is added.
+#[tokio::test]
+async fn a_file_import_takes_an_ebook_and_refuses_another_file_by_name() {
+    let (api, tmp) = api().await;
+    let djvu = tmp.path().join("Middlemarch.djvu");
+    std::fs::write(&djvu, b"scanned pages").unwrap();
+    let report = match ok(api
+        .dispatch(Request::ImportFile {
+            path: djvu.display().to_string(),
+            new: false,
+        })
+        .await)
+    {
+        Response::FileImport(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let book = api
+        .get_book(report.book_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title.as_deref(), Some("Middlemarch"));
+    assert_eq!(book.kind, None);
+
+    let txt = tmp.path().join("Middlemarch notes.txt");
+    std::fs::write(&txt, b"Dorothea, Casaubon, Lydgate").unwrap();
+    let err = api
+        .dispatch(Request::ImportFile {
+            path: txt.display().to_string(),
+            new: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(
+        err.message.contains("Middlemarch notes.txt is a .txt file")
+            && err.message.contains("MOBI"),
+        "{}",
+        err.message
+    );
+    assert_eq!(api.count_books(Default::default()).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn suggestions_and_the_retry_pass_cross_the_seam() {
     use bookmole::pdf::SyntheticPdf;

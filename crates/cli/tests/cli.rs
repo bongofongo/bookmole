@@ -1114,6 +1114,20 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
 
     cli.run(&["import", path.to_str().unwrap()])
         .has("already in the library");
+
+    let fb2 = cli.root.path().join("Romola.fb2");
+    std::fs::write(&fb2, b"<FictionBook/>").unwrap();
+    cli.run(&["import", fb2.to_str().unwrap()])
+        .has("added #")
+        .has("Romola")
+        .has("not identified");
+    let txt = cli.root.path().join("Romola notes.txt");
+    std::fs::write(&txt, b"Savonarola").unwrap();
+    let refused = cli.try_run(&["import", txt.to_str().unwrap()]);
+    assert!(!refused.ok);
+    refused
+        .has("Romola notes.txt is a .txt file, which is not added")
+        .has("a PDF, an EPUB");
 }
 
 #[test]

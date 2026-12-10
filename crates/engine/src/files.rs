@@ -670,13 +670,20 @@ pub async fn keep_copy_here(storage: &Storage, files_dir: &Path, copy_id: i64) -
 
 /// Identify, attach to the matching book, and create one only when nothing plausible exists. A
 /// near-miss with `new` unset
-/// returns `Unmatched` with candidates and writes nothing, to avoid a silent duplicate.
+/// returns `Unmatched` with candidates and writes nothing, to avoid a silent duplicate. A file
+/// that is not a book file ([`crate::folders::BOOK_EXTENSIONS`]) is refused before anything is
+/// read.
 pub async fn import(
     engine: &crate::Engine,
     path: &Path,
     opts: ImportOptions,
 ) -> Result<FileImportReport> {
     let storage = &engine.storage;
+    if path.is_file() && !crate::folders::is_book_file(path) {
+        return Err(EngineError::InvalidInput(crate::folders::not_a_book_file(
+            path,
+        )));
+    }
     let id = identify(storage, path).await?;
 
     if let Some(known) = known_place(storage, &id, Annotations::Read).await? {

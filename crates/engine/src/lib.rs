@@ -1939,7 +1939,8 @@ impl Engine {
     /// Takes ownership of an ebook file: copies it into the content store and attaches the row. Creates
     /// a book only when nothing plausibly claims the file; a near miss returns
     /// [`FileOutcome::Unmatched`] with nothing written, overridden by `FileImportOptions { new: true
-    /// }`.
+    /// }`. A file whose extension is not one of [`folders::BOOK_EXTENSIONS`] is refused as
+    /// invalid input, saying which files are taken, with nothing written.
     #[tracing::instrument(skip(self), fields(path = %path.display(), new = opts.new))]
     pub async fn import_file(
         &self,
