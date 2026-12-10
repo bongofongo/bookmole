@@ -148,6 +148,42 @@ async fn a_ring_written_on_two_devices_is_kept_and_never_followed_round() {
     }
 }
 
+/// One device has the reader's tie, the other a provider's tie of the two the other way round,
+/// each written before the other arrived. On both, both rows are kept and the reader's is the one
+/// shown.
+#[tokio::test]
+async fn a_providers_tie_against_the_readers_arrives_kept_and_not_shown() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let (volume, chapter) = (item(&a, VOLUME).await, item(&a, CHAPTER).await);
+    exchange((&ra, &a), (&rb, &b)).await;
+    a.set_part_of(chapter, volume, None, Some("98-118"), Source::User)
+        .await
+        .unwrap();
+    b.set_part_of(
+        id_of(&b, VOLUME).await,
+        id_of(&b, CHAPTER).await,
+        None,
+        None,
+        Source::Crossref,
+    )
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(ties(s).await.len(), 2);
+        let volume = id_of(s, VOLUME).await;
+        let chapter = id_of(s, CHAPTER).await;
+        let parts = s.parts_of(volume).await.unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            (parts[0].book_id, parts[0].source.as_str()),
+            (chapter, "user")
+        );
+        assert!(s.parts_of(chapter).await.unwrap().is_empty());
+        assert!(s.wholes_of(volume).await.unwrap().is_empty());
+    }
+}
+
 /// A fold moves the ties of the item that goes to the one that stays, on the device that folds
 /// before anything is exchanged, and on the device the fold arrives at. A tie between the two
 /// is dropped on both, and what each source said of a third item stays that source's.

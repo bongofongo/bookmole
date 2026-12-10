@@ -100,6 +100,10 @@ pub enum EngineError {
         what: String,
         now: Box<crate::based::StoredNow>,
     },
+    /// A tie the reader asked for would close a ring through a provider's tie that is not shown.
+    /// Nothing lists that tie, so a caller says how to take it back.
+    #[error("{0}")]
+    TiedThroughHidden(crate::storage::HiddenTie),
     #[error("{0}")]
     Other(String),
 }
