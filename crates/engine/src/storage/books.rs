@@ -993,6 +993,25 @@ pub(crate) async fn ids_gone_by_sync(
     Ok(())
 }
 
+/// The last row of `book_ids_gone`, for [`forget_dates_since`].
+async fn ids_gone_mark(conn: &mut SqliteConnection) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT coalesce(max(rowid), 0) FROM book_ids_gone")
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// Forgets the dates written over `id`'s since `mark` was taken, as dates no record of it holds.
+async fn forget_dates_since(conn: &mut SqliteConnection, id: i64, mark: i64) -> Result<()> {
+    sqlx::query("DELETE FROM book_ids_gone WHERE id = ? AND redated AND rowid > ?")
+        .bind(id)
+        .bind(mark)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn upsert_book_in(
     conn: &mut sqlx::SqliteConnection,
     book: &Book,
@@ -1279,13 +1298,18 @@ impl Storage {
     }
 
     /// Backdates `created_at`, for an importer that has just created the book; the caller must check
-    /// the book is new.
+    /// the book is new. The date it was made with is not kept as one the book had: nothing has
+    /// read the book yet.
     pub async fn set_book_created_at(&self, book_id: i64, created_at: i64) -> Result<()> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mark = ids_gone_mark(&mut tx).await?;
         sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
             .bind(created_at)
             .bind(book_id)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await?;
+        forget_dates_since(&mut tx, book_id, mark).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1816,6 +1840,7 @@ pub(crate) async fn fold_books(
     .bind(stays)
     .execute(&mut *conn)
     .await?;
+    let mark = ids_gone_mark(conn).await?;
     let declared = match how {
         Fold::Manual => super::fold_away(conn, "books", stays, goes).await?,
         Fold::Join => match super::fold_away_unless_refused(conn, "books", stays, goes).await? {
@@ -1853,6 +1878,8 @@ pub(crate) async fn fold_books(
             .bind(stays)
             .execute(&mut *conn)
             .await?;
+        // The kernel's fold may have given `stays` the other book's date: one it never showed.
+        forget_dates_since(conn, stays, mark).await?;
     }
     if stays != dst {
         // Kept only where `dst`'s claim on it came along; otherwise re-derived below.

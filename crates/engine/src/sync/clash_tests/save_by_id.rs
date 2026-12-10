@@ -261,6 +261,27 @@ async fn a_record_saved_by_id_after_a_fold_finds_its_own_book_on_three_devices_i
     }
 }
 
+/// A fold writes the date of the book it keeps once: the dates that book is known to have had
+/// are the ones a client could have read it with, and no date of the book folded into it.
+#[tokio::test]
+async fn a_fold_leaves_no_date_its_kept_book_never_showed() {
+    for folded_older in [false, true] {
+        let net = library(2, folded_older).await;
+        let s = net.s(1);
+        let had = async || -> Vec<(i64, i64)> {
+            sqlx::query_as("SELECT id, created_at FROM book_ids_gone WHERE redated ORDER BY rowid")
+                .fetch_all(s.pool())
+                .await
+                .unwrap()
+        };
+        let before = had().await;
+        s.merge_books(id_of(s, FOLDED).await, id_of(s, KEPT).await)
+            .await
+            .unwrap();
+        assert_eq!(had().await, before, "folded older: {folded_older}");
+    }
+}
+
 /// Saves `record` with `pages`, answering the id it was saved into.
 async fn save(s: &Storage, record: &Book, pages: i64) -> i64 {
     let mut sent = record.clone();
