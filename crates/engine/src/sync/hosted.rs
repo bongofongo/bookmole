@@ -166,7 +166,7 @@ impl RevokedMark {
     }
 }
 
-fn digest(grant: &Grant) -> String {
+pub(super) fn digest(grant: &Grant) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(grant.expose().as_bytes())
         .iter()
@@ -745,7 +745,8 @@ impl Engine {
     /// This device's link to a hosted site, if it has one or one is under way: the site, its
     /// account page, and where the link stands. `None` when nothing was linked here. Never waits
     /// for a poll in progress, and never reads the system keychain: whether a grant is stored is
-    /// marked in the identity file beside the secrets.
+    /// marked in the identity file beside the secrets, and a revocation the site answered stands
+    /// while [`REVOKED`] names the site.
     pub async fn hosted_link_status(&self) -> Result<Option<HostedLinkStatus>> {
         let header = match self.identities().peek()? {
             Stored::Found(header) => header,
@@ -792,7 +793,10 @@ impl Engine {
             return Ok(None);
         };
         let installed = self.sync_installed().await?;
-        let stage = if self.revocation_stands(site, header.grant_stored).await? {
+        // A mark naming the site stands here whatever grant is stored: telling which is stored
+        // would read the keychain. One beside a grant stored since goes at the next sync or open.
+        let revoked = self.revoked_mark()?.is_some_and(|m| m.stands(site, None));
+        let stage = if revoked {
             Some(HostedLinkStage::Revoked)
         } else {
             header.grant_stored.map(|stored| match (stored, installed) {
@@ -925,14 +929,14 @@ impl Engine {
     /// Records that `site` no longer accepts `grant`, and forgets that grant, under the sync
     /// lock and only while it is the grant stored here: a link stored since, by this engine or
     /// another, is left as it is. While another engine holds the lock the mark is written without
-    /// it; naming the grant, it stands only while that grant is stored, and this engine's next
-    /// open or sync forgets the grant.
+    /// it, beside the grant, and this engine's next open or sync forgets the grant; a link
+    /// another engine stores between the two is marked revoked until then.
     pub(super) async fn revoked(&self, site: &Origin, grant: &Grant) -> Result<()> {
         let mark = RevokedMark::new(site, grant);
         let _held = self.sync.held.lock().await;
-        let _lock = match self.sync_lock() {
-            Ok(lock) => lock,
-            Err(EngineError::Sync(SyncError::Busy)) => return self.write_revoked_mark(&mark),
+        let lock = match self.sync_lock() {
+            Ok(lock) => Some(lock),
+            Err(EngineError::Sync(SyncError::Busy)) => None,
             Err(e) => return Err(e),
         };
         let Stored::Found(mut identity) = self.identities().read().await? else {
@@ -945,6 +949,9 @@ impl Engine {
         }) else {
             return Ok(());
         };
+        if lock.is_none() {
+            return self.write_revoked_mark(&mark);
+        }
         // The mark first: a stop between the two leaves it beside the grant it names, which the
         // next open or sync forgets.
         self.write_revoked_mark(&mark)?;

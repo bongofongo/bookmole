@@ -378,6 +378,30 @@ async fn a_revocation_found_while_another_engine_syncs_is_forgotten_when_the_lib
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
 }
 
+/// The status of a link the site revoked says so without asking the keychain, which holds the
+/// grant beside the mark until a sync forgets it: a keychain that refuses or waits on a prompt
+/// changes nothing.
+#[tokio::test]
+async fn the_status_of_a_revoked_link_never_reads_the_keychain() {
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    linked(&d, &h).await;
+    h.site.revoke();
+    let lock = super::session::SyncLock::take(d.engine.data_dir()).unwrap();
+    assert_eq!(sync_error(renew(&d, &h).await), SyncError::LinkRevoked);
+    drop(lock);
+    assert!(grant_of(&d).await.is_some());
+    keychain.fail(Some(super::keychain::KeychainError::Failed));
+    *keychain.stall.lock().unwrap() = Some(std::time::Duration::from_secs(2));
+    let began = std::time::Instant::now();
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Revoked));
+    assert!(
+        began.elapsed() < std::time::Duration::from_millis(250),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
 /// The grant stored here, if any.
 async fn grant_of(d: &Device) -> Option<super::identity::Grant> {
     match d.engine.identities().read().await.unwrap() {
@@ -417,10 +441,18 @@ async fn a_late_revocation_never_forgets_a_grant_stored_since() {
     assert!(!marked(&d));
     let lock = super::session::SyncLock::take(d.engine.data_dir()).unwrap();
     d.engine.revoked(&site, &old).await.unwrap();
+    assert!(!marked(&d));
     drop(lock);
-    assert!(marked(&d));
     assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
     assert!(renew(&d, &h).await.unwrap().entitled);
+
+    // Written between another engine's store of the new grant and its read, the mark is dropped
+    // by the next sync.
+    std::fs::write(
+        d.engine.data_dir().join(super::hosted::REVOKED),
+        format!("{}\n{}\n", site.as_str(), super::hosted::digest(&old)),
+    )
+    .unwrap();
     super::engine_tests::sync(&d, &h.server).await;
     assert!(!marked(&d));
     assert!(grant_of(&d).await.is_some());
