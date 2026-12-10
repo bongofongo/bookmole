@@ -58,6 +58,26 @@ async fn waits<T: std::fmt::Debug>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_of_a_book_waits_for_another_writer() {
+    let (_dir, url, s) = file_storage().await;
+    let stored = s
+        .save_book_attributed(&book("Middlemarch", None, None), &[])
+        .await
+        .unwrap();
+    let mut sent = s.get_book(stored).await.unwrap().unwrap();
+    sent.page_count = Some(880);
+    let by_id = waits(&url, "a save by id", s.save_book_attributed(&sent, &[])).await;
+    assert_eq!(by_id, stored);
+    let by_isbn = waits(
+        &url,
+        "a save with an ISBN",
+        s.save_book_attributed(&book("Romola", None, Some("9780140434705")), &[]),
+    )
+    .await;
+    assert_ne!(by_isbn, stored);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_book_saved_with_its_first_copy_waits_for_another_writer() {
     let (_dir, url, s) = file_storage().await;
     let first_copy = |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);

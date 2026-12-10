@@ -785,7 +785,7 @@ impl Storage {
         book: &Book,
         claims: &[(&'static str, Source)],
     ) -> Result<i64> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let mut by_isbn = false;
         for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
             by_isbn |= sqlx::query_scalar::<_, bool>(
