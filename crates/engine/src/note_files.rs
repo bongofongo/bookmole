@@ -13,8 +13,10 @@ use std::path::Path;
 
 use crate::error::{EngineError, Result};
 use crate::notes::{self, NOTE_BODY_MAX, body_sha256, sha256_hex};
+use crate::storage::begin;
 use crate::storage::{
     Looked, NoteFileNotice, NoteFileNoticeKind, NoteFileRecord, NoteToWrite, Storage,
+    record_note_file_in,
 };
 use crate::store_fs::{Dir, Kind, Stat};
 use crate::sync::FilesFailure;
@@ -68,6 +70,24 @@ const TEMP_PREFIX: &str = ".bookmole-";
 const TEMP_SUFFIX: &str = ".tmp";
 /// The most copies tried beside one file before giving up.
 const COPY_TRIES: usize = 100;
+
+/// Replaces the note file at `rel` in `vault` with `bytes`, only while its bytes still hash to
+/// `own`: `Ok(false)` otherwise, with nothing changed. A save writes its note's file as the file
+/// pass does, never over a file changed since it was read, nor half.
+pub(crate) fn replace_note_file(
+    vault: &Path,
+    rel: &str,
+    own: &str,
+    bytes: &[u8],
+) -> io::Result<bool> {
+    Vault::open(vault)?.replace_own(rel, own, bytes)
+}
+
+/// Holds the file pass after it took the write lock to replace a note's file, until the test
+/// answers.
+#[cfg(test)]
+pub(crate) static REPLACE_PAUSE: std::sync::Mutex<Option<crate::based::SavePause>> =
+    std::sync::Mutex::new(None);
 
 /// The vault, through folders held open below it.
 struct Vault {
@@ -639,21 +659,36 @@ impl Writer<'_> {
             if Self::own(rec, text) && !contested {
                 // The body is this device's; a header the reader edited is kept.
                 let updated = notes::with_body(text, body);
+                // Under the write lock a save from a base holds from its read to its write, so
+                // neither replaces the file between the other's check and its rename.
+                let mut tx = begin::write(self.storage.pool()).await?;
+                #[cfg(test)]
+                {
+                    let pause = REPLACE_PAUSE
+                        .lock()
+                        .unwrap()
+                        .take_if(|(path, ..)| *path == note.file_path);
+                    if let Some((_, reached, release)) = pause {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 return Ok(
                     match self
                         .vault
                         .replace_own(&note.file_path, &sha, updated.as_bytes())
                     {
                         Ok(true) => {
-                            self.storage
-                                .record_note_file(
-                                    &note.file_path,
-                                    id,
-                                    &note.title,
-                                    Some(&sha256_hex(updated.as_bytes())),
-                                    &incoming,
-                                )
-                                .await?;
+                            record_note_file_in(
+                                &mut tx,
+                                &note.file_path,
+                                id,
+                                &note.title,
+                                Some(&sha256_hex(updated.as_bytes())),
+                                &incoming,
+                            )
+                            .await?;
+                            tx.commit().await?;
                             self.out.written.push(id);
                             Done::Settled
                         }
