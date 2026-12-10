@@ -32,7 +32,7 @@ const IMPORT_BATCH: usize = 500;
 const IMPORT_HOLD: Duration = Duration::from_millis(250);
 const IMPORT_PAUSE: Duration = Duration::from_millis(150);
 
-/// How often an import waiting for another import's turn in another process looks again.
+/// How often an import or a sync waiting for a turn held in another process looks again.
 const TURN_POLL: Duration = Duration::from_millis(100);
 
 /// How long imports into a library have held the write lock since they last left it free for
@@ -49,8 +49,8 @@ pub(super) struct ImportPace {
     pub(super) batch: Option<usize>,
 }
 
-/// What the paced imports into one library share: their pace, the turn only one of them holds at
-/// a time, and how many wait.
+/// What the paced imports into one library share: their pace, the turn only one of them, or a
+/// sync's round, holds at a time, and how many wait.
 #[derive(Debug, Default)]
 pub(super) struct Imports {
     pace: std::sync::Mutex<ImportPace>,
@@ -73,9 +73,10 @@ impl Imports {
     }
 }
 
-/// An import's turn at writing to its library: while one holds it, every other paced import
-/// there, in this process or another, waits without touching the database.
-struct ImportTurn<'a> {
+/// A turn at writing much to a library, an import's or a sync round's: while one holds it, every
+/// other paced import and sync round there, in this process or another, waits without touching
+/// the database.
+pub(crate) struct Turn<'a> {
     _here: tokio::sync::MutexGuard<'a, ()>,
     _across: Option<File>,
 }
@@ -98,60 +99,75 @@ impl Drop for Waiting<'_> {
 }
 
 impl Storage {
-    /// Whether an import into this library is waiting, for another import or for the database.
+    /// Whether an import into this library is waiting: for another import or a sync's round to
+    /// end, or for the database.
     pub fn import_waiting(&self) -> bool {
         self.imports.waiting.load(Ordering::SeqCst) > 0
     }
 
     /// Waits for this import's turn: imports that wrote at once would each take the write lock in
     /// the other's pause, and none would be left free for a sync.
-    async fn import_turn(&self) -> Result<ImportTurn<'_>> {
+    async fn import_turn(&self) -> Turn<'_> {
+        let turn = self.turn(Some(&self.imports.waiting)).await;
+        if turn.1 {
+            // What held the turn before may have ended in another process, mid-hold.
+            self.import_pace().free_until = Some(Instant::now() + IMPORT_PAUSE);
+        }
+        turn.0
+    }
+
+    /// Waits for a sync round's turn: what an import wrote while the round collected in steps
+    /// would be left for its apply, which collects all that is left in one transaction.
+    pub(crate) async fn sync_turn(&self) -> Turn<'_> {
+        self.turn(None).await.0
+    }
+
+    /// The turn, and whether it was waited for, counted in `waiting` where given.
+    async fn turn(&self, waiting: Option<&AtomicUsize>) -> (Turn<'_>, bool) {
         let imports = &*self.imports;
-        let mut waiting = None;
+        let wait = || waiting.map(|count| Waiting::start(count, "its turn at the library"));
+        let mut waited = None;
         let here = match imports.turn.try_lock() {
             Ok(here) => here,
             Err(_) => {
-                waiting = Some(Waiting::start(&imports.waiting, "another import to finish"));
+                waited = Some(wait());
                 imports.turn.lock().await
             }
         };
-        let across = match &imports.beside {
-            None => None,
-            Some(path) => match std::fs::OpenOptions::new()
+        let mut across = None;
+        if let Some(path) = &imports.beside {
+            match std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(path)
             {
-                Ok(file) => {
-                    loop {
-                        match file.try_lock() {
-                            Ok(()) => break,
-                            Err(TryLockError::WouldBlock) => {
-                                waiting.get_or_insert_with(|| {
-                                    Waiting::start(&imports.waiting, "another import to finish")
-                                });
-                                tokio::time::sleep(TURN_POLL).await;
+                Ok(file) => loop {
+                    match file.try_lock() {
+                        Ok(()) => {
+                            across = Some(file);
+                            break;
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            if waited.is_none() {
+                                waited = Some(wait());
                             }
-                            Err(TryLockError::Error(e)) => return Err(e.into()),
+                            tokio::time::sleep(TURN_POLL).await;
+                        }
+                        Err(TryLockError::Error(e)) => {
+                            tracing::warn!(error = %e, "no turn at the library across processes");
+                            break;
                         }
                     }
-                    Some(file)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "an import cannot take its turn across processes");
-                    None
-                }
-            },
-        };
-        if waiting.is_some() {
-            // The import before it may have ended in another process, mid-hold.
-            self.import_pace().free_until = Some(Instant::now() + IMPORT_PAUSE);
+                },
+                Err(e) => tracing::warn!(error = %e, "no turn at the library across processes"),
+            }
         }
-        Ok(ImportTurn {
+        let turn = Turn {
             _here: here,
             _across: across,
-        })
+        };
+        (turn, waited.is_some())
     }
 
     /// Begins an import's next transaction, first leaving the write lock free where imports have
@@ -316,7 +332,7 @@ impl Storage {
         book_id: i64,
         highlights: &[ImportedHighlight],
     ) -> Result<Vec<Result<ImportedOutcome>>> {
-        let _turn = self.import_turn().await?;
+        let _turn = self.import_turn().await;
         let mut answers = Vec::with_capacity(highlights.len());
         while answers.len() < highlights.len() {
             let (mut tx, began) = self.begin_import().await?;
@@ -441,7 +457,7 @@ impl Storage {
     /// [`Storage::remove_imported_highlight_row`] of each of `ids`, at most [`IMPORT_BATCH`] to a
     /// transaction and paced as an import's highlights are, answering whether each was removed.
     pub(crate) async fn remove_imported_highlight_rows(&self, ids: &[i64]) -> Result<Vec<bool>> {
-        let _turn = self.import_turn().await?;
+        let _turn = self.import_turn().await;
         let mut removed = Vec::with_capacity(ids.len());
         while removed.len() < ids.len() {
             let (mut tx, began) = self.begin_import().await?;

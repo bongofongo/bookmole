@@ -390,16 +390,55 @@ pub(crate) async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Half the kernel's default: its time per apply follows rows more than changes, and 4,000 changes
-/// of note bodies held the write lock for about a second in a library of 50,000 books.
+/// Most changes one apply is given. Half the kernel's default: its time per apply follows rows
+/// more than changes, and 4,000 changes of note bodies held the write lock for about a second in
+/// a library of 50,000 books.
 const PACE_APPLY: usize = 2_000;
 
-/// Rows one step of collecting local writes takes, which bounds each transaction of turning sync
-/// on over a library and of a sync after much was written offline. Half the kernel's default:
-/// over 10,000 books each with a highlight and a note, a step of 1,000 rows held the write lock
-/// for up to 0.57 s, of 500 up to 0.40 s and of 250 up to 0.33 s, while the whole took 10% and
-/// then 25% longer; the other writers' worst waits, 1 to 4 s, did not clearly shorten below 500.
+/// Changes the applies of a sync's first round are given at most, before one has been timed:
+/// 2,000 changes of one book's 20,000 highlights took 0.5 to 1.2 s.
+const PACE_APPLY_FIRST: usize = 200;
+
+/// Most changes this device seals into one envelope, which a receiver applies whole in one
+/// transaction: an envelope of 1,000 changes of highlights took 0.4 s to apply, and one of 250
+/// up to 0.28 s.
+const SEAL: u32 = 200;
+
+/// Most rows one step of collecting local writes takes, which bounds each transaction of turning
+/// sync on over a library and of a sync after much was written offline. Half the kernel's
+/// default: over 10,000 books each with a highlight and a note, a step of 1,000 rows held the
+/// write lock for up to 0.57 s, of 500 up to 0.40 s and of 250 up to 0.33 s, while the whole took
+/// 10% and then 25% longer; the other writers' worst waits, 1 to 4 s, did not clearly shorten
+/// below 500.
 pub(crate) const PACE_COLLECT: usize = 500;
+
+/// Rows a sync's step of collecting takes at least, and its first, before one has been timed: a
+/// step of 500 rows of one book's 20,000 highlights took 1.3 to 3.3 s. Not fewer, as part of a
+/// step's time is the same however few rows it takes: on a kernel where one row took 0.1 s,
+/// steps of one row would have taken half an hour over 10,000.
+const PACE_COLLECT_LEAST: usize = 25;
+
+/// How long one transaction of a sync's collecting or applying is to hold the write lock: each
+/// step takes as many rows, and each round's applies as many changes, as the last one took this
+/// long for. Well below the pace's hold, as a row can take four times as long as the one before:
+/// steps fitted to 150 ms held the lock past 250 ms one time in sixteen.
+const STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How many of what took `took` for `done` fit in [`STEP_HOLD`]: at most twice `now`, so one
+/// quick step cannot make the next too long, and from `least` to `most`.
+fn fitting(
+    done: usize,
+    took: std::time::Duration,
+    now: usize,
+    (least, most): (usize, usize),
+) -> usize {
+    if done == 0 {
+        return now;
+    }
+    let each = took.as_nanos() / done as u128;
+    let fit = usize::try_from(STEP_HOLD.as_nanos() / each.max(1)).unwrap_or(usize::MAX);
+    fit.min(now.saturating_mul(2)).clamp(least, most)
+}
 
 /// How many times one settle gives up rows that keep held rows out and tries those again. What
 /// still waits after that is reported held and tried by the next settle.
@@ -433,6 +472,10 @@ pub(crate) struct Receiver {
     pub(crate) clock_ahead: i64,
     /// Whether an apply or a step wrote rows here, or books were made one.
     pub(crate) wrote: report::Wrote,
+    /// Rows the next step of collecting takes, and changes the next round's applies are given at
+    /// most, by how long the last took; 0 before one has.
+    step_rows: usize,
+    apply_changes: usize,
     #[cfg(test)]
     pub(crate) faults: Faults,
 }
@@ -509,6 +552,7 @@ impl Apply for Receiver {
         let vault = self.vault.as_deref();
         let (applied, timing, here) =
             apply_and_repair(conn, replica, changes, false, vault, self.now()).await?;
+        self.applied(changes.len(), &timing);
         self.wrote.set(!applied.touched.is_empty());
         self.arrived.extend(here.arrived);
         tracing::debug!(
@@ -532,21 +576,24 @@ impl Apply for Receiver {
         Ok(applied)
     }
 
+    /// Takes as many rows as the last step's time says fit, which can be more than the pace the
+    /// round began with.
     async fn collect(
         &mut self,
         conn: &mut SqliteConnection,
         replica: &Replica,
-        rows: usize,
+        _rows: usize,
     ) -> std::result::Result<Collected, ClientError> {
         let (collected, timing, arrived) = step_and_repair(
             conn,
             replica,
             Step::Collect,
-            rows,
+            self.collect_rows(),
             self.vault.as_deref(),
             self.now(),
         )
         .await?;
+        self.collected(collected.rows, &timing);
         self.arrived.extend(arrived);
         tracing::debug!(
             kernel_ms = timing.kernel.as_millis() as u64,
@@ -613,8 +660,9 @@ impl Apply for Receiver {
             };
         }
         Pace {
-            apply: PACE_APPLY,
+            apply: self.apply_changes(),
             collect: self.collect_rows(),
+            seal: SEAL,
             held: self.held,
             ..Pace::default()
         }
@@ -627,13 +675,46 @@ impl Receiver {
         crate::storage::now_unix() + self.clock_ahead
     }
 
-    /// [`Pace::collect`].
+    /// [`Pace::collect`], and the rows the next step of collecting takes.
     pub(crate) fn collect_rows(&self) -> usize {
         #[cfg(test)]
         if let Some(rows) = self.faults.collect {
             return rows;
         }
-        PACE_COLLECT
+        if self.step_rows == 0 {
+            PACE_COLLECT_LEAST
+        } else {
+            self.step_rows
+        }
+    }
+
+    /// [`Pace::apply`].
+    fn apply_changes(&self) -> usize {
+        if self.apply_changes == 0 {
+            PACE_APPLY_FIRST
+        } else {
+            self.apply_changes
+        }
+    }
+
+    /// A step of collecting took `timing` over `rows` rows.
+    pub(crate) fn collected(&mut self, rows: usize, timing: &Timing) {
+        self.step_rows = fitting(
+            rows,
+            timing.kernel + timing.repair,
+            self.collect_rows(),
+            (PACE_COLLECT_LEAST, PACE_COLLECT),
+        );
+    }
+
+    /// An apply took `timing` over `changes` changes.
+    fn applied(&mut self, changes: usize, timing: &Timing) {
+        self.apply_changes = fitting(
+            changes,
+            timing.kernel + timing.repair,
+            self.apply_changes(),
+            (1, PACE_APPLY),
+        );
     }
 }
 
