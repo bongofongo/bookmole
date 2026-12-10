@@ -436,8 +436,9 @@ async fn match_row(storage: &Storage, row: &GoodreadsRow) -> Result<Matched> {
 }
 
 async fn create_book(storage: &Storage, row: &GoodreadsRow) -> Result<i64> {
-    let book_id = storage
-        .upsert_book(
+    // `Date Added` dates only a book this import makes.
+    storage
+        .upsert_book_added(
             &Book {
                 title: row.title.clone(),
                 authors: row.authors.clone(),
@@ -449,13 +450,9 @@ async fn create_book(storage: &Storage, row: &GoodreadsRow) -> Result<i64> {
                 ..Default::default()
             },
             Some(Source::Goodreads),
+            row.date_added,
         )
-        .await?;
-    // `Date Added` sets `created_at` only for a book this import just created.
-    if let Some(added) = row.date_added {
-        storage.set_book_created_at(book_id, added).await?;
-    }
-    Ok(book_id)
+        .await
 }
 
 async fn preview(

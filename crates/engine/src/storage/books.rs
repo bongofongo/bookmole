@@ -753,11 +753,26 @@ impl Storage {
     /// Ignores `Book`'s progress fields: reading state is written only by `update_progress`.
     /// `source` stamps provenance on every field the record supplies; `None` stamps nothing.
     pub async fn upsert_book(&self, book: &Book, source: Option<Source>) -> Result<i64> {
+        self.upsert_book_added(book, source, None).await
+    }
+
+    /// `upsert_book` for an importer that knows when the book was added there: a book it inserts
+    /// is made with `added` as its `created_at`, so nothing ever reads it with another date, and a
+    /// book it finds by an ISBN keeps its own.
+    pub async fn upsert_book_added(
+        &self,
+        book: &Book,
+        source: Option<Source>,
+        added: Option<i64>,
+    ) -> Result<i64> {
         let claims: Vec<(&'static str, Source)> = match source {
             Some(source) => fields_said(book).into_iter().map(|f| (f, source)).collect(),
             None => Vec::new(),
         };
-        self.upsert_book_attributed(book, &claims).await
+        let mut tx = self.pool().begin().await?;
+        let id = upsert_book_in(&mut tx, book, &claims, added).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     /// `upsert_book` where fields came from different sources, each named; a field with no claim
@@ -769,7 +784,7 @@ impl Storage {
     ) -> Result<i64> {
         // One transaction: a row whose values landed but whose provenance did not can never be repaired.
         let mut tx = self.pool().begin().await?;
-        let id = upsert_book_in(&mut tx, book, claims).await?;
+        let id = upsert_book_in(&mut tx, book, claims, None).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -814,7 +829,7 @@ impl Storage {
                 enrich_in(&mut tx, id, book, claims).await?;
                 id
             }
-            None => upsert_book_in(&mut tx, book, claims).await?,
+            None => upsert_book_in(&mut tx, book, claims, None).await?,
         };
         tx.commit().await?;
         Ok(id)
@@ -839,7 +854,7 @@ impl Storage {
             .fetch_one(&mut *tx)
             .await?;
         }
-        let id = upsert_book_in(&mut tx, book, claims).await?;
+        let id = upsert_book_in(&mut tx, book, claims, None).await?;
         if !existed {
             copies::insert_copy(&mut tx, &first_copy(id)).await?;
         }
@@ -1012,10 +1027,12 @@ async fn forget_dates_since(conn: &mut SqliteConnection, id: i64, mark: i64) -> 
     Ok(())
 }
 
+/// `created_at` is the date a book it inserts is made with, now when `None`.
 pub(super) async fn upsert_book_in(
     conn: &mut sqlx::SqliteConnection,
     book: &Book,
     claims: &[(&'static str, Source)],
+    created_at: Option<i64>,
 ) -> Result<i64> {
     let guard_user = guards_all(claims);
     // A book in Recently deleted that is added again comes back with all it had, rather than
@@ -1047,7 +1064,7 @@ pub(super) async fn upsert_book_in(
 
     let now = now_unix();
     let row = bind_merge_columns(sqlx::query(&sql), book)?
-        .bind(now)
+        .bind(created_at.unwrap_or(now))
         .bind(now)
         .fetch_one(&mut *conn)
         .await?;
@@ -1297,10 +1314,10 @@ impl Storage {
         Ok(report)
     }
 
-    /// Backdates `created_at`, for an importer that has just created the book; the caller must check
-    /// the book is new. The date it was made with is not kept as one the book had: nothing has
-    /// read the book yet.
-    pub async fn set_book_created_at(&self, book_id: i64, created_at: i64) -> Result<()> {
+    /// Backdates `created_at` of a book just made, as an importer dates it: the date it was made
+    /// with is not kept as one the book had.
+    #[cfg(test)]
+    pub(crate) async fn set_book_created_at(&self, book_id: i64, created_at: i64) -> Result<()> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let mark = ids_gone_mark(&mut tx).await?;
         sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")

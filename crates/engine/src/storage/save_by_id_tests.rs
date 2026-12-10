@@ -29,6 +29,13 @@ async fn add(s: &Storage, title: &str, made: i64) -> i64 {
     id
 }
 
+fn titled(title: &str) -> Book {
+    Book {
+        title: Some(title.into()),
+        ..Default::default()
+    }
+}
+
 async fn record(s: &Storage, id: i64) -> Book {
     s.get_book(id).await.unwrap().unwrap()
 }
@@ -137,30 +144,42 @@ async fn a_record_read_before_its_book_was_dated_again_finds_it() {
     assert_eq!(pages(&s, mill).await, Some(880));
 }
 
-/// A book an importer dates as it makes it never had the date it was made with: a book made then
-/// that takes its id once it went, removed or folded into another, is the only book its own
-/// record can be of.
+/// A book an importer dates is made with its date, so a record of it read at once, whether or not
+/// its id went before, is of it; and once it goes, removed or folded into another, a book made in
+/// the second the import ran that takes its id is the only book its own record can be of.
 #[tokio::test]
-async fn a_book_an_importer_dated_never_had_the_date_it_was_made_with() {
-    for folded in [false, true] {
+async fn a_book_an_importer_dates_never_had_another_date() {
+    for (went_before, folded) in [(false, false), (true, false), (true, true)] {
         let s = storage().await;
         let kept = add(&s, "Adam Bede", 1_000).await;
-        let romola = s
-            .upsert_book(
-                &Book {
-                    title: Some("Romola".into()),
-                    ..Default::default()
-                },
-                None,
+        if went_before {
+            let gone: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, created_at, last_modified)
+                 VALUES ('Silas Marner', 1000, 1000) RETURNING id",
             )
+            .fetch_one(s.pool())
             .await
             .unwrap();
-        let made = record(&s, romola)
+            s.delete_book(gone).await.unwrap();
+        }
+        let redated = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM book_ids_gone WHERE redated")
+                .fetch_one(s.pool())
+                .await
+                .unwrap()
+        };
+        let had = redated().await;
+        let ran = super::now_unix();
+        let romola = s
+            .upsert_book_added(&titled("Romola"), None, Some(1_578_182_400))
             .await
-            .created_at
-            .unwrap()
-            .unix_timestamp();
-        s.set_book_created_at(romola, 1_578_182_400).await.unwrap();
+            .unwrap();
+        let read = record(&s, romola).await;
+        let case = format!("went before: {went_before}, folded: {folded}");
+        assert_eq!(save(&s, &read, 580).await, romola, "{case}");
+        assert_eq!(pages(&s, romola).await, Some(580), "{case}");
+        assert_eq!(redated().await, had, "{case}");
+
         if folded {
             s.merge_books(romola, kept).await.unwrap();
         } else {
@@ -171,14 +190,47 @@ async fn a_book_an_importer_dated_never_had_the_date_it_was_made_with() {
              VALUES (?1, 'Felix Holt', ?2, ?2) RETURNING id",
         )
         .bind(romola)
-        .bind(made)
+        .bind(ran)
         .fetch_one(s.pool())
         .await
         .unwrap();
         let own = record(&s, felix).await;
-        assert_eq!(save(&s, &own, 880).await, felix, "folded: {folded}");
-        assert_eq!(pages(&s, felix).await, Some(880));
+        assert_eq!(save(&s, &own, 880).await, felix, "{case}");
+        assert_eq!(pages(&s, felix).await, Some(880), "{case}");
     }
+}
+
+/// An importer's book that turns out to be one already here, by an ISBN that arrived after the
+/// importer looked, keeps the date it has.
+#[tokio::test]
+async fn a_book_found_by_isbn_keeps_its_date_from_an_importer() {
+    let s = storage().await;
+    let mut book = titled("Middlemarch");
+    book.isbn_13 = Some("9780141439549".into());
+    let here = s.upsert_book(&book, None).await.unwrap();
+    sqlx::query("UPDATE books SET created_at = 1000 WHERE id = ?")
+        .bind(here)
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM book_ids_gone")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    let found = s
+        .upsert_book_added(&book, None, Some(1_578_182_400))
+        .await
+        .unwrap();
+    assert_eq!(found, here);
+    assert_eq!(
+        record(&s, here).await.created_at.unwrap().unix_timestamp(),
+        1000
+    );
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM book_ids_gone")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(after, before);
 }
 
 /// A sync step that removed an id twice gives its sync id to the latest going alone, and never
