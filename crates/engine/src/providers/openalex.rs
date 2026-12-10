@@ -91,9 +91,12 @@ impl OpenAlexProvider {
     }
 
     /// The provider exactly as [`OpenAlexProvider::new`] makes it, asking `base` instead of the
-    /// API: the same client, headers and redirect rule.
+    /// API: the same client, headers and redirect rule. A loopback `base` is asked directly,
+    /// past any proxy the environment names.
     pub fn at(base: impl Into<String>) -> Result<Self> {
-        Self::with_base(Client::builder().user_agent(USER_AGENT), base)
+        let base = base.into();
+        let client = direct_to_loopback(Client::builder().user_agent(USER_AGENT), &base);
+        Self::with_base(client, base)
     }
 
     /// Builds its own client from `client`. It follows no redirect itself: [`Self::get`] follows
@@ -234,6 +237,25 @@ fn decode(text: &str) -> std::result::Result<Work, String> {
         return Err("the answer is not a work".into());
     }
     serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+/// `client` with no proxy where `base` is this computer's own address, which no proxy stands
+/// before; with the proxies it had otherwise.
+fn direct_to_loopback(client: ClientBuilder, base: &str) -> ClientBuilder {
+    if is_loopback(base) {
+        client.no_proxy()
+    } else {
+        client
+    }
+}
+
+fn is_loopback(base: &str) -> bool {
+    url::Url::parse(base).is_ok_and(|u| match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    })
 }
 
 /// The scheme, host and port of an address: a redirect is followed only to the API's own.
@@ -1475,5 +1497,47 @@ mod tests {
             .with_manners(Arc::new(Manners::unlimited()));
         let e = p.by_doi("10.5555/secret").await.unwrap_err().to_string();
         assert!(!e.contains("secret") && !e.contains("127.0.0.1"), "{e}");
+    }
+
+    /// A provider pointed at this computer asks it directly, past a proxy the client was given;
+    /// pointed anywhere else, it keeps the proxy.
+    #[tokio::test]
+    async fn a_loopback_base_is_asked_past_a_proxy_and_no_other_is() {
+        for base in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:80/",
+            "http://LOCALHOST:1",
+        ] {
+            assert!(is_loopback(base), "{base}");
+        }
+        for base in [
+            DEFAULT_BASE,
+            "http://127.0.0.1.example.org",
+            "not an address",
+        ] {
+            assert!(!is_loopback(base), "{base}");
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        // A proxy nothing listens at: a request through it fails.
+        let nothing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", nothing.local_addr().unwrap());
+        drop(nothing);
+        let proxied = || Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap());
+
+        let direct = direct_to_loopback(proxied(), &server.uri())
+            .build()
+            .unwrap();
+        let answer = direct.get(server.uri()).send().await;
+        assert!(answer.is_ok_and(|r| r.status().is_success()));
+        let kept = direct_to_loopback(proxied(), DEFAULT_BASE).build().unwrap();
+        assert!(
+            kept.get(server.uri()).send().await.is_err(),
+            "asked past the proxy"
+        );
     }
 }

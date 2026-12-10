@@ -2165,3 +2165,129 @@ async fn an_isbn_waits_longer_only_after_a_provider_failed_on_it() {
     assert_eq!(asked.load(Ordering::SeqCst), before, "nobody was asked");
     assert_eq!(wait().await, Some(FIRST_RETRY_WAIT));
 }
+
+/// A failure recorded while the clock was ahead, by a day or a year, holds the identifier no
+/// longer than its wait once the clock is right: a wait due further off than itself is due.
+#[tokio::test]
+async fn a_failure_under_a_clock_set_ahead_holds_it_no_longer_than_its_wait() {
+    for (ahead, asked_after) in [(0, 1), (86_400, 0), (365 * 86_400, 0)] {
+        let (tmp, engine) = engine().await;
+        let owners = install(&engine, vec![crossref("10.5555/own.90", TITLE)]);
+        owners.down.store(true, Ordering::SeqCst);
+        let book = import(
+            &engine,
+            &paper(tmp.path(), "ahead.pdf", "10.5555/own.90", Some(TITLE)),
+        )
+        .await;
+        engine.identify_pending().await.unwrap();
+        // As though the failure had been written by a clock `ahead` seconds ahead of this one.
+        engine.storage().age_item_candidates(-ahead).await.unwrap();
+        owners.down.store(false, Ordering::SeqCst);
+        let mut identified_after = None;
+        for hour in 0..=48 {
+            if hour > 0 {
+                an_hour_passes(&engine).await;
+            }
+            if engine
+                .identify_pending()
+                .await
+                .unwrap()
+                .identified
+                .contains(&book)
+            {
+                identified_after = Some(hour);
+                break;
+            }
+        }
+        assert_eq!(identified_after, Some(asked_after), "{ahead} s ahead");
+    }
+}
+
+/// An identifier whose wait ends while its owner has asked to be left alone is still due once
+/// the owner opens again: a pass that asked nobody does not start the wait over.
+#[tokio::test]
+async fn a_provider_closed_as_the_wait_ends_does_not_start_it_over() {
+    let (tmp, engine) = engine().await;
+    let manners = Arc::new(Manners::unlimited());
+    let owners = install_with(
+        &engine,
+        vec![crossref("10.5555/own.33", TITLE)],
+        Some(manners.clone()),
+    );
+    owners.down.store(true, Ordering::SeqCst);
+    let book = import(
+        &engine,
+        &paper(tmp.path(), "due.pdf", "10.5555/own.33", Some(TITLE)),
+    )
+    .await;
+    engine.identify_pending().await.unwrap();
+    owners.down.store(false, Ordering::SeqCst);
+    an_hour_passes(&engine).await;
+
+    manners.close_for(std::time::Duration::from_millis(200));
+    let asked = owners.asked.load(Ordering::SeqCst);
+    assert!(
+        engine
+            .identify_pending()
+            .await
+            .unwrap()
+            .identified
+            .is_empty()
+    );
+    assert_eq!(
+        owners.asked.load(Ordering::SeqCst),
+        asked,
+        "nobody was asked"
+    );
+    while manners.closed_for().is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(engine.identify_pending().await.unwrap().identified, [book]);
+}
+
+/// A provider whose turn is further off than its whole budget is not asked, and that is no
+/// failure: the identifier's wait stays as it was, and the budget is not spent waiting.
+#[tokio::test]
+async fn a_turn_further_off_than_the_budget_is_not_a_failure() {
+    let (tmp, engine) = engine().await;
+    // One turn in ten seconds: the import takes it.
+    let owners = install_with(&engine, vec![], Some(Arc::new(Manners::new(0.1, 1))));
+    owners.down.store(true, Ordering::SeqCst);
+    let book = import(
+        &engine,
+        &paper(tmp.path(), "slow.pdf", "10.5555/own.91", Some(TITLE)),
+    )
+    .await;
+    owners.down.store(false, Ordering::SeqCst);
+    let wait = || async {
+        engine
+            .storage()
+            .item_candidate_wait(book, "doi", "10.5555/own.91")
+            .await
+            .unwrap()
+    };
+    assert_eq!(wait().await, None);
+    let asked = owners.asked.load(Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let report = engine.identify_pending().await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "waited {:?} for a turn",
+        started.elapsed()
+    );
+    assert_eq!(
+        owners.asked.load(Ordering::SeqCst),
+        asked,
+        "nobody was asked"
+    );
+    assert_eq!(wait().await, None, "{:?}", report.warnings);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.detail.contains("not free")),
+        "{:?}",
+        report.warnings
+    );
+}
