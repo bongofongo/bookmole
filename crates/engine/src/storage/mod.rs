@@ -38,6 +38,7 @@ mod search_cache;
 mod settings;
 mod sidecar_seen;
 mod store_files;
+mod zotero;
 pub(crate) use store_files::{Arrival, NewStoreFile, sha256_hex};
 #[cfg(test)]
 mod cancel_tests;
@@ -121,6 +122,7 @@ pub use search_cache::{SEARCHES_KEPT_FOR, SearchCacheStatus};
 pub use settings::{SETTING_KEY_MAX, Setting, is_setting_key};
 pub use sidecar_seen::SidecarFacts;
 pub use store_files::{CalibreFileRow, FileHome, FileHomeRow, StoreFile, StorePlace};
+pub(crate) use zotero::{CHILD_TYPES, ZoteroRow};
 
 use std::str::FromStr;
 

@@ -314,6 +314,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: GoodreadsCmd,
     },
+    /// Your Zotero library, read through Zotero's local API (Zotero 7 or later, on this
+    /// computer). Zotero keeps what it holds; nothing is written back
+    Zotero {
+        #[command(subcommand)]
+        cmd: ZoteroCmd,
+    },
     /// Calibre, if you have it: format conversion and library import
     Calibre {
         #[command(subcommand)]
@@ -404,6 +410,27 @@ enum RatingCmd {
     Show {
         #[arg(long)]
         scale: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ZoteroCmd {
+    /// Read what changed in Zotero since the last read: each work becomes a book, its
+    /// annotations highlights
+    Read {
+        /// Make a book even for a work that looks like one you already have
+        #[arg(long)]
+        new: bool,
+        /// Zotero's local API, where it is not at its usual address
+        #[arg(long, hide = true)]
+        base: Option<String>,
+    },
+    /// Place a work the last read left undecided on the book it is
+    Link {
+        /// The work's Zotero key, as `bookmole zotero read` printed it
+        key: String,
+        /// The book it is (id, ISBN, @citation-key, or title fragment)
+        book: String,
     },
 }
 
@@ -844,6 +871,10 @@ async fn run() -> Result<()> {
                 commands::goodreads::import(&engine, &path, dry_run, new).await?
             }
             GoodreadsCmd::Export { out } => commands::goodreads::export(&engine, &out).await?,
+        },
+        Cmd::Zotero { cmd } => match cmd {
+            ZoteroCmd::Read { new, base } => commands::zotero::read(&engine, new, base).await?,
+            ZoteroCmd::Link { key, book } => commands::zotero::link(&engine, &key, &book).await?,
         },
         Cmd::Calibre { cmd } => match cmd {
             CalibreCmd::Status => commands::calibre::status(&engine).await?,

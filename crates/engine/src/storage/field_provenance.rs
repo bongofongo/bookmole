@@ -22,6 +22,8 @@ pub enum Source {
     Crossref,
     Arxiv,
     OpenAlex,
+    /// The reader's Zotero, read through its local API.
+    Zotero,
     /// The user typed it. Outranks everything: the no-clobber `COALESCE` cannot tell a hand correction
     /// from a guess.
     User,
@@ -40,11 +42,12 @@ impl Source {
             Source::Crossref => "crossref",
             Source::Arxiv => "arxiv",
             Source::OpenAlex => "openalex",
+            Source::Zotero => "zotero",
             Source::User => USER,
         }
     }
 
-    pub const ALL: [Source; 11] = [
+    pub const ALL: [Source; 12] = [
         Source::OpenLibrary,
         Source::GoogleBooks,
         Source::Calibre,
@@ -55,6 +58,7 @@ impl Source {
         Source::Crossref,
         Source::Arxiv,
         Source::OpenAlex,
+        Source::Zotero,
         Source::User,
     ];
 }

@@ -2486,15 +2486,19 @@ fn num(n: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// `p{page}:{tag}:{numbers}`, never longer than [`MAX_POS0_BYTES`]: a quad that would cross the cap
-/// is left out with every one after it.
 fn pos0_of(a: &PdfAnnotation) -> String {
     let groups: Vec<&[f64]> = if a.kind.is_markup() && !a.quads.is_empty() {
         a.quads.iter().map(|q| &q[..]).collect()
     } else {
         a.rect.as_ref().map(|r| vec![&r[..]]).unwrap_or_default()
     };
-    let mut s = format!("p{}:{}:", a.page, a.kind.tag());
+    pdf_place(a.page, a.kind.tag(), &groups)
+}
+
+/// `p{page}:{tag}:{numbers}`, `page` 1-based, never longer than [`MAX_POS0_BYTES`]: a quad that
+/// would cross the cap is left out with every one after it.
+pub(crate) fn pdf_place(page: u32, tag: char, groups: &[&[f64]]) -> String {
+    let mut s = format!("p{page}:{tag}:");
     let mut first = true;
     for g in groups {
         let part = g.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
