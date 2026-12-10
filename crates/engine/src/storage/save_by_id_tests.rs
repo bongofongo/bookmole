@@ -116,3 +116,46 @@ async fn every_book_that_held_an_id_counts() {
     assert_ne!(save(&s, &romola_read, 880).await, felix);
     assert_eq!(pages(&s, felix).await, None);
 }
+
+/// A sync step that removed an id twice gives its sync id to the latest going alone, and never
+/// to a going it did not cause.
+#[tokio::test]
+async fn a_sync_id_is_given_only_to_the_latest_going_of_an_id() {
+    use fongo_sync_sqlite::Touched;
+    use fongo_sync_sqlite::core::Gid;
+
+    let s = storage().await;
+    let mut gone = Vec::new();
+    for (title, made) in [
+        ("Adam Bede", 1_000),
+        ("Romola", 2_000),
+        ("Felix Holt", 3_000),
+    ] {
+        let id = add(&s, title, made).await;
+        s.delete_book(id).await.unwrap();
+        gone.push(id);
+    }
+    assert_eq!(gone, [gone[0]; 3], "the id was not taken again");
+    let removed = |gid: u8| Touched {
+        collection: "books".into(),
+        key: format!("[{}]", gone[0]),
+        gid: Gid([gid; 16]),
+        deleted: true,
+    };
+    let mut conn = s.pool().acquire().await.unwrap();
+    super::books::ids_gone_by_sync(&mut conn, &[removed(1), removed(2)])
+        .await
+        .unwrap();
+    super::books::ids_gone_by_sync(&mut conn, &[removed(3)])
+        .await
+        .unwrap();
+    let known: Vec<(i64, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT created_at, gid FROM book_ids_gone ORDER BY created_at")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        known,
+        [(1_000, None), (2_000, None), (3_000, Some(vec![2; 16]))]
+    );
+}

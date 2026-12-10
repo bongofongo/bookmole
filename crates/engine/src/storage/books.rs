@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use fongo_sync_sqlite::Touched;
+use fongo_sync_sqlite::core::Gid;
 use sqlx::query::Query;
 use sqlx::sqlite::{Sqlite, SqliteArguments, SqliteRow};
 use sqlx::{Row, SqliteConnection};
@@ -777,9 +779,9 @@ impl Storage {
     /// [`Storage::enrich_book_attributed`] merges it, where the insert would add the book a
     /// second time. A book in Recently deleted found by its id alone stays there.
     ///
-    /// An id a book here has lost (`book_ids_gone`) and another book has taken finds that book
-    /// only for a record whose `created_at` is that book's and no gone book's; any other record
-    /// of it is a new book.
+    /// A record of an id a book here has lost (`book_ids_gone`) finds the book holding the id only
+    /// if made when that book was and not when one that went was, and a book that went only in
+    /// the row that holds it now that sync has joined it to another; any other is a new book.
     pub async fn save_book_attributed(
         &self,
         book: &Book,
@@ -795,20 +797,15 @@ impl Storage {
             .fetch_one(&mut *tx)
             .await?;
         }
-        // An id that went here may since name another book: then the record must have been
-        // made when that book was, and not when one that went from the id was.
         let stored = match book.id {
-            Some(id) if !by_isbn => sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM books AS b WHERE b.id = ?1 AND (
-                     NOT EXISTS (SELECT 1 FROM book_ids_gone WHERE id = ?1)
-                     OR (b.created_at = ?2 AND NOT EXISTS (
-                         SELECT 1 FROM book_ids_gone WHERE id = ?1 AND created_at = ?2))))",
-            )
-            .bind(id)
-            .bind(book.created_at.map(OffsetDateTime::unix_timestamp))
-            .fetch_one(&mut *tx)
-            .await?
-            .then_some(id),
+            Some(id) if !by_isbn => {
+                saved_by_id(
+                    &mut tx,
+                    id,
+                    book.created_at.map(OffsetDateTime::unix_timestamp),
+                )
+                .await?
+            }
             _ => None,
         };
         let id = match stored {
@@ -870,6 +867,89 @@ pub(super) async fn enrich_in(
         .await?;
     stamp_claims(&mut *conn, book_id, book, claims, guard_user).await?;
     refresh_sort_keys(&mut *conn, book_id).await?;
+    Ok(())
+}
+
+/// The stored book a record sent back with `id`, made at `made`, is of. An id no book here has
+/// lost names the book holding it. Once one has (`book_ids_gone`), the record names the book
+/// holding the id only if it was made when that book was and not when one that went from the id
+/// was; a record of a book that went names the row that holds it now that sync has joined it to
+/// another, and no book where it went otherwise. A record that could be of either is of neither.
+async fn saved_by_id(
+    conn: &mut SqliteConnection,
+    id: i64,
+    made: Option<i64>,
+) -> Result<Option<i64>> {
+    let here: Option<i64> = sqlx::query_scalar("SELECT created_at FROM books WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let went: Vec<(i64, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT created_at, gid FROM book_ids_gone WHERE id = ?")
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+    if went.is_empty() {
+        return Ok(here.map(|_| id));
+    }
+    let Some(made) = made else {
+        return Ok(None);
+    };
+    let of_here = here == Some(made);
+    Ok(match went.into_iter().find(|(at, _)| *at == made) {
+        None => of_here.then_some(id),
+        Some((_, Some(gid))) => holding(conn, &gid)
+            .await?
+            .filter(|&row| !of_here || row == id),
+        Some((_, None)) => None,
+    })
+}
+
+/// The row that holds the book whose sync id is `gid`, or a book sync has joined it to.
+async fn holding(conn: &mut SqliteConnection, gid: &[u8]) -> Result<Option<i64>> {
+    let Some(gid) = Gid::from_slice(gid) else {
+        return Ok(None);
+    };
+    if !crate::sync::installed(&mut *conn).await? {
+        return Ok(None);
+    }
+    let key = crate::sync::replica()?
+        .key_for_gid(&mut *conn, "books", gid)
+        .await
+        .map_err(crate::sync::kernel)?;
+    let Some(row) = key.and_then(|k| super::synced::ids(&k).first().copied()) else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar("SELECT id FROM books WHERE id = ?")
+        .bind(row)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
+/// Gives the latest going of the id of each book `touched` lists as removed its sync id, unless
+/// it has one.
+pub(crate) async fn ids_gone_by_sync(
+    conn: &mut SqliteConnection,
+    touched: &[Touched],
+) -> Result<()> {
+    // Latest first: an id that went twice in one step is known only by its last going.
+    for t in touched
+        .iter()
+        .rev()
+        .filter(|t| t.collection == "books" && t.deleted)
+    {
+        let Some(&id) = super::synced::ids(&t.key).first() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE book_ids_gone SET gid = ?2
+              WHERE gid IS NULL AND rowid = (SELECT max(rowid) FROM book_ids_gone WHERE id = ?1)",
+        )
+        .bind(id)
+        .bind(t.gid.0.to_vec())
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 

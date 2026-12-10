@@ -832,7 +832,7 @@ async fn declare_in(
     let replica = crate::sync::replica()?;
     let (keep, fold) = (format!("[{stays}]"), format!("[{goes}]"));
     match replica.declare_same(&mut *conn, table, &keep, &fold).await {
-        Ok(_) => {}
+        Ok(declared) => books::ids_gone_by_sync(conn, &declared.touched).await?,
         Err(fongo_sync_sqlite::Error::Refused(refusal)) => {
             tracing::debug!(table, %refusal, "not declared one; folding by delete");
             return Ok(false);
