@@ -3679,7 +3679,7 @@ async fn a_conflict_found_by_a_sync_that_failed_after_its_rounds_is_reported_by_
     assert!(sync(&a, &server).await.conflicts.is_empty());
 }
 
-async fn add_note(d: &Device, book: Option<i64>, file_path: &str, body: &str) -> i64 {
+pub(super) async fn add_note(d: &Device, book: Option<i64>, file_path: &str, body: &str) -> i64 {
     d.engine
         .storage()
         .insert_note(
@@ -3700,7 +3700,7 @@ async fn add_note(d: &Device, book: Option<i64>, file_path: &str, body: &str) ->
         .unwrap()
 }
 
-fn too_long() -> String {
+pub(super) fn too_long() -> String {
     "Who that cares much to know the history of man. ".repeat(400)
 }
 
