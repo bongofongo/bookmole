@@ -141,7 +141,7 @@ impl Storage {
             }
             None => {
                 let existed = isbn_holder(&mut tx, record.book).await?.is_some();
-                let id = books::upsert_book_in(&mut tx, record.book, record.claims).await?;
+                let id = books::upsert_book_in(&mut tx, record.book, record.claims, None).await?;
                 if !existed && let Some(first_copy) = first_copy {
                     copies::insert_copy(&mut tx, &first_copy(id)).await?;
                 }

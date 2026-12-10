@@ -886,7 +886,6 @@ async fn apply(
         // `subjects`.
         ..Default::default()
     };
-    let created = book_id.is_none();
     let mut cover = None;
     // Calibre's cover is often another edition's, so it fills a gap and never replaces a cover,
     // nor one sync carries that has not arrived yet.
@@ -925,13 +924,13 @@ async fn apply(
                 .await?;
             id
         }
-        None => storage.upsert_book(&book, Some(Source::Calibre)).await?,
+        // `timestamp` is when it was added to calibre, which is what `created_at` means.
+        None => {
+            storage
+                .upsert_book_added(&book, Some(Source::Calibre), cb.added)
+                .await?
+        }
     };
-    // `timestamp` is when it was added to calibre, which is what `created_at` means, but only for a
-    // book created here.
-    if created && let Some(added) = cb.added {
-        storage.set_book_created_at(book_id, added).await?;
-    }
 
     if let Some(uuid) = &cb.uuid {
         storage.link_external_id(SOURCE, uuid, book_id).await?;
