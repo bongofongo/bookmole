@@ -110,12 +110,15 @@ pub enum HostedLinkStage {
     Linked,
     /// This device holds no grant for the link it has: one was started here and not confirmed
     /// while this engine waited (the code expired, was refused, or was forgotten by a restart,
-    /// since the polling secret lives in memory only), or the site answered a renewal that it no
-    /// longer accepts the grant ([`SyncError::LinkRevoked`]), which is then forgotten, also
-    /// while the library syncs. [`Engine::start_hosted_link`] starts again for the same library;
-    /// a reader who confirmed the earlier code on the site chooses the subscription already
-    /// paying for this library.
+    /// since the polling secret lives in memory only). [`Engine::start_hosted_link`] starts
+    /// again for the same library; a reader who confirmed the earlier code on the site chooses
+    /// the subscription already paying for this library.
     Unfinished,
+    /// The site answered that it no longer accepts this device's grant
+    /// ([`SyncError::LinkRevoked`]): the link was undone there. The grant is forgotten, also
+    /// while the library syncs. [`Engine::start_hosted_link`] links the library again;
+    /// [`Engine::abandon_hosted_link`] forgets the link.
+    Revoked,
 }
 
 /// What abandoning a link left behind.
@@ -132,7 +135,15 @@ pub struct HostedLinkAbandoned {
     /// confirmed on the site. `None` when no link was under way, also for a library linked here
     /// ([`HostedLinkStage::Linked`]), which abandoning leaves as it was.
     pub account_page: Option<String>,
+    /// Whether the link forgotten was one the site had stopped accepting
+    /// ([`HostedLinkStage::Revoked`]), so nothing of it is left there to undo.
+    pub revoked: bool,
 }
+
+/// The file, beside the identity file, naming the site that answered it no longer accepts this
+/// device's grant, until a link starts or is stored again or is abandoned. The identity file has
+/// no room for it.
+const REVOKED: &str = "sync-link-revoked";
 
 /// The site's account page.
 fn account_page(site: &Origin) -> String {
@@ -585,6 +596,7 @@ impl Engine {
             }
         };
         let started = site.start(library, &device_label).await?;
+        self.forget_revoked_site()?;
         let now = Instant::now();
         let pending = PendingLink {
             site: site.origin,
@@ -751,11 +763,15 @@ impl Engine {
             return Ok(None);
         };
         let installed = self.sync_installed().await?;
-        let stage = header.grant_stored.map(|stored| match (stored, installed) {
-            (true, true) => HostedLinkStage::Linked,
-            (true, false) => HostedLinkStage::Confirmed,
-            (false, _) => HostedLinkStage::Unfinished,
-        });
+        let stage = if self.revoked_site()?.as_deref() == Some(site.as_str()) {
+            Some(HostedLinkStage::Revoked)
+        } else {
+            header.grant_stored.map(|stored| match (stored, installed) {
+                (true, true) => HostedLinkStage::Linked,
+                (true, false) => HostedLinkStage::Confirmed,
+                (false, _) => HostedLinkStage::Unfinished,
+            })
+        };
         Ok(status(site, server, stage))
     }
 
@@ -774,9 +790,10 @@ impl Engine {
     /// any grant stored with them, so the next link is for a new library id. Nothing is sent to
     /// the site, which has no way to be told: a link the reader confirmed stays listed there,
     /// and the library stays paid for by the subscription they chose, until they undo it on the
-    /// account page ([`HostedLinkAbandoned::was_confirmed`]). While sync is on, the library
-    /// and any earlier grant are kept. [`SyncError::KeychainUnavailable`] when the keychain
-    /// holding the stored secrets cannot be asked to remove them: nothing was changed.
+    /// account page ([`HostedLinkAbandoned::was_confirmed`]). While sync is on, a link that
+    /// holds no grant, or one the site revoked, is forgotten and the library kept; a link that
+    /// works is kept. [`SyncError::KeychainUnavailable`] when the keychain holding the stored
+    /// secrets cannot be asked to remove them: nothing was changed.
     pub async fn abandon_hosted_link(&self) -> Result<HostedLinkAbandoned> {
         let mut link = self.sync.link.lock().await;
         let _finishing = self.sync.finishing.lock().await;
@@ -785,6 +802,8 @@ impl Engine {
         let mut stored = None;
         let mut kept = None;
         let installed = self.sync_installed().await?;
+        let revoked_site = self.revoked_site()?;
+        let mut revoked = false;
         match self.identities().peek()? {
             Stored::Newer if !installed => return Err(SyncError::SchemaMismatch.into()),
             Stored::Found(header)
@@ -794,13 +813,33 @@ impl Engine {
             {
                 let grant_stored = Box::pin(self.grant_stored()).await?;
                 self.identities().remove_whole().await?;
-                stored = header.hosted.map(|(site, _)| (site, grant_stored));
+                revoked = header
+                    .hosted
+                    .as_ref()
+                    .is_some_and(|(site, _)| revoked_site.as_deref() == Some(site.as_str()));
+                stored = header
+                    .hosted
+                    .map(|(site, _)| (site, grant_stored && !revoked));
             }
-            Stored::Found(header) if !(installed && header.grant_stored == Some(true)) => {
+            Stored::Found(header) if installed && header.hosted.is_some() => {
+                revoked = header
+                    .hosted
+                    .as_ref()
+                    .is_some_and(|(site, _)| revoked_site.as_deref() == Some(site.as_str()));
+                if revoked || !Box::pin(self.grant_stored()).await? {
+                    let Stored::Found(mut identity) = self.identities().read().await? else {
+                        return Err(SyncError::NeedsCredentials.into());
+                    };
+                    kept = identity.hosted.take().map(|h| h.site);
+                    self.identities().write(&identity).await?;
+                }
+            }
+            Stored::Found(header) if !installed => {
                 kept = header.hosted.map(|(site, _)| site);
             }
             _ => {}
         }
+        self.forget_revoked_site()?;
         let pending = link.take();
         *self
             .sync
@@ -816,7 +855,74 @@ impl Engine {
         Ok(HostedLinkAbandoned {
             was_confirmed,
             account_page: site.as_ref().map(account_page),
+            revoked,
         })
+    }
+
+    /// The site that answered it no longer accepts this device's grant ([`REVOKED`]).
+    fn revoked_site(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.data_dir().join(REVOKED)) {
+            Ok(site) => Ok(Some(site)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn forget_revoked_site(&self) -> Result<()> {
+        match std::fs::remove_file(self.data_dir().join(REVOKED)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records that `site` no longer accepts this device's grant, and forgets the grant now if
+    /// no other engine holds the sync lock, else when the library next opens or syncs.
+    async fn revoked(&self, site: &Origin, grant: &Grant) -> Result<()> {
+        std::fs::create_dir_all(self.data_dir())?;
+        std::fs::write(self.data_dir().join(REVOKED), site.as_str())?;
+        match self.forget_revoked_grant(grant).await {
+            Err(EngineError::Sync(SyncError::Busy)) => Ok(()),
+            forgotten => forgotten,
+        }
+    }
+
+    /// Forgets the grant a site revoked while another engine held the sync lock, when the
+    /// library opens and no other engine holds it. Best effort: the next sync forgets it too.
+    pub(crate) async fn forget_grant_revoked_at_open(&self) {
+        if !matches!(self.revoked_site(), Ok(Some(_))) {
+            return;
+        }
+        let Ok(_held) = self.sync.held.try_lock() else {
+            return;
+        };
+        let Ok(_lock) = self.sync_lock() else {
+            return;
+        };
+        let forgotten = match self.identities().read().await {
+            Ok(Stored::Found(mut identity)) => self.forget_grant_revoked(&mut identity).await,
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = forgotten {
+            tracing::warn!(error = %error, "could not forget a grant the site revoked");
+        }
+    }
+
+    /// Forgets the grant a site revoked while another engine held the sync lock. Called holding
+    /// it.
+    pub(super) async fn forget_grant_revoked(&self, identity: &mut Identity) -> Result<()> {
+        let Some(site) = self.revoked_site()? else {
+            return Ok(());
+        };
+        let Some(hosted) = identity
+            .hosted
+            .as_mut()
+            .filter(|h| h.grant.is_some() && h.site.as_str() == site)
+        else {
+            return Ok(());
+        };
+        hosted.grant = None;
+        self.identities().write(identity).await
     }
 
     /// Forgets a stored grant the site no longer accepts, so the status stops saying the library
@@ -882,6 +988,8 @@ impl Engine {
     ) -> Result<()> {
         let _held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
+        // Before the grant: a stop between the two leaves no mark naming a grant that works.
+        self.forget_revoked_site()?;
         let mut identity = match self.identities().read().await? {
             Stored::Found(identity)
                 if identity.credentials.library_id() == library && identity.origin == server =>
@@ -926,12 +1034,12 @@ impl Engine {
         if identity.purpose != Purpose::Create {
             return Err(SyncError::NotLinked.into());
         }
-        let token = match Site::new(site)?
+        let token = match Site::new(site.clone())?
             .token(&grant, identity.credentials.library_id())
             .await
         {
             Err(EngineError::Sync(SyncError::LinkRevoked)) => {
-                self.forget_revoked_grant(&grant).await?;
+                self.revoked(&site, &grant).await?;
                 return Err(SyncError::LinkRevoked.into());
             }
             token => token?,
@@ -954,7 +1062,8 @@ impl Engine {
     /// it. The site pushes renewals to the server itself; this is for when the reader wants it
     /// now. [`SyncError::NotLinked`] when this device holds no link (renew with a token
     /// instead, or link it); [`SyncError::LinkRevoked`] when the site no longer accepts it,
-    /// after which the grant is forgotten and the status says [`HostedLinkStage::Unfinished`].
+    /// after which the status says [`HostedLinkStage::Revoked`] and the grant is forgotten, at
+    /// once or, while another engine holds the sync lock, when the library next opens or syncs.
     pub async fn renew_hosted_library(&self) -> Result<SyncStanding> {
         self.renew_hosted_library_with(HttpTransport::new).await
     }
@@ -972,12 +1081,12 @@ impl Engine {
         else {
             return Err(SyncError::NotLinked.into());
         };
-        let token = match Site::new(site)?
+        let token = match Site::new(site.clone())?
             .token(&grant, identity.credentials.library_id())
             .await
         {
             Err(EngineError::Sync(SyncError::LinkRevoked)) => {
-                self.forget_revoked_grant(&grant).await?;
+                self.revoked(&site, &grant).await?;
                 return Err(SyncError::LinkRevoked.into());
             }
             token => token?,

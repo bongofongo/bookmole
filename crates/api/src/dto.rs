@@ -7872,6 +7872,7 @@ impl From<bookmole::HostedLinkAbandoned> for HostedLinkAbandonedDto {
         let bookmole::HostedLinkAbandoned {
             was_confirmed,
             account_page,
+            revoked: _,
         } = a;
         HostedLinkAbandonedDto {
             was_confirmed,
