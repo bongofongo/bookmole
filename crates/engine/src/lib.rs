@@ -211,6 +211,7 @@ pub use wireless::{ListenerMode, ListenerStatus, WirelessRefusal};
 use providers::arxiv::ArxivProvider;
 use providers::crossref::CrossrefProvider;
 use providers::googlebooks::GoogleBooksProvider;
+use providers::openalex::OpenAlexProvider;
 use providers::openlibrary::OpenLibraryProvider;
 use providers::{Manners, MetadataProvider};
 
@@ -219,6 +220,7 @@ struct ProviderManners {
     google_books: Arc<Manners>,
     crossref: Arc<Manners>,
     arxiv: Arc<Manners>,
+    openalex: Arc<Manners>,
 }
 
 fn roster_of(
@@ -229,7 +231,10 @@ fn roster_of(
         .into_iter()
         .map(|id| {
             let has_key = match id {
-                ProviderId::OpenLibrary | ProviderId::Crossref | ProviderId::Arxiv => false,
+                ProviderId::OpenLibrary
+                | ProviderId::Crossref
+                | ProviderId::Arxiv
+                | ProviderId::OpenAlex => false,
                 ProviderId::GoogleBooks => google_key,
             };
             (
@@ -267,6 +272,11 @@ fn build_providers(
             ProviderId::Arxiv => list.push(Box::new(
                 ArxivProvider::new(client.clone()).with_manners(manners.arxiv.clone()),
             )),
+            // Its own client, which follows no redirect off its host and sends no `Referer`.
+            ProviderId::OpenAlex => match OpenAlexProvider::new() {
+                Ok(p) => list.push(Box::new(p.with_manners(manners.openalex.clone()))),
+                Err(e) => tracing::warn!(error = %e, "OpenAlex left out: no client for it"),
+            },
         }
     }
     list
@@ -641,6 +651,7 @@ impl Engine {
             google_books: Arc::new(Manners::google_books()),
             crossref: Arc::new(Manners::crossref()),
             arxiv: Arc::new(Manners::arxiv()),
+            openalex: Arc::new(Manners::openalex()),
         };
         let provider_choices = storage.provider_settings().await?;
         let (providers, item_providers) = split_providers(build_providers(
@@ -4928,6 +4939,7 @@ mod tests {
                 (ProviderId::GoogleBooks, A::NoKey),
                 (ProviderId::Crossref, A::Ready),
                 (ProviderId::Arxiv, A::Ready),
+                (ProviderId::OpenAlex, A::Ready),
             ]
         );
         assert_eq!(
@@ -4936,7 +4948,11 @@ mod tests {
                 .iter()
                 .map(|p| p.id())
                 .collect::<Vec<_>>(),
-            vec![ProviderId::Crossref, ProviderId::Arxiv],
+            vec![
+                ProviderId::Crossref,
+                ProviderId::Arxiv,
+                ProviderId::OpenAlex
+            ],
             "built, and kept apart from what a search asks"
         );
         engine.set_google_api_key(Some("k".into()));
@@ -4961,6 +4977,7 @@ mod tests {
                 (ProviderId::GoogleBooks, A::Off),
                 (ProviderId::Crossref, A::Ready),
                 (ProviderId::Arxiv, A::Ready),
+                (ProviderId::OpenAlex, A::Ready),
             ]
         );
         drop(engine);

@@ -1,6 +1,7 @@
 pub mod arxiv;
 pub mod crossref;
 pub mod googlebooks;
+pub mod openalex;
 pub mod openlibrary;
 
 use async_trait::async_trait;
@@ -16,6 +17,9 @@ pub enum ProviderId {
     Crossref,
     /// The preprint server; answers an arXiv id only.
     Arxiv,
+    /// An open index of scholarly works; asked a DOI or an arXiv id only when its owner has no
+    /// record of it.
+    OpenAlex,
 }
 
 impl std::fmt::Display for ProviderId {
@@ -26,11 +30,12 @@ impl std::fmt::Display for ProviderId {
 
 impl ProviderId {
     /// Every provider this build knows, in the order a search lists them.
-    pub const ALL: [ProviderId; 4] = [
+    pub const ALL: [ProviderId; 5] = [
         ProviderId::OpenLibrary,
         ProviderId::GoogleBooks,
         ProviderId::Crossref,
         ProviderId::Arxiv,
+        ProviderId::OpenAlex,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -39,6 +44,7 @@ impl ProviderId {
             ProviderId::GoogleBooks => "googlebooks",
             ProviderId::Crossref => "crossref",
             ProviderId::Arxiv => "arxiv",
+            ProviderId::OpenAlex => "openalex",
         }
     }
 
@@ -47,7 +53,7 @@ impl ProviderId {
     pub fn searches_books(self) -> bool {
         match self {
             ProviderId::OpenLibrary | ProviderId::GoogleBooks => true,
-            ProviderId::Crossref | ProviderId::Arxiv => false,
+            ProviderId::Crossref | ProviderId::Arxiv | ProviderId::OpenAlex => false,
         }
     }
 
@@ -103,6 +109,12 @@ pub const PROVIDER_DEFAULTS: &[ProviderDefaults] = &[
         needs_key: false,
         kept_for: Some(std::time::Duration::from_secs(180 * DAY.as_secs())),
     },
+    ProviderDefaults {
+        id: ProviderId::OpenAlex,
+        on_by_default: true,
+        needs_key: false,
+        kept_for: Some(std::time::Duration::from_secs(180 * DAY.as_secs())),
+    },
 ];
 
 /// The reader's choice where made, else the default. A keyed provider is never built without a
@@ -137,6 +149,7 @@ impl From<ProviderId> for crate::storage::Source {
             ProviderId::GoogleBooks => crate::storage::Source::GoogleBooks,
             ProviderId::Crossref => crate::storage::Source::Crossref,
             ProviderId::Arxiv => crate::storage::Source::Arxiv,
+            ProviderId::OpenAlex => crate::storage::Source::OpenAlex,
         }
     }
 }
@@ -361,7 +374,10 @@ impl ProviderWork {
                 .openlibrary_key
                 .as_deref()
                 .filter(|k| k.starts_with("/works/")),
-            ProviderId::GoogleBooks | ProviderId::Crossref | ProviderId::Arxiv => None,
+            ProviderId::GoogleBooks
+            | ProviderId::Crossref
+            | ProviderId::Arxiv
+            | ProviderId::OpenAlex => None,
         }
     }
 }
@@ -522,6 +538,11 @@ impl Manners {
     /// One request every three seconds: arXiv's published limit for its API.
     pub fn arxiv() -> Self {
         Self::new(1.0 / 3.0, 1)
+    }
+
+    /// Ten requests a second, one at a time: OpenAlex's published limit without a key.
+    pub fn openalex() -> Self {
+        Self::new(10.0, 1)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MannersState> {

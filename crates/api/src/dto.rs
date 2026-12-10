@@ -2422,6 +2422,8 @@ pub enum ProviderIdDto {
     Crossref,
     /// Answers an arXiv id only; never asked by a search.
     Arxiv,
+    /// Asked a DOI or an arXiv id its owner has no record of; never asked by a search.
+    Openalex,
     /// A provider a client's build is too old to name. Refused where a request names it.
     #[serde(other)]
     Other,
@@ -2434,6 +2436,7 @@ impl From<ProviderId> for ProviderIdDto {
             ProviderId::GoogleBooks => ProviderIdDto::GoogleBooks,
             ProviderId::Crossref => ProviderIdDto::Crossref,
             ProviderId::Arxiv => ProviderIdDto::Arxiv,
+            ProviderId::OpenAlex => ProviderIdDto::Openalex,
         }
     }
 }
@@ -2447,6 +2450,7 @@ impl TryFrom<ProviderIdDto> for ProviderId {
             ProviderIdDto::GoogleBooks => ProviderId::GoogleBooks,
             ProviderIdDto::Crossref => ProviderId::Crossref,
             ProviderIdDto::Arxiv => ProviderId::Arxiv,
+            ProviderIdDto::Openalex => ProviderId::OpenAlex,
             ProviderIdDto::Other => {
                 return Err(bookmole::EngineError::InvalidInput(
                     "a provider this build does not know".into(),
@@ -4592,6 +4596,7 @@ pub enum SourceDto {
     Goodreads,
     Crossref,
     Arxiv,
+    Openalex,
     User,
     /// A source a client's build is too old to name.
     #[serde(other)]
@@ -4610,6 +4615,7 @@ impl From<Source> for SourceDto {
             Source::Goodreads => SourceDto::Goodreads,
             Source::Crossref => SourceDto::Crossref,
             Source::Arxiv => SourceDto::Arxiv,
+            Source::OpenAlex => SourceDto::Openalex,
             Source::User => SourceDto::User,
         }
     }

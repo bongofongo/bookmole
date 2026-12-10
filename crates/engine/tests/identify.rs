@@ -1633,3 +1633,345 @@ async fn a_file_s_item_joins_the_record_s_book_beside_the_reader_s_differently_t
         "{listed:?}"
     );
 }
+
+/// One scripted provider's switch and count of what it was asked.
+#[derive(Clone, Default)]
+struct Switch {
+    down: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Switch {
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+const ITEM_PROVIDERS: [ProviderId; 3] = [
+    ProviderId::Crossref,
+    ProviderId::Arxiv,
+    ProviderId::OpenAlex,
+];
+
+/// Crossref, arXiv and OpenAlex, scripted, each answering a record by its own identifier and
+/// with a switch of its own.
+fn install_each(engine: &Engine, records: Vec<ItemRecord>) -> HashMap<ProviderId, Switch> {
+    install_these(engine, &ITEM_PROVIDERS, records, HashMap::new())
+}
+
+/// [`install_each`] with only `ids` built, each keeping its `manners` if given one.
+fn install_these(
+    engine: &Engine,
+    ids: &[ProviderId],
+    records: Vec<ItemRecord>,
+    manners: HashMap<ProviderId, Arc<Manners>>,
+) -> HashMap<ProviderId, Switch> {
+    let mut by: HashMap<ProviderId, HashMap<String, ItemRecord>> = HashMap::new();
+    for r in records {
+        let (_, value) = r.identifiers[0].clone();
+        by.entry(r.provider).or_default().insert(value, r);
+    }
+    let mut switches = HashMap::new();
+    let providers: Vec<Box<dyn MetadataProvider>> = ids
+        .iter()
+        .map(|&id| {
+            let s = Switch::default();
+            switches.insert(id, s.clone());
+            Box::new(Owner {
+                id,
+                records: by.remove(&id).unwrap_or_default(),
+                down: s.down,
+                asked: s.asked,
+                manners: manners.get(&id).cloned(),
+            }) as Box<dyn MetadataProvider>
+        })
+        .collect();
+    engine.replace_providers(providers);
+    switches
+}
+
+fn openalex(scheme: &str, value: &str, title: &str) -> ItemRecord {
+    ItemRecord::of(
+        ProviderId::OpenAlex,
+        "openalex:W2741809807".into(),
+        Book {
+            title: Some(title.into()),
+            authors: vec!["Dorothea Brooke".into()],
+            publish_year: Some(1871),
+            kind: Some("paper".into()),
+            ..Default::default()
+        },
+        vec![(
+            "container-title".into(),
+            "Journal of Provincial Studies".into(),
+        )],
+        vec![(scheme.into(), value.into())],
+    )
+}
+
+/// A DOI Crossref has no record of (another agency registered it) is asked of OpenAlex, whose
+/// record is taken as any owner's is.
+#[tokio::test]
+async fn a_doi_crossref_has_no_record_of_is_asked_of_openalex() {
+    let (tmp, engine) = engine().await;
+    let each = install_each(&engine, vec![openalex("doi", "10.5555/own.20", TITLE)]);
+    let path = paper(tmp.path(), "oa.pdf", "10.5555/own.20", Some(TITLE));
+    let book_id = import(&engine, &path).await;
+    let book = engine.get_book(book_id).await.unwrap().unwrap();
+    assert_eq!(book.title.as_deref(), Some(TITLE));
+    assert_eq!(book.kind.as_deref(), Some("paper"));
+    assert_eq!(
+        claim_of(&engine, book_id, "title").await.as_deref(),
+        Some("openalex")
+    );
+    assert_eq!(
+        ids(&engine, book_id).await,
+        [("doi".into(), "10.5555/own.20".into(), "openalex".into())]
+    );
+    assert_eq!(
+        (
+            each[&ProviderId::Crossref].asked(),
+            each[&ProviderId::Arxiv].asked(),
+            each[&ProviderId::OpenAlex].asked()
+        ),
+        (1, 0, 1)
+    );
+}
+
+#[tokio::test]
+async fn openalex_is_not_asked_what_the_owner_answers() {
+    let (tmp, engine) = engine().await;
+    let each = install_each(
+        &engine,
+        vec![
+            crossref("10.5555/own.21", TITLE),
+            openalex("doi", "10.5555/own.21", "Another Title Altogether"),
+        ],
+    );
+    let path = paper(tmp.path(), "cr.pdf", "10.5555/own.21", Some(TITLE));
+    let book_id = import(&engine, &path).await;
+    assert_eq!(
+        claim_of(&engine, book_id, "title").await.as_deref(),
+        Some("crossref")
+    );
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+    assert!(engine.item_suggestions(book_id).await.unwrap().is_empty());
+}
+
+/// What neither knows is an answer and is not asked again. While Crossref is down, the DOI
+/// waits for Crossref and OpenAlex is not asked: it is asked only what Crossref has no record of.
+#[tokio::test]
+async fn a_doi_waits_while_its_owner_is_down_and_openalex_is_not_asked() {
+    let (tmp, engine) = engine().await;
+    let each = install_each(
+        &engine,
+        vec![
+            crossref("10.5555/own.22", TITLE),
+            openalex("doi", "10.5555/own.22", "Another Title Altogether"),
+        ],
+    );
+    let unknown = import(
+        &engine,
+        &paper(
+            tmp.path(),
+            "u.pdf",
+            "10.5555/own.23",
+            Some("Unknown Anywhere"),
+        ),
+    )
+    .await;
+    assert!(
+        engine
+            .storage()
+            .item_candidates(unknown)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 1);
+
+    each[&ProviderId::Crossref]
+        .down
+        .store(true, Ordering::SeqCst);
+    let waiting = import(
+        &engine,
+        &paper(tmp.path(), "w.pdf", "10.5555/own.22", Some(TITLE)),
+    )
+    .await;
+    assert_eq!(engine.pending_identifiers(waiting).await.unwrap().len(), 1);
+    assert_eq!(engine.get_book(waiting).await.unwrap().unwrap().kind, None);
+    assert!(
+        engine
+            .identify_pending()
+            .await
+            .unwrap()
+            .identified
+            .is_empty()
+    );
+    assert_eq!(
+        each[&ProviderId::OpenAlex].asked(),
+        1,
+        "OpenAlex is not asked while Crossref cannot answer"
+    );
+
+    each[&ProviderId::Crossref]
+        .down
+        .store(false, Ordering::SeqCst);
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified, [waiting]);
+    assert_eq!(
+        claim_of(&engine, waiting, "title").await.as_deref(),
+        Some("crossref")
+    );
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 1, "Crossref answered");
+}
+
+/// An arXiv id arXiv has no record of is asked of OpenAlex by the id, and the DOI it files the
+/// work under joins only where titles agree. While arXiv cannot answer, it waits for arXiv.
+#[tokio::test]
+async fn an_arxiv_id_arxiv_has_no_record_of_is_asked_of_openalex() {
+    let (tmp, engine) = engine().await;
+    let record = openalex("arxiv", "2401.00005", TITLE)
+        .with_related(vec![("doi".into(), "10.5555/pub".into())]);
+    let each = install_each(&engine, vec![record]);
+    each[&ProviderId::Arxiv].down.store(true, Ordering::SeqCst);
+    let path = paper(
+        tmp.path(),
+        "ax.pdf",
+        "10.48550/arXiv.2401.00005",
+        Some(TITLE),
+    );
+    let report = engine
+        .import_file(&path, FileImportOptions::default())
+        .await
+        .unwrap();
+    let book_id = report.book_id.unwrap();
+    assert!(report.identified_by.is_none(), "{report:?}");
+    assert!(
+        !engine
+            .pending_identifiers(book_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+
+    each[&ProviderId::Arxiv].down.store(false, Ordering::SeqCst);
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified, [book_id]);
+    assert_eq!(
+        claim_of(&engine, book_id, "title").await.as_deref(),
+        Some("openalex")
+    );
+    let linked = ids(&engine, book_id).await;
+    assert!(
+        linked.contains(&("arxiv".into(), "2401.00005".into(), "openalex".into())),
+        "{linked:?}"
+    );
+    assert!(
+        engine
+            .pending_identifiers(book_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        (
+            each[&ProviderId::Crossref].asked(),
+            each[&ProviderId::Arxiv].asked(),
+            each[&ProviderId::OpenAlex].asked()
+        ),
+        (0, 2, 1)
+    );
+}
+
+/// Papers added together: arXiv allows a request every three seconds, so only the first is
+/// asked at once. The rest wait for arXiv's turn, never taking OpenAlex's record instead (for an
+/// arXiv id OpenAlex may describe the published version, another venue and pages).
+#[tokio::test]
+async fn papers_added_together_wait_for_arxiv_rather_than_ask_openalex() {
+    let (tmp, engine) = engine().await;
+    let mut records = Vec::new();
+    for i in 0..4 {
+        let id = format!("2401.{:05}", 200 + i);
+        let title = format!("{TITLE} part {i}");
+        records.push(arxiv(&id, &title, None));
+        records.push(openalex("arxiv", &id, &title));
+    }
+    let slow = HashMap::from([(ProviderId::Arxiv, Arc::new(Manners::arxiv()))]);
+    let each = install_these(&engine, &ITEM_PROVIDERS, records.clone(), slow);
+    let mut books = Vec::new();
+    for i in 0..4 {
+        let id = format!("2401.{:05}", 200 + i);
+        let path = paper(
+            tmp.path(),
+            &format!("ax{i}.pdf"),
+            &format!("10.48550/arXiv.{id}"),
+            Some(&format!("{TITLE} part {i}")),
+        );
+        books.push(import(&engine, &path).await);
+    }
+    assert_eq!(each[&ProviderId::Arxiv].asked(), 1, "one turn was free");
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+    for b in &books[1..] {
+        assert!(!engine.pending_identifiers(*b).await.unwrap().is_empty());
+    }
+
+    let quick = HashMap::from([(ProviderId::Arxiv, Arc::new(Manners::new(2.0, 1)))]);
+    let each = install_these(&engine, &ITEM_PROVIDERS, records, quick);
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified.len(), 3);
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+    for b in &books {
+        assert_eq!(
+            claim_of(&engine, *b, "title").await.as_deref(),
+            Some("arxiv")
+        );
+        let fields = engine.storage().item_fields(*b).await.unwrap();
+        assert!(
+            fields.iter().all(|f| f.source == "arxiv"),
+            "{:?}",
+            fields
+                .iter()
+                .map(|f| (&f.field, &f.source))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A reader who switched Crossref off sends DOIs nowhere: OpenAlex, on by default, is not asked
+/// in its place, and the DOI waits for Crossref.
+#[tokio::test]
+async fn a_doi_whose_owner_the_reader_switched_off_is_asked_of_nobody() {
+    let (tmp, engine) = engine().await;
+    engine
+        .set_search_provider_enabled(ProviderId::Crossref, false)
+        .await
+        .unwrap();
+    // As built now, scripted so that nothing leaves the machine.
+    let each = install_these(
+        &engine,
+        &[ProviderId::Arxiv, ProviderId::OpenAlex],
+        vec![openalex("doi", "10.5555/own.24", TITLE)],
+        HashMap::new(),
+    );
+    let book = import(
+        &engine,
+        &paper(tmp.path(), "off.pdf", "10.5555/own.24", Some(TITLE)),
+    )
+    .await;
+    assert_eq!(engine.pending_identifiers(book).await.unwrap().len(), 1);
+    assert_eq!(engine.get_book(book).await.unwrap().unwrap().kind, None);
+    let looked = engine.lookup_identifier("10.5555/own.24").await.unwrap();
+    assert!(looked.results.is_empty());
+    assert!(looked.none_asked);
+    assert!(
+        engine
+            .identify_pending()
+            .await
+            .unwrap()
+            .identified
+            .is_empty()
+    );
+    assert_eq!(each[&ProviderId::OpenAlex].asked(), 0);
+}
