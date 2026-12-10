@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bookmole::zotero::{ZoteroChange, ZoteroMatch, ZoteroOptions, ZoteroOutcome, ZoteroReport};
 use bookmole::{Book, Engine, EngineConfig, HighlightMark, HighlightOrigin, PosKind};
+use common::engine;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -364,7 +365,7 @@ impl Respond for Zotero {
 }
 
 /// A file database, so a test can reach the rows through a second connection.
-async fn engine() -> (tempfile::TempDir, Engine) {
+async fn engine_on_disk() -> (tempfile::TempDir, Engine) {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("database")).unwrap();
     let mut config = EngineConfig::in_memory(tmp.path());
@@ -1205,7 +1206,7 @@ async fn a_pdf_standing_alone_with_annotations_is_a_work_of_its_own() {
 /// keeps its highlights once each, and takes the PDF's later annotations.
 #[tokio::test]
 async fn a_pdf_given_a_parent_brings_the_parent_to_its_book() {
-    let (_tmp, engine) = engine().await;
+    let (_tmp, engine) = engine_on_disk().await;
     let (server, zotero) = Zotero::start().await;
     let mut alone = item(
         "LONEPDF5",
@@ -1559,7 +1560,7 @@ async fn a_read_that_stops_part_way_loses_nothing() {
     stops.extend([Stop::Dropped(3), Stop::Dropped(4), Stop::Database]);
     for release in [Release::Seven, Release::Ten] {
         for stop in &stops {
-            let (_tmp, engine) = engine().await;
+            let (_tmp, engine) = engine_on_disk().await;
             let (server, zotero) = Zotero::as_release(release).await;
             zotero.put([
                 article(TITLE),
@@ -1663,7 +1664,8 @@ async fn a_read_that_stops_part_way_loses_nothing() {
 #[tokio::test]
 async fn a_change_of_a_quarter_million_items_is_read_over_several_reads() {
     const ITEMS: usize = 250_000;
-    const FIRST: usize = 120_000;
+    // Few enough left by the first read that the third asks for them one by one.
+    const FIRST: usize = 102_000;
     let (_tmp, engine) = engine().await;
     let (server, zotero) = Zotero::start().await;
     let mut items = vec![article(TITLE), attachment(PDF, ARTICLE)];

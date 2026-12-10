@@ -37,12 +37,13 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'binary(search_bench)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# The Zotero read of a quarter of a million items goes through every batch the
-# local API allows, over several reads, in a debug build: 84 s under load on
-# 2026-12-10. A slow run finishes; a hung one is still killed.
+# The Zotero reads of a quarter of a million items page through the library and
+# through what Zotero edited, over several reads, in a debug build: 145 s at a
+# load average of 25 on 2026-12-10. A slow run finishes; a hung one is still
+# killed.
 [[profile.default.overrides]]
 filter = 'binary(zotero) & test(a_change_of_a_quarter_million_items_is_read_over_several_reads)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [profile.ci]
 # Keep going past the first failure — the point of a CI run is the whole
