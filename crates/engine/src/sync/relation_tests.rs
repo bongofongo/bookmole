@@ -184,6 +184,43 @@ async fn a_providers_tie_against_the_readers_arrives_kept_and_not_shown() {
     }
 }
 
+/// One device has Zotero's statement of a pair, the other Crossref's; each arrives where the
+/// other was first, and Zotero's shows on both.
+#[tokio::test]
+async fn zotero_s_tie_shows_over_crossref_s_whichever_arrives_second() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let (chapter, volume) = (item(&a, CHAPTER).await, item(&a, VOLUME).await);
+    exchange((&ra, &a), (&rb, &b)).await;
+    sqlx::query(
+        "INSERT INTO item_relations (book_id, relation, other_id, locator, source, created_at)
+         VALUES (?, 'part-of', ?, '98-118', 'zotero', 0)",
+    )
+    .bind(chapter)
+    .bind(volume)
+    .execute(a.pool())
+    .await
+    .unwrap();
+    b.set_part_of(
+        id_of(&b, CHAPTER).await,
+        id_of(&b, VOLUME).await,
+        None,
+        Some("99"),
+        Source::Crossref,
+    )
+    .await
+    .unwrap();
+    exchange((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        assert_eq!(ties(s).await.len(), 2);
+        let parts = s.parts_of(id_of(s, VOLUME).await).await.unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            (parts[0].source.as_str(), parts[0].locator.as_deref()),
+            ("zotero", Some("98-118"))
+        );
+    }
+}
+
 /// A fold moves the ties of the item that goes to the one that stays, on the device that folds
 /// before anything is exchanged, and on the device the fold arrives at. A tie between the two
 /// is dropped on both, and what each source said of a third item stays that source's.
