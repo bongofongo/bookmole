@@ -29,6 +29,12 @@ pub fn caught_here() -> bool {
     CATCHING.with(|c| c.get() > 0)
 }
 
+/// [`catch`], for a frontend's tests of its own hook.
+#[cfg(any(test, feature = "internals"))]
+pub fn catch_for_tests<R>(read: impl FnOnce() -> R) -> std::thread::Result<R> {
+    catch(read)
+}
+
 #[derive(Debug, Clone)]
 pub struct CrashContext {
     pub app: &'static str,
@@ -163,6 +169,40 @@ mod tests {
             log_dir: PathBuf::from("/tmp/rb/logs"),
             log_file: Some(PathBuf::from("/tmp/rb/logs/tui.log")),
         }
+    }
+
+    #[test]
+    fn a_panic_caught_while_reading_a_file_is_logged_and_not_announced() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CAUGHT: AtomicUsize = AtomicUsize::new(0);
+        static UNCAUGHT: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        std::panic::set_hook(Box::new(|info| {
+            match panic_message(info.payload()).as_str() {
+                "a file nobody vouches for" => CAUGHT.fetch_add(1, Ordering::SeqCst),
+                "not read through catch" => UNCAUGHT.fetch_add(1, Ordering::SeqCst),
+                _ => 0,
+            };
+        }));
+        install_hook(CrashContext {
+            app: "bookmole-test",
+            version: "0",
+            log_dir: dir.path().to_path_buf(),
+            log_file: None,
+        });
+        assert!(catch(|| panic!("a file nobody vouches for")).is_err());
+        assert!(!caught_here());
+        let uncaught = std::panic::catch_unwind(|| panic!("not read through catch"));
+        let _ = std::panic::take_hook();
+        assert!(uncaught.is_err());
+        assert_eq!(
+            CAUGHT.load(Ordering::SeqCst),
+            0,
+            "a caught panic went on to the next hook"
+        );
+        assert_eq!(UNCAUGHT.load(Ordering::SeqCst), 1);
+        let log = std::fs::read_to_string(dir.path().join("crash.log")).unwrap();
+        assert!(log.contains("a file nobody vouches for"), "{log}");
     }
 
     #[test]

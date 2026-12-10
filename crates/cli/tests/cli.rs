@@ -1134,6 +1134,57 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
 }
 
 #[test]
+fn a_pdf_too_complex_to_read_is_added_and_both_import_and_highlights_say_why_it_has_no_marks() {
+    let cli = Cli::new().offline();
+    let mut arrays = b"[".to_vec();
+    arrays.extend(std::iter::repeat_n(*b"[]", 1_100_000).flatten());
+    arrays.push(b']');
+    let objects: [&[u8]; 5] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+        b"<< /Title (Notes on Middlemarch) >>",
+        &arrays,
+    ];
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (n, body) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", n + 1).as_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for at in offsets {
+        bytes.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    let path = cli.root.path().join("dense.pdf");
+    std::fs::write(&path, bytes).unwrap();
+
+    let added = cli.run(&["import", path.to_str().unwrap()]);
+    added
+        .has("added #")
+        .has("Notes on Middlemarch")
+        .has("its marks were not read: too complex to read");
+    let id = added.book_id();
+    cli.run(&["highlights", &id])
+        .has("its PDF was not read: too complex to read")
+        .lacks("ko import");
+
+    let plain = cli.pdf("notes.pdf", "Middlemarch, a Study", None);
+    let plain = cli
+        .run(&["import", plain.to_str().unwrap(), "--new"])
+        .lacks("not read")
+        .book_id();
+    cli.run(&["highlights", &plain]).has("ko import");
+}
+
+#[test]
 fn a_chapter_is_said_to_be_a_part_of_a_volume_and_show_lists_both_ways() {
     let cli = Cli::new().offline();
     let add = |name: &str, title: &str| {

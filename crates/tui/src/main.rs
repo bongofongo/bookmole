@@ -927,19 +927,24 @@ fn setup_terminal(meter: perf::Meter) -> Result<(CountedTerminal, render3d::Caps
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
     }
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // A file the engine failed to read is reported and the program goes on.
-        if !bookmole::crash::caught_here() {
-            restore_terminal();
-        }
-        previous(info);
-    }));
+    install_restore_hook(restore_terminal);
     let counted = perf::CountingWriter::new(stdout(), meter, perf::ByteClass::Text);
     let mut terminal = Terminal::new(CrosstermBackend::new(counted))?;
     terminal.hide_cursor()?;
     terminal.clear()?;
     Ok((terminal, caps))
+}
+
+/// Puts the terminal back on a panic, before the hooks installed earlier run; not on one the
+/// engine catches reading a file, after which the program goes on.
+fn install_restore_hook(restore: fn()) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !bookmole::crash::caught_here() {
+            restore();
+        }
+        previous(info);
+    }));
 }
 
 fn restore_terminal() {
@@ -955,6 +960,24 @@ fn restore_terminal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_terminal_is_kept_through_a_panic_the_engine_catches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RESTORED: AtomicUsize = AtomicUsize::new(0);
+        fn restore() {
+            RESTORED.fetch_add(1, Ordering::SeqCst);
+        }
+        std::panic::set_hook(Box::new(|_| {}));
+        install_restore_hook(restore);
+        let caught = bookmole::crash::catch_for_tests(|| panic!("a file nobody vouches for"));
+        assert!(caught.is_err());
+        assert_eq!(RESTORED.load(Ordering::SeqCst), 0);
+        let uncaught = std::panic::catch_unwind(|| panic!("a crash"));
+        let _ = std::panic::take_hook();
+        assert!(uncaught.is_err());
+        assert_eq!(RESTORED.load(Ordering::SeqCst), 1);
+    }
 
     fn summary(mode: &'static str, image_bytes: u64) -> BenchSummary {
         BenchSummary {

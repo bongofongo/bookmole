@@ -35,6 +35,9 @@ const MAX_FILE_CONTENT_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_FONT_BYTES: usize = 256 * 1024;
 const MAX_FILE_FONT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ANNOTATIONS: usize = 20_000;
+/// `/Annots` entries looked at in one file, links and the rest included; past it the scan is
+/// truncated.
+const MAX_ANNOTATION_ENTRIES: usize = 200_000;
 const MAX_QUADS: usize = 256;
 /// Quads per file; without it the per-annotation and per-file annotation caps multiply to millions.
 const MAX_FILE_QUADS: usize = 50_000;
@@ -189,20 +192,13 @@ pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagn
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
-    let meta = std::fs::metadata(path)
-        .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if !meta.is_file() {
-        return Err(unreadable(ErrorClass::Io, "not a file".into()));
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(unreadable(ErrorClass::Other, "too large to read".into()));
-    }
+    let bytes = measured(path)?;
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_STREAM_BYTES),
         ..Default::default()
     };
     // lopdf parses untrusted bytes; a panic inside it becomes a diagnostic.
-    let loaded = crate::crash::catch(|| Document::load_with_options(path, options));
+    let loaded = crate::crash::catch(|| Document::load_mem_with_options(&bytes, options));
     let doc = match loaded {
         Ok(Ok(doc)) => doc,
         Ok(Err(e)) => {
@@ -218,6 +214,42 @@ pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagn
         return Err(Diagnostic::pdf_encrypted(path.to_path_buf()));
     }
     Ok(doc)
+}
+
+/// Why [`load_untrusted`] refuses a file before lopdf parses it, where it does.
+pub(crate) fn refusal(path: &Path) -> Option<Diagnostic> {
+    measured(path).err()
+}
+
+/// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.
+fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
+    let unreadable = |class: ErrorClass, detail: String| {
+        Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
+    };
+    let meta = std::fs::metadata(path)
+        .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
+    if !meta.is_file() {
+        return Err(unreadable(ErrorClass::Io, "not a file".into()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(unreadable(ErrorClass::Other, "too large to read".into()));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(unreadable(ErrorClass::Other, "too large to read".into()));
+    }
+    // A panic inside the measure becomes a diagnostic.
+    match crate::crash::catch(|| crate::pdf_measure::measure(&bytes, MAX_STREAM_BYTES)) {
+        Ok(Ok(())) => Ok(bytes),
+        Ok(Err(crate::pdf_measure::Unmeasured::Encrypted)) => {
+            Err(Diagnostic::pdf_encrypted(path.to_path_buf()))
+        }
+        Ok(Err(crate::pdf_measure::Unmeasured::TooLarge)) => {
+            Err(unreadable(ErrorClass::Other, "too complex to read".into()))
+        }
+        Err(_) => Err(unreadable(ErrorClass::Parse, "malformed PDF".into())),
+    }
 }
 
 pub(crate) struct Budget {
@@ -238,14 +270,89 @@ impl Budget {
     }
 }
 
+/// Takes `n` from `left`; where it holds less, `left` is spent to nothing and the answer is
+/// `false`.
+pub(crate) fn take(left: &mut usize, n: usize) -> bool {
+    if n > *left {
+        *left = 0;
+        false
+    } else {
+        *left -= n;
+        true
+    }
+}
+
+/// Decodes a stream to at most `cap` bytes, charging `left` its bytes as written or as every
+/// filter it names decodes them, whichever is more: a stream that inflates to nothing still
+/// takes its whole length to inflate, and each filter of a chain all it writes, so decoding it
+/// again and again is not free. `None`, decoding nothing, where `left` does not hold its bytes
+/// as written; a decoding that fails is charged what it may have inflated, and one whose
+/// predictor is too wide fails unread.
+pub(crate) fn decode_charged(
+    s: &lopdf::Stream,
+    cap: usize,
+    left: &mut usize,
+) -> Option<lopdf::Result<Vec<u8>>> {
+    let written = s.content.len();
+    let past = |limit: usize| -> Option<lopdf::Result<Vec<u8>>> {
+        Some(Err(
+            lopdf::DecompressError::MemoryLimitExceeded { limit }.into()
+        ))
+    };
+    // A stream with no filter is refused by its length alone, at no cost.
+    if written > cap && s.dict.get(b"Filter").is_err() {
+        return past(cap);
+    }
+    if !take(left, written) {
+        return None;
+    }
+    let room = written.saturating_add(*left);
+    let Some((decoded, inflated)) = crate::pdf_measure::decode_layers(s, cap.min(room), room)
+    else {
+        return past(cap);
+    };
+    take(left, inflated.saturating_sub(written));
+    Some(decoded)
+}
+
+fn annotation_contents(doc: &Document, dict: &Dictionary) -> Option<String> {
+    dict.get(b"Contents")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(string_of)
+        .map(|s| without_controls(&cap_text(&pdf_text(head(s, 2 * MAX_TEXT_BYTES + 3)))))
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn annotation_name(doc: &Document, dict: &Dictionary) -> Option<String> {
+    dict.get(b"NM")
+        .ok()
+        .and_then(|o| deref(doc, o))
+        .and_then(string_of)
+        .filter(|b| b.len() <= MAX_NAME_BYTES)
+        .map(|b| without_controls(&pdf_text(b)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn scan_document(doc: &Document) -> PdfScan {
     let mut scan = PdfScan::default();
     let mut budget = Budget::new();
     let mut fonts = FontCache::default();
     let labels = page_label_ranges(doc);
+    let mut listed = Listed {
+        arrays: HashSet::new(),
+        entries_left: MAX_ANNOTATION_ENTRIES,
+    };
     for (page_no, page_id) in doc.get_pages() {
-        let annots = page_annotations(doc, page_id);
+        let (annots, cut) = page_annotations(doc, page_id, &mut listed);
+        if cut {
+            scan.truncated = true;
+        }
         if annots.is_empty() {
+            if cut {
+                break;
+            }
             continue;
         }
         let page_label = page_label(&labels, page_no);
@@ -296,13 +403,7 @@ fn scan_document(doc: &Document) -> PdfScan {
                 }
                 budget.quads -= quads.len();
             }
-            let contents = dict
-                .get(b"Contents")
-                .ok()
-                .and_then(|o| deref(doc, o))
-                .and_then(string_of)
-                .map(|s| cap_text(&pdf_text(head(s, 2 * MAX_TEXT_BYTES + 3))))
-                .filter(|s| !s.trim().is_empty());
+            let contents = annotation_contents(doc, dict);
             let text = if kind.is_markup() && !quads.is_empty() {
                 let g = glyphs
                     .get_or_insert_with(|| page_glyphs(doc, page_id, &mut fonts, &mut budget));
@@ -323,15 +424,7 @@ fn scan_document(doc: &Document) -> PdfScan {
                 page: page_no,
                 page_label: page_label.clone(),
                 kind,
-                name: dict
-                    .get(b"NM")
-                    .ok()
-                    .and_then(|o| deref(doc, o))
-                    .and_then(string_of)
-                    .filter(|b| b.len() <= MAX_NAME_BYTES)
-                    .map(pdf_text)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
+                name: annotation_name(doc, dict),
                 rect,
                 quads,
                 contents,
@@ -340,7 +433,7 @@ fn scan_document(doc: &Document) -> PdfScan {
                     .ok()
                     .and_then(|o| deref(doc, o))
                     .and_then(string_of)
-                    .map(|b| pdf_date(&pdf_text(head(b, MAX_DATE_BYTES)))),
+                    .and_then(|b| pdf_date(&pdf_text(head(b, MAX_DATE_BYTES)))),
                 color: dict
                     .get(b"C")
                     .ok()
@@ -540,18 +633,39 @@ fn letters(n: i64, a: u8) -> Option<String> {
     Some(std::iter::repeat_n(letter, repeat as usize).collect())
 }
 
-fn page_annotations(doc: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
+/// The `/Annots` arrays one file's scan has walked, and the entries it may still look at.
+struct Listed {
+    /// By address: pages that share one array share its annotations, which are listed with the
+    /// first page that names them.
+    arrays: HashSet<usize>,
+    entries_left: usize,
+}
+
+/// The annotation dictionaries a page lists, and whether [`MAX_ANNOTATION_ENTRIES`] cut them
+/// short.
+fn page_annotations<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    listed: &mut Listed,
+) -> (Vec<&'a Dictionary>, bool) {
     let Ok(page) = doc.get_dictionary(page_id) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(Object::Array(items)) = page.get(b"Annots").ok().and_then(|o| deref(doc, o)) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    items
+    if items.is_empty() || !listed.arrays.insert(items.as_ptr() as usize) {
+        return (Vec::new(), false);
+    }
+    let looked = items.len().min(listed.entries_left);
+    listed.entries_left -= looked;
+    let dicts = items
         .iter()
+        .take(looked)
         .filter_map(|o| deref(doc, o))
         .filter_map(|o| o.as_dict().ok())
-        .collect()
+        .collect();
+    (dicts, looked < items.len())
 }
 
 pub(crate) fn deref<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Object> {
@@ -673,6 +787,25 @@ pub(crate) fn pdf_text(b: &[u8]) -> String {
     b.iter().map(|&c| c as char).collect()
 }
 
+/// What a reader wrote, without the controls a file may put in it: a line break, written in any
+/// of the ways PDF writes one, stays a line break, and a tab a tab.
+fn without_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn cap_text(s: &str) -> String {
     if s.len() <= MAX_TEXT_BYTES {
         return s.to_string();
@@ -700,12 +833,27 @@ fn color_hex(v: &[f64]) -> Option<String> {
     Some(format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b)))
 }
 
-/// `D:YYYYMMDDHHmmSSOHH'mm'` to UTC `YYYY-MM-DD HH:MM:SS`; an unparseable stamp is kept as written.
-fn pdf_date(raw: &str) -> String {
-    parse_pdf_date(raw).unwrap_or_else(|| raw.trim().chars().take(64).collect())
+/// `D:YYYYMMDDHHmmSSOHH'mm'` to UTC `YYYY-MM-DD HH:MM:SS`; a stamp that is not one is kept as
+/// written. One of year 0, or that its zone carries out of years 1 to 9999, is no date.
+fn pdf_date(raw: &str) -> Option<String> {
+    match parse_pdf_date(raw) {
+        Some(at) if at.year() >= 1 && at.year() <= 9999 => Some(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            at.year(),
+            u8::from(at.month()),
+            at.day(),
+            at.hour(),
+            at.minute(),
+            at.second()
+        )),
+        Some(_) => None,
+        None => Some(raw.trim().chars().take(64).collect()),
+    }
 }
 
-fn parse_pdf_date(raw: &str) -> Option<String> {
+/// The stamp's time in UTC; `None` where it is not one. A zone that carries it past what the
+/// calendar holds gives year 0.
+fn parse_pdf_date(raw: &str) -> Option<time::PrimitiveDateTime> {
     let s = raw.trim().strip_prefix("D:").unwrap_or(raw.trim());
     let digits = |from: usize, len: usize, default: i64| -> Option<i64> {
         match s.get(from..from + len) {
@@ -752,19 +900,18 @@ fn parse_pdf_date(raw: &str) -> Option<String> {
             if oh > 23 || om > 59 {
                 return None;
             }
-            // A zone that carries the time past the calendar's ends is no date.
-            at = at.checked_sub(time::Duration::minutes(sign * (oh * 60 + om)))?;
+            match at.checked_sub(time::Duration::minutes(sign * (oh * 60 + om))) {
+                Some(moved) => at = moved,
+                None => {
+                    return time::Date::MIN
+                        .replace_year(0)
+                        .ok()
+                        .map(time::Date::midnight);
+                }
+            }
         }
     }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        at.year(),
-        u8::from(at.month()),
-        at.day(),
-        at.hour(),
-        at.minute(),
-        at.second()
-    ))
+    Some(at)
 }
 
 struct Glyph {
@@ -900,15 +1047,45 @@ impl Reads<'_> {
     }
 }
 
-/// Whether `ch` may stand in a mark's words. A control, a mark that turns text around, a private
-/// code point, a noncharacter and the replacement character say nothing a reader could read, and
-/// a font that gives one for a code is read as giving none.
+/// Whether `ch` may stand in a mark's words. A control, a format character (which shows nothing,
+/// or turns text around), the grapheme joiner, a private code point, a noncharacter and the
+/// replacement character say nothing a reader could read, and a font that gives one for a code
+/// is read as giving none.
 fn readable_char(ch: char) -> bool {
     let c = u32::from(ch);
     !(ch.is_control()
-        || matches!(c, 0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069)
+        || is_format(c)
+        || c == 0x034F
         || matches!(c, 0xE000..=0xF8FF | 0xF_0000..=0x10_FFFF | 0xFDD0..=0xFDEF | 0xFFFD)
         || c & 0xFFFE == 0xFFFE)
+}
+
+/// Unicode's format characters, general category `Cf`.
+fn is_format(c: u32) -> bool {
+    matches!(
+        c,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x1_10BD
+            | 0x1_10CD
+            | 0x1_3430..=0x1_343F
+            | 0x1_BCA0..=0x1_BCA3
+            | 0x1_D173..=0x1_D17A
+            | 0xE_0001
+            | 0xE_0020..=0xE_007F
+    )
 }
 
 struct FontInfo<'a> {
@@ -1500,29 +1677,31 @@ pub(crate) fn probed_encoding<'a>(
         streams.push(s);
     }
     let mut largest = 0usize;
+    let mut again = 0usize;
     let mut unsafe_map = false;
     for s in streams {
-        let limit = MAX_FONT_BYTES.min(budget.font_bytes);
-        match s.decompressed_content_with_limit(limit) {
-            Ok(bytes) => {
-                budget.font_bytes -= bytes.len().min(budget.font_bytes);
+        match decode_charged(s, MAX_FONT_BYTES, &mut budget.font_bytes) {
+            Some(Ok(bytes)) => {
                 largest = largest.max(bytes.len());
+                again = again.max(bytes.len().max(s.content.len()));
                 unsafe_map |= !cmap_ranges_are_sound(&bytes);
             }
-            Err(_) => {
-                budget.font_bytes -= limit;
-                return Err(Refused);
-            }
+            _ => return Err(Refused),
         }
     }
     // lopdf decodes one probed stream again, so charge that too: nothing it inflates escapes the file
     // total.
-    if largest > budget.font_bytes {
-        budget.font_bytes = 0;
+    if !take(&mut budget.font_bytes, again) {
         return Err(Refused);
     }
-    budget.font_bytes -= largest;
     if unsafe_map {
+        return Ok(None);
+    }
+    // lopdf reads every entry of a `/Differences`, for every font that names it.
+    if let Some(Object::Dictionary(encoding)) = encoding_entry
+        && let Ok(Object::Array(differences)) = encoding.get(b"Differences")
+        && differences.len() > MAX_DIFFERENCES
+    {
         return Ok(None);
     }
     let encoding = dict.get_font_encoding_with_limit(doc, largest).ok();
@@ -1684,7 +1863,8 @@ pub(crate) trait TextSink<'a> {
     fn done(&mut self, operations: usize) -> bool;
 }
 
-/// Resource dictionaries a page takes from the page tree above it that are looked in.
+/// Nodes of the page tree, the page and those above it, whose resource dictionaries are looked
+/// in. lopdf's own walk up `/Parent` recurses, so a long chain would overflow the stack.
 const MAX_INHERITED_RESOURCES: usize = 32;
 
 /// Where a content stream finds what it names: the resource dictionaries it may look in, the
@@ -1695,16 +1875,26 @@ pub(crate) struct Resources<'a> {
 }
 
 impl<'a> Resources<'a> {
+    /// The page's own resources, then those of the nodes above it, walked up `/Parent` no
+    /// further than [`MAX_INHERITED_RESOURCES`] steps, which also ends a chain that loops.
     pub(crate) fn of_page(doc: &'a Document, page_id: ObjectId) -> Resources<'a> {
-        let mut dicts = Vec::new();
-        if let Ok((own, inherited)) = doc.get_page_resources(page_id) {
-            dicts.extend(own);
-            dicts.extend(
-                inherited
-                    .into_iter()
-                    .take(MAX_INHERITED_RESOURCES)
-                    .filter_map(|id| doc.get_dictionary(id).ok()),
-            );
+        let mut dicts: Vec<&'a Dictionary> = Vec::new();
+        let mut node = doc.get_dictionary(page_id).ok();
+        for _ in 0..MAX_INHERITED_RESOURCES {
+            let Some(at) = node else {
+                break;
+            };
+            let own = at.get(b"Resources").ok().and_then(|o| deref(doc, o));
+            if let Some(d) = own.and_then(|o| o.as_dict().ok())
+                && !dicts.iter().any(|seen| std::ptr::eq(*seen, d))
+            {
+                dicts.push(d);
+            }
+            node = at
+                .get(b"Parent")
+                .ok()
+                .and_then(|o| deref(doc, o))
+                .and_then(|o| o.as_dict().ok());
         }
         Resources { dicts }
     }
@@ -1741,12 +1931,9 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
     budget: &mut Budget,
     sink: &mut S,
 ) -> bool {
-    let limit = MAX_PAGE_CONTENT_BYTES.min(budget.content_bytes);
-    let Ok(bytes) = doc.get_page_content_with_limit(page_id, limit) else {
-        budget.content_bytes -= limit;
+    let Some(bytes) = page_content(doc, page_id, budget) else {
         return false;
     };
-    budget.content_bytes -= bytes.len().min(budget.content_bytes);
     let res = Resources::of_page(doc, page_id);
     let mut reader = ContentReader {
         doc,
@@ -1754,6 +1941,7 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
         sink,
         operations: 0,
         forms: 0,
+        spent: false,
         page_bytes: MAX_PAGE_TOTAL_CONTENT_BYTES.saturating_sub(bytes.len()),
         gs: Gs {
             ctm: Mat::ID,
@@ -1772,6 +1960,42 @@ pub(crate) fn read_page_text<'a, S: TextSink<'a>>(
     true
 }
 
+/// A page's content streams decoded and joined, as lopdf joins them, within
+/// [`MAX_PAGE_CONTENT_BYTES`]. Each stream is charged as [`decode_charged`] charges it and
+/// [`FORM_DRAW_BYTES`] besides, so a page listing one stream many times costs each listing.
+/// `None` where the page's content is past its cap or the file's budget.
+fn page_content(doc: &Document, page_id: ObjectId, budget: &mut Budget) -> Option<Vec<u8>> {
+    let page = doc.get_dictionary(page_id).ok()?;
+    let Some(contents) = page.get(b"Contents").ok().and_then(|o| deref(doc, o)) else {
+        return Some(Vec::new());
+    };
+    let listed = match contents {
+        Object::Array(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let mut out = Vec::new();
+    for item in listed {
+        if !take(&mut budget.content_bytes, FORM_DRAW_BYTES) {
+            return None;
+        }
+        let Some(Object::Stream(s)) = deref(doc, item) else {
+            continue;
+        };
+        let room = MAX_PAGE_CONTENT_BYTES.saturating_sub(out.len());
+        match decode_charged(s, room, &mut budget.content_bytes)? {
+            Ok(bytes) => out.extend_from_slice(&bytes),
+            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                ..
+            })) => return None,
+            // As lopdf reads it: a stream whose filter cannot be undone is taken as written.
+            Err(_) if s.content.len() <= room => out.extend_from_slice(&s.content),
+            Err(_) => return None,
+        }
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
 struct ContentReader<'a, 'c, S> {
     doc: &'a Document,
     budget: &'c mut Budget,
@@ -1779,6 +2003,8 @@ struct ContentReader<'a, 'c, S> {
     /// Operations read on this page, across its forms.
     operations: usize,
     forms: usize,
+    /// The file's budget ran out on this page: nothing further is read.
+    spent: bool,
     /// What the page may still inflate for its forms.
     page_bytes: usize,
     gs: Gs,
@@ -1826,28 +2052,32 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
         self.forms += 1;
         // Every drawing is charged, whatever it inflates. Once the file has nothing left to
         // charge, nothing further on this page or after it is read.
-        if self.budget.content_bytes < FORM_DRAW_BYTES {
-            self.budget.content_bytes = 0;
-            self.sink.lost();
+        if !take(&mut self.budget.content_bytes, FORM_DRAW_BYTES) {
+            self.spend();
             return;
         }
-        self.budget.content_bytes -= FORM_DRAW_BYTES;
         self.page_bytes = self.page_bytes.saturating_sub(FORM_DRAW_BYTES);
-        let limit = MAX_PAGE_CONTENT_BYTES
-            .min(self.budget.content_bytes)
-            .min(self.page_bytes);
-        if depth >= MAX_FORM_DEPTH || self.forms > MAX_PAGE_FORMS || limit == 0 {
+        let room = MAX_PAGE_CONTENT_BYTES.min(self.page_bytes);
+        if depth >= MAX_FORM_DEPTH || self.forms > MAX_PAGE_FORMS || room == 0 {
             self.sink.form_unread(form_area(self.doc, stream, placed));
             return;
         }
-        let Ok(bytes) = stream.get_plain_content_with_limit(limit) else {
-            self.budget.content_bytes -= limit;
-            self.page_bytes -= limit;
-            self.sink.form_unread(form_area(self.doc, stream, placed));
-            return;
+        let before = self.budget.content_bytes;
+        let decoded = decode_charged(stream, room, &mut self.budget.content_bytes);
+        self.page_bytes = self
+            .page_bytes
+            .saturating_sub(before - self.budget.content_bytes);
+        let bytes = match decoded {
+            Some(Ok(bytes)) => bytes,
+            None => {
+                self.spend();
+                return;
+            }
+            Some(Err(_)) => {
+                self.sink.form_unread(form_area(self.doc, stream, placed));
+                return;
+            }
         };
-        self.budget.content_bytes -= bytes.len().min(self.budget.content_bytes);
-        self.page_bytes -= bytes.len().min(self.page_bytes);
         let own = stream
             .dict
             .get(b"Resources")
@@ -1866,7 +2096,8 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
         // A stream's `Q` restores only what the stream itself saved.
         let floor = self.stack.len();
         let mut ops = ContentOps::new(bytes);
-        while ops.advance() {
+        // Reading ahead of an inline image's end is charged to the file's content bytes.
+        while !self.spent && ops.advance_within(&mut self.budget.content_bytes) {
             self.operations += 1;
             if self.sink.done(self.operations) {
                 break;
@@ -1972,7 +2203,18 @@ impl<'a, S: TextSink<'a>> ContentReader<'a, '_, S> {
         }
         if ops.incomplete {
             self.sink.lost();
+            if self.budget.content_bytes == 0 {
+                self.spend();
+            }
         }
+    }
+
+    /// The file's budget ran out: what the page shows from here on is not read, and neither is
+    /// anything after it.
+    fn spend(&mut self) {
+        self.budget.content_bytes = 0;
+        self.spent = true;
+        self.sink.lost();
     }
 }
 
@@ -2924,18 +3166,33 @@ mod tests {
 
     #[test]
     fn dates_are_normalised_to_utc_or_kept_as_written() {
-        assert_eq!(pdf_date("D:20260105211408+01'00'"), "2026-01-05 20:14:08");
-        assert_eq!(pdf_date("D:20260105211408-05'30'"), "2026-01-06 02:44:08");
-        assert_eq!(pdf_date("D:20260105211408Z"), "2026-01-05 21:14:08");
-        assert_eq!(pdf_date("D:2026"), "2026-01-01 00:00:00");
-        assert_eq!(pdf_date("last tuesday"), "last tuesday");
-        assert_eq!(pdf_date("D:20261399"), "D:20261399");
-        // A zone that carries the time past the calendar's end is kept as written.
+        let date = |raw: &str| pdf_date(raw).unwrap_or_default();
+        assert_eq!(date("D:20260105211408+01'00'"), "2026-01-05 20:14:08");
+        assert_eq!(date("D:20260105211408-05'30'"), "2026-01-06 02:44:08");
+        assert_eq!(date("D:20260105211408Z"), "2026-01-05 21:14:08");
+        assert_eq!(date("D:2026"), "2026-01-01 00:00:00");
+        assert_eq!(date("D:00010101000000-01'00'"), "0001-01-01 01:00:00");
+        assert_eq!(date("last tuesday"), "last tuesday");
+        assert_eq!(date("D:20261399"), "D:20261399");
+        // Year 0, and a zone that carries the time out of the calendar's years, are no date.
+        for raw in [
+            "D:0000",
+            "D:00000101000000Z",
+            "D:00000101000000+23'59'",
+            "D:00010101000000+00'01'",
+            "D:99991231235959-23'59'",
+        ] {
+            assert_eq!(pdf_date(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn notes_and_names_keep_their_lines_and_lose_other_controls() {
         assert_eq!(
-            pdf_date("D:99991231235959-23'59'"),
-            "D:99991231235959-23'59'"
+            without_controls("\u{1b}[31mred\u{1b}[0m \u{0}nul\r\nnext\rline\ttab\u{85}"),
+            "[31mred[0m nul\nnext\nline\ttab"
         );
-        assert!(!pdf_date("D:00000101000000+23'59'").is_empty());
+        assert_eq!(without_controls("Middlemarch"), "Middlemarch");
     }
 
     #[test]
@@ -3349,7 +3606,7 @@ mod tests {
 
     /// A character that says nothing a reader could read is no character of a mark's words.
     #[test]
-    fn controls_turns_and_private_characters_are_not_words() {
+    fn controls_formats_and_private_characters_are_not_words() {
         for ch in [
             '\0',
             '\u{7}',
@@ -3366,10 +3623,21 @@ mod tests {
             '\u{1FFFF}',
             '\u{10FFFD}',
             '\u{FFFD}',
+            '\u{AD}',
+            '\u{34F}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{FFF9}',
+            '\u{1D173}',
+            '\u{E0001}',
+            '\u{E0041}',
         ] {
             assert!(!readable_char(ch), "{:X}", u32::from(ch));
         }
-        for ch in ['a', ' ', 'é', 'Д', 'ﬁ', '∞', '\u{200B}', '\u{1D400}'] {
+        for ch in ['a', ' ', 'é', 'Д', 'ﬁ', '∞', '\u{2010}', '\u{1D400}'] {
             assert!(readable_char(ch), "{:X}", u32::from(ch));
         }
     }

@@ -13,8 +13,8 @@ const MAX_NESTING: usize = 8;
 const MAX_EI_LOOKAHEAD_BYTES: usize = 1024;
 /// Operations read past it to the same end.
 const MAX_EI_LOOKAHEAD_OPS: usize = 16;
-/// Bytes read ahead of possible ends of inline images in one stream, all told; past it the rest
-/// of the stream is not read.
+/// Bytes read ahead of possible ends of inline images in one stream read by
+/// [`ContentOps::advance`], all told; past it the rest of the stream is not read.
 const MAX_EI_LOOKAHEAD_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Every operator a content stream may hold outside an inline image.
@@ -41,7 +41,7 @@ pub(crate) struct ContentOps<'b> {
     pub(crate) incomplete: bool,
     /// Reading ahead of an inline image's end: an inline image met here is not entered.
     lookahead: bool,
-    /// What is left of [`MAX_EI_LOOKAHEAD_TOTAL_BYTES`].
+    /// What may still be read ahead of possible ends of inline images.
     lookahead_left: usize,
 }
 
@@ -412,6 +412,15 @@ impl<'b> ContentOps<'b> {
             }
         }
         (follows, ops.at.max(1))
+    }
+
+    /// [`ContentOps::advance`], reading ahead of inline images' ends no more than `allowance`
+    /// bytes and taking from it what was read.
+    pub(crate) fn advance_within(&mut self, allowance: &mut usize) -> bool {
+        self.lookahead_left = *allowance;
+        let more = self.advance();
+        *allowance = self.lookahead_left;
+        more
     }
 
     /// Moves to the next operation; `false` at the end of the stream.

@@ -47,6 +47,7 @@ pub mod notes;
 pub mod partial_md5;
 pub mod pdf;
 mod pdf_content;
+mod pdf_measure;
 pub mod plugin;
 pub mod preview;
 pub mod progress;
@@ -2006,6 +2007,18 @@ impl Engine {
 
     pub async fn book_files(&self, book_id: i64) -> Result<Vec<BookFile>> {
         self.storage.book_files(book_id).await
+    }
+
+    /// Why the marks of the book's PDF cannot be read, where they cannot: what reading it would
+    /// find before it parses the file, found again without parsing it. `None` with no PDF at
+    /// hand.
+    pub async fn pdf_marks_unread(&self, book_id: i64) -> Result<Option<Diagnostic>> {
+        let Some(file) = self.readable_file(book_id, |f| f == "pdf").await? else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || preview::refusal(&file.path))
+            .await
+            .map_err(|e| EngineError::Other(format!("pdf check task: {e}")))
     }
 
     /// Chapter list of the first epub this book owns, read from the file, not stored.
