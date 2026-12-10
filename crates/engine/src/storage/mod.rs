@@ -75,7 +75,7 @@ pub use imported_highlights::imported_identity_hash;
 pub use item_fields::{
     ItemField, ItemSuggestion, MAX_FIELD_NAME_LEN, MAX_FIELD_VALUE_LEN, MAX_SUGGESTION_LEN,
 };
-pub use item_relations::{ItemPart, MAX_LOCATOR_LEN, PART_OF};
+pub use item_relations::{HiddenTie, ItemPart, MAX_LOCATOR_LEN, PART_OF};
 pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub(crate) use note_files::{Looked, NoteFileRecord, NoteToWrite, note_bodies_contested};

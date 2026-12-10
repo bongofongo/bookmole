@@ -374,6 +374,12 @@ pub async fn part(
             "#{book_id} is in Recently deleted; `bookmole restore {book_id}` brings it back, \
              then say this again"
         ),
+        Err(bookmole::EngineError::TiedThroughHidden(tie)) => bail!(
+            "{tie}\n`bookmole show` does not list it; \
+             `bookmole part {} --of {} --remove` takes it back",
+            tie.part,
+            tie.whole
+        ),
         // What is left once the input is checked: `whole` is already a part of `part`.
         Err(bookmole::EngineError::InvalidInput(said)) => bail!(
             "{said}\n`bookmole show {whole_id}` lists what #{whole_id} is a part of; \

@@ -7,12 +7,16 @@
 //! with a row of their own under `not-part-of`, which hides every provider's row for the pair
 //! and never the reader's own.
 //!
+//! The reader's word also stands over a provider's tie that would close a ring with the reader's
+//! ties: the provider's row is kept as stated and not shown.
+//!
 //! The table cannot hold what the engine promises of parts, since two devices write it apart: no
 //! item is a part of itself, and no walk from a part to its wholes comes back round. Writes
 //! refuse both; reads never follow a tie twice.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use sqlx::{Row, SqliteConnection};
 
@@ -43,6 +47,34 @@ pub struct ItemPart {
     pub source: String,
     /// Unix seconds, when this source first said so.
     pub created_at: i64,
+}
+
+/// A provider's tie that is not shown, since it closes a ring with the reader's ties, and that a
+/// tie the reader asked for would close a ring through. Nothing lists it; the reader taking it
+/// back lets the asked tie be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenTie {
+    /// The part, as the provider states it.
+    pub part: i64,
+    /// Its title, or `untitled`.
+    pub part_title: String,
+    /// The whole, as the provider states it.
+    pub whole: i64,
+    /// Its title, or `untitled`.
+    pub whole_title: String,
+    /// The provider whose statement it is: of several, the one whose name sorts first.
+    pub provider: String,
+}
+
+impl fmt::Display for HiddenTie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "that would close a ring through a tie {} states, which is not shown: book id {} \
+             ({}) as a part of book id {} ({}). Taking that tie back lets this one be made",
+            self.provider, self.part, self.part_title, self.whole, self.whole_title
+        )
+    }
 }
 
 fn clean_locator(locator: Option<&str>) -> Result<Option<&str>> {
@@ -248,6 +280,15 @@ enum Walk {
     TooFar,
 }
 
+/// Which ties a walk follows.
+#[derive(Debug, Clone, Copy)]
+enum Ties {
+    /// Every tie that stands: the reader's, and those of providers the reader has not taken back.
+    Standing,
+    /// Those of providers alone.
+    Providers,
+}
+
 impl Storage {
     /// `source` says `part` is a part of `whole`, at `position` among its parts and at `locator`
     /// in it, where known: its own statement, beside any other source's. Said by the reader, it
@@ -255,8 +296,13 @@ impl Storage {
     /// saying again what the source already says writes nothing.
     ///
     /// Refuses an item as a part of itself, and a new tie that would make `whole` a part,
-    /// however far down, of `part`. A pair already tied is not walked, so what is said of it
+    /// however far down, of `part`. A pair already shown is not walked, so what is said of it
     /// can be changed even inside a ring that arrived from two devices.
+    ///
+    /// A provider's statement is refused only where providers' ties alone would make `whole` a
+    /// part of `part`, and a provider's run skips that statement and goes on. Where the ring
+    /// would pass through the reader's ties, or the reader took the pair back, the statement is
+    /// written as stated and not shown.
     pub async fn set_part_of(
         &self,
         part: i64,
@@ -284,31 +330,58 @@ impl Storage {
                 return Err(EngineError::NotFound(format!("book id {id}")));
             }
         }
-        let tied: Option<i64> = sqlx::query_scalar(&format!(
-            "SELECT 1 FROM item_relations r WHERE r.book_id = ? AND r.other_id = ? AND {STANDS}"
-        ))
+        let said: Vec<(String, String)> = sqlx::query_as(
+            "SELECT relation, source FROM item_relations WHERE book_id = ? AND other_id = ?",
+        )
         .bind(part)
         .bind(whole)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if tied.is_none() {
-            match reaches(&mut tx, whole, part).await? {
+        let has = |relation: &str, readers: bool| {
+            said.iter()
+                .any(|(r, s)| r == relation && (s == USER) == readers)
+        };
+        let by_reader = source.as_str() == USER;
+        let taken_back = has(NOT_PART_OF, true);
+        let walk = if by_reader {
+            let shown = has(PART_OF, true)
+                || (has(PART_OF, false)
+                    && !taken_back
+                    && closing(&mut tx, whole, &[part]).await?.is_empty());
+            !shown
+        } else {
+            !(has(PART_OF, true) || has(PART_OF, false) || taken_back)
+        };
+        if walk {
+            let ring = || {
+                EngineError::InvalidInput(
+                    "that would make each of the two a part of the other".into(),
+                )
+            };
+            let far = || {
+                EngineError::InvalidInput(format!(
+                    "the second item is a part of more than {MAX_WALK} items, one inside \
+                     another, which is further than a new part is checked"
+                ))
+            };
+            match reaches(&mut tx, whole, part, Ties::Standing).await? {
                 Walk::Apart => {}
-                Walk::Reaches => {
-                    return Err(EngineError::InvalidInput(
-                        "that would make each of the two a part of the other".into(),
-                    ));
+                Walk::TooFar => return Err(far()),
+                Walk::Reaches if by_reader => {
+                    return Err(match hidden_on_the_way(&mut tx, whole, part).await? {
+                        Some(tie) => EngineError::TiedThroughHidden(tie),
+                        None => ring(),
+                    });
                 }
-                Walk::TooFar => {
-                    return Err(EngineError::InvalidInput(format!(
-                        "the second item is a part of more than {MAX_WALK} items, one inside \
-                         another, which is further than a new part is checked"
-                    )));
-                }
+                Walk::Reaches => match reaches(&mut tx, whole, part, Ties::Providers).await? {
+                    Walk::Apart => {}
+                    Walk::Reaches => return Err(ring()),
+                    Walk::TooFar => return Err(far()),
+                },
             }
         }
         let mut written = 0;
-        if source.as_str() == USER {
+        if by_reader {
             written += sqlx::query(
                 "DELETE FROM item_relations
                   WHERE book_id = ? AND relation = ? AND other_id = ? AND source = ?",
@@ -402,7 +475,16 @@ impl Storage {
         .bind(whole)
         .fetch_all(&mut *conn)
         .await?;
-        let rows = rows.iter().map(Listed::read).collect::<Result<_>>()?;
+        let mut rows: Vec<Listed> = rows.iter().map(Listed::read).collect::<Result<_>>()?;
+        let theirs: Vec<i64> = rows
+            .iter()
+            .filter(|l| l.part.source != USER)
+            .map(|l| l.part.book_id)
+            .collect();
+        if !theirs.is_empty() {
+            let closing = closing(&mut conn, whole, &theirs).await?;
+            rows.retain(|l| l.part.source == USER || !closing.contains(&l.part.book_id));
+        }
         in_order(&mut conn, rows, Listed::by_place).await
     }
 
@@ -419,36 +501,143 @@ impl Storage {
         .bind(part)
         .fetch_all(&mut *conn)
         .await?;
-        let rows = rows.iter().map(Listed::read).collect::<Result<_>>()?;
-        in_order(&mut conn, rows, Listed::by_title).await
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let row = Listed::read(row)?;
+            if row.part.source == USER
+                || closing(&mut conn, row.part.book_id, &[part])
+                    .await?
+                    .is_empty()
+            {
+                kept.push(row);
+            }
+        }
+        in_order(&mut conn, kept, Listed::by_title).await
     }
+}
+
+/// The items met walking up from `from` through the items it is a part of, `from` among them,
+/// each once however the ties run; `None` where that is more than [`MAX_WALK`]. Which items are
+/// met, and whether there are too many, is the same on every device that holds the same rows.
+async fn walked(
+    conn: &mut SqliteConnection,
+    from: i64,
+    ties: Ties,
+) -> Result<Option<HashSet<i64>>> {
+    let whose = match ties {
+        Ties::Standing => "",
+        Ties::Providers => "AND r.source != 'user'",
+    };
+    let met: Vec<i64> = sqlx::query_scalar(&format!(
+        "WITH RECURSIVE met(id) AS (
+             SELECT ?1
+             UNION
+             SELECT r.other_id FROM item_relations r JOIN met ON r.book_id = met.id
+              WHERE {STANDS} {whose}
+             LIMIT ?2)
+         SELECT id FROM met"
+    ))
+    .bind(from)
+    .bind(MAX_WALK as i64 + 1)
+    .fetch_all(conn)
+    .await?;
+    Ok((met.len() <= MAX_WALK).then(|| met.into_iter().collect()))
 }
 
 /// Whether a walk from `from` up through the items it is a part of comes to `to`. Ties the
 /// reader took back are not walked.
-async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<Walk> {
+async fn reaches(conn: &mut SqliteConnection, from: i64, to: i64, ties: Ties) -> Result<Walk> {
+    Ok(match walked(conn, from, ties).await? {
+        None => Walk::TooFar,
+        Some(met) if met.contains(&to) => Walk::Reaches,
+        Some(_) => Walk::Apart,
+    })
+}
+
+/// Of `parts`, those whose providers' tie to `whole` closes a ring with the reader's ties: a walk
+/// up from `whole` comes to the part, and not through providers' ties alone. The reader's word
+/// stands over such a tie, so it is kept and not shown. A ring among providers' ties alone,
+/// refused where it is written, shows where it arrives; so does any tie where the walk meets more
+/// than [`MAX_WALK`] items.
+async fn closing(conn: &mut SqliteConnection, whole: i64, parts: &[i64]) -> Result<HashSet<i64>> {
+    let Some(met) = walked(conn, whole, Ties::Standing).await? else {
+        return Ok(HashSet::new());
+    };
+    let ringed: Vec<i64> = parts.iter().copied().filter(|p| met.contains(p)).collect();
+    if ringed.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let Some(by_providers) = walked(conn, whole, Ties::Providers).await? else {
+        return Ok(HashSet::new());
+    };
+    Ok(ringed
+        .into_iter()
+        .filter(|p| !by_providers.contains(p))
+        .collect())
+}
+
+/// The provider's tie, not shown, met first on a way up from `from` to `to` through the ties that
+/// stand, where a pair the reader ties is gone up by the reader's tie.
+async fn hidden_on_the_way(
+    conn: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+) -> Result<Option<HiddenTie>> {
+    // Each item met, with the item below it on the way and whose tie joins the two.
+    let mut came: HashMap<i64, (i64, String)> = HashMap::new();
     let mut seen = HashSet::from([from]);
-    let mut next = vec![from];
-    while let Some(at) = next.pop() {
-        let wholes: Vec<i64> = sqlx::query_scalar(&format!(
-            "SELECT DISTINCT r.other_id FROM item_relations r WHERE r.book_id = ? AND {STANDS}"
+    let mut next = VecDeque::from([from]);
+    'walk: while let Some(at) = next.pop_front() {
+        let wholes: Vec<(i64, String)> = sqlx::query_as(&format!(
+            "SELECT r.other_id, r.source FROM item_relations r WHERE r.book_id = ? AND {STANDS}
+              ORDER BY r.other_id, r.source != 'user', r.source"
         ))
         .bind(at)
         .fetch_all(&mut *conn)
         .await?;
-        for whole in wholes {
+        for (whole, source) in wholes {
+            if !seen.insert(whole) {
+                continue;
+            }
+            if seen.len() > MAX_WALK {
+                return Ok(None);
+            }
+            came.insert(whole, (at, source));
             if whole == to {
-                return Ok(Walk::Reaches);
+                break 'walk;
             }
-            if seen.insert(whole) {
-                if seen.len() > MAX_WALK {
-                    return Ok(Walk::TooFar);
-                }
-                next.push(whole);
-            }
+            next.push_back(whole);
         }
     }
-    Ok(Walk::Apart)
+    let mut way = Vec::new();
+    let mut at = to;
+    for _ in 0..MAX_WALK {
+        let Some((below, source)) = came.remove(&at) else {
+            break;
+        };
+        way.push((below, at, source));
+        at = below;
+    }
+    for (part, whole, source) in way.into_iter().rev() {
+        if source != USER && !closing(conn, whole, &[part]).await?.is_empty() {
+            return Ok(Some(HiddenTie {
+                part,
+                part_title: title_of(conn, part).await?,
+                whole,
+                whole_title: title_of(conn, whole).await?,
+                provider: source,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+async fn title_of(conn: &mut SqliteConnection, id: i64) -> Result<String> {
+    let title: Option<Option<String>> = sqlx::query_scalar("SELECT title FROM books WHERE id = ?")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(title.flatten().unwrap_or_else(|| "untitled".to_owned()))
 }
 
 /// Removes every tie of an item to itself. A fold makes one of a tie between the two items it
@@ -870,6 +1059,206 @@ mod tests {
         let parts = shown().await;
         assert_eq!(ids(&parts), [other]);
         assert_eq!(parts[0].source, "crossref");
+    }
+
+    /// The reader took back a provider's tie and tied the two the other way round. The provider
+    /// saying its tie again is written as said, not shown, and never refused.
+    #[tokio::test]
+    async fn a_provider_saying_again_a_tie_the_reader_turned_round_is_kept_and_not_shown() {
+        let s = library().await;
+        let scenes = item(&s, "Scenes of Clerical Life").await;
+        let janet = item(&s, "Janet's Repentance").await;
+        let provider = |pages| s.set_part_of(scenes, janet, None, Some(pages), Source::Crossref);
+        assert!(provider("1-2").await.unwrap());
+        assert!(s.remove_part_of(scenes, janet).await.unwrap());
+        part(&s, janet, scenes).await;
+
+        assert!(!provider("1-2").await.unwrap());
+        assert!(provider("1-3").await.unwrap());
+        let kept: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT book_id, other_id, locator FROM item_relations WHERE source = 'crossref'",
+        )
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(kept, [(scenes, janet, Some("1-3".to_owned()))]);
+        assert_eq!(ids(&s.parts_of(scenes).await.unwrap()), [janet]);
+        assert_eq!(ids(&s.wholes_of(janet).await.unwrap()), [scenes]);
+        assert!(s.parts_of(janet).await.unwrap().is_empty());
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+        assert!(!s.remove_part_of(scenes, janet).await.unwrap());
+    }
+
+    /// A provider's tie that would close a ring with the reader's ties is written and not shown
+    /// while the reader's stand, and shows once they are gone. A provider's tie that shows is
+    /// turned round by the reader only by taking it back first, as before.
+    #[tokio::test]
+    async fn a_providers_tie_closing_a_ring_with_the_readers_is_kept_and_not_shown() {
+        let s = library().await;
+        let scenes = item(&s, "Scenes of Clerical Life").await;
+        let janet = item(&s, "Janet's Repentance").await;
+        let chapter = item(&s, "Chapter 1").await;
+        let refused = |p, w| {
+            let s = &s;
+            async move {
+                matches!(
+                    s.set_part_of(p, w, None, None, Source::User).await,
+                    Err(EngineError::InvalidInput(_))
+                )
+            }
+        };
+        part(&s, chapter, janet).await;
+        part(&s, janet, scenes).await;
+        assert!(
+            s.set_part_of(scenes, chapter, None, None, Source::Crossref)
+                .await
+                .unwrap()
+        );
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+        assert!(s.parts_of(chapter).await.unwrap().is_empty());
+        assert!(
+            refused(scenes, chapter).await,
+            "the reader's own ties would close the ring"
+        );
+
+        assert!(s.remove_part_of(janet, scenes).await.unwrap());
+        assert_eq!(ids(&s.wholes_of(scenes).await.unwrap()), [chapter]);
+        assert_eq!(ids(&s.parts_of(chapter).await.unwrap()), [scenes]);
+        assert!(refused(janet, scenes).await);
+        assert!(s.remove_part_of(scenes, chapter).await.unwrap());
+        part(&s, janet, scenes).await;
+        assert!(
+            !s.set_part_of(scenes, chapter, None, None, Source::Crossref)
+                .await
+                .unwrap()
+        );
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+
+        // Another provider's tie against the reader's word is hidden too.
+        assert!(
+            s.set_part_of(scenes, janet, None, None, Source::OpenLibrary)
+                .await
+                .unwrap()
+        );
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+    }
+
+    /// Two providers' ties that close a ring with one of the reader's are both hidden, the one
+    /// written first too: nothing says which provider is wrong.
+    #[tokio::test]
+    async fn every_providers_tie_in_a_ring_with_the_readers_is_hidden() {
+        let s = library().await;
+        let scenes = item(&s, "Scenes of Clerical Life").await;
+        let janet = item(&s, "Janet's Repentance").await;
+        let chapter = item(&s, "Chapter 1").await;
+        part(&s, chapter, janet).await;
+        s.set_part_of(janet, scenes, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        assert_eq!(ids(&s.wholes_of(janet).await.unwrap()), [scenes]);
+        assert!(
+            s.set_part_of(scenes, chapter, None, None, Source::OpenLibrary)
+                .await
+                .unwrap()
+        );
+        assert!(s.wholes_of(janet).await.unwrap().is_empty());
+        assert!(s.parts_of(scenes).await.unwrap().is_empty());
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+        assert_eq!(ids(&s.wholes_of(chapter).await.unwrap()), [janet]);
+
+        assert!(s.remove_part_of(chapter, janet).await.unwrap());
+        assert_eq!(ids(&s.wholes_of(janet).await.unwrap()), [scenes]);
+        assert_eq!(ids(&s.wholes_of(scenes).await.unwrap()), [chapter]);
+    }
+
+    /// A ring among providers' ties alone is refused where it is written, whichever provider
+    /// writes the tie that would close it, and nothing of it is written. A tie the reader took
+    /// back is no part of a ring.
+    #[tokio::test]
+    async fn a_ring_among_providers_ties_alone_is_refused() {
+        let s = library().await;
+        let scenes = item(&s, "Scenes of Clerical Life").await;
+        let janet = item(&s, "Janet's Repentance").await;
+        let chapter = item(&s, "Chapter 1").await;
+        s.set_part_of(chapter, janet, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        s.set_part_of(janet, scenes, None, None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        for source in [Source::Crossref, Source::OpenLibrary, Source::Arxiv] {
+            for (p, w) in [(scenes, chapter), (janet, chapter), (scenes, janet)] {
+                assert!(
+                    matches!(
+                        s.set_part_of(p, w, None, None, source).await,
+                        Err(EngineError::InvalidInput(_))
+                    ),
+                    "{source:?}: {p} part of {w}"
+                );
+            }
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM item_relations")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        assert!(s.remove_part_of(janet, scenes).await.unwrap());
+        assert!(
+            s.set_part_of(scenes, chapter, None, None, Source::Arxiv)
+                .await
+                .unwrap()
+        );
+        assert_eq!(ids(&s.wholes_of(scenes).await.unwrap()), [chapter]);
+    }
+
+    /// The reader's tie that would close a ring only through a provider's hidden tie is refused
+    /// naming that tie, since nothing lists it; taken back, it no longer counts.
+    #[tokio::test]
+    async fn a_readers_tie_across_a_hidden_providers_tie_is_refused_naming_it() {
+        let s = library().await;
+        let scenes = item(&s, "Scenes of Clerical Life").await;
+        let janet = item(&s, "Janet's Repentance").await;
+        let chapter = item(&s, "Chapter 1").await;
+        part(&s, janet, scenes).await;
+        s.set_part_of(scenes, janet, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        s.set_part_of(scenes, janet, None, None, Source::OpenLibrary)
+            .await
+            .unwrap();
+        s.set_part_of(janet, chapter, None, None, Source::Crossref)
+            .await
+            .unwrap();
+        assert!(s.wholes_of(scenes).await.unwrap().is_empty());
+        assert_eq!(ids(&s.wholes_of(janet).await.unwrap()), [chapter, scenes]);
+        let Err(EngineError::TiedThroughHidden(tie)) = s
+            .set_part_of(chapter, scenes, None, None, Source::User)
+            .await
+        else {
+            panic!("the refusal names the hidden tie");
+        };
+        assert_eq!(
+            tie,
+            HiddenTie {
+                part: scenes,
+                part_title: "Scenes of Clerical Life".into(),
+                whole: janet,
+                whole_title: "Janet's Repentance".into(),
+                provider: "crossref".into(),
+            }
+        );
+        let said = EngineError::TiedThroughHidden(tie).to_string();
+        assert!(said.contains("crossref"), "{said}");
+        assert!(said.contains("Janet's Repentance"), "{said}");
+
+        // A ring of the reader's own ties names none.
+        assert!(matches!(
+            s.set_part_of(scenes, janet, None, None, Source::User).await,
+            Err(EngineError::InvalidInput(_))
+        ));
+        assert!(s.remove_part_of(scenes, janet).await.unwrap());
+        part(&s, chapter, scenes).await;
     }
 
     #[tokio::test]
