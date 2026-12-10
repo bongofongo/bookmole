@@ -505,7 +505,7 @@ impl Storage {
                 "a note's file is not a markdown file inside the vault".into(),
             ));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let key = path_key(file_path);
         if groups(&mut tx, &[key.clone()].into())
             .await?
@@ -635,7 +635,7 @@ impl Storage {
     /// Deletes a note and its index entry; a note that shared its file with this one and now
     /// owns it is indexed.
     pub async fn delete_note(&self, note_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let path: Option<String> = sqlx::query_scalar("SELECT file_path FROM notes WHERE id = ?")
             .bind(note_id)
             .fetch_optional(&mut *tx)

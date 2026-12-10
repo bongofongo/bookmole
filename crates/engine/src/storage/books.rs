@@ -911,7 +911,7 @@ impl Storage {
                 i + 1
             ))
         );
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         // Read before the write, or the gaps it filled are already closed.
         let select = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
         let stored = sqlx::query(&select)
@@ -1363,7 +1363,7 @@ impl Storage {
 
     /// Forgets refusals of covers no book names any more, and records that the rest were said.
     pub(crate) async fn settle_declined_covers(&self, named: &[Vec<u8>]) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let declined: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM declined_covers")
             .fetch_all(&mut *tx)
             .await?;
@@ -1540,7 +1540,7 @@ impl Storage {
 
     /// Recomputes both filing keys for one book; the only writer of `sort_title` and `sort_author`.
     pub async fn refresh_sort_keys_of(&self, book_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         refresh_sort_keys(&mut tx, book_id).await?;
         tx.commit().await?;
         Ok(())
@@ -1562,7 +1562,7 @@ impl Storage {
     #[cfg(any(test, feature = "internals"))]
     #[doc(hidden)]
     pub async fn delete_book(&self, id: i64) -> Result<Option<String>> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let removed = super::removals::remove_for_good_in(&mut tx, id, self.removal_now()).await?;
         tx.commit().await?;
         Ok(removed.orphaned_cover)

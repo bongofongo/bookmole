@@ -108,7 +108,7 @@ impl Storage {
         value: &str,
         source: Source,
     ) -> Result<Vec<(&'static str, String)>> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let linked = link_in(&mut tx, book_id, scheme, value, source).await?;
         tx.commit().await?;
         Ok(linked)

@@ -373,7 +373,7 @@ impl Storage {
     /// Attaches a place to a copy. If another copy of the same book holds it, that copy is merged in
     /// (`PlaceAttach::Merged`); a different book's copy holding it changes nothing (`OtherBook`).
     pub async fn attach_place(&self, copy_id: i64, place: &NewPlace) -> Result<PlaceAttach> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let outcome = attach_place_in(&mut tx, copy_id, place).await?;
         tx.commit().await?;
         Ok(outcome)
@@ -490,7 +490,7 @@ impl Storage {
         reference: &str,
         files: &[PlaceFile],
     ) -> Result<bool> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM copy_places WHERE kind = ? AND ref = ?")
                 .bind(kind.as_str())
@@ -551,7 +551,7 @@ impl Storage {
         place: &NewPlace,
         stale: &[String],
     ) -> Result<PlaceAttach> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let outcome = attach_place_in(&mut tx, copy_id, place).await?;
         match outcome {
             PlaceAttach::OtherBook { .. } => return Ok(outcome),

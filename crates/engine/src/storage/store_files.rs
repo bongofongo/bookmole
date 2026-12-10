@@ -523,7 +523,7 @@ impl Storage {
 
     /// The file is now at its pending path.
     pub(crate) async fn finish_store_move(&self, file_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let pending: Option<String> =
             sqlx::query_scalar("SELECT pending_path FROM store_file_places WHERE file_id = ?")
                 .bind(file_id)

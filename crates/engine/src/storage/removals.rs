@@ -288,7 +288,7 @@ impl Storage {
     /// Puts a book in Recently deleted as of `now`. False when it was there already, which
     /// changes nothing: the 30 days are not restarted by removing it again.
     pub async fn remove_book(&self, id: i64, now: i64) -> Result<bool> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let removed: Option<Option<i64>> =
             sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
                 .bind(id)
