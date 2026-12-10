@@ -54,8 +54,10 @@ pub enum Request {
     /// the `BookDto` the API answered with its `id` and `created_at` as they came: once a book
     /// goes, a new book may take its id, and then only a record with the new book's `created_at`
     /// is saved into it. A record of a book that sync has since joined to another is saved into
-    /// the book it became; any other record of an id that went is saved as a new book. Send no
-    /// `id` for a new book.
+    /// the book it became; any other record of an id that went is saved as a new book, and so is
+    /// a record whose `created_at` two books that held its id had (books made in one second, or,
+    /// since a Goodreads import dates books by the day they were added, on one day there). Send
+    /// no `id` for a new book.
     SaveBook {
         book: BookDto,
     },
