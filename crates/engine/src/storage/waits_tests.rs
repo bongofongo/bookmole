@@ -271,3 +271,36 @@ async fn every_write_that_reads_first_waits_for_another_writer() {
     }
     assert!(refused.is_empty(), "{refused:#?}");
 }
+
+/// An import's highlights, written and removed in batches, wait for another writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imports_highlights_wait_for_another_writer() {
+    use crate::highlight_origin::{HighlightOrigin, ImportedHighlight, ImportedOutcome};
+
+    let (_dir, url, s) = file_storage().await;
+    let middlemarch = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let marks = [ImportedHighlight::new(
+        HighlightOrigin::Preview,
+        "prelude",
+        "Who that cares much to know the history of man",
+    )];
+    let answers = waits(
+        &url,
+        "writing an import's highlights",
+        s.upsert_imported_highlights(middlemarch, &marks),
+    )
+    .await;
+    let [Ok(ImportedOutcome::Inserted(id))] = answers[..] else {
+        panic!("{answers:?}");
+    };
+    let removed = waits(
+        &url,
+        "removing an import's highlights",
+        s.remove_imported_highlight_rows(&[id]),
+    )
+    .await;
+    assert_eq!(removed, [true]);
+}

@@ -2,8 +2,8 @@
 //! Identity hashes omit `book_id` (merges keep them) and use `@n` slots for copy-scoped keys.
 
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqliteConnection};
 
 use super::annotation_alternatives::holds_reader_text;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
@@ -16,6 +16,10 @@ use crate::storage::Highlight;
 
 /// Max rows of one book holding the same copy-scoped key; every scoped lookup hashes this many.
 pub const MAX_SCOPE_SLOTS: u32 = 16;
+
+/// Highlights an import writes in one transaction. A transaction of its own for each cost about
+/// four syncs to disk a highlight; one this size holds the write lock for well under a second.
+const IMPORT_BATCH: usize = 500;
 
 pub fn imported_identity_hash(h: &ImportedHighlight) -> String {
     slot_hash(h, 1)
@@ -94,170 +98,38 @@ impl Storage {
         book_id: i64,
         h: &ImportedHighlight,
     ) -> Result<ImportedOutcome> {
-        check_origin(h.origin)?;
-        let scope = scope_of(h);
-        let hashes = key_hashes(h, scope);
-
-        let Some(row) = self.find_imported(book_id, h, scope, &hashes).await? else {
-            for hash in &hashes {
-                if let Some(id) = self.insert_imported(book_id, h, hash).await? {
-                    return Ok(ImportedOutcome::Inserted(id));
-                }
-                // A held slot is this highlight if its row is in scope; otherwise it is another copy's.
-                if let Some(done) = self
-                    .refresh_imported_by_hash(book_id, h, hash, scope)
-                    .await?
-                {
-                    return Ok(done);
-                }
-            }
-            return Err(EngineError::InvalidInput(format!(
-                "{MAX_SCOPE_SLOTS} rows of one book already hold this {} highlight's key",
-                h.origin
-            )));
-        };
-
-        let id: i64 = row.try_get("id")?;
-        self.stamp_imported(id, h).await?;
-        self.refresh_imported_row(id, h).await
+        let mut answers = self
+            .upsert_imported_highlights(book_id, std::slice::from_ref(h))
+            .await?;
+        answers.pop().expect("one answer for one highlight")
     }
 
-    async fn find_imported(
+    /// [`Storage::upsert_imported_highlight`] of each of `highlights`, in order, [`IMPORT_BATCH`]
+    /// to a transaction, answering each highlight's outcome: `InvalidInput` for one that cannot
+    /// be stored (its key held by as many rows of other copies as a book may hold), which writes
+    /// nothing and leaves the rest to be written. Any other failure ends the import; the batches
+    /// before it stay written, and importing again finds them.
+    pub async fn upsert_imported_highlights(
         &self,
         book_id: i64,
-        h: &ImportedHighlight,
-        scope: Scope,
-        hashes: &[String],
-    ) -> Result<Option<SqliteRow>> {
-        let mut sql = String::from("SELECT id FROM highlights WHERE book_id = ? AND origin = ?");
-        match &h.origin_id {
-            Some(_) => sql.push_str(" AND origin_id = ?"),
-            None => {
-                let marks = vec!["?"; hashes.len()].join(", ");
-                sql.push_str(&format!(" AND identity_hash IN ({marks})"));
-            }
-        }
-        match scope {
-            Scope::Any => sql.push_str(" ORDER BY id LIMIT 1"),
-            // Prefer this copy's rows, then the one already equal to the import, so re-importing a merged
-            // file is a no-op.
-            Scope::Copy(_) => sql.push_str(
-                " AND (copy_id = ? OR copy_id IS NULL)
-                  ORDER BY copy_id IS NULL,
-                           (text IS NOT ? OR origin_note IS NOT ? OR pos0 IS NOT ?), id
-                  LIMIT 1",
-            ),
-        }
-        let mut q = sqlx::query(&sql).bind(book_id).bind(h.origin.as_str());
-        match &h.origin_id {
-            Some(id) => q = q.bind(id),
-            None => {
-                for hash in hashes {
-                    q = q.bind(hash);
+        highlights: &[ImportedHighlight],
+    ) -> Result<Vec<Result<ImportedOutcome>>> {
+        let mut answers = Vec::with_capacity(highlights.len());
+        for batch in highlights.chunks(IMPORT_BATCH) {
+            // Immediate: each highlight is looked for before it is written.
+            let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+            for h in batch {
+                match upsert_imported_in(&mut tx, book_id, h).await {
+                    Err(EngineError::InvalidInput(e)) => {
+                        answers.push(Err(EngineError::InvalidInput(e)));
+                    }
+                    Err(e) => return Err(e),
+                    Ok(outcome) => answers.push(Ok(outcome)),
                 }
             }
+            tx.commit().await?;
         }
-        if let Scope::Copy(c) = scope {
-            q = q
-                .bind(c)
-                .bind(&h.text)
-                .bind(h.origin_note.as_ref())
-                .bind(h.pos0.as_ref());
-        }
-        Ok(q.fetch_optional(self.pool()).await?)
-    }
-
-    async fn insert_imported(
-        &self,
-        book_id: i64,
-        h: &ImportedHighlight,
-        hash: &str,
-    ) -> Result<Option<i64>> {
-        let row = sqlx::query(
-            r#"INSERT INTO highlights
-                (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
-                 last_seen_origin_note, source, identity_hash, created_at,
-                 origin, copy_id, origin_id, pos_kind, text_unavailable, page_label, mark)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(book_id, identity_hash) DO NOTHING
-               RETURNING id"#,
-        )
-        .bind(book_id)
-        .bind(&h.text)
-        .bind(h.chapter.as_ref())
-        .bind(h.page)
-        .bind(h.pos0.as_ref())
-        .bind(h.pos1.as_ref())
-        .bind(h.made_at.as_ref())
-        .bind(h.color.as_ref())
-        .bind(h.origin_note.as_ref())
-        .bind(h.origin_note.as_ref())
-        .bind(h.origin.as_str())
-        .bind(hash)
-        .bind(now_unix())
-        .bind(h.origin.as_str())
-        .bind(h.copy_id)
-        .bind(h.origin_id.as_ref())
-        .bind(h.pos_kind.map(|k: PosKind| k.as_str()))
-        .bind(i64::from(h.text_unavailable))
-        .bind(h.page_label.as_ref())
-        .bind(h.mark.map(|m| m.as_str()))
-        .fetch_optional(self.pool())
-        .await?;
-        Ok(row.map(|r| r.try_get("id")).transpose()?)
-    }
-
-    async fn refresh_imported_by_hash(
-        &self,
-        book_id: i64,
-        h: &ImportedHighlight,
-        hash: &str,
-        scope: Scope,
-    ) -> Result<Option<ImportedOutcome>> {
-        let id: Option<i64> = match scope {
-            Scope::Any => {
-                sqlx::query_scalar(
-                    "SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?",
-                )
-                .bind(book_id)
-                .bind(hash)
-                .fetch_optional(self.pool())
-                .await?
-            }
-            Scope::Copy(c) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?
-                        AND (copy_id = ? OR copy_id IS NULL)",
-                )
-                .bind(book_id)
-                .bind(hash)
-                .bind(c)
-                .fetch_optional(self.pool())
-                .await?
-            }
-        };
-        let Some(id) = id else { return Ok(None) };
-        self.stamp_imported(id, h).await?;
-        self.refresh_imported_row(id, h).await.map(Some)
-    }
-
-    /// Fill a NULL `copy_id` / `origin_id`; not counted as a change.
-    async fn stamp_imported(&self, id: i64, h: &ImportedHighlight) -> Result<()> {
-        if h.copy_id.is_none() && h.origin_id.is_none() {
-            return Ok(());
-        }
-        sqlx::query(
-            "UPDATE highlights
-                SET copy_id = COALESCE(copy_id, ?2), origin_id = COALESCE(origin_id, ?3)
-              WHERE id = ?1 AND ((copy_id IS NULL AND ?2 IS NOT NULL)
-                                 OR (origin_id IS NULL AND ?3 IS NOT NULL))",
-        )
-        .bind(id)
-        .bind(h.copy_id)
-        .bind(h.origin_id.as_ref())
-        .execute(self.pool())
-        .await?;
-        Ok(())
+        Ok(answers)
     }
 
     /// Dry run of `upsert_imported_highlight` using the same `SOURCE_FIELDS_DIFFER` predicate; `None`
@@ -270,7 +142,8 @@ impl Storage {
         check_origin(h.origin)?;
         let scope = scope_of(h);
         let hashes = key_hashes(h, scope);
-        let Some(row) = self.find_imported(book_id, h, scope, &hashes).await? else {
+        let mut conn = self.pool().acquire().await?;
+        let Some(row) = find_imported(&mut conn, book_id, h, scope, &hashes).await? else {
             return Ok(None);
         };
         let id: i64 = row.try_get("id")?;
@@ -289,7 +162,7 @@ impl Storage {
             .bind(h.made_at.as_ref())
             .bind(h.page_label.as_ref())
             .bind(h.mark.map(|m| m.as_str()))
-            .fetch_one(self.pool())
+            .fetch_one(&mut *conn)
             .await?;
         Ok(Some(if differs {
             ImportedOutcome::Updated(id)
@@ -297,43 +170,6 @@ impl Storage {
             ImportedOutcome::Unchanged(id)
         }))
     }
-
-    async fn refresh_imported_row(
-        &self,
-        id: i64,
-        h: &ImportedHighlight,
-    ) -> Result<ImportedOutcome> {
-        // `IS NOT`, not `!=`: a note deleted in the source (NULL vs 'x') must count as a change.
-        let sql = format!(
-            "UPDATE highlights
-                SET text = ?2, text_unavailable = ?3, origin_note = ?4, last_seen_origin_note = ?4,
-                    color = ?5, chapter = ?6, page = ?7, pos_kind = ?8, pos0 = ?9, pos1 = ?10,
-                    ko_datetime = ?11, page_label = ?12, mark = ?13
-              WHERE id = ?1 AND {SOURCE_FIELDS_DIFFER}"
-        );
-        let done = sqlx::query(&sql)
-            .bind(id)
-            .bind(&h.text)
-            .bind(i64::from(h.text_unavailable))
-            .bind(h.origin_note.as_ref())
-            .bind(h.color.as_ref())
-            .bind(h.chapter.as_ref())
-            .bind(h.page)
-            .bind(h.pos_kind.map(|k| k.as_str()))
-            .bind(h.pos0.as_ref())
-            .bind(h.pos1.as_ref())
-            .bind(h.made_at.as_ref())
-            .bind(h.page_label.as_ref())
-            .bind(h.mark.map(|m| m.as_str()))
-            .execute(self.pool())
-            .await?;
-        Ok(if done.rows_affected() > 0 {
-            ImportedOutcome::Updated(id)
-        } else {
-            ImportedOutcome::Unchanged(id)
-        })
-    }
-
     /// Deletes only if nothing of bookmole's hangs off it; false when absent, kept, or held by
     /// several rows (copy-scoped sources use `remove_imported_highlight_in_copy`).
     pub async fn remove_imported_highlight(
@@ -386,24 +222,22 @@ impl Storage {
 
     /// By row id, for sources keyed by `identity`. Same guard: kept, KOReader and user rows survive.
     pub async fn remove_imported_highlight_row(&self, highlight_id: i64) -> Result<bool> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let sql = format!(
-            "SELECT h.id FROM highlights h WHERE h.id = ?
-               AND h.origin NOT IN ('koreader', 'user') AND NOT {ATTACHED_SQL}"
-        );
-        let removable: Option<i64> = sqlx::query_scalar(&sql)
-            .bind(highlight_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if removable.is_none() || holds_reader_text(&mut tx, highlight_id).await? {
-            return Ok(false);
+        let removed = self.remove_imported_highlight_rows(&[highlight_id]).await?;
+        Ok(removed == [true])
+    }
+
+    /// [`Storage::remove_imported_highlight_row`] of each of `ids`, [`IMPORT_BATCH`] to a
+    /// transaction, answering whether each was removed.
+    pub(crate) async fn remove_imported_highlight_rows(&self, ids: &[i64]) -> Result<Vec<bool>> {
+        let mut removed = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(IMPORT_BATCH) {
+            let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+            for &id in batch {
+                removed.push(remove_imported_row_in(&mut tx, id).await?);
+            }
+            tx.commit().await?;
         }
-        sqlx::query("DELETE FROM highlights WHERE id = ?")
-            .bind(highlight_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(removed)
     }
 
     pub async fn imported_highlight_kept(&self, highlight_id: i64) -> Result<bool> {
@@ -435,5 +269,355 @@ impl Storage {
             .fetch_all(self.pool())
             .await?;
         rows.iter().map(row_to_highlight).collect()
+    }
+}
+
+async fn upsert_imported_in(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    h: &ImportedHighlight,
+) -> Result<ImportedOutcome> {
+    check_origin(h.origin)?;
+    let scope = scope_of(h);
+    let hashes = key_hashes(h, scope);
+
+    let Some(row) = find_imported(conn, book_id, h, scope, &hashes).await? else {
+        for hash in &hashes {
+            if let Some(id) = insert_imported(conn, book_id, h, hash).await? {
+                return Ok(ImportedOutcome::Inserted(id));
+            }
+            // A held slot is this highlight if its row is in scope; otherwise it is another copy's.
+            if let Some(done) = refresh_imported_by_hash(conn, book_id, h, hash, scope).await? {
+                return Ok(done);
+            }
+        }
+        return Err(EngineError::InvalidInput(format!(
+            "{MAX_SCOPE_SLOTS} rows of one book already hold this {} highlight's key",
+            h.origin
+        )));
+    };
+
+    let id: i64 = row.try_get("id")?;
+    stamp_imported(conn, id, h).await?;
+    refresh_imported_row(conn, id, h).await
+}
+
+async fn remove_imported_row_in(conn: &mut SqliteConnection, highlight_id: i64) -> Result<bool> {
+    let sql = format!(
+        "SELECT h.id FROM highlights h WHERE h.id = ?
+           AND h.origin NOT IN ('koreader', 'user') AND NOT {ATTACHED_SQL}"
+    );
+    let removable: Option<i64> = sqlx::query_scalar(&sql)
+        .bind(highlight_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if removable.is_none() || holds_reader_text(&mut *conn, highlight_id).await? {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM highlights WHERE id = ?")
+        .bind(highlight_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(true)
+}
+
+async fn find_imported(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    h: &ImportedHighlight,
+    scope: Scope,
+    hashes: &[String],
+) -> Result<Option<SqliteRow>> {
+    let mut sql = String::from("SELECT id FROM highlights WHERE book_id = ? AND origin = ?");
+    match &h.origin_id {
+        Some(_) => sql.push_str(" AND origin_id = ?"),
+        None => {
+            let marks = vec!["?"; hashes.len()].join(", ");
+            sql.push_str(&format!(" AND identity_hash IN ({marks})"));
+        }
+    }
+    match scope {
+        Scope::Any => sql.push_str(" ORDER BY id LIMIT 1"),
+        // Prefer this copy's rows, then the one already equal to the import, so re-importing a merged
+        // file is a no-op.
+        Scope::Copy(_) => sql.push_str(
+            " AND (copy_id = ? OR copy_id IS NULL)
+              ORDER BY copy_id IS NULL,
+                       (text IS NOT ? OR origin_note IS NOT ? OR pos0 IS NOT ?), id
+              LIMIT 1",
+        ),
+    }
+    let mut q = sqlx::query(&sql).bind(book_id).bind(h.origin.as_str());
+    match &h.origin_id {
+        Some(id) => q = q.bind(id),
+        None => {
+            for hash in hashes {
+                q = q.bind(hash);
+            }
+        }
+    }
+    if let Scope::Copy(c) = scope {
+        q = q
+            .bind(c)
+            .bind(&h.text)
+            .bind(h.origin_note.as_ref())
+            .bind(h.pos0.as_ref());
+    }
+    Ok(q.fetch_optional(&mut *conn).await?)
+}
+
+async fn insert_imported(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    h: &ImportedHighlight,
+    hash: &str,
+) -> Result<Option<i64>> {
+    let row = sqlx::query(
+        r#"INSERT INTO highlights
+            (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
+             last_seen_origin_note, source, identity_hash, created_at,
+             origin, copy_id, origin_id, pos_kind, text_unavailable, page_label, mark)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(book_id, identity_hash) DO NOTHING
+           RETURNING id"#,
+    )
+    .bind(book_id)
+    .bind(&h.text)
+    .bind(h.chapter.as_ref())
+    .bind(h.page)
+    .bind(h.pos0.as_ref())
+    .bind(h.pos1.as_ref())
+    .bind(h.made_at.as_ref())
+    .bind(h.color.as_ref())
+    .bind(h.origin_note.as_ref())
+    .bind(h.origin_note.as_ref())
+    .bind(h.origin.as_str())
+    .bind(hash)
+    .bind(now_unix())
+    .bind(h.origin.as_str())
+    .bind(h.copy_id)
+    .bind(h.origin_id.as_ref())
+    .bind(h.pos_kind.map(|k: PosKind| k.as_str()))
+    .bind(i64::from(h.text_unavailable))
+    .bind(h.page_label.as_ref())
+    .bind(h.mark.map(|m| m.as_str()))
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|r| r.try_get("id")).transpose()?)
+}
+
+async fn refresh_imported_by_hash(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    h: &ImportedHighlight,
+    hash: &str,
+    scope: Scope,
+) -> Result<Option<ImportedOutcome>> {
+    let id: Option<i64> = match scope {
+        Scope::Any => {
+            sqlx::query_scalar("SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?")
+                .bind(book_id)
+                .bind(hash)
+                .fetch_optional(&mut *conn)
+                .await?
+        }
+        Scope::Copy(c) => {
+            sqlx::query_scalar(
+                "SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?
+                    AND (copy_id = ? OR copy_id IS NULL)",
+            )
+            .bind(book_id)
+            .bind(hash)
+            .bind(c)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+    };
+    let Some(id) = id else { return Ok(None) };
+    stamp_imported(conn, id, h).await?;
+    refresh_imported_row(conn, id, h).await.map(Some)
+}
+
+/// Fill a NULL `copy_id` / `origin_id`; not counted as a change.
+async fn stamp_imported(conn: &mut SqliteConnection, id: i64, h: &ImportedHighlight) -> Result<()> {
+    if h.copy_id.is_none() && h.origin_id.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE highlights
+            SET copy_id = COALESCE(copy_id, ?2), origin_id = COALESCE(origin_id, ?3)
+          WHERE id = ?1 AND ((copy_id IS NULL AND ?2 IS NOT NULL)
+                             OR (origin_id IS NULL AND ?3 IS NOT NULL))",
+    )
+    .bind(id)
+    .bind(h.copy_id)
+    .bind(h.origin_id.as_ref())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn refresh_imported_row(
+    conn: &mut SqliteConnection,
+    id: i64,
+    h: &ImportedHighlight,
+) -> Result<ImportedOutcome> {
+    // `IS NOT`, not `!=`: a note deleted in the source (NULL vs 'x') must count as a change.
+    let sql = format!(
+        "UPDATE highlights
+            SET text = ?2, text_unavailable = ?3, origin_note = ?4, last_seen_origin_note = ?4,
+                color = ?5, chapter = ?6, page = ?7, pos_kind = ?8, pos0 = ?9, pos1 = ?10,
+                ko_datetime = ?11, page_label = ?12, mark = ?13
+          WHERE id = ?1 AND {SOURCE_FIELDS_DIFFER}"
+    );
+    let done = sqlx::query(&sql)
+        .bind(id)
+        .bind(&h.text)
+        .bind(i64::from(h.text_unavailable))
+        .bind(h.origin_note.as_ref())
+        .bind(h.color.as_ref())
+        .bind(h.chapter.as_ref())
+        .bind(h.page)
+        .bind(h.pos_kind.map(|k| k.as_str()))
+        .bind(h.pos0.as_ref())
+        .bind(h.pos1.as_ref())
+        .bind(h.made_at.as_ref())
+        .bind(h.page_label.as_ref())
+        .bind(h.mark.map(|m| m.as_str()))
+        .execute(&mut *conn)
+        .await?;
+    Ok(if done.rows_affected() > 0 {
+        ImportedOutcome::Updated(id)
+    } else {
+        ImportedOutcome::Unchanged(id)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Book;
+
+    async fn storage_with_book() -> (Storage, i64) {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let book = Book {
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        };
+        let id = s.upsert_book(&book, None).await.unwrap();
+        (s, id)
+    }
+
+    fn marks(n: usize, text: &str) -> Vec<ImportedHighlight> {
+        (0..n)
+            .map(|i| {
+                let mut h = ImportedHighlight::new(
+                    HighlightOrigin::Preview,
+                    format!("mark {i}"),
+                    format!("{text} {i}"),
+                );
+                h.page = Some(i64::try_from(i).unwrap());
+                h
+            })
+            .collect()
+    }
+
+    fn tally(answers: &[Result<ImportedOutcome>]) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
+        for answer in answers {
+            match answer.as_ref().unwrap() {
+                ImportedOutcome::Inserted(_) => counts.0 += 1,
+                ImportedOutcome::Updated(_) => counts.1 += 1,
+                ImportedOutcome::Unchanged(_) => counts.2 += 1,
+            }
+        }
+        counts
+    }
+
+    /// Highlights written over several transactions answer as one by one would: every one stored
+    /// once, then found unchanged, then updated where its text changed, each answer in order.
+    #[tokio::test]
+    async fn highlights_written_in_batches_answer_as_one_by_one() {
+        let (s, book) = storage_with_book().await;
+        let n = 2 * IMPORT_BATCH + 3;
+        let first = s
+            .upsert_imported_highlights(book, &marks(n, "Prelude"))
+            .await
+            .unwrap();
+        assert_eq!(tally(&first), (n, 0, 0));
+        let again = s
+            .upsert_imported_highlights(book, &marks(n, "Prelude"))
+            .await
+            .unwrap();
+        assert_eq!(tally(&again), (0, 0, n));
+        let mut changed = marks(n, "Prelude");
+        changed[IMPORT_BATCH].text = "Finale".into();
+        let third = s.upsert_imported_highlights(book, &changed).await.unwrap();
+        assert_eq!(tally(&third), (0, 1, n - 1));
+        for (answer, earlier) in third.iter().zip(&first) {
+            let (ImportedOutcome::Inserted(was), Ok(now)) = (earlier.as_ref().unwrap(), answer)
+            else {
+                panic!("{earlier:?} {answer:?}");
+            };
+            let (ImportedOutcome::Updated(id) | ImportedOutcome::Unchanged(id)) = now else {
+                panic!("{now:?}");
+            };
+            assert_eq!(was, id);
+        }
+        let stored = s
+            .imported_highlights(book, HighlightOrigin::Preview)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), n);
+        assert_eq!(stored[IMPORT_BATCH].text, "Finale");
+    }
+
+    /// One highlight that cannot be stored answers so and writes nothing; the rest of its batch
+    /// and the batches after it are written.
+    #[tokio::test]
+    async fn a_highlight_that_cannot_be_stored_leaves_the_rest_written() {
+        let (s, book) = storage_with_book().await;
+        let mut all = marks(IMPORT_BATCH + 2, "Prelude");
+        all[3].origin = HighlightOrigin::User;
+        let answers = s.upsert_imported_highlights(book, &all).await.unwrap();
+        assert!(matches!(answers[3], Err(EngineError::InvalidInput(_))));
+        assert!(answers.iter().enumerate().all(|(i, a)| i == 3 || a.is_ok()));
+        let stored = s
+            .imported_highlights(book, HighlightOrigin::Preview)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), IMPORT_BATCH + 1);
+    }
+
+    /// Rows removed in batches are removed as one by one: those with something of the reader's
+    /// stay.
+    #[tokio::test]
+    async fn rows_removed_in_batches_keep_what_the_reader_added() {
+        let (s, book) = storage_with_book().await;
+        let n = IMPORT_BATCH + 5;
+        let ids: Vec<i64> = s
+            .upsert_imported_highlights(book, &marks(n, "Prelude"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| match a.unwrap() {
+                ImportedOutcome::Inserted(id) => id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let annotated = ids[IMPORT_BATCH + 1];
+        sqlx::query("UPDATE highlights SET annotation = 'Dorothea' WHERE id = ?")
+            .bind(annotated)
+            .execute(s.pool())
+            .await
+            .unwrap();
+        let removed = s.remove_imported_highlight_rows(&ids).await.unwrap();
+        assert_eq!(removed.iter().filter(|&&r| !r).count(), 1);
+        assert!(!removed[IMPORT_BATCH + 1]);
+        let left = s
+            .imported_highlights(book, HighlightOrigin::Preview)
+            .await
+            .unwrap();
+        assert_eq!(left.iter().map(|h| h.id).collect::<Vec<_>>(), [annotated]);
     }
 }
