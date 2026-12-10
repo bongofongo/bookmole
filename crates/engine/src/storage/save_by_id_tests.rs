@@ -65,7 +65,7 @@ async fn an_id_never_lost_finds_its_book_whatever_its_date() {
 
 /// Once the book holding an id goes and another takes the id, a record of the book that went is
 /// a new book; a record of the book holding it now is saved into it, and one with no date is a
-/// new book. Where the two were made in the same second no record tells them apart, so neither
+/// new book. Where the two have the same `created_at` no record tells them apart, so neither
 /// writes into the book holding the id.
 #[tokio::test]
 async fn an_id_taken_again_finds_only_the_book_that_holds_it() {
@@ -97,7 +97,7 @@ async fn an_id_taken_again_finds_only_the_book_that_holds_it() {
 }
 
 /// Every book that held an id counts, not only the last: a record of the first is a new book
-/// though the book holding the id now was made in the same second as it.
+/// though the book holding the id now has the same `created_at` as it.
 #[tokio::test]
 async fn every_book_that_held_an_id_counts() {
     let s = storage().await;
@@ -115,6 +115,22 @@ async fn every_book_that_held_an_id_counts() {
     );
     assert_ne!(save(&s, &romola_read, 880).await, felix);
     assert_eq!(pages(&s, felix).await, None);
+}
+
+/// A record read before a fold gave its book an earlier date finds it, though its id went from
+/// another book before: the date written over is the book's still.
+#[tokio::test]
+async fn a_record_read_before_its_book_was_dated_again_finds_it() {
+    let s = storage().await;
+    add(&s, "Adam Bede", 1_000).await;
+    let romola = add(&s, "Romola", 2_000).await;
+    s.delete_book(romola).await.unwrap();
+    let mill = add(&s, "The Mill on the Floss", 3_000).await;
+    assert_eq!(mill, romola, "the id was not taken again");
+    let read = record(&s, mill).await;
+    s.set_book_created_at(mill, 1_500).await.unwrap();
+    assert_eq!(save(&s, &read, 880).await, mill);
+    assert_eq!(pages(&s, mill).await, Some(880));
 }
 
 /// A sync step that removed an id twice gives its sync id to the latest going alone, and never
@@ -149,11 +165,12 @@ async fn a_sync_id_is_given_only_to_the_latest_going_of_an_id() {
     super::books::ids_gone_by_sync(&mut conn, &[removed(3)])
         .await
         .unwrap();
-    let known: Vec<(i64, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT created_at, gid FROM book_ids_gone ORDER BY created_at")
-            .fetch_all(&mut *conn)
-            .await
-            .unwrap();
+    let known: Vec<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT created_at, gid FROM book_ids_gone WHERE NOT redated ORDER BY rowid",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
     assert_eq!(
         known,
         [(1_000, None), (2_000, None), (3_000, Some(vec![2; 16]))]

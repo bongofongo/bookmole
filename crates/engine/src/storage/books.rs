@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use fongo_sync_sqlite::Touched;
 use fongo_sync_sqlite::core::Gid;
@@ -781,7 +781,8 @@ impl Storage {
     ///
     /// A record of an id a book here has lost (`book_ids_gone`) finds the book holding the id only
     /// if made when that book was and not when one that went was, and a book that went only in
-    /// the row that holds it now that sync has joined it to another; any other is a new book.
+    /// the row that holds it now that sync has joined it to another; any other is a new book. A
+    /// record whose `created_at` two such books had is a new book.
     pub async fn save_book_attributed(
         &self,
         book: &Book,
@@ -871,10 +872,12 @@ pub(super) async fn enrich_in(
 }
 
 /// The stored book a record sent back with `id`, made at `made`, is of. An id no book here has
-/// lost names the book holding it. Once one has (`book_ids_gone`), the record names the book
-/// holding the id only if it was made when that book was and not when one that went from the id
-/// was; a record of a book that went names the row that holds it now that sync has joined it to
-/// another, and no book where it went otherwise. A record that could be of either is of neither.
+/// lost names the book holding it, whatever the record's date. Once one has (`book_ids_gone`),
+/// the record is of each book that held the id with that `created_at`, then or before a fold
+/// re-dated it: the book holding it now, or one that went, which names the row that holds it
+/// now that sync has joined it to another and no row where it went otherwise. A record of
+/// books that name different rows names none: two books given the same `created_at`, as books
+/// made in one second are, and books a Goodreads import dated by the day they were added.
 async fn saved_by_id(
     conn: &mut SqliteConnection,
     id: i64,
@@ -884,46 +887,82 @@ async fn saved_by_id(
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
-    let went: Vec<(i64, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT created_at, gid FROM book_ids_gone WHERE id = ?")
-            .bind(id)
-            .fetch_all(&mut *conn)
-            .await?;
-    if went.is_empty() {
+    let past: Vec<Past> = sqlx::query_as(
+        "SELECT rowid, created_at, gid, redated FROM book_ids_gone WHERE id = ? ORDER BY rowid",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if past.iter().all(|&(.., redated)| redated) {
         return Ok(here.map(|_| id));
     }
     let Some(made) = made else {
         return Ok(None);
     };
-    let of_here = here == Some(made);
-    Ok(match went.into_iter().find(|(at, _)| *at == made) {
-        None => of_here.then_some(id),
-        Some((_, Some(gid))) => holding(conn, &gid)
-            .await?
-            .filter(|&row| !of_here || row == id),
-        Some((_, None)) => None,
+    // Each book made then, by the going that ended it; `None` for the book holding the id now.
+    let mut books: BTreeSet<Option<usize>> = past
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, at, ..))| *at == made)
+        .map(|(i, _)| {
+            past[i..]
+                .iter()
+                .position(|&(.., redated)| !redated)
+                .map(|n| i + n)
+        })
+        .collect();
+    if here == Some(made) {
+        books.insert(None);
+    }
+    let mut rows = BTreeSet::new();
+    for book in books {
+        rows.insert(match book {
+            None => here.map(|_| id),
+            Some(going) => holding(conn, &past[going]).await?,
+        });
+    }
+    Ok(match rows.into_iter().collect::<Vec<_>>()[..] {
+        [Some(row)] => Some(row),
+        _ => None,
     })
 }
 
-/// The row that holds the book whose sync id is `gid`, or a book sync has joined it to.
-async fn holding(conn: &mut SqliteConnection, gid: &[u8]) -> Result<Option<i64>> {
-    let Some(gid) = Gid::from_slice(gid) else {
+/// A row of `book_ids_gone`: its rowid, `created_at`, `gid` and `redated`.
+type Past = (i64, i64, Option<Vec<u8>>, bool);
+
+/// The row that holds now the book whose going is `going`, where sync joined it to another:
+/// `None` where it went otherwise, or the sync kernel cannot say.
+async fn holding(conn: &mut SqliteConnection, going: &Past) -> Result<Option<i64>> {
+    let (went, _, gid, _) = going;
+    let Some(gid) = gid.as_deref().and_then(Gid::from_slice) else {
         return Ok(None);
     };
     if !crate::sync::installed(&mut *conn).await? {
         return Ok(None);
     }
-    let key = crate::sync::replica()?
-        .key_for_gid(&mut *conn, "books", gid)
-        .await
-        .map_err(crate::sync::kernel)?;
+    let Ok(replica) = crate::sync::replica() else {
+        return Ok(None);
+    };
+    let key = match replica.key_for_gid(&mut *conn, "books", gid).await {
+        Ok(key) => key,
+        Err(error) => {
+            tracing::debug!(%error, "the sync kernel cannot say which row holds a book");
+            return Ok(None);
+        }
+    };
     let Some(row) = key.and_then(|k| super::synced::ids(&k).first().copied()) else {
         return Ok(None);
     };
-    Ok(sqlx::query_scalar("SELECT id FROM books WHERE id = ?")
-        .bind(row)
-        .fetch_optional(&mut *conn)
-        .await?)
+    // The kernel names a row until its next collect, so the row's id may have gone and been
+    // taken since.
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM books WHERE id = ?1 AND NOT EXISTS (
+             SELECT 1 FROM book_ids_gone WHERE id = ?1 AND NOT redated AND rowid > ?2)",
+    )
+    .bind(row)
+    .bind(went)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// Gives the latest going of the id of each book `touched` lists as removed its sync id, unless
@@ -943,7 +982,8 @@ pub(crate) async fn ids_gone_by_sync(
         };
         sqlx::query(
             "UPDATE book_ids_gone SET gid = ?2
-              WHERE gid IS NULL AND rowid = (SELECT max(rowid) FROM book_ids_gone WHERE id = ?1)",
+              WHERE gid IS NULL
+                AND rowid = (SELECT max(rowid) FROM book_ids_gone WHERE id = ?1 AND NOT redated)",
         )
         .bind(id)
         .bind(t.gid.0.to_vec())

@@ -4035,7 +4035,7 @@ async fn a_record_of_a_book_gone_is_never_saved_into_the_book_that_took_its_id()
     let gone = save("Romola").await;
     let mut stale = api.get_book(gone).await.unwrap().expect("stored");
     api.merge_books(gone, kept).await.unwrap();
-    // Books made in the same second as one that went from their id are not told from it.
+    // Books with the `created_at` of one that went from their id are not told from it.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let newer = save("The Mill on the Floss").await;
     assert_eq!(newer, gone, "the id was not taken again");
