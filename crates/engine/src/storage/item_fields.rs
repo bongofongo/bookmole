@@ -4,6 +4,7 @@
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::field_provenance::USER;
 use super::{Source, Storage, now_unix};
 use crate::error::{EngineError, Result};
@@ -143,7 +144,7 @@ impl Storage {
                 "a suggestion is at most {MAX_SUGGESTION_LEN} bytes"
             )));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query(
             "INSERT INTO item_suggestions (book_id, provider, key, record, found_at)
              VALUES (?, ?, ?, ?, ?)

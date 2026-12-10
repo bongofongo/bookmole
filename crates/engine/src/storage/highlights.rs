@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 
 use super::annotation_alternatives::{fold_annotations, is_blank};
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 use crate::highlight_origin::{HighlightMark, HighlightOrigin, PosKind};
@@ -100,7 +101,7 @@ pub(super) async fn rehash_old_identities(
     loop {
         // Immediate, so two processes opening one library at once wait for each other instead of
         // both reading a batch and then failing to upgrade to a write.
-        let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write_on(&mut *conn).await?;
         let sql = format!(
             "SELECT id, book_id, CAST(ko_datetime AS BLOB) AS ko_datetime,
                     CAST(pos0 AS BLOB) AS pos0, CAST(text AS BLOB) AS text
@@ -451,7 +452,7 @@ impl Storage {
         was: Option<&str>,
         annotation: Option<&str>,
     ) -> Result<Option<Option<String>>> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let now: Option<Option<String>> =
             sqlx::query_scalar("SELECT annotation FROM highlights WHERE id = ?")
                 .bind(highlight_id)

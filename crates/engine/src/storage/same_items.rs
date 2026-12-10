@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use sqlx::SqliteConnection;
 
+use super::begin;
 use super::books::{Fold, fold_books};
 use super::identifiers::{self, Shared};
 use super::{MergeReport, Survivors};
@@ -415,7 +416,7 @@ impl super::Storage {
         value: &str,
         source: super::Source,
     ) -> Result<Joined> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         identifiers::link_in(&mut tx, book_id, scheme, value, source).await?;
         let joined = join(&mut tx, Some(book_id), OnError::Stop).await?;
         tx.commit().await?;

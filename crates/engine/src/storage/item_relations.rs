@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::field_provenance::USER;
 use super::{Source, Storage, now_unix, present_sql};
 use crate::error::{EngineError, Result};
@@ -273,7 +274,7 @@ impl Storage {
                 "an item is not a part of itself".into(),
             ));
         }
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         for id in [part, whole] {
             let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
                 .bind(id)
@@ -348,7 +349,7 @@ impl Storage {
     /// provider saying it again changes nothing. Returns whether `part` was shown as a part of
     /// `whole`.
     pub async fn remove_part_of(&self, part: i64, whole: i64) -> Result<bool> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let shown: Option<i64> = sqlx::query_scalar(&format!(
             "SELECT 1 FROM item_relations r WHERE r.book_id = ? AND r.other_id = ? AND {}",
             shown()

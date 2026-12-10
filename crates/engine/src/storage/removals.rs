@@ -5,6 +5,7 @@
 use sqlx::Row;
 
 use super::Storage;
+use super::begin;
 use super::books::{BOOK_COLUMNS, BOOK_FROM, row_to_book};
 use crate::book::Book;
 use crate::error::{EngineError, Result};
@@ -288,7 +289,7 @@ impl Storage {
     /// Puts a book in Recently deleted as of `now`. False when it was there already, which
     /// changes nothing: the 30 days are not restarted by removing it again.
     pub async fn remove_book(&self, id: i64, now: i64) -> Result<bool> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let removed: Option<Option<i64>> =
             sqlx::query_scalar("SELECT removed_at FROM books WHERE id = ?")
                 .bind(id)
@@ -307,7 +308,7 @@ impl Storage {
 
     /// Brings a book back from Recently deleted. False when it was not there.
     pub async fn restore_book(&self, id: i64) -> Result<bool> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let done = sqlx::query(
             "UPDATE books SET removed_at = NULL WHERE id = ? AND removed_at IS NOT NULL",
         )
@@ -405,7 +406,7 @@ impl Storage {
 
     /// [`settle_in`] in a transaction of its own.
     pub async fn settle_removals(&self, now: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         settle_in(&mut tx, now).await?;
         tx.commit().await?;
         Ok(())
@@ -429,7 +430,7 @@ impl Storage {
     /// Removes book `id` for good in a transaction of its own, if it is still due at `now`;
     /// `None` when it is not (restored, given newer work, or already gone).
     pub(crate) async fn remove_if_due(&self, id: i64, now: i64) -> Result<Option<RemovedForGood>> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         // A write first, so the transaction holds the write lock from its first read.
         settle_in(&mut tx, now).await?;
         let due: bool = sqlx::query_scalar(&format!(
@@ -453,7 +454,7 @@ impl Storage {
     /// Asks for book `id`, in Recently deleted, to go for good at the next removal. False when it
     /// is not in Recently deleted.
     pub(crate) async fn ask_removal_now(&self, id: i64, now: i64) -> Result<bool> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         settle_in(&mut tx, now).await?;
         let done = sqlx::query(
             "UPDATE book_removals SET now_asked = 1

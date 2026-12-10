@@ -5,6 +5,7 @@
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
+use super::begin;
 use super::duplicates::DuplicateKind;
 use super::readings::STATUS_FINISHED;
 use super::{Storage, now_unix};
@@ -373,7 +374,7 @@ impl Storage {
     /// Attaches a place to a copy. If another copy of the same book holds it, that copy is merged in
     /// (`PlaceAttach::Merged`); a different book's copy holding it changes nothing (`OtherBook`).
     pub async fn attach_place(&self, copy_id: i64, place: &NewPlace) -> Result<PlaceAttach> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let outcome = attach_place_in(&mut tx, copy_id, place).await?;
         tx.commit().await?;
         Ok(outcome)
@@ -392,7 +393,7 @@ impl Storage {
             ));
         }
         // Immediate: a read before the write would otherwise fail at once on a sync's lock.
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         if copy_in(&mut tx, keep).await?.is_none() || copy_in(&mut tx, other).await?.is_none() {
             return Err(EngineError::InvalidInput(format!(
                 "no such copy to merge: {keep} / {other}"
@@ -490,7 +491,7 @@ impl Storage {
         reference: &str,
         files: &[PlaceFile],
     ) -> Result<bool> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM copy_places WHERE kind = ? AND ref = ?")
                 .bind(kind.as_str())
@@ -551,7 +552,7 @@ impl Storage {
         place: &NewPlace,
         stale: &[String],
     ) -> Result<PlaceAttach> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let outcome = attach_place_in(&mut tx, copy_id, place).await?;
         match outcome {
             PlaceAttach::OtherBook { .. } => return Ok(outcome),

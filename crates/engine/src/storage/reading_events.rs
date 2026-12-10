@@ -4,6 +4,7 @@
 
 use sqlx::{Row, Sqlite, Transaction};
 
+use super::begin;
 use super::readings::READING_WINDOWS;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
@@ -270,7 +271,7 @@ impl Storage {
     #[tracing::instrument(skip(self))]
     pub(crate) async fn refill_reading_events(&self) -> Result<RefillReport> {
         let now = now_unix();
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let report = RefillReport {
             highlights: fill(&mut tx, &highlight_fill_sql(), now).await?,
             notes: fill(&mut tx, &note_fill_sql(), now).await?,
@@ -286,14 +287,14 @@ impl Storage {
     }
 
     pub async fn fill_events_from_highlights(&self) -> Result<FillStats> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let stats = fill(&mut tx, &highlight_fill_sql(), now_unix()).await?;
         tx.commit().await?;
         Ok(stats)
     }
 
     pub async fn fill_events_from_notes(&self) -> Result<FillStats> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let stats = fill(&mut tx, &note_fill_sql(), now_unix()).await?;
         tx.commit().await?;
         Ok(stats)
@@ -301,7 +302,7 @@ impl Storage {
 
     /// `source` is the reading's own (for example `goodreads`), not a fixed filler word.
     pub async fn fill_events_from_readings(&self) -> Result<FillStats> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let stats = fill(&mut tx, &reading_fill_sql(), now_unix()).await?;
         tx.commit().await?;
         Ok(stats)
@@ -310,7 +311,7 @@ impl Storage {
     /// Same merge as the fillers, so a hand-written and a derived event for one day combine.
     pub async fn record_reading_events(&self, events: &[NewReadingEvent]) -> Result<FillStats> {
         let now = now_unix();
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let mut stats = FillStats::default();
         for e in events {
             if !is_day(&e.day) {

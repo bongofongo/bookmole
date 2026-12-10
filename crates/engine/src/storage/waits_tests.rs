@@ -101,8 +101,89 @@ async fn a_book_saved_with_its_first_copy_waits_for_another_writer() {
     assert_eq!(s.copies_for_book(id).await.unwrap().len(), 1);
 }
 
-/// A reader's writes that read first: adding to a list, removing a book, writing and deleting a
-/// note, giving a book an identifier, making one item a part of another and taking it back.
+/// Holds every connection of the pool once each is back in it, so the next write opens a new one.
+/// A connection that has not used a search index yet, as each the pool opens, connects the index
+/// at its first statement on a table the index follows, and the index reads its settings then.
+async fn every_connection_held(s: &Storage) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+    for _ in 0..1000 {
+        if s.pool().num_idle() as u32 == s.pool().size() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut held = Vec::new();
+    for _ in 0..s.pool().size() {
+        held.push(s.pool().acquire().await.unwrap());
+    }
+    held
+}
+
+/// A book saved on a new connection: begun deferred, it read before it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_saved_on_a_new_connection_waits_for_another_writer() {
+    let (_dir, url, s) = file_storage().await;
+    let _held = every_connection_held(&s).await;
+    waits(
+        &url,
+        "a save",
+        s.upsert_book(&book("Middlemarch", None, None), None),
+    )
+    .await;
+}
+
+/// A book enriched on a new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_enriched_on_a_new_connection_waits_for_another_writer() {
+    let (_dir, url, s) = file_storage().await;
+    let id = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let _held = every_connection_held(&s).await;
+    let fuller = book("Middlemarch: A Study of Provincial Life", None, None);
+    waits(
+        &url,
+        "an enrichment",
+        s.enrich_book(id, &fuller, Some(super::Source::User)),
+    )
+    .await;
+    let title = s.get_book(id).await.unwrap().and_then(|b| b.title);
+    assert_eq!(
+        title.as_deref(),
+        Some("Middlemarch: A Study of Provincial Life")
+    );
+}
+
+/// A note's body indexed again on a new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_indexed_on_a_new_connection_waits_for_another_writer() {
+    let (_dir, url, s) = file_storage().await;
+    let note = s
+        .insert_note(
+            super::NewNoteMeta {
+                book_id: None,
+                reading_id: None,
+                highlight_id: None,
+                page: None,
+                location: None,
+                file_path: "Middlemarch/Prelude.md",
+                title: "Prelude",
+                kind: "note",
+            },
+            "Saint Theresa.",
+            &[],
+        )
+        .await
+        .unwrap();
+    let _held = every_connection_held(&s).await;
+    waits(
+        &url,
+        "a note indexed again",
+        s.refresh_note_body(note, "Prelude", "Saint Theresa, and the many Theresas."),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readers_writes_that_read_first_wait_for_another_writer() {
     let (_dir, url, s) = file_storage().await;

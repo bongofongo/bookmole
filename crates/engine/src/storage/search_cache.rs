@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::Result;
 use crate::providers::{KeptRecord, ProviderId, RecordForm, RecordKind};
@@ -157,7 +158,7 @@ impl Storage {
             return Ok(());
         };
         let expires_at = now + kept_for.as_secs() as i64;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         for record in results.iter().flat_map(|(_, r)| r) {
             sqlx::query(
                 "INSERT INTO provider_records
@@ -255,7 +256,7 @@ impl Storage {
     }
 
     pub(crate) async fn purge_search_cache(&self, now: i64) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         purge_in(&mut tx, now).await?;
         tx.commit().await?;
         Ok(())
@@ -264,7 +265,7 @@ impl Storage {
     /// Empty the search cache; with `records`, the kept records and their index too. Never touches a
     /// book.
     pub(crate) async fn forget_searches(&self, records: bool) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query("DELETE FROM search_cache")
             .execute(&mut *tx)
             .await?;

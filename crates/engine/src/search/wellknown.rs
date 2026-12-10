@@ -7,12 +7,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
 use super::query::{fold, is_filler, title_key};
 use crate::diagnostic::ErrorClass;
 use crate::error::{EngineError, Result};
+use crate::storage::begin;
 
 /// The layout version this reader knows; another number is refused rather than guessed at.
 pub const FORMAT_VERSION: u32 = 1;
@@ -218,7 +219,7 @@ impl WellKnown {
 
     /// One connection: an in-memory database is per connection.
     pub async fn in_memory(works: &[WellKnownWork]) -> Result<WellKnown> {
-        let pool = SqlitePoolOptions::new()
+        let pool = crate::storage::pool_options()
             .max_connections(1)
             .min_connections(1)
             .idle_timeout(None)
@@ -251,7 +252,7 @@ impl WellKnown {
     }
 
     async fn open_file(path: &Path, stamp: &str) -> Result<WellKnown> {
-        let pool = SqlitePoolOptions::new()
+        let pool = crate::storage::pool_options()
             .max_connections(2)
             .connect_with(
                 SqliteConnectOptions::new()
@@ -576,7 +577,7 @@ async fn build_file(dir: &Path, path: &Path, stamp: &str, bytes: &[u8]) -> Resul
     let part = dir.join(format!("wellknown-{stamp}.{}.part", std::process::id()));
     let _ = std::fs::remove_file(&part);
     {
-        let pool = SqlitePoolOptions::new()
+        let pool = crate::storage::pool_options()
             .max_connections(1)
             .connect_with(
                 SqliteConnectOptions::new()
@@ -608,7 +609,7 @@ async fn build_file(dir: &Path, path: &Path, stamp: &str, bytes: &[u8]) -> Resul
 
 /// The stamp is written last, so a file with a stamp is whole.
 async fn build(pool: &SqlitePool, works: &[WellKnownWork], stamp: &str) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin::write(pool).await?;
     for s in SCHEMA {
         sqlx::query(s).execute(&mut *tx).await?;
     }

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use sqlx::{Row, SqliteConnection};
 
+use super::begin;
 use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 
@@ -202,7 +203,7 @@ impl Storage {
         highlight_id: i64,
         text: &str,
     ) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         highlight_exists(&mut tx, highlight_id).await?;
         let not_held = || {
             EngineError::NotFound(format!(
@@ -253,7 +254,7 @@ impl Storage {
     /// Removes every alternative the same as `text` by `annotation_key`; removing one already gone
     /// is not an error. The highlight must exist.
     pub async fn remove_annotation_alternative(&self, highlight_id: i64, text: &str) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         highlight_exists(&mut tx, highlight_id).await?;
         let want = annotation_key(text.as_bytes());
         for (rowid, key) in alternative_keys(&mut tx, highlight_id).await? {

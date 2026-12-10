@@ -7,6 +7,7 @@ use sqlx::sqlite::{Sqlite, SqliteArguments, SqliteRow};
 use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
+use super::begin;
 use super::copies;
 use super::duplicates::DuplicateKind;
 use super::field_provenance::{self, Source};
@@ -769,7 +770,7 @@ impl Storage {
             Some(source) => fields_said(book).into_iter().map(|f| (f, source)).collect(),
             None => Vec::new(),
         };
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let id = upsert_book_in(&mut tx, book, &claims, added).await?;
         tx.commit().await?;
         Ok(id)
@@ -783,7 +784,7 @@ impl Storage {
         claims: &[(&'static str, Source)],
     ) -> Result<i64> {
         // One transaction: a row whose values landed but whose provenance did not can never be repaired.
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         let id = upsert_book_in(&mut tx, book, claims, None).await?;
         tx.commit().await?;
         Ok(id)
@@ -803,7 +804,7 @@ impl Storage {
         book: &Book,
         claims: &[(&'static str, Source)],
     ) -> Result<i64> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let mut by_isbn = false;
         for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
             by_isbn |= sqlx::query_scalar::<_, bool>(
@@ -844,7 +845,7 @@ impl Storage {
         claims: &[(&'static str, Source)],
         first_copy: impl FnOnce(i64) -> NewCopy,
     ) -> Result<i64> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let mut existed = false;
         for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
             existed |= sqlx::query_scalar::<_, bool>(
@@ -1101,7 +1102,7 @@ impl Storage {
         book: &Book,
         claims: &[(&'static str, Source)],
     ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         enrich_in(&mut tx, book_id, book, claims).await?;
         tx.commit().await?;
         Ok(())
@@ -1117,7 +1118,7 @@ impl Storage {
                 i + 1
             ))
         );
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         // Read before the write, or the gaps it filled are already closed.
         let select = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} WHERE books.id = ?");
         let stored = sqlx::query(&select)
@@ -1306,7 +1307,7 @@ impl Storage {
             });
         }
         // Immediate: a read before the write would otherwise fail at once on a sync's lock.
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let report = fold_books(&mut tx, src, dst, Fold::Manual)
             .await?
             .ok_or_else(|| EngineError::Other("a fold by hand was refused".into()))?;
@@ -1318,7 +1319,7 @@ impl Storage {
     /// with is not kept as one the book had.
     #[cfg(test)]
     pub(crate) async fn set_book_created_at(&self, book_id: i64, created_at: i64) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let mark = ids_gone_mark(&mut tx).await?;
         sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
             .bind(created_at)
@@ -1360,7 +1361,7 @@ impl Storage {
             CoverRef::Reader(file) => ("reader", Some(file)),
             CoverRef::File(file) => ("file", Some(file)),
         };
-        let mut tx = self.pool().begin().await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query(
             "UPDATE books SET cover_path = ?1, cover_thumb_path = ?2, cover_width = ?3,
                     cover_height = ?4, cover_accent = ?5, last_modified = ?6,
@@ -1391,7 +1392,7 @@ impl Storage {
     /// Lets go of the cover the reader chose for a book, so that it shows the cover taken from
     /// its file, if any, else its URL's. The reference sync carries it shows afterwards.
     pub(crate) async fn clear_reader_cover(&self, book_id: i64) -> Result<Option<Vec<u8>>> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         sqlx::query(
             "UPDATE books SET reader_cover = NULL, last_modified = ?1
               WHERE id = ?2 AND reader_cover IS NOT NULL",
@@ -1574,7 +1575,7 @@ impl Storage {
 
     /// Forgets refusals of covers no book names any more, and records that the rest were said.
     pub(crate) async fn settle_declined_covers(&self, named: &[Vec<u8>]) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let declined: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sha256 FROM declined_covers")
             .fetch_all(&mut *tx)
             .await?;
@@ -1626,7 +1627,7 @@ impl Storage {
         named: Option<(&str, Option<&crate::images::CoverFile>, &[u8])>,
     ) -> Result<()> {
         let column = if reader { "reader_cover" } else { "file_cover" };
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         if let Some((was, moved, reference)) = named {
             let named = sqlx::query(&format!(
                 "UPDATE books SET {column} = ?1 WHERE id = ?2 AND {column} IS NULL AND cover_path = ?3"
@@ -1751,7 +1752,7 @@ impl Storage {
 
     /// Recomputes both filing keys for one book; the only writer of `sort_title` and `sort_author`.
     pub async fn refresh_sort_keys_of(&self, book_id: i64) -> Result<()> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         refresh_sort_keys(&mut tx, book_id).await?;
         tx.commit().await?;
         Ok(())
@@ -1773,7 +1774,7 @@ impl Storage {
     #[cfg(any(test, feature = "internals"))]
     #[doc(hidden)]
     pub async fn delete_book(&self, id: i64) -> Result<Option<String>> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = begin::write(self.pool()).await?;
         let removed = super::removals::remove_for_good_in(&mut tx, id, self.removal_now()).await?;
         tx.commit().await?;
         Ok(removed.orphaned_cover)
