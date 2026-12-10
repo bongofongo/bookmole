@@ -186,3 +186,4 @@ item_relations.position
 item_relations.locator
 item_relations.source
 item_relations.created_at
+highlights.ko_datetime_updated

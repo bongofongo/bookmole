@@ -1,0 +1,15 @@
+-- ---------------------------------------------------------------------------
+-- `highlights.ko_datetime_updated`: synced. KOReader's `datetime_updated` for
+-- the version of the highlight whose words and place the row holds: the time
+-- the reader last changed it on the device, as KOReader writes it
+-- (`YYYY-MM-DD HH:MM:SS`). A highlight's version is this, else `ko_datetime`,
+-- compared as text, as KOReader compares them when it merges two copies of a
+-- book's annotations. A highlight whose boundaries were moved on the device
+-- takes another sidecar's words and place only from a later version, so two
+-- sidecars of one book holding two versions settle on the later one instead
+-- of trading the row back and forth.
+--
+-- NULL means the version is `ko_datetime`: the device had not changed it, or
+-- the row is not KOReader's. Not back-filled: no row recorded it.
+-- ---------------------------------------------------------------------------
+ALTER TABLE highlights ADD COLUMN ko_datetime_updated TEXT;

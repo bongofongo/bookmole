@@ -159,17 +159,17 @@ return {{
         n += 1;
     }
 
-    // A PDF sidecar with PDF-shaped anchors: `pos0`/`pos1` are tables (page plus coordinates) with a
-    // sibling `pboxes`. The engine only branches on the value being a table; the table's keys are a
-    // reconstruction and deliberately unread. Entry [4] is a bookmark and must stay uncounted.
+    // A PDF sidecar with PDF-shaped anchors: `pos0`/`pos1` are tables (a page and a point on it)
+    // with a sibling `pboxes`. Entries [1] to [3] import at their page and point; [5] has a page
+    // and no point and is counted as lost; [4] is a bookmark and must stay uncounted.
     {
         let dir = synthetic.join(format!("{GEN}Pdf-Anchors.sdr"));
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
             dir.join("metadata.pdf.lua"),
             format!(
-                r#"{HEADER}-- pos0/pos1 are TABLES here, not xpointers. That, and only that, is what
--- this fixture asserts; the keys inside them are reconstructed and unread.
+                r#"{HEADER}-- pos0/pos1 are TABLES here, not xpointers: a page and a point on it, as
+-- KOReader writes them on a paging document. [5] has a page and no point.
 return {{
     ["annotations"] = {{
         [1] = {{
@@ -194,7 +194,7 @@ return {{
             ["drawer"] = "underscore",
             ["page"] = 4,
             ["pageno"] = 4,
-            ["note"] = "a note on a PDF highlight is lost with it, and must be counted",
+            ["note"] = "a note on a PDF highlight goes with it",
             ["pos0"] = {{ ["page"] = 4, ["rotation"] = 0, ["x"] = 72.0, ["y"] = 118.25, ["zoom"] = 1.0 }},
             ["pos1"] = {{ ["page"] = 4, ["rotation"] = 0, ["x"] = 388.75, ["y"] = 134.0, ["zoom"] = 1.0 }},
             ["text"] = "a second passage, this one annotated",
@@ -218,6 +218,15 @@ return {{
             ["page"] = 10,
             ["pageno"] = 10,
             ["text"] = "in III. Of Coordinates",
+        }},
+        [5] = {{
+            ["chapter"] = "III. Of Coordinates",
+            ["datetime"] = "2026-05-03 09:41:30",
+            ["drawer"] = "strikeout",
+            ["page"] = 11,
+            ["pageno"] = 11,
+            ["pos0"] = {{ ["page"] = 11 }},
+            ["text"] = "a passage with no point to stand on",
         }},
     }},
     ["doc_pages"] = 214,

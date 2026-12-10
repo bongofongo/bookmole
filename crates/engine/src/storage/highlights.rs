@@ -15,7 +15,9 @@ pub struct NewHighlight {
     pub pos0: Option<String>,
     pub pos1: Option<String>,
     pub ko_datetime: Option<String>,
-    /// Parsed but not persisted. Must never enter `identity_hash`: it changes on every edit.
+    /// When the device last changed the highlight. Stored with its words and place, as the
+    /// version they are: a highlight moved on the device takes only a later version's (see
+    /// [`Storage::device_revision`]). Must never enter `identity_hash`: it changes on every edit.
     pub ko_datetime_updated: Option<String>,
     pub color: Option<String>,
     pub note: Option<String>,
@@ -192,10 +194,12 @@ pub(crate) struct DeviceEntry<'a> {
     pub color: Option<&'a str>,
     pub chapter: Option<&'a str>,
     pub page: Option<i64>,
+    pub mark: Option<&'a str>,
 }
 
 impl NewHighlight {
-    pub(crate) fn device_entry(&self) -> DeviceEntry<'_> {
+    /// `mark` is the sidecar's for this highlight, which it keeps beside its highlights.
+    pub(crate) fn device_entry(&self, mark: Option<HighlightMark>) -> DeviceEntry<'_> {
         DeviceEntry {
             ko_datetime: self.ko_datetime.as_deref(),
             pos0: self.pos0.as_deref(),
@@ -204,6 +208,7 @@ impl NewHighlight {
             color: self.color.as_deref(),
             chapter: self.chapter.as_deref(),
             page: self.page,
+            mark: mark.map(HighlightMark::as_str),
         }
     }
 }
@@ -216,7 +221,7 @@ impl DeviceDigest {
     pub(crate) fn add(&mut self, e: DeviceEntry<'_>) {
         // `\u{1f}` cannot occur in any field, so no value can impersonate a boundary.
         self.parts.push(format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
             e.ko_datetime.unwrap_or(""),
             e.pos0.unwrap_or(""),
             e.text,
@@ -224,6 +229,7 @@ impl DeviceDigest {
             e.color.unwrap_or(""),
             e.chapter.unwrap_or(""),
             e.page.map(|p| p.to_string()).unwrap_or_default(),
+            e.mark.unwrap_or(""),
         ));
     }
 
@@ -276,8 +282,10 @@ pub struct HighlightPosition {
     pub highlight_id: i64,
     pub page: Option<i64>,
     pub pos_kind: Option<PosKind>,
-    /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,
-    /// the marked quads or rectangle in PDF points.
+    /// The start: an xpointer, a CFI, a location; for `pdf_rect` `p{page}:{tag}:{numbers}`, the
+    /// marked quads or rectangle in PDF points; for `koreader_page` `{page}:{x},{y}`, the point
+    /// the selection began at, from the page's top left, followed by `@{turn}` where KOReader
+    /// wrote a turn other than 0, which says which way up the point was measured.
     pub pos0: Option<String>,
 }
 
@@ -321,6 +329,52 @@ pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight>
 const DEVICE_FIELDS_DIFFER: &str =
     "(origin_note IS NOT ?3 OR color IS NOT ?4 OR chapter IS NOT ?5 OR page IS NOT ?6)";
 
+/// The one KOReader highlight of book ?1 made at time ?3, where exactly one was, and only while
+/// no highlight of the book holds identity ?2. Shared by the move and [`Storage::device_revision`].
+///
+/// A row still on the earlier formula (?4 is `IDENTITY_PREFIX`) is not moved: rewriting its
+/// identity is the rehash's work, which keeps the original row where the re-import of a failed
+/// rehash wrote a duplicate.
+const MOVED_ON_DEVICE: &str = "book_id = ?1 AND origin = 'koreader' AND ko_datetime = ?3
+     AND substr(identity_hash, 1, length(?4)) = ?4
+     AND (SELECT count(*) FROM highlights
+           WHERE book_id = ?1 AND origin = 'koreader' AND ko_datetime = ?3) = 1
+     AND NOT EXISTS (SELECT 1 FROM highlights WHERE book_id = ?1 AND identity_hash = ?2)";
+
+/// The version of a highlight's words and place, compared as text as KOReader compares them.
+const HELD_VERSION: &str = "COALESCE(ko_datetime_updated, ko_datetime)";
+
+/// The version of a sidecar's highlight: when the device last changed it, else when it was made.
+fn device_version(h: &NewHighlight) -> Option<&str> {
+    h.ko_datetime_updated
+        .as_deref()
+        .or(h.ko_datetime.as_deref())
+}
+
+/// How a KOReader highlight not stored under its identity stands to the one KOReader highlight
+/// of its book made at the same time, if there is one ([`Storage::device_revision`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Revision {
+    /// A later version of that highlight, made by moving its start or end on the device: its
+    /// words and place replace the ones held.
+    Later(i64),
+    /// An earlier version of it, which a later one has already replaced: left as it is.
+    Earlier,
+    /// Not a version of it, or no highlight to compare with: a highlight of its own.
+    Unrelated,
+}
+
+/// The unit a highlight's `pos0` is in, from its origin: only KOReader's are known by shape.
+fn pos_kind_of(origin: Option<HighlightOrigin>, pos0: Option<&str>) -> Option<PosKind> {
+    match (origin, pos0) {
+        (Some(HighlightOrigin::Koreader), Some(pos0)) if crate::koreader::is_page_point(pos0) => {
+            Some(PosKind::KoreaderPage)
+        }
+        (Some(HighlightOrigin::Koreader), Some(_)) => Some(PosKind::KoreaderXpointer),
+        _ => None,
+    }
+}
+
 impl Storage {
     /// Some(id) only when newly inserted; the conflict clause stays `DO NOTHING` so counts stay exact.
     pub async fn insert_highlight(&self, book_id: i64, h: &NewHighlight) -> Result<Option<i64>> {
@@ -335,14 +389,13 @@ impl Storage {
     ) -> Result<Option<i64>> {
         // A `source` naming no origin is stored with none rather than guessed to be KOReader's.
         let origin = h.source.parse::<HighlightOrigin>().ok();
-        let pos_kind = (origin == Some(HighlightOrigin::Koreader) && h.pos0.is_some())
-            .then_some(PosKind::KoreaderXpointer);
+        let pos_kind = pos_kind_of(origin, h.pos0.as_deref());
         let row = sqlx::query(
             r#"INSERT INTO highlights
                 (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
                  last_seen_origin_note, source, identity_hash, created_at,
-                 origin, copy_id, pos_kind)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin, copy_id, pos_kind, ko_datetime_updated)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(book_id, identity_hash) DO NOTHING
                RETURNING id"#,
         )
@@ -363,6 +416,7 @@ impl Storage {
         .bind(origin.map(|o| o.as_str()))
         .bind(copy_id)
         .bind(pos_kind.map(|k| k.as_str()))
+        .bind(h.ko_datetime_updated.as_ref())
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(|r| r.try_get("id")).transpose()?)
@@ -410,6 +464,120 @@ impl Storage {
             .execute(self.pool())
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Moves a KOReader highlight whose boundaries the reader moved on the device to `h`'s place
+    /// and words, keeping its id and so everything of the reader's that hangs off it. Returns
+    /// the id moved.
+    ///
+    /// KOReader rewrites `pos0`, `pos1` and the text of a highlight whose boundaries move, keeps
+    /// its creation time and stamps `datetime_updated`, so such a highlight no longer has the
+    /// identity it was stored under. It is moved only where [`Storage::device_revision`] finds
+    /// `h` a later version of it.
+    pub(crate) async fn move_device_highlight(
+        &self,
+        book_id: i64,
+        h: &NewHighlight,
+    ) -> Result<Option<i64>> {
+        let (Some(made), Some(version)) = (h.ko_datetime.as_deref(), device_version(h)) else {
+            return Ok(None);
+        };
+        let origin = h.source.parse::<HighlightOrigin>().ok();
+        if origin != Some(HighlightOrigin::Koreader) {
+            return Ok(None);
+        }
+        let sql = format!(
+            "UPDATE highlights
+                SET text = ?6, pos0 = ?7, pos1 = ?8, pos_kind = ?9, identity_hash = ?2,
+                    ko_datetime_updated = ?10
+              WHERE {MOVED_ON_DEVICE} AND {HELD_VERSION} < ?5
+             RETURNING id"
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(book_id)
+            .bind(h.identity_hash())
+            .bind(made)
+            .bind(IDENTITY_PREFIX)
+            .bind(version)
+            .bind(&h.text)
+            .bind(h.pos0.as_ref())
+            .bind(h.pos1.as_ref())
+            .bind(pos_kind_of(origin, h.pos0.as_deref()).map(|k| k.as_str()))
+            .bind(h.ko_datetime_updated.as_ref())
+            .fetch_optional(self.pool())
+            .await?)
+    }
+
+    /// How `h`, a KOReader highlight not stored under its identity, stands to the highlight of
+    /// the book made at the same time, without changing anything.
+    ///
+    /// There is one to compare with only where the creation time names it alone: exactly one
+    /// KOReader highlight of the book was made then, and none already has `h`'s identity; the
+    /// caller asks only for a highlight that is the sidecar's one made at that time. `h` is then
+    /// a later version of it where its version (`datetime_updated`, else the creation time) is
+    /// later than the one held, an earlier version where it is earlier, and a highlight of its
+    /// own where they are equal: KOReader stamps every change, so two versions of one highlight
+    /// made at one time with different words are another highlight made in the same second, or
+    /// a move this build cannot tell from one. So of two sidecars holding two versions, the later
+    /// is kept whichever is imported last, as KOReader keeps it when it merges them.
+    pub(crate) async fn device_revision(&self, book_id: i64, h: &NewHighlight) -> Result<Revision> {
+        let (Some(made), Some(version)) = (h.ko_datetime.as_deref(), device_version(h)) else {
+            return Ok(Revision::Unrelated);
+        };
+        if h.source.parse::<HighlightOrigin>().ok() != Some(HighlightOrigin::Koreader) {
+            return Ok(Revision::Unrelated);
+        }
+        let sql = format!("SELECT id, {HELD_VERSION} FROM highlights WHERE {MOVED_ON_DEVICE}");
+        let held: Option<(i64, String)> = sqlx::query_as(&sql)
+            .bind(book_id)
+            .bind(h.identity_hash())
+            .bind(made)
+            .bind(IDENTITY_PREFIX)
+            .fetch_optional(self.pool())
+            .await?;
+        Ok(match held {
+            Some((id, held)) if version > held.as_str() => Revision::Later(id),
+            Some((_, held)) if version < held.as_str() => Revision::Earlier,
+            _ => Revision::Unrelated,
+        })
+    }
+
+    /// Sets the kind of mark the device drew a highlight as; true if it changed. The device
+    /// owns it, as it owns the colour: a sidecar that names no drawer clears it.
+    pub(crate) async fn set_device_mark(
+        &self,
+        book_id: i64,
+        h: &NewHighlight,
+        mark: Option<HighlightMark>,
+    ) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE highlights SET mark = ?3
+             WHERE book_id = ?1 AND identity_hash = ?2 AND mark IS NOT ?3",
+        )
+        .bind(book_id)
+        .bind(h.identity_hash())
+        .bind(mark.map(|m| m.as_str()))
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub(crate) async fn device_mark_differs(
+        &self,
+        book_id: i64,
+        h: &NewHighlight,
+        mark: Option<HighlightMark>,
+    ) -> Result<bool> {
+        let differ: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM highlights
+             WHERE book_id = ?1 AND identity_hash = ?2 AND mark IS NOT ?3",
+        )
+        .bind(book_id)
+        .bind(h.identity_hash())
+        .bind(mark.map(|m| m.as_str()))
+        .fetch_one(self.pool())
+        .await?;
+        Ok(differ > 0)
     }
 
     pub(crate) async fn device_fields_differ(
@@ -479,7 +647,7 @@ impl Storage {
     /// Restricted to `source = 'koreader'` so other highlights cannot make a sidecar look imported.
     pub(crate) async fn device_highlight_digest(&self, book_id: i64) -> Result<String> {
         let rows = sqlx::query(
-            "SELECT ko_datetime, pos0, text, origin_note, color, chapter, page
+            "SELECT ko_datetime, pos0, text, origin_note, color, chapter, page, mark
              FROM highlights WHERE book_id = ? AND origin = 'koreader'",
         )
         .bind(book_id)
@@ -504,6 +672,7 @@ impl Storage {
                 color: color.as_deref(),
                 chapter: chapter.as_deref(),
                 page: r.try_get::<Option<i64>, _>("page")?,
+                mark: r.try_get::<Option<&str>, _>("mark")?,
             });
         }
         Ok(digest.finish())
@@ -1393,6 +1562,45 @@ mod tests {
         assert_eq!(stored.annotation.as_deref(), Some("what I actually think"));
     }
 
+    /// The move itself refuses an earlier version, whatever its caller judged: a highlight is
+    /// never taken back to words and a place a later move replaced.
+    #[tokio::test]
+    async fn a_move_never_takes_a_highlight_back_to_an_earlier_version() {
+        let (s, book_id) = seeded().await;
+        let held = NewHighlight {
+            pos0: Some("/body/DocFragment[8]/p[3]/text().7".into()),
+            ko_datetime_updated: Some("2026-03-09 08:00:00".into()),
+            ..hl("all of us born in moral stupidity")
+        };
+        s.insert_highlight(book_id, &held).await.unwrap();
+        let text = |s: Storage| async move {
+            sqlx::query_scalar::<_, String>("SELECT text FROM highlights")
+                .fetch_all(s.pool())
+                .await
+                .unwrap()
+        };
+
+        let earlier = hl("We are all of us born in moral stupidity");
+        assert_eq!(
+            s.device_revision(book_id, &earlier).await.unwrap(),
+            Revision::Earlier
+        );
+        assert_eq!(
+            s.move_device_highlight(book_id, &earlier).await.unwrap(),
+            None
+        );
+        assert_eq!(text(s.clone()).await, ["all of us born in moral stupidity"]);
+
+        let later = NewHighlight {
+            pos0: Some("/body/DocFragment[8]/p[3]/text().14".into()),
+            ko_datetime_updated: Some("2026-04-01 09:00:00".into()),
+            ..hl("born in moral stupidity")
+        };
+        let id = s.move_device_highlight(book_id, &later).await.unwrap();
+        assert!(id.is_some());
+        assert_eq!(text(s.clone()).await, ["born in moral stupidity"]);
+    }
+
     #[tokio::test]
     async fn last_seen_tracks_the_device_from_the_very_first_import() {
         let (s, book_id) = seeded().await;
@@ -1451,7 +1659,7 @@ mod tests {
     fn digest_of(hs: &[NewHighlight]) -> String {
         let mut d = DeviceDigest::new();
         for h in hs {
-            d.add(h.device_entry());
+            d.add(h.device_entry(None));
         }
         d.finish()
     }

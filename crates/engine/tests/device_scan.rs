@@ -209,6 +209,111 @@ async fn touching_the_mtime_forces_a_re_parse() {
     );
 }
 
+/// KOReader keeps a highlight's creation time when the reader moves its start or end, so the
+/// scan says what the import will do: the highlight is refreshed, not new.
+#[tokio::test]
+async fn a_highlight_moved_on_the_device_is_refreshed_not_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KOBOeReader");
+    let middlemarch = place(&root, "Middlemarch.sdr", "Middlemarch.sdr");
+
+    let s = Storage::connect("sqlite::memory:").await.unwrap();
+    let book = seed(&s, "Middlemarch").await;
+    device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+    let before = s.list_highlights(book).await.unwrap();
+
+    let lua = std::fs::read_to_string(&middlemarch).unwrap();
+    let moved = lua
+        .replacen("p[12]/text().0", "p[12]/text().7", 2)
+        .replacen(
+            r#""We are all of us born in moral stupidity.","#,
+            r#""all of us born in moral stupidity.", ["datetime_updated"] = "2026-03-09 08:00:00","#,
+            1,
+        );
+    assert_ne!(moved, lua);
+    std::fs::write(&middlemarch, moved).unwrap();
+
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Updated {
+            new_highlights: 0,
+            refreshed: 1
+        }
+    );
+    device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+    let after = s.list_highlights(book).await.unwrap();
+    assert_eq!(
+        after.iter().map(|h| h.id).collect::<Vec<_>>(),
+        before.iter().map(|h| h.id).collect::<Vec<_>>()
+    );
+    assert!(
+        after
+            .iter()
+            .any(|h| h.text == "all of us born in moral stupidity.")
+    );
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Unchanged
+    );
+}
+
+/// The reader changes only how a highlight is drawn on the device (KOReader keeps the colour
+/// apart): the scan says what the sync will refresh, from a fresh parse and from the cache.
+#[tokio::test]
+async fn a_style_changed_on_the_device_is_refreshed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KOBOeReader");
+    let middlemarch = place(&root, "Middlemarch.sdr", "Middlemarch.sdr");
+    let s = Storage::connect("sqlite::memory:").await.unwrap();
+    let book = seed(&s, "Middlemarch").await;
+    device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Unchanged
+    );
+
+    let lua = std::fs::read_to_string(&middlemarch).unwrap();
+    let restyled = lua.replacen(
+        r#"["drawer"] = "lighten""#,
+        r#"["drawer"] = "underscore""#,
+        1,
+    );
+    assert_ne!(restyled, lua);
+    std::fs::write(&middlemarch, restyled).unwrap();
+    let refreshed = DeviceState::Updated {
+        new_highlights: 0,
+        refreshed: 1,
+    };
+    for scan in ["parsed", "cached"] {
+        assert_eq!(
+            device::scan_device(&s, &root).await.unwrap().books[0].state,
+            refreshed,
+            "{scan}"
+        );
+    }
+    let reports = device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+    assert_eq!(reports[0].stats.updated, 1);
+    assert!(
+        s.list_highlights(book)
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.mark == Some(bookmole::HighlightMark::Underline))
+    );
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Unchanged
+    );
+}
+
 #[tokio::test]
 async fn changing_the_bytes_moves_the_state_to_updated() {
     let tmp = tempfile::tempdir().unwrap();

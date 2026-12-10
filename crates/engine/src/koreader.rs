@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mlua::{Lua, LuaOptions, StdLib, Table, Value};
@@ -8,8 +8,11 @@ use crate::copies::{CopyForm, LearnedFrom, NewCopy, NewPlace, PlaceAttach, Place
 use crate::diagnostic::Diagnostic;
 use crate::error::{EngineError, Result};
 use crate::flashcards::single_word;
+use crate::highlight_origin::HighlightMark;
 use crate::matching::{Prepared, Query};
-use crate::storage::{DeviceNews, LinkedBy, NewHighlight, Source, Storage, ko_datetime_to_unix};
+use crate::storage::{
+    DeviceNews, LinkedBy, NewHighlight, Revision, Source, Storage, ko_datetime_to_unix,
+};
 
 /// Instructions a sidecar chunk may run before it is killed. Kept low so a hostile
 /// `while true do end` trips in milliseconds even under sanitizer instrumentation.
@@ -34,8 +37,11 @@ pub struct KoSidecar {
     pub summary: Option<KoSummary>,
     pub stats: Option<KoStats>,
     pub highlights: Vec<NewHighlight>,
-    /// Count of highlights whose `pos0` is a table (paging documents) and cannot be stored.
-    /// A count so a 300-highlight PDF yields one diagnostic per file, not 300.
+    /// The kind of mark each highlight was drawn as, by its identity hash, where KOReader said.
+    pub marks: HashMap<String, HighlightMark>,
+    /// Count of highlights whose `pos0` is a table that is not a page and a point on it as
+    /// KOReader writes one (see `page_point`), which cannot be stored. A count so a
+    /// 300-highlight PDF yields one diagnostic per file, not 300.
     pub unsupported_anchors: usize,
 }
 
@@ -158,6 +164,7 @@ pub fn parse_sidecar(src: &str) -> Result<KoSidecar> {
     if let Some(annotations) = get_table(&root, "annotations") {
         let parsed = parse_annotations(&annotations)?;
         sidecar.highlights = parsed.highlights;
+        sidecar.marks = parsed.marks;
         sidecar.unsupported_anchors = parsed.unsupported_anchors;
     } else if let Some(highlight) = get_table(&root, "highlight") {
         let notes_by_datetime = get_table(&root, "bookmarks")
@@ -165,6 +172,7 @@ pub fn parse_sidecar(src: &str) -> Result<KoSidecar> {
             .unwrap_or_default();
         let parsed = parse_legacy(&highlight, &notes_by_datetime)?;
         sidecar.highlights = parsed.highlights;
+        sidecar.marks = parsed.marks;
         sidecar.unsupported_anchors = parsed.unsupported_anchors;
     }
     Ok(sidecar)
@@ -215,13 +223,15 @@ fn parse_stats(t: &Table) -> KoStats {
 
 enum Anchor {
     Xpointer(String),
+    /// A paging document's (PDF, DjVu, a comic): a page and a point on it.
+    Page(String),
     Absent,
     Unsupported,
 }
 
 fn anchor(item: &Table) -> Anchor {
-    if matches!(item.get::<Value>("pos0"), Ok(Value::Table(_))) {
-        return Anchor::Unsupported;
+    if let Ok(Value::Table(pos0)) = item.get::<Value>("pos0") {
+        return page_point(&pos0).map_or(Anchor::Unsupported, Anchor::Page);
     }
     match get_str(item, "pos0") {
         Some(pos0) => Anchor::Xpointer(pos0),
@@ -229,8 +239,101 @@ fn anchor(item: &Table) -> Anchor {
     }
 }
 
+/// Largest page number in a page point: KOReader's document libraries count pages in a C `int`.
+const MAX_PAGE: i64 = i32::MAX as i64;
+/// Largest coordinate magnitude in a page point, in the page's units: far beyond any page, so
+/// only a broken number is refused.
+const MAX_PAGE_COORD: f64 = 1_000_000.0;
+/// Longest page point stored. A number in range can still print long (`1e-300` is 300 zeros),
+/// and such a point is lost rather than stored.
+const MAX_POS0_BYTES: usize = 64;
+/// The turns KOReader writes beside a point other than 0: degrees (see [`page_point`]), or the
+/// screen's rotation mode, 1 to 3. Any other value is not KOReader's.
+const KOREADER_TURNS: [i64; 6] = [1, 2, 3, 90, 180, 270];
+
+/// A place in a paging document as KOReader keeps it, stored as `page:x,y`, or `page:x,y@turn`
+/// where KOReader wrote a turn other than 0.
+///
+/// The page counts from 1. The point is in the page's own units, measured from the top left of
+/// the whole page as drawn: a crop (KOReader's `use_bbox`) moves the view over the page, not the
+/// origin, and the point is divided by the zoom, which is left out. The turn is kept as KOReader
+/// wrote it, never undone, because what it means depends on who wrote it: 90, 180 or 270 are
+/// degrees the page was drawn turned by (only older KOReader could turn a page), and the point
+/// is in that turned page; 1 to 3 are the screen's rotation mode when KOReader took the PDF's own
+/// annotations in as highlights, and the point is in the upright page. The boxes KOReader keeps
+/// beside the point (`pboxes`) are not read.
+///
+/// `None`, and the highlight is counted as lost, for anything KOReader does not write: a page
+/// that is not a whole number or is written as text, a coordinate written as text or out of
+/// range, a turn not in [`KOREADER_TURNS`], or a point longer than [`MAX_POS0_BYTES`].
+fn page_point(t: &Table) -> Option<String> {
+    let page = whole_number(t.get::<Value>("page").ok()?).filter(|p| (1..=MAX_PAGE).contains(p))?;
+    let x = coordinate(t.get::<Value>("x").ok()?)?;
+    let y = coordinate(t.get::<Value>("y").ok()?)?;
+    let turn = match t.get::<Value>("rotation").ok()? {
+        Value::Nil => 0,
+        v => whole_number(v).filter(|r| *r == 0 || KOREADER_TURNS.contains(r))?,
+    };
+    let point = match turn {
+        0 => format!("{page}:{x},{y}"),
+        turn => format!("{page}:{x},{y}@{turn}"),
+    };
+    (point.len() <= MAX_POS0_BYTES).then_some(point)
+}
+
+/// A Lua number with no fraction. Text is refused, though Lua would turn `"3"` into 3: KOReader
+/// writes numbers as numbers.
+fn whole_number(v: Value) -> Option<i64> {
+    match v {
+        Value::Integer(n) => Some(n),
+        Value::Number(n) if n.fract() == 0.0 && n.abs() <= MAX_PAGE as f64 => Some(n as i64),
+        _ => None,
+    }
+}
+
+/// A Lua number within [`MAX_PAGE_COORD`], with `-0` as `0` so one point has one spelling.
+fn coordinate(v: Value) -> Option<f64> {
+    let n = match v {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        _ => return None,
+    };
+    (n.abs() <= MAX_PAGE_COORD).then_some(if n == 0.0 { 0.0 } else { n })
+}
+
+/// Whether a stored KOReader `pos0` is a page point ([`page_point`]) rather than an XPointer,
+/// which always starts with `/`.
+pub(crate) fn is_page_point(pos0: &str) -> bool {
+    let (point, turn) = match pos0.split_once('@') {
+        Some((point, turn)) => (point, Some(turn)),
+        None => (pos0, None),
+    };
+    let Some((page, xy)) = point.split_once(':') else {
+        return false;
+    };
+    let Some((x, y)) = xy.split_once(',') else {
+        return false;
+    };
+    let number = |s: &str| s.parse::<f64>().is_ok_and(f64::is_finite);
+    page.parse::<i64>()
+        .is_ok_and(|p| (1..=MAX_PAGE).contains(&p))
+        && number(x)
+        && number(y)
+        && turn.is_none_or(|t| t.parse::<i64>().is_ok_and(|t| KOREADER_TURNS.contains(&t)))
+}
+
+/// The kind of mark a KOReader drawer draws. `invert` marks words as `lighten` does.
+fn mark_of_drawer(drawer: &str) -> Option<HighlightMark> {
+    match drawer {
+        "lighten" | "invert" => Some(HighlightMark::Highlight),
+        "underscore" => Some(HighlightMark::Underline),
+        "strikeout" => Some(HighlightMark::Strikeout),
+        _ => None,
+    }
+}
+
 enum Entry {
-    Highlight(Box<NewHighlight>),
+    Highlight(Box<NewHighlight>, Option<HighlightMark>),
     NotAHighlight,
     UnsupportedAnchor,
 }
@@ -243,54 +346,96 @@ fn entry_to_highlight(item: &Table, page: Option<i64>) -> Entry {
     };
     // Modern `annotations` mixes highlights and bookmarks; a table `pos0` is an
     // unanchorable highlight, not a bookmark.
-    let pos0 = match anchor(item) {
-        Anchor::Xpointer(pos0) => pos0,
+    let (pos0, pos1) = match anchor(item) {
+        Anchor::Xpointer(pos0) => (pos0, get_str(item, "pos1")),
+        Anchor::Page(pos0) => (pos0, get_table(item, "pos1").as_ref().and_then(page_point)),
         Anchor::Absent => return Entry::NotAHighlight,
         Anchor::Unsupported => return Entry::UnsupportedAnchor,
     };
-    Entry::Highlight(Box::new(NewHighlight {
+    let mark = get_str(item, "drawer").and_then(|d| mark_of_drawer(&d));
+    let highlight = NewHighlight {
         text,
         chapter: get_str(item, "chapter"),
         page: get_int(item, "pageno").or(get_int(item, "page")).or(page),
         pos0: Some(pos0),
-        pos1: get_str(item, "pos1"),
+        pos1,
         ko_datetime: get_str(item, "datetime"),
         ko_datetime_updated: get_str(item, "datetime_updated"),
         color: get_str(item, "color").or_else(|| get_str(item, "drawer")),
         note: get_str(item, "note"),
         source: "koreader".to_string(),
-    }))
+    };
+    Entry::Highlight(Box::new(highlight), mark)
 }
 
+/// The creation times only one of `highlights` was made at. Of those, a highlight not kept
+/// under its identity may be another version of one held, made by moving its boundaries on the
+/// device ([`Storage::device_revision`]); a time several share says nothing about which is which.
+pub(crate) fn made_alone(highlights: &[NewHighlight]) -> HashSet<&str> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for made in highlights.iter().filter_map(|h| h.ko_datetime.as_deref()) {
+        *seen.entry(made).or_default() += 1;
+    }
+    seen.into_iter()
+        .filter_map(|(made, n)| (n == 1).then_some(made))
+        .collect()
+}
+
+/// How `h`, one of a sidecar's highlights, stands to the book's: `alone` is
+/// [`made_alone`] of the sidecar's highlights.
+pub(crate) async fn revision_of(
+    storage: &Storage,
+    book_id: i64,
+    h: &NewHighlight,
+    alone: &HashSet<&str>,
+) -> Result<Revision> {
+    if h.ko_datetime.as_deref().is_some_and(|d| alone.contains(d)) {
+        storage.device_revision(book_id, h).await
+    } else {
+        Ok(Revision::Unrelated)
+    }
+}
+
+#[derive(Default)]
 struct Parsed {
     highlights: Vec<NewHighlight>,
+    marks: HashMap<String, HighlightMark>,
     unsupported_anchors: usize,
+}
+
+impl Parsed {
+    fn mark(&mut self, h: &NewHighlight, mark: Option<HighlightMark>) {
+        if let Some(mark) = mark {
+            self.marks.insert(h.identity_hash(), mark);
+        }
+    }
 }
 
 fn parse_annotations(annotations: &Table) -> Result<Parsed> {
     // `sequence_values` stops at the first missing index, dropping the rest after a sync
     // conflict (`{[1]=.., [3]=..}`); iterate the pairs and sort instead.
     let mut indexed: Vec<(i64, NewHighlight)> = Vec::new();
-    let mut unsupported_anchors = 0;
+    let mut parsed = Parsed::default();
     for pair in annotations.pairs::<i64, Table>() {
         let (idx, item) =
             pair.map_err(|e| EngineError::Sidecar(format!("annotation entry: {e}")))?;
         match entry_to_highlight(&item, None) {
-            Entry::Highlight(h) => indexed.push((idx, *h)),
-            Entry::UnsupportedAnchor => unsupported_anchors += 1,
+            Entry::Highlight(h, mark) => {
+                parsed.mark(&h, mark);
+                indexed.push((idx, *h));
+            }
+            Entry::UnsupportedAnchor => parsed.unsupported_anchors += 1,
             Entry::NotAHighlight => {}
         }
     }
     indexed.sort_by_key(|(idx, _)| *idx);
-    Ok(Parsed {
-        highlights: indexed.into_iter().map(|(_, h)| h).collect(),
-        unsupported_anchors,
-    })
+    parsed.highlights = indexed.into_iter().map(|(_, h)| h).collect();
+    Ok(parsed)
 }
 
 fn parse_legacy(highlight: &Table, notes_by_datetime: &HashMap<String, String>) -> Result<Parsed> {
     let mut out = Vec::new();
-    let mut unsupported_anchors = 0;
+    let mut parsed = Parsed::default();
     for pair in highlight.pairs::<i64, Table>() {
         let (page, items) =
             pair.map_err(|e| EngineError::Sidecar(format!("highlight page: {e}")))?;
@@ -298,24 +443,23 @@ fn parse_legacy(highlight: &Table, notes_by_datetime: &HashMap<String, String>) 
             let (_, item) =
                 item.map_err(|e| EngineError::Sidecar(format!("highlight item: {e}")))?;
             match entry_to_highlight(&item, Some(page)) {
-                Entry::Highlight(mut h) => {
+                Entry::Highlight(mut h, mark) => {
                     if h.note.is_none()
                         && let Some(dt) = &h.ko_datetime
                     {
                         h.note = notes_by_datetime.get(dt).cloned();
                     }
+                    parsed.mark(&h, mark);
                     out.push(*h);
                 }
-                Entry::UnsupportedAnchor => unsupported_anchors += 1,
+                Entry::UnsupportedAnchor => parsed.unsupported_anchors += 1,
                 Entry::NotAHighlight => {}
             }
         }
     }
     out.sort_by_key(|h| (h.page, h.ko_datetime.clone()));
-    Ok(Parsed {
-        highlights: out,
-        unsupported_anchors,
-    })
+    parsed.highlights = out;
+    Ok(parsed)
 }
 
 /// Legacy bookmarks: `text` holds the user's note, `notes` the highlighted passage.
@@ -663,8 +807,98 @@ struct ImportTarget {
     matched_by: MatchMethod,
 }
 
-/// Write one parsed sidecar's highlights into a chosen book. The single place the
-/// insert/refresh/skip decision is made, so both import paths count identically.
+/// Counts into `stats` what importing `h` would do, writing nothing.
+async fn count_dry_run(
+    storage: &Storage,
+    book_id: i64,
+    h: &NewHighlight,
+    mark: Option<HighlightMark>,
+    revision: Revision,
+    stats: &mut BookImportStats,
+) -> Result<()> {
+    if storage.highlight_exists(book_id, h).await? {
+        // A dry run must count a device edit as updated, or it disagrees with the import.
+        if storage.device_fields_differ(book_id, h).await?
+            || storage.device_mark_differs(book_id, h, mark).await?
+        {
+            stats.updated += 1;
+        } else {
+            stats.skipped += 1;
+        }
+        return Ok(());
+    }
+    match revision {
+        Revision::Later(_) => stats.updated += 1,
+        Revision::Earlier => stats.skipped += 1,
+        Revision::Unrelated => {
+            stats.inserted += 1;
+            if single_word(&h.text).is_some() {
+                stats.flashcards += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes one of a sidecar's highlights as `revision` stands it to the book's, and counts it.
+async fn write_highlight(
+    storage: &Storage,
+    book_id: i64,
+    h: &NewHighlight,
+    mark: Option<HighlightMark>,
+    revision: Revision,
+    copy_id: Option<i64>,
+    stats: &mut BookImportStats,
+) -> Result<()> {
+    match revision {
+        Revision::Later(_) if storage.move_device_highlight(book_id, h).await?.is_some() => {
+            if let Some(copy_id) = copy_id {
+                storage.stamp_highlight_copy(book_id, h, copy_id).await?;
+            }
+            storage.refresh_device_fields(book_id, h).await?;
+            storage.set_device_mark(book_id, h, mark).await?;
+            stats.updated += 1;
+            return Ok(());
+        }
+        // A copy of the highlight from before a later move: what it says is out of date.
+        Revision::Earlier => {
+            stats.skipped += 1;
+            return Ok(());
+        }
+        _ => {}
+    }
+    match storage.insert_highlight_in(book_id, h, copy_id).await? {
+        None => {
+            if let Some(copy_id) = copy_id {
+                storage.stamp_highlight_copy(book_id, h, copy_id).await?;
+            }
+            let refreshed = storage.refresh_device_fields(book_id, h).await?;
+            if storage.set_device_mark(book_id, h, mark).await? || refreshed {
+                stats.updated += 1;
+            } else {
+                stats.skipped += 1;
+            }
+        }
+        Some(highlight_id) => {
+            storage.set_device_mark(book_id, h, mark).await?;
+            stats.inserted += 1;
+            if let Some(word) = single_word(&h.text) {
+                let context = h.note.as_deref().or(h.chapter.as_deref());
+                if storage
+                    .insert_flashcard(book_id, Some(highlight_id), &word, context)
+                    .await?
+                {
+                    stats.flashcards += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write one parsed sidecar's highlights into a chosen book, each through [`write_highlight`],
+/// the single place the insert/refresh/skip decision is made, so both import paths count
+/// identically.
 async fn import_into(
     storage: &Storage,
     target: ImportTarget,
@@ -699,7 +933,7 @@ async fn import_into(
         tracing::warn!(
             path = %sidecar_path.display(),
             entries = sc.unsupported_anchors,
-            "sidecar highlights are anchored to a page and coordinates; cannot store them"
+            "sidecar highlights are anchored to a table that is not a page and a point on it"
         );
         warnings.push(Diagnostic::sidecar_anchors_unsupported(
             sidecar_path.to_path_buf(),
@@ -723,47 +957,15 @@ async fn import_into(
         (Some(md5), false) => reader_copy(storage, book_id, md5, device_id).await?,
         _ => None,
     };
+    let alone = made_alone(&sc.highlights);
     for h in &sc.highlights {
+        let mark = sc.marks.get(&h.identity_hash()).copied();
+        let revision = revision_of(storage, book_id, h, &alone).await?;
         if dry_run {
-            if storage.highlight_exists(book_id, h).await? {
-                // A dry run must count a device edit as updated, or it disagrees with the import.
-                if storage.device_fields_differ(book_id, h).await? {
-                    stats.updated += 1;
-                } else {
-                    stats.skipped += 1;
-                }
-            } else {
-                stats.inserted += 1;
-                if single_word(&h.text).is_some() {
-                    stats.flashcards += 1;
-                }
-            }
+            count_dry_run(storage, book_id, h, mark, revision, &mut stats).await?;
             continue;
         }
-        match storage.insert_highlight_in(book_id, h, copy_id).await? {
-            None => {
-                if let Some(copy_id) = copy_id {
-                    storage.stamp_highlight_copy(book_id, h, copy_id).await?;
-                }
-                if storage.refresh_device_fields(book_id, h).await? {
-                    stats.updated += 1;
-                } else {
-                    stats.skipped += 1;
-                }
-            }
-            Some(highlight_id) => {
-                stats.inserted += 1;
-                if let Some(word) = single_word(&h.text) {
-                    let context = h.note.as_deref().or(h.chapter.as_deref());
-                    if storage
-                        .insert_flashcard(book_id, Some(highlight_id), &word, context)
-                        .await?
-                    {
-                        stats.flashcards += 1;
-                    }
-                }
-            }
-        }
+        write_highlight(storage, book_id, h, mark, revision, copy_id, &mut stats).await?;
     }
     if !dry_run {
         persist_device_state(storage, book_id, sc, &stats).await?;
@@ -1233,15 +1435,16 @@ return {
     }
 
     #[test]
-    fn a_table_shaped_pos0_is_counted_rather_than_dropped_in_silence() {
+    fn a_page_and_a_point_are_read_and_a_table_without_them_is_counted() {
         const PDF: &str = r#"
 return {
     ["annotations"] = {
         [1] = {
             ["datetime"] = "2026-05-02 11:15:00",
+            ["drawer"] = "underscore",
             ["pageno"] = 3,
-            ["pos0"] = { ["page"] = 3, ["x"] = 96.5, ["y"] = 220.0 },
-            ["pos1"] = { ["page"] = 3, ["x"] = 402.0, ["y"] = 236.5 },
+            ["pos0"] = { ["page"] = 3, ["rotation"] = 0, ["x"] = 96.5, ["y"] = 220.0, ["zoom"] = 1.4 },
+            ["pos1"] = { ["page"] = 3, ["rotation"] = 0, ["x"] = 402.0, ["y"] = 236.5, ["zoom"] = 1.4 },
             ["text"] = "a passage on a scanned page",
         },
         [2] = {
@@ -1263,20 +1466,223 @@ return {
             ["datetime"] = "2026-05-03 09:41:00",
             ["pos0"] = { ["page"] = 11, ["x"] = 1.0, ["y"] = 2.0 },
         },
+        [5] = {
+            ["datetime"] = "2026-05-03 09:42:00",
+            ["pos0"] = { ["page"] = 12, ["y"] = 2.0 },
+            ["text"] = "no point on the page",
+        },
+        [6] = {
+            ["datetime"] = "2026-05-03 09:43:00",
+            ["pos0"] = { ["page"] = 0, ["x"] = 1.0, ["y"] = 2.0 },
+            ["text"] = "no page",
+        },
     },
     ["doc_props"] = { ["title"] = "A Scanned Monograph" },
 }
 "#;
         let sc = parse_sidecar(PDF).unwrap();
-        assert!(sc.highlights.is_empty(), "nothing here can be anchored");
+        let places: Vec<_> = sc
+            .highlights
+            .iter()
+            .map(|h| (h.page, h.pos0.as_deref(), h.pos1.as_deref()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (Some(3), Some("3:96.5,220"), Some("3:402,236.5")),
+                (Some(4), Some("4:72,118.25"), None),
+            ]
+        );
+        assert!(
+            sc.highlights
+                .iter()
+                .all(|h| is_page_point(h.pos0.as_deref().unwrap()))
+        );
+        assert_eq!(
+            sc.highlights[1].note.as_deref(),
+            Some("a note goes with it")
+        );
         assert_eq!(
             sc.unsupported_anchors, 2,
             "the bookmark and the text-less entry are not lost highlights"
         );
+        assert_eq!(
+            sc.marks.get(&sc.highlights[0].identity_hash()),
+            Some(&HighlightMark::Underline)
+        );
+        assert_eq!(sc.marks.get(&sc.highlights[1].identity_hash()), None);
     }
 
     #[test]
-    fn a_legacy_paging_sidecar_counts_the_same_way() {
+    fn a_drawer_says_what_kind_of_mark_it_is() {
+        const DRAWN: &str = r#"
+return {
+    ["annotations"] = {
+        [1] = { ["text"] = "a", ["pos0"] = "/body/p[1]/text().0", ["drawer"] = "lighten" },
+        [2] = { ["text"] = "b", ["pos0"] = "/body/p[2]/text().0", ["drawer"] = "invert" },
+        [3] = { ["text"] = "c", ["pos0"] = "/body/p[3]/text().0", ["drawer"] = "underscore" },
+        [4] = { ["text"] = "d", ["pos0"] = "/body/p[4]/text().0", ["drawer"] = "strikeout" },
+        [5] = { ["text"] = "e", ["pos0"] = "/body/p[5]/text().0", ["drawer"] = "sparkle" },
+        [6] = { ["text"] = "f", ["pos0"] = "/body/p[6]/text().0" },
+    },
+}
+"#;
+        let sc = parse_sidecar(DRAWN).unwrap();
+        let marks: Vec<_> = sc
+            .highlights
+            .iter()
+            .map(|h| sc.marks.get(&h.identity_hash()).copied())
+            .collect();
+        use HighlightMark::*;
+        assert_eq!(
+            marks,
+            [
+                Some(Highlight),
+                Some(Highlight),
+                Some(Underline),
+                Some(Strikeout),
+                None,
+                None
+            ]
+        );
+        assert!(
+            sc.highlights
+                .iter()
+                .all(|h| !is_page_point(h.pos0.as_deref().unwrap()))
+        );
+    }
+
+    #[test]
+    fn only_a_page_a_colon_and_two_numbers_are_a_page_point() {
+        for point in [
+            "3:96.5,220",
+            "12:0,0",
+            "1:-4.5,1e3",
+            "3:96.5,220@90",
+            "3:96.5,220@1",
+        ] {
+            assert!(is_page_point(point), "{point}");
+        }
+        for not in [
+            "/body/DocFragment[8]/body/p[12]/text().0",
+            "7",
+            "",
+            "0:1,2",
+            "3:96.5",
+            "x:1,2",
+            "3:a,b",
+            "3:1,2,3",
+            "3:inf,2",
+            "3:NaN,2",
+            "3:1,2@",
+            "3:1,2@0",
+            "3:1,2@45",
+            "3:1,2@90@90",
+            "4294967296:1,2",
+        ] {
+            assert!(!is_page_point(not), "{not}");
+        }
+    }
+
+    /// One highlight whose `pos0` and `pos1` are the given Lua tables.
+    fn paged(pos0: &str, pos1: &str) -> KoSidecar {
+        parse_sidecar(&format!(
+            r#"return {{
+    ["annotations"] = {{
+        [1] = {{
+            ["datetime"] = "2026-05-02 11:15:00",
+            ["pageno"] = 3,
+            ["pos0"] = {pos0},
+            ["pos1"] = {pos1},
+            ["text"] = "a passage on a scanned page",
+        }},
+    }},
+}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_turn_koreader_wrote_is_kept_beside_the_point() {
+        let end = r#"{ ["page"] = 3, ["x"] = 402, ["y"] = 236.5 }"#;
+        for (turn, stored) in [
+            ("", "3:96.5,220"),
+            (r#"["rotation"] = 0,"#, "3:96.5,220"),
+            (r#"["rotation"] = 90,"#, "3:96.5,220@90"),
+            (r#"["rotation"] = 180,"#, "3:96.5,220@180"),
+            (r#"["rotation"] = 270,"#, "3:96.5,220@270"),
+            (r#"["rotation"] = 1,"#, "3:96.5,220@1"),
+        ] {
+            let pos0 =
+                format!(r#"{{ ["page"] = 3, {turn} ["x"] = 96.5, ["y"] = 220, ["zoom"] = 2.3 }}"#);
+            let sc = paged(&pos0, end);
+            assert_eq!(sc.unsupported_anchors, 0, "{turn}");
+            assert_eq!(sc.highlights[0].pos0.as_deref(), Some(stored), "{turn}");
+            assert!(is_page_point(stored));
+        }
+        let turned = paged(
+            r#"{ ["page"] = 3, ["rotation"] = 90, ["x"] = 96.5, ["y"] = 220 }"#,
+            r#"{ ["page"] = 3, ["rotation"] = 90, ["x"] = 402, ["y"] = 236.5 }"#,
+        );
+        assert_eq!(turned.highlights[0].pos1.as_deref(), Some("3:402,236.5@90"));
+        // The same point read upright and turned is two places, so two highlights.
+        assert_ne!(
+            turned.highlights[0].identity_hash(),
+            paged(r#"{ ["page"] = 3, ["x"] = 96.5, ["y"] = 220 }"#, end).highlights[0]
+                .identity_hash()
+        );
+    }
+
+    #[test]
+    fn what_koreader_never_writes_is_lost_rather_than_guessed() {
+        let end = r#"{ ["page"] = 3, ["x"] = 402, ["y"] = 236.5 }"#;
+        for pos0 in [
+            r#"{ ["page"] = 3.5, ["x"] = 1.5, ["y"] = 2.5 }"#,
+            r#"{ ["page"] = "3", ["x"] = 1.5, ["y"] = 2.5 }"#,
+            r#"{ ["page"] = 4294967296, ["x"] = 1.5, ["y"] = 2.5 }"#,
+            r#"{ ["page"] = 1e300, ["x"] = 1.5, ["y"] = 2.5 }"#,
+            r#"{ ["page"] = -2, ["x"] = 1.5, ["y"] = 2.5 }"#,
+            r#"{ ["page"] = 3, ["x"] = "96.5", ["y"] = 220 }"#,
+            r#"{ ["page"] = 3, ["x"] = 1e300, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = -1e7, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = 1e-300, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = 0/0, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = 1/0, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = { 1 }, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["rotation"] = 45, ["x"] = 1, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["rotation"] = "90", ["x"] = 1, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["rotation"] = 90.5, ["x"] = 1, ["y"] = 2 }"#,
+        ] {
+            let sc = paged(pos0, end);
+            assert!(sc.highlights.is_empty(), "{pos0} gave {:?}", sc.highlights);
+            assert_eq!(sc.unsupported_anchors, 1, "{pos0}");
+        }
+        // What only looks unlike KOReader's numbers is still a number it could write.
+        for (pos0, stored) in [
+            (
+                r#"{ ["page"] = 3.0, ["x"] = 1.5, ["y"] = 2.5 }"#,
+                "3:1.5,2.5",
+            ),
+            (r#"{ ["page"] = 3, ["x"] = -0.0, ["y"] = 2 }"#, "3:0,2"),
+            (
+                r#"{ ["page"] = 3, ["x"] = 0.1 + 0.2, ["y"] = -999999.5 }"#,
+                "3:0.30000000000000004,-999999.5",
+            ),
+        ] {
+            let sc = paged(pos0, end);
+            assert_eq!(sc.highlights[0].pos0.as_deref(), Some(stored), "{pos0}");
+        }
+        // A bad end loses the end only, as before.
+        let sc = paged(
+            r#"{ ["page"] = 3, ["x"] = 1, ["y"] = 2 }"#,
+            r#"{ ["page"] = 3, ["x"] = 1e300, ["y"] = 2 }"#,
+        );
+        assert_eq!(sc.highlights[0].pos0.as_deref(), Some("3:1,2"));
+        assert_eq!(sc.highlights[0].pos1, None);
+    }
+
+    #[test]
+    fn a_legacy_paging_sidecar_reads_the_same_way() {
         const LEGACY_PDF: &str = r#"
 return {
     ["highlight"] = {
@@ -1286,13 +1692,20 @@ return {
                 ["text"] = "an older passage on a scanned page",
                 ["pos0"] = { ["page"] = 7, ["x"] = 10.0, ["y"] = 20.0 },
             },
+            [2] = {
+                ["datetime"] = "2021-05-02 22:31:00",
+                ["text"] = "a passage with no point",
+                ["pos0"] = { ["page"] = 7 },
+            },
         },
     },
     ["doc_props"] = { ["title"] = "An Old Scan" },
 }
 "#;
         let sc = parse_sidecar(LEGACY_PDF).unwrap();
-        assert!(sc.highlights.is_empty());
+        assert_eq!(sc.highlights.len(), 1);
+        assert_eq!(sc.highlights[0].pos0.as_deref(), Some("7:10,20"));
+        assert_eq!(sc.highlights[0].page, Some(7));
         assert_eq!(sc.unsupported_anchors, 1);
     }
 

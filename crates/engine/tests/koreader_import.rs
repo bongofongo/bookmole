@@ -553,7 +553,9 @@ async fn highlight_ids_are_stable_across_refresh() {
 }
 
 #[tokio::test]
-async fn pdf_anchors_are_reported_rather_than_silently_dropped() {
+async fn pdf_anchors_import_at_a_page_and_a_point_and_the_rest_are_reported() {
+    use bookmole::{HighlightMark, PosKind};
+
     let fixture = "Gen-Pdf-Anchors.sdr";
     let man = manifest();
     let books = man
@@ -569,7 +571,7 @@ async fn pdf_anchors_are_reported_rather_than_silently_dropped() {
         .expect("a PDF sidecar must not abort an import");
 
     assert_eq!(report.imported.len(), 1, "the sidecar must still match");
-    assert_eq!(report.imported[0].inserted, 0);
+    assert_eq!(report.imported[0].inserted, 3);
     assert!(report.unmatched.is_empty());
 
     let anchors: Vec<usize> = report
@@ -582,21 +584,422 @@ async fn pdf_anchors_are_reported_rather_than_silently_dropped() {
         .collect();
     assert_eq!(
         anchors,
-        vec![3],
-        "expected exactly one diagnostic naming three lost highlights, got {:?}",
+        vec![1],
+        "one diagnostic naming the one highlight with no point, got {:?}",
         report.warnings
     );
-
-    // One diagnostic per file, not per entry: a per-highlight diagnostic would be noise.
-    assert_eq!(
-        report.warnings.len(),
-        1,
-        "a 300-highlight PDF must not emit 300 diagnostics"
-    );
-
+    assert_eq!(report.warnings.len(), 1);
     let text = report.warnings[0].to_string();
     assert!(text.contains("metadata.pdf.lua"), "no path in {text:?}");
-    assert!(text.contains('3'), "no count in {text:?}");
+
+    let book_id = report.imported[0].book_id;
+    let stored = storage.list_highlights(book_id).await.expect("list");
+    let mut read: Vec<_> = stored
+        .iter()
+        .map(|h| (h.page, h.pos_kind, h.mark, h.origin_note.clone()))
+        .collect();
+    read.sort_by_key(|r| r.0);
+    assert_eq!(
+        read,
+        [
+            (
+                Some(3),
+                Some(PosKind::KoreaderPage),
+                Some(HighlightMark::Highlight),
+                None
+            ),
+            (
+                Some(4),
+                Some(PosKind::KoreaderPage),
+                Some(HighlightMark::Underline),
+                Some("a note on a PDF highlight goes with it".into())
+            ),
+            (
+                Some(9),
+                Some(PosKind::KoreaderPage),
+                Some(HighlightMark::Highlight),
+                None
+            ),
+        ]
+    );
+    let mut places: Vec<Option<String>> = storage
+        .highlight_positions(book_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.pos0)
+        .collect();
+    places.sort();
+    assert_eq!(
+        places,
+        [
+            Some("3:96.5,220".to_string()),
+            Some("4:72,118.25".to_string()),
+            Some("9:110,512.5".to_string()),
+        ]
+    );
+
+    let again = koreader::import(&storage, &synthetic_dir().join(fixture), false)
+        .await
+        .expect("re-import");
+    assert_eq!(
+        (again.imported[0].inserted, again.imported[0].updated),
+        (0, 0)
+    );
+}
+
+/// A drawer changed on the device changes the kind of mark on a re-import, in place, and the
+/// dry run before it counts it as the import does.
+#[tokio::test]
+async fn a_drawer_changed_on_the_device_changes_the_mark_in_place() {
+    use bookmole::HighlightMark;
+
+    let fixture = "Gen-Pdf-Anchors.sdr";
+    let books = manifest()
+        .get(fixture)
+        .and_then(|f| f.get("books"))
+        .cloned()
+        .unwrap();
+    let storage = mem_storage().await;
+    seed_books(&storage, &books).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let sdr = tmp.path().join(fixture);
+    std::fs::create_dir_all(&sdr).unwrap();
+    let lua =
+        std::fs::read_to_string(synthetic_dir().join(fixture).join("metadata.pdf.lua")).unwrap();
+    std::fs::write(sdr.join("metadata.pdf.lua"), &lua).unwrap();
+    let first = koreader::import(&storage, &sdr, false).await.unwrap();
+    let book_id = first.imported[0].book_id;
+    let ids: Vec<i64> = storage
+        .list_highlights(book_id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|h| h.id)
+        .collect();
+
+    let restruck = lua.replacen(
+        r#"["drawer"] = "underscore""#,
+        r#"["drawer"] = "strikeout""#,
+        1,
+    );
+    assert_ne!(restruck, lua);
+    std::fs::write(sdr.join("metadata.pdf.lua"), &restruck).unwrap();
+    let dry = koreader::import(&storage, &sdr, true).await.unwrap();
+    let wet = koreader::import(&storage, &sdr, false).await.unwrap();
+    for r in [&dry, &wet] {
+        assert_eq!((r.imported[0].inserted, r.imported[0].updated), (0, 1));
+    }
+    let stored = storage.list_highlights(book_id).await.unwrap();
+    assert_eq!(stored.iter().map(|h| h.id).collect::<Vec<_>>(), ids);
+    let page_4 = stored.iter().find(|h| h.page == Some(4)).unwrap();
+    assert_eq!(page_4.mark, Some(HighlightMark::Strikeout));
+}
+
+/// A sidecar of Middlemarch holding the given highlights, each `(made, pos0, pos1, text)`, with
+/// the positions as Lua values, all last changed on the device at [`CHANGED`].
+fn middlemarch_sidecar(highlights: &[(&str, &str, &str, &str)]) -> String {
+    middlemarch_sidecar_changed(Some(CHANGED), highlights)
+}
+
+/// [`middlemarch_sidecar`] with every highlight last changed on the device at `changed`, or
+/// never.
+fn middlemarch_sidecar_changed(
+    changed: Option<&str>,
+    highlights: &[(&str, &str, &str, &str)],
+) -> String {
+    let changed = changed.map_or(String::new(), |c| {
+        format!(r#"["datetime_updated"] = "{c}","#)
+    });
+    let entries: String = highlights
+        .iter()
+        .enumerate()
+        .map(|(i, (made, pos0, pos1, text))| {
+            format!(
+                r#"        [{n}] = {{
+            ["datetime"] = "{made}",
+            {changed}
+            ["drawer"] = "lighten",
+            ["pageno"] = 42,
+            ["pos0"] = {pos0},
+            ["pos1"] = {pos1},
+            ["text"] = "{text}",
+        }},
+"#,
+                n = i + 1
+            )
+        })
+        .collect();
+    format!(
+        r#"return {{
+    ["annotations"] = {{
+{entries}    }},
+    ["doc_props"] = {{ ["authors"] = "George Eliot", ["title"] = "Middlemarch" }},
+}}"#
+    )
+}
+
+/// Imports `lua` as Middlemarch's sidecar, dry and then for real, and returns both reports'
+/// `(inserted, updated)`.
+async fn import_twice(storage: &Storage, sdr: &Path, lua: &str) -> [(usize, usize); 2] {
+    std::fs::write(sdr.join("metadata.epub.lua"), lua).unwrap();
+    let mut out = [(0, 0); 2];
+    for (i, dry) in [true, false].into_iter().enumerate() {
+        let r = koreader::import(storage, sdr, dry).await.unwrap();
+        out[i] = (r.imported[0].inserted, r.imported[0].updated);
+    }
+    out
+}
+
+const MADE: &str = "2026-01-05 21:14:08";
+const OTHER: &str = "2026-01-06 08:02:11";
+/// When [`middlemarch_sidecar`]'s highlights were last changed on the device.
+const CHANGED: &str = "2026-03-01 12:00:00";
+/// A later change on the device: KOReader stamps `datetime_updated` when a boundary moves.
+const MOVED: &str = "2026-03-09 08:00:00";
+
+/// KOReader's buttons that move a highlight's start or end rewrite its `pos0`, `pos1` and text,
+/// keep its creation time and stamp the change. That is the same highlight moved, in a book that
+/// reflows and in one that pages: the import moves it in place, with what the reader made of it.
+#[tokio::test]
+async fn a_highlight_whose_boundaries_moved_on_the_device_is_moved_not_doubled() {
+    let cases = [
+        (
+            r#""/body/DocFragment[8]/body/p[12]/text().0""#,
+            r#""/body/DocFragment[8]/body/p[12]/text().57""#,
+            r#""/body/DocFragment[8]/body/p[12]/text().7""#,
+            "We are all of us born in moral stupidity.",
+            "all of us born in moral stupidity, taking the world as an udder",
+        ),
+        (
+            r#"{ ["page"] = 3, ["x"] = 96.5, ["y"] = 220 }"#,
+            r#"{ ["page"] = 3, ["x"] = 402, ["y"] = 236.5 }"#,
+            r#"{ ["page"] = 3, ["x"] = 120.25, ["y"] = 220 }"#,
+            "a passage on a scanned page",
+            "passage on a scanned page, and its palimpsest",
+        ),
+    ];
+    for (pos0, pos1, moved_pos0, text, moved_text) in cases {
+        let new_word = moved_text.rsplit(' ').next().unwrap();
+        let storage = mem_storage().await;
+        seed_books(
+            &storage,
+            &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let sdr = tmp.path().join("Middlemarch.sdr");
+        std::fs::create_dir_all(&sdr).unwrap();
+        let other = (OTHER, pos1, pos1, "a second highlight nobody moved");
+        let first = middlemarch_sidecar(&[(MADE, pos0, pos1, text), other]);
+        assert_eq!(import_twice(&storage, &sdr, &first).await[1], (2, 0));
+        let book_id = koreader::import(&storage, &sdr, true)
+            .await
+            .unwrap()
+            .imported[0]
+            .book_id;
+        let before = storage.list_highlights(book_id).await.unwrap();
+        let kept = before.iter().find(|h| h.text == text).unwrap();
+        storage
+            .set_annotation(kept.id, Some("the reader's own"))
+            .await
+            .unwrap();
+
+        let moved = middlemarch_sidecar_changed(
+            Some(MOVED),
+            &[(MADE, moved_pos0, pos1, moved_text), other],
+        );
+        assert_eq!(
+            import_twice(&storage, &sdr, &moved).await,
+            [(0, 1), (0, 1)],
+            "{text}: the dry run and the import agree it is one highlight moved"
+        );
+        let after = storage.list_highlights(book_id).await.unwrap();
+        assert_eq!(after.len(), 2, "{text}: {after:#?}");
+        let now = after.iter().find(|h| h.id == kept.id).unwrap();
+        assert_eq!(now.text, moved_text);
+        assert_eq!(now.pos_kind, kept.pos_kind);
+        assert_eq!(now.annotation.as_deref(), Some("the reader's own"));
+        assert_eq!(now.created_at, kept.created_at);
+        assert_eq!(import_twice(&storage, &sdr, &moved).await, [(0, 0), (0, 0)]);
+        let found = storage
+            .search_marks(new_word, Some(bookmole::SearchSource::Highlight), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "the search finds it by its new words");
+    }
+}
+
+/// A creation time does not name a highlight where several share it, on the device or here:
+/// a highlight not kept under its identity is then a highlight of its own.
+#[tokio::test]
+async fn a_creation_time_several_highlights_share_moves_nothing() {
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let sdr = tmp.path().join("Middlemarch.sdr");
+    std::fs::create_dir_all(&sdr).unwrap();
+    let a = r#""/body/DocFragment[8]/body/p[1]/text().0""#;
+    let b = r#""/body/DocFragment[8]/body/p[2]/text().0""#;
+    let c = r#""/body/DocFragment[8]/body/p[3]/text().0""#;
+
+    // Two here made at one time; the device then holds one of them moved.
+    let both = middlemarch_sidecar(&[(MADE, a, a, "first"), (MADE, b, b, "second")]);
+    assert_eq!(import_twice(&storage, &sdr, &both).await[1], (2, 0));
+    let one_moved = middlemarch_sidecar_changed(Some(MOVED), &[(MADE, c, c, "third")]);
+    assert_eq!(
+        import_twice(&storage, &sdr, &one_moved).await,
+        [(1, 0), (1, 0)]
+    );
+
+    // One here; the device holds two made at that time, neither kept.
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    let one = middlemarch_sidecar(&[(MADE, a, a, "first")]);
+    assert_eq!(import_twice(&storage, &sdr, &one).await[1], (1, 0));
+    let two_new = middlemarch_sidecar_changed(
+        Some(MOVED),
+        &[(MADE, b, b, "second"), (MADE, c, c, "third")],
+    );
+    assert_eq!(
+        import_twice(&storage, &sdr, &two_new).await,
+        [(2, 0), (2, 0)]
+    );
+}
+
+/// Two sidecars of one book (two e-readers, or a copy kept of one) holding a highlight before and
+/// after its start was moved: whichever is imported last, the later version is kept, as KOReader
+/// keeps it when it merges two copies, and importing either again changes nothing.
+#[tokio::test]
+async fn two_sidecars_holding_two_versions_of_a_highlight_keep_the_later() {
+    let start = r#""/body/DocFragment[8]/body/p[12]/text().0""#;
+    let end = r#""/body/DocFragment[8]/body/p[12]/text().57""#;
+    let moved_start = r#""/body/DocFragment[8]/body/p[12]/text().7""#;
+    let before = middlemarch_sidecar(&[(
+        MADE,
+        start,
+        end,
+        "We are all of us born in moral stupidity.",
+    )]);
+    let after = middlemarch_sidecar_changed(
+        Some(MOVED),
+        &[(MADE, moved_start, end, "all of us born in moral stupidity.")],
+    );
+    for later_first in [false, true] {
+        let storage = mem_storage().await;
+        seed_books(
+            &storage,
+            &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let [old, new] = ["One.sdr", "Two.sdr"].map(|d| {
+            let sdr = tmp.path().join(d);
+            std::fs::create_dir_all(&sdr).unwrap();
+            sdr
+        });
+        if later_first {
+            assert_eq!(import_twice(&storage, &new, &after).await[1], (1, 0));
+            assert_eq!(
+                import_twice(&storage, &old, &before).await,
+                [(0, 0), (0, 0)],
+                "the earlier version is neither taken nor added"
+            );
+        } else {
+            assert_eq!(import_twice(&storage, &old, &before).await[1], (1, 0));
+            assert_eq!(import_twice(&storage, &new, &after).await, [(0, 1), (0, 1)]);
+        }
+        let book_id = koreader::import(&storage, &new, true)
+            .await
+            .unwrap()
+            .imported[0]
+            .book_id;
+        let held = storage.list_highlights(book_id).await.unwrap();
+        assert_eq!(held.len(), 1, "{held:#?}");
+        storage
+            .set_annotation(held[0].id, Some("the reader's own"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            for (sdr, lua) in [(&old, &before), (&new, &after)] {
+                assert_eq!(import_twice(&storage, sdr, lua).await, [(0, 0), (0, 0)]);
+            }
+        }
+        let now = storage.list_highlights(book_id).await.unwrap();
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].id, held[0].id);
+        assert_eq!(now[0].text, "all of us born in moral stupidity.");
+        assert_eq!(now[0].annotation.as_deref(), Some("the reader's own"));
+    }
+}
+
+/// A highlight made in the same second as one held, and never changed since, is not a version
+/// of it: KOReader stamps a moved highlight. It is kept as a highlight of its own, whether it
+/// comes from another sidecar of the book or from the one that held the first (the reader
+/// removed that one and made this one in the same second), and neither replaces the other.
+#[tokio::test]
+async fn a_highlight_made_in_the_same_second_and_never_changed_is_its_own() {
+    let a = r#""/body/DocFragment[8]/body/p[1]/text().0""#;
+    let b = r#""/body/DocFragment[8]/body/p[9]/text().0""#;
+    let first = middlemarch_sidecar_changed(None, &[(MADE, a, a, "first")]);
+    let second = middlemarch_sidecar_changed(None, &[(MADE, b, b, "second")]);
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let [one, two] = ["One.sdr", "Two.sdr"].map(|d| {
+        let sdr = tmp.path().join(d);
+        std::fs::create_dir_all(&sdr).unwrap();
+        sdr
+    });
+    assert_eq!(import_twice(&storage, &one, &first).await[1], (1, 0));
+    assert_eq!(
+        import_twice(&storage, &two, &second).await,
+        [(1, 0), (1, 0)]
+    );
+    for _ in 0..2 {
+        for (sdr, lua) in [(&one, &first), (&two, &second)] {
+            assert_eq!(import_twice(&storage, sdr, lua).await, [(0, 0), (0, 0)]);
+        }
+    }
+    let book_id = koreader::import(&storage, &one, true)
+        .await
+        .unwrap()
+        .imported[0]
+        .book_id;
+    let mut texts: Vec<String> = storage
+        .list_highlights(book_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.text)
+        .collect();
+    texts.sort();
+    assert_eq!(texts, ["first", "second"]);
+
+    // The first removed on the device and the second made in the same second, in one sidecar.
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    assert_eq!(import_twice(&storage, &one, &first).await[1], (1, 0));
+    assert_eq!(
+        import_twice(&storage, &one, &second).await,
+        [(1, 0), (1, 0)]
+    );
 }
 
 #[tokio::test]
@@ -619,7 +1022,7 @@ async fn only_the_paging_fixture_reports_an_unsupported_anchor() {
         .collect();
     assert_eq!(named.len(), 1, "expected exactly one, got {named:?}");
     assert!(
-        named[0].ends_with("Gen-Pdf-Anchors.sdr/metadata.pdf.lua:3"),
+        named[0].ends_with("Gen-Pdf-Anchors.sdr/metadata.pdf.lua:1"),
         "the wrong fixture reported an unsupported anchor: {named:?}"
     );
 }
