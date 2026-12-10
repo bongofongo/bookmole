@@ -135,7 +135,7 @@ pub fn search_result_line(i: usize, r: &RankedResult) -> String {
 /// the page, or a mark whose words could not be read.
 pub fn highlight_words(h: &bookmole::Highlight) -> String {
     if !h.text.trim().is_empty() {
-        return format!("“{}”", shown(&h.text));
+        return format!("“{}”", h.text);
     }
     match h.mark {
         Some(bookmole::HighlightMark::Note | bookmole::HighlightMark::Text) => "(a note)".into(),
@@ -194,9 +194,9 @@ mod highlight_words_tests {
     }
 }
 
-/// Text a file brought in, as it may be printed to a terminal: a control, or a character that
-/// turns the text around it, is written as its code point (`\u{1b}`), so it can neither move
-/// the cursor nor reorder what is printed after it. A line break and a tab stay.
+/// Text as it may be printed to a terminal: a control, or a character that turns the text around
+/// it, is written as its code point (`\u{1b}`), so it can neither move the cursor nor reorder
+/// what is printed after it. A line break and a tab stay. Every print of this program uses it.
 pub fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {

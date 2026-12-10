@@ -1,3 +1,22 @@
+// Everything this program prints goes through `render::shown`, so a title or note a file,
+// a provider or another device brought in cannot move the cursor, recolour or retitle the
+// terminal: these four shadow std's macros of the same names in every module below.
+macro_rules! println {
+    () => { ::std::println!() };
+    ($($arg:tt)*) => { ::std::println!("{}", $crate::render::shown(&::std::format!($($arg)*))) };
+}
+macro_rules! print {
+    ($($arg:tt)*) => { ::std::print!("{}", $crate::render::shown(&::std::format!($($arg)*))) };
+}
+macro_rules! eprintln {
+    () => { ::std::eprintln!() };
+    ($($arg:tt)*) => { ::std::eprintln!("{}", $crate::render::shown(&::std::format!($($arg)*))) };
+}
+#[allow(unused_macros, reason = "so a later `eprint!` is escaped too")]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", $crate::render::shown(&::std::format!($($arg)*))) };
+}
+
 mod commands;
 mod config_file;
 mod location;
@@ -643,8 +662,19 @@ enum CardsCmd {
 }
 
 #[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // As std writes an error `main` returns, through `eprintln!` above.
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     logging::init(cli.verbose, cli.quiet);
 

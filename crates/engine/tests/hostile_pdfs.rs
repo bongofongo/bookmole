@@ -824,3 +824,60 @@ fn a_page_tree_deeper_than_a_stack_is_counted_without_recursion_on_import() {
     let (title, _) = imported("kids_without_count", &pdf(&objects));
     assert_eq!(title.as_deref(), Some("Middlemarch"));
 }
+
+/// A page, and beside it a branch of the page tree with no pages that says it has `count`.
+fn page_and_a_branch_claiming(count: &str) -> BTreeMap<u32, Vec<u8>> {
+    let mut objects = BTreeMap::new();
+    objects.insert(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objects.insert(
+        2,
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+    );
+    objects.insert(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+    );
+    objects.insert(
+        4,
+        format!("<< /Type /Pages /Parent 2 0 R /Kids [] /Count {count} >>").into_bytes(),
+    );
+    objects
+}
+
+#[test]
+fn a_branch_claiming_a_trillion_pages_is_imported_with_the_one_page_there_is() {
+    for count in ["1000000000", "1000000000000"] {
+        let file = pdf(&page_and_a_branch_claiming(count));
+        let (title, pages) = imported(&format!("count_{count}"), &file);
+        assert_eq!(title.as_deref(), Some("Middlemarch"));
+        assert_eq!(pages, Some(1), "{count}");
+    }
+}
+
+#[test]
+fn kids_each_a_long_chain_of_references_are_walked_no_further_than_the_objects() {
+    // Not millions: in a debug build lopdf parses a reference in about 11 µs, and an import
+    // parses the file twice.
+    const KIDS: usize = 500_000;
+    const CHAIN: u32 = 127;
+    let mut objects = BTreeMap::new();
+    objects.insert(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objects.insert(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+    );
+    for n in 10..10 + CHAIN {
+        let next = if n + 1 < 10 + CHAIN { n + 1 } else { 3 };
+        objects.insert(n, format!("{next} 0 R").into_bytes());
+    }
+    let mut root = b"<< /Type /Pages /Kids [3 0 R ".to_vec();
+    root.extend(std::iter::repeat_n(*b"10 0 R ", KIDS).flatten());
+    root.extend_from_slice(b"] /Count 1 >>");
+    objects.insert(2, root);
+    let (title, pages) = imported("kids_by_long_chains", &pdf(&objects));
+    assert_eq!(title.as_deref(), Some("Middlemarch"));
+    assert!(
+        pages.is_some_and(|n| n <= i64::from(CHAIN) + 3),
+        "{pages:?}"
+    );
+}

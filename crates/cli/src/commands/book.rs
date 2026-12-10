@@ -412,13 +412,13 @@ fn print_highlight(h: &bookmole::Highlight, indent: &str) {
     let chapter = h
         .chapter
         .as_deref()
-        .map(|c| format!("[{}] ", render::shown(c)))
+        .map(|c| format!("[{c}] "))
         .unwrap_or_default();
     println!("{indent}{page}{chapter}{}", render::highlight_words(h));
     if let Some(note) = &h.origin_note {
-        println!("{indent}    ↳ {}", render::shown(note));
+        println!("{indent}    ↳ {note}");
     }
     if let Some(annotation) = &h.annotation {
-        println!("{indent}    » {}", render::shown(annotation));
+        println!("{indent}    » {annotation}");
     }
 }

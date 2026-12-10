@@ -1194,6 +1194,45 @@ fn a_pdf_that_cannot_be_read_is_added_and_both_import_and_highlights_say_why_it_
 }
 
 #[test]
+fn no_control_a_file_or_the_reader_stored_reaches_the_terminal() {
+    let raw = |out: &Out| format!("{}{}", out.stdout, out.stderr).contains(['\u{1b}', '\u{7}']);
+    let cli = Cli::new().offline();
+    let mut title = vec![0xFE, 0xFF];
+    title.extend(
+        "Middle\u{1b}[31mmarch\u{1b}]0;owned\u{7} a Study"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes),
+    );
+    let bytes = bookmole::pdf::SyntheticPdf {
+        pages: 3,
+        info: vec![("Title".into(), title)],
+        ..Default::default()
+    }
+    .build();
+    let path = cli.root.path().join("study.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let added = cli.run(&["import", path.to_str().unwrap()]);
+    added.has("Middle[31mmarch]0;owned a Study");
+    let id = added.book_id();
+    for out in [
+        &added,
+        &cli.run(&["highlights", &id]),
+        &cli.run(&["show", &id]),
+    ] {
+        assert!(!raw(out), "{}{}", out.stdout, out.stderr);
+    }
+
+    let note = cli.run(&["note", "Dorothea said", "--title", "Middle\u{1b}[31mmarch"]);
+    note.has("Middle\\u{1b}[31mmarch");
+    let missing = cli.try_run(&["show", "Middle\u{1b}]0;owned\u{7}"]);
+    assert!(!missing.ok);
+    missing.has("Middle\\u{1b}]0;owned\\u{7}");
+    for out in [&note, &missing] {
+        assert!(!raw(out), "{}{}", out.stdout, out.stderr);
+    }
+}
+
+#[test]
 fn a_chapter_is_said_to_be_a_part_of_a_volume_and_show_lists_both_ways() {
     let cli = Cli::new().offline();
     let add = |name: &str, title: &str| {
