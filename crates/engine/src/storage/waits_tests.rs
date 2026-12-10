@@ -304,3 +304,92 @@ async fn an_imports_highlights_wait_for_another_writer() {
     .await;
     assert_eq!(removed, [true]);
 }
+
+/// A writer that waits as a sync does, one second in SQLite's busy handler and no more, gets the
+/// write lock every time it asks while a long import writes: the import leaves the lock free
+/// often enough, whether it writes one book's many highlights or many books' few, and however long
+/// its transactions' highlights take to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_writer_that_waits_as_a_sync_does_gets_in_during_a_long_import() {
+    a_writer_that_waits_as_a_sync_does_gets_in(10_000, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_writer_that_waits_as_a_sync_does_gets_in_during_an_import_of_many_books() {
+    a_writer_that_waits_as_a_sync_does_gets_in(50, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_writer_that_waits_as_a_sync_does_gets_in_whatever_a_transaction_may_hold() {
+    a_writer_that_waits_as_a_sync_does_gets_in(10_000, Some(10_000)).await;
+}
+
+/// 10,000 highlights imported `each` at a time, as an import of books of `each` highlights does,
+/// with transactions that may take `batch` highlights where it is given.
+async fn a_writer_that_waits_as_a_sync_does_gets_in(each: usize, batch: Option<usize>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use sqlx::ConnectOptions;
+
+    use crate::highlight_origin::{HighlightOrigin, ImportedHighlight};
+
+    let (_dir, _url, s) = file_storage().await;
+    s.import_pace().batch = batch;
+    let middlemarch = s
+        .upsert_book(&book("Middlemarch", None, None), None)
+        .await
+        .unwrap();
+    let marks: Vec<ImportedHighlight> = (0..10_000)
+        .map(|i| {
+            let mut h = ImportedHighlight::new(
+                HighlightOrigin::Preview,
+                format!("mark {i}"),
+                format!("Passage {i}: who that cares much to know the history of man"),
+            );
+            h.page = Some(i);
+            h
+        })
+        .collect();
+    let done = AtomicBool::new(false);
+    let import = async {
+        let mut answered = 0;
+        for some in marks.chunks(each) {
+            answered += s
+                .upsert_imported_highlights(middlemarch, some)
+                .await
+                .unwrap()
+                .len();
+        }
+        done.store(true, Ordering::SeqCst);
+        answered
+    };
+    let writer = async {
+        let mut conn = (*s.pool().connect_options())
+            .clone()
+            .busy_timeout(Duration::from_secs(1))
+            .connect()
+            .await
+            .unwrap();
+        let mut asked = Vec::new();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while !done.load(Ordering::SeqCst) {
+            let began = Instant::now();
+            let wrote = async {
+                let mut tx = conn.begin().await?;
+                sqlx::query("UPDATE books SET id = id WHERE id = -1")
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            }
+            .await;
+            asked.push((wrote.map_err(|e| e.to_string()), began.elapsed()));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        asked
+    };
+    let (imported, asked) = tokio::join!(import, writer);
+    assert_eq!(imported, marks.len());
+    assert!(asked.len() >= 3, "the import ended too soon: {asked:?}");
+    let refused: Vec<_> = asked.iter().filter(|(wrote, _)| wrote.is_err()).collect();
+    assert!(refused.is_empty(), "{refused:?} of {}", asked.len());
+}

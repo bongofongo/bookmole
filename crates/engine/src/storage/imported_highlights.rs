@@ -1,9 +1,11 @@
 //! The one write path for non-KOReader highlight importers; `annotation` is never written here.
 //! Identity hashes omit `book_id` (merges keep them) and use `@n` slots for copy-scoped keys.
 
+use std::time::{Duration, Instant};
+
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 
 use super::annotation_alternatives::holds_reader_text;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
@@ -17,9 +19,82 @@ use crate::storage::Highlight;
 /// Max rows of one book holding the same copy-scoped key; every scoped lookup hashes this many.
 pub const MAX_SCOPE_SLOTS: u32 = 16;
 
-/// Highlights an import writes in one transaction. A transaction of its own for each cost about
-/// four syncs to disk a highlight; one this size holds the write lock for well under a second.
+/// Most highlights an import writes in one transaction. A transaction of its own for each cost
+/// about four syncs to disk a highlight.
 const IMPORT_BATCH: usize = 500;
+
+/// How long imports hold the write lock, over their transactions, before they pause, and how
+/// long they then leave it free: as a sync paces itself, so that a writer waiting in SQLite's
+/// busy handler, which sleeps up to 100 ms between tries, wakes inside the pause.
+const IMPORT_HOLD: Duration = Duration::from_millis(250);
+const IMPORT_PAUSE: Duration = Duration::from_millis(150);
+
+/// How long imports into a library have held the write lock since they last left it free for
+/// [`IMPORT_PAUSE`], when the last of their transactions ended, and until when they leave it
+/// free. One for the library, so that an import of many books, each a few highlights, pauses as
+/// an import of one long book does.
+#[derive(Debug, Default)]
+pub(super) struct ImportPace {
+    held: Duration,
+    ended: Option<Instant>,
+    free_until: Option<Instant>,
+    /// Most highlights a transaction takes, in place of [`IMPORT_BATCH`].
+    #[cfg(test)]
+    pub(super) batch: Option<usize>,
+}
+
+impl Storage {
+    /// Begins an import's next transaction, first leaving the write lock free where imports have
+    /// held it for [`IMPORT_HOLD`]. Immediate: each row is looked for before it is written.
+    async fn begin_import(&self) -> Result<(Transaction<'static, Sqlite>, Instant)> {
+        let free_until = {
+            let mut pace = self.import_pace();
+            if pace
+                .ended
+                .is_some_and(|ended| ended.elapsed() >= IMPORT_PAUSE)
+            {
+                pace.held = Duration::ZERO;
+            }
+            if pace.held >= IMPORT_HOLD {
+                pace.held = Duration::ZERO;
+                pace.free_until = pace.ended.map(|ended| ended + IMPORT_PAUSE);
+            }
+            pace.free_until
+        };
+        if let Some(until) = free_until {
+            tokio::time::sleep_until(until.into()).await;
+        }
+        let tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        Ok((tx, Instant::now()))
+    }
+
+    /// Whether an import's transaction begun at `began` should end before another row.
+    fn import_spent(&self, began: Instant) -> bool {
+        self.import_pace().held + began.elapsed() >= IMPORT_HOLD
+    }
+
+    async fn commit_import(&self, tx: Transaction<'static, Sqlite>, began: Instant) -> Result<()> {
+        tx.commit().await?;
+        let mut pace = self.import_pace();
+        pace.held += began.elapsed();
+        pace.ended = Some(Instant::now());
+        Ok(())
+    }
+
+    fn import_batch(&self) -> usize {
+        #[cfg(test)]
+        if let Some(batch) = self.import_pace().batch {
+            return batch;
+        }
+        IMPORT_BATCH
+    }
+
+    pub(super) fn import_pace(&self) -> std::sync::MutexGuard<'_, ImportPace> {
+        self.import_pace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 pub fn imported_identity_hash(h: &ImportedHighlight) -> String {
     slot_hash(h, 1)
@@ -104,21 +179,21 @@ impl Storage {
         answers.pop().expect("one answer for one highlight")
     }
 
-    /// [`Storage::upsert_imported_highlight`] of each of `highlights`, in order, [`IMPORT_BATCH`]
-    /// to a transaction, answering each highlight's outcome: `InvalidInput` for one that cannot
-    /// be stored (its key held by as many rows of other copies as a book may hold), which writes
-    /// nothing and leaves the rest to be written. Any other failure ends the import; the batches
-    /// before it stay written, and importing again finds them.
+    /// [`Storage::upsert_imported_highlight`] of each of `highlights`, in order, at most
+    /// [`IMPORT_BATCH`] to a transaction and paced as [`ImportPace`] says, answering each
+    /// highlight's outcome: `InvalidInput` for one that cannot be stored (its key held by as many
+    /// rows of other copies as a book may hold), which writes nothing and leaves the rest to be
+    /// written. Any other failure ends the import; the transactions before it stay written, and
+    /// importing again finds them.
     pub async fn upsert_imported_highlights(
         &self,
         book_id: i64,
         highlights: &[ImportedHighlight],
     ) -> Result<Vec<Result<ImportedOutcome>>> {
         let mut answers = Vec::with_capacity(highlights.len());
-        for batch in highlights.chunks(IMPORT_BATCH) {
-            // Immediate: each highlight is looked for before it is written.
-            let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-            for h in batch {
+        while answers.len() < highlights.len() {
+            let (mut tx, began) = self.begin_import().await?;
+            for h in highlights[answers.len()..].iter().take(self.import_batch()) {
                 match upsert_imported_in(&mut tx, book_id, h).await {
                     Err(EngineError::InvalidInput(e)) => {
                         answers.push(Err(EngineError::InvalidInput(e)));
@@ -126,8 +201,11 @@ impl Storage {
                     Err(e) => return Err(e),
                     Ok(outcome) => answers.push(Ok(outcome)),
                 }
+                if self.import_spent(began) {
+                    break;
+                }
             }
-            tx.commit().await?;
+            self.commit_import(tx, began).await?;
         }
         Ok(answers)
     }
@@ -226,16 +304,19 @@ impl Storage {
         Ok(removed == [true])
     }
 
-    /// [`Storage::remove_imported_highlight_row`] of each of `ids`, [`IMPORT_BATCH`] to a
-    /// transaction, answering whether each was removed.
+    /// [`Storage::remove_imported_highlight_row`] of each of `ids`, at most [`IMPORT_BATCH`] to a
+    /// transaction and paced as an import's highlights are, answering whether each was removed.
     pub(crate) async fn remove_imported_highlight_rows(&self, ids: &[i64]) -> Result<Vec<bool>> {
         let mut removed = Vec::with_capacity(ids.len());
-        for batch in ids.chunks(IMPORT_BATCH) {
-            let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-            for &id in batch {
+        while removed.len() < ids.len() {
+            let (mut tx, began) = self.begin_import().await?;
+            for &id in ids[removed.len()..].iter().take(self.import_batch()) {
                 removed.push(remove_imported_row_in(&mut tx, id).await?);
+                if self.import_spent(began) {
+                    break;
+                }
             }
-            tx.commit().await?;
+            self.commit_import(tx, began).await?;
         }
         Ok(removed)
     }
