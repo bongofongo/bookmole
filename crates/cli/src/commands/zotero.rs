@@ -100,10 +100,36 @@ fn print_summary(r: &ZoteroReport) {
     if r.items_too_large > 0 {
         println!("{} items were too large to read.", r.items_too_large);
     }
-    if !r.complete {
+    if r.removed > 0 {
         println!(
-            "Zotero changed while it was read, or holds more than one read takes; the next \
-             `bookmole zotero read` starts from where this one did."
+            "{} highlights removed: Zotero put their annotations in its trash or no longer has \
+             them.",
+            r.removed
         );
+    }
+    if r.kept > 0 {
+        println!(
+            "{} highlights kept although Zotero no longer has their annotations: each carries \
+             something of yours (an annotation, a note, a card or a citation).",
+            r.kept
+        );
+    }
+    for (key, citekey) in &r.refused_keys {
+        println!(
+            "Zotero's citation key {citekey:?} for {key} is not one Bookmole can hold; it was \
+             left out."
+        );
+    }
+    for said in &r.diagnostics {
+        println!("{said}");
+    }
+    if r.left > 0 {
+        println!(
+            "{} changed items are left for the next `bookmole zotero read`, which goes on from \
+             here.",
+            r.left
+        );
+    } else if !r.complete {
+        println!("Zotero's list of its items could not all be read; nothing was taken as deleted.");
     }
 }

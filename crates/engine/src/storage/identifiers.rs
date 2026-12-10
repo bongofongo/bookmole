@@ -215,6 +215,20 @@ pub(crate) fn by_provider_record_sql(col: &str) -> String {
     )
 }
 
+/// SQL: [`identifiers::zotero_joins`] for the row of `item_identifiers` aliased `i` (or none
+/// when `i` is empty).
+pub(crate) fn zotero_joins_sql(i: &str) -> String {
+    let i = if i.is_empty() {
+        String::new()
+    } else {
+        format!("{i}.")
+    };
+    format!(
+        "({i}scheme = 'zotero' AND {i}source = 'zotero'
+          AND (substr({i}value, 1, 6) = 'users/' OR substr({i}value, 1, 7) = 'groups/'))"
+    )
+}
+
 /// SQL: [`joins`] for the source `col`.
 pub(crate) fn joins_sql(col: &str) -> String {
     format!(
@@ -708,12 +722,14 @@ pub(crate) async fn shared(
         "AND ?2 IS NULL"
     };
     let joins = joins_sql("i.source");
+    let zotero = zotero_joins_sql("i");
     let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
         "SELECT scheme, value, json_group_array(json_array(book_id, isbn_10, isbn_13)) FROM (
             SELECT i.scheme, i.value, i.book_id, b.isbn_10, b.isbn_13 FROM item_identifiers i
               JOIN books b ON b.id = i.book_id
-             WHERE b.removed_at IS NULL AND {joins}
-               AND i.scheme IN (SELECT value FROM json_each(?1)) {mine}
+             WHERE b.removed_at IS NULL
+               AND (({joins} AND i.scheme IN (SELECT value FROM json_each(?1))) OR {zotero})
+               {mine}
                AND (?3 IS NULL OR (i.scheme, i.value) > (?3, ?4))
              ORDER BY i.scheme, i.value, i.book_id)
           GROUP BY scheme, value HAVING count(*) > 1
@@ -1022,6 +1038,34 @@ mod tests {
             .unwrap();
         assert_eq!(s.item_identifiers(id).await.unwrap().len(), 1);
         assert!(s.unlink_item_identifier(id, "doi", &stored).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn which_zotero_items_join_is_said_once_in_rust_and_sql() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let sql = format!(
+            "SELECT {} FROM (SELECT 'zotero' AS scheme, ? AS source, ? AS value)",
+            zotero_joins_sql("")
+        );
+        for (source, value) in [
+            ("zotero", "users/475425/items/ABCD2345"),
+            ("zotero", "groups/12345/items/ABCD2345"),
+            ("zotero", "library/items/ABCD2345"),
+            ("user", "users/475425/items/ABCD2345"),
+            ("zotero", "users"),
+        ] {
+            let joins: bool = sqlx::query_scalar(&sql)
+                .bind(source)
+                .bind(value)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                joins,
+                crate::identifiers::zotero_joins(source, value),
+                "{source} {value}"
+            );
+        }
     }
 
     #[tokio::test]

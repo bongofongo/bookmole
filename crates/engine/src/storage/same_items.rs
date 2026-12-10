@@ -211,10 +211,11 @@ async fn members(
     } else {
         sqlx::query_as(&format!(
             "SELECT b.id, {}, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
-              WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
+              WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND ({} OR {})
               ORDER BY b.id",
             identifiers::by_provider_record_sql("i.source"),
-            identifiers::joins_sql("i.source")
+            identifiers::joins_sql("i.source"),
+            identifiers::zotero_joins_sql("i")
         ))
         .bind(scheme)
         .bind(value)
@@ -377,9 +378,10 @@ async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Resu
     let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT b.id, b.isbn_10, b.isbn_13 FROM item_identifiers i
            JOIN books b ON b.id = i.book_id
-          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
+          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND ({} OR {})
           ORDER BY b.id",
-        identifiers::joins_sql("i.source")
+        identifiers::joins_sql("i.source"),
+        identifiers::zotero_joins_sql("i")
     ))
     .bind(scheme)
     .bind(value)

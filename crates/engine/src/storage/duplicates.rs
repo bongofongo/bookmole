@@ -427,7 +427,8 @@ const SHARED_IDENTIFIERS: &str = "
         SELECT book_id, scheme, value,
                count(*) OVER (PARTITION BY scheme, value) AS n
           FROM item_identifiers
-         WHERE {which} AND scheme IN (SELECT value FROM json_each(?2)) AND {present})
+         WHERE {which} AND (scheme IN (SELECT value FROM json_each(?2)) OR {zotero})
+           AND {present})
      WHERE n > 1
      ORDER BY scheme, value, book_id";
 
@@ -440,6 +441,7 @@ fn shared_identifiers(books: Option<&str>) -> String {
     };
     SHARED_IDENTIFIERS
         .replace("{which}", which)
+        .replace("{zotero}", &super::identifiers::zotero_joins_sql(""))
         .replace("{present}", &super::present_sql("book_id"))
 }
 

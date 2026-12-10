@@ -29,7 +29,9 @@ pub const SCHEMES: &[Scheme] = &[
         typed: true,
     },
     // Zotero's own name for an item, which only Zotero gives. Two items naming one Zotero item
-    // are left as two: Zotero keeps what a reader deliberately holds twice apart too.
+    // join only where Zotero itself said so of an item of a library zotero.org numbers
+    // (`zotero_joins`): the same item read on two computers. A reader's own link joins nothing,
+    // and neither does `library/...`, which any unsynced Zotero's items share.
     Scheme {
         name: "zotero",
         normalise: normalise_zotero,
@@ -56,6 +58,12 @@ pub fn joining() -> impl Iterator<Item = &'static str> {
     SCHEMES.iter().filter(|s| s.joins).map(|s| s.name)
 }
 
+/// Whether a `zotero` identifier joins items: Zotero itself said it (`source`), of a library
+/// zotero.org numbers, so two computers reading one synced Zotero name the item alike.
+pub fn zotero_joins(source: &str, value: &str) -> bool {
+    source == "zotero" && (value.starts_with("users/") || value.starts_with("groups/"))
+}
+
 /// `value` normalised by the scheme `name`; `None` for an unknown scheme or a value that is not
 /// one of it.
 pub fn normalise(name: &str, value: &str) -> Option<String> {
@@ -66,10 +74,11 @@ pub fn normalise(name: &str, value: &str) -> Option<String> {
 const MAX_ZOTERO_INPUT: usize = 256;
 
 /// A Zotero item as Zotero's own links name it, without what comes before the library:
-/// `library/items/<KEY>` in the reader's own library, `groups/<id>/items/<KEY>` in a group's.
-/// Read from a `zotero://select/` link, a `zotero.org` address, or a path of Zotero's API, whose
-/// `users/<id>` is the reader's own library whichever id it carries. The key is eight letters
-/// and digits, stored upper case. A key alone is not read: it names no library.
+/// `users/<id>/items/<KEY>` in the library of the zotero.org user `id`, `groups/<id>/items/<KEY>`
+/// in a group's, and `library/items/<KEY>` in a library no number names (a `zotero://select/`
+/// link's, or `users/0`, Zotero's local name for its own). Read from such a link, a `zotero.org`
+/// address, or a path of Zotero's API. The key is eight letters and digits, stored upper case. A
+/// key alone is not read: it names no library.
 pub fn normalise_zotero(raw: &str) -> Option<String> {
     let mut text = raw.trim();
     if text.len() > MAX_ZOTERO_INPUT {
@@ -102,7 +111,10 @@ pub fn normalise_zotero(raw: &str) -> Option<String> {
                 && digits(id)
                 && items.eq_ignore_ascii_case("items") =>
         {
-            ("library".to_string(), key)
+            match id.trim_start_matches('0') {
+                "" => ("library".to_string(), key),
+                id => (format!("users/{id}"), key),
+            }
         }
         [groups, id, items, key]
             if groups.eq_ignore_ascii_case("groups")
@@ -366,13 +378,23 @@ mod tests {
             "library/items/ABCD2345",
             "zotero://select/library/items/ABCD2345",
             "zotero://select/library/items/abcd2345",
-            "https://www.zotero.org/users/475425/items/ABCD2345",
             "/api/users/0/items/ABCD2345",
             "users/0/items/ABCD2345/",
         ] {
             assert_eq!(
                 normalise_zotero(raw).as_deref(),
                 Some("library/items/ABCD2345"),
+                "{raw:?}"
+            );
+        }
+        for raw in [
+            "https://www.zotero.org/users/475425/items/ABCD2345",
+            "https://api.zotero.org/users/0475425/items/abcd2345",
+            "users/475425/items/ABCD2345",
+        ] {
+            assert_eq!(
+                normalise_zotero(raw).as_deref(),
+                Some("users/475425/items/ABCD2345"),
                 "{raw:?}"
             );
         }
@@ -412,6 +434,10 @@ mod tests {
         assert_eq!(classify("zotero://select/library/items/ABCD2345"), None);
         assert_eq!(classify("library/items/ABCD2345"), None);
         assert!(!joining().any(|s| s == "zotero"));
+        assert!(zotero_joins("zotero", "users/475425/items/ABCD2345"));
+        assert!(zotero_joins("zotero", "groups/12345/items/ABCD2345"));
+        assert!(!zotero_joins("zotero", "library/items/ABCD2345"));
+        assert!(!zotero_joins("user", "users/475425/items/ABCD2345"));
         assert_eq!(
             classify("10.5555/middlemarch.1871"),
             Some(("doi", "10.5555/middlemarch.1871".into()))
