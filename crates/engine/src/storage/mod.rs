@@ -136,6 +136,7 @@ pub struct Storage {
     /// let days pass. Shared by every clone, so the engine, its syncs and its listener agree.
     #[cfg(test)]
     pub(crate) clock_ahead: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    import_pace: std::sync::Arc<std::sync::Mutex<imported_highlights::ImportPace>>,
 }
 
 impl Storage {
@@ -190,6 +191,7 @@ impl Storage {
             pool,
             #[cfg(test)]
             clock_ahead: std::sync::Arc::default(),
+            import_pace: std::sync::Arc::default(),
         })
     }
 
@@ -219,6 +221,7 @@ impl Storage {
         Ok(Storage {
             pool,
             clock_ahead: std::sync::Arc::default(),
+            import_pace: std::sync::Arc::default(),
         })
     }
 }
