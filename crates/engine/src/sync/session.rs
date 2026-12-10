@@ -1206,6 +1206,8 @@ impl Engine {
         if identity.of_earlier_format() {
             self.identities().write(&identity).await?;
         }
+        let mut identity = identity;
+        self.forget_grant_revoked(&mut identity).await?;
         let transport = transport(identity.origin.clone())?;
         self.name_this_device(&identity).await;
         receiver.held = held.carried(&receiver.pace());

@@ -467,6 +467,11 @@ fn hosted_lines(hosted: &HostedLinkStatus, now: i64) -> Vec<String> {
              creates the library"
         )],
         Some(HostedLinkStage::Linked) => vec![format!("linked to a subscription at {site}")],
+        Some(HostedLinkStage::Revoked) => vec![format!(
+            "the link to {site} was undone on the site, which no longer accepts this device: \
+             `bookmole sync link` links this library again, or `bookmole sync link --abandon` \
+             forgets it"
+        )],
         Some(HostedLinkStage::Unfinished) => vec![format!(
             "a link to {site} was started and not confirmed here: `bookmole sync link` starts \
              again for the same library (if you confirmed the earlier code, choose the \
@@ -810,6 +815,10 @@ async fn link(
 async fn abandon_link(engine: &Engine) -> Result<()> {
     let abandoned = engine.abandon_hosted_link().await.map_err(explain)?;
     match (abandoned.account_page, abandoned.was_confirmed) {
+        (Some(_), _) if abandoned.revoked => println!(
+            "the link the site had undone is forgotten here. `bookmole sync link` links this \
+             library again"
+        ),
         (None, _) => println!("no link to a site was under way; nothing was changed."),
         (Some(page), true) => println!(
             "the link was dropped here. you had confirmed it on the site, which still lists this \
