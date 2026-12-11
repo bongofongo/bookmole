@@ -8558,7 +8558,9 @@ impl From<bookmole::RemovalNotice> for RemovalNoticeDto {
 wire_enum! {
     /// What `DeleteBook` did: `removed`, the book is gone for good here and other devices follow
     /// at their next sync; `after_sync`, the library syncs and the sync that must come first
-    /// could not be had, so the book waits in Recently deleted, asked to go, until the next sync;
+    /// could not be had, so the book waits in Recently deleted, asked to go, until the next sync,
+    /// or, while the schedule is stopped by `sync_library_deleted`, until this device leaves the
+    /// library;
     /// `restored_elsewhere`, that sync showed another device had brought the book back, and it
     /// is in the library.
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]

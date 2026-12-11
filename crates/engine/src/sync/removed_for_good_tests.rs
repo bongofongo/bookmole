@@ -623,6 +623,58 @@ async fn remove_now_ends_the_thirty_days_by_the_same_removal_on_every_device() {
     ));
 }
 
+/// A server that said it deleted the library may yet serve it again, and a removal sent then would
+/// undo a restore made elsewhere meanwhile; so a book asked to go waits in Recently deleted, and
+/// so does one whose thirty days are over, while the schedule says what stopped. Leaving the
+/// library ends the wait: both go at the next check, as in a library that does not sync.
+#[tokio::test]
+async fn in_a_library_the_server_deleted_a_removal_waits_until_it_is_left() {
+    let (server, devices) = library(2).await;
+    let a = &devices[0];
+    let on_a = furnished(&server, &devices).await;
+    let romola = a
+        .engine
+        .storage()
+        .upsert_book(
+            &Book {
+                title: Some("Romola".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    a.engine.remove_book(on_a).await.unwrap();
+    server.refuse_appends(Some(super::test_server::RefusalCode::LibraryDeleted));
+    let done = a
+        .engine
+        .delete_book_via(romola, |_| Ok(server.clone()))
+        .await
+        .unwrap();
+    assert_eq!(done, RemovedNow::AfterSync);
+    assert_eq!(
+        a.engine.sync_schedule().await.unwrap().stopped_by,
+        Some(crate::SyncError::LibraryDeleted)
+    );
+    pass(a, 30);
+    a.engine
+        .sync_if_due_with(|_| Ok(server.clone()), Receiver::default())
+        .await
+        .unwrap();
+    for book in [romola, on_a] {
+        assert!(a.engine.storage().is_removed(book).await.unwrap());
+    }
+
+    a.engine.leave_sync_library().await.unwrap();
+    a.engine
+        .sync_if_due_with(|_| Ok(server.clone()), Receiver::default())
+        .await
+        .unwrap();
+    for book in [romola, on_a] {
+        assert!(a.engine.storage().get_book(book).await.unwrap().is_none());
+    }
+}
+
 #[tokio::test]
 async fn remove_now_waits_for_a_sync_that_reads_the_whole_log() {
     let (server, devices) = library(2).await;

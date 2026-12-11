@@ -21,7 +21,7 @@ use crate::error::{EngineError, Result};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncLibraryStatus {
     /// The server does not tell a library's status. A lapse shows only as a sync refused with
-    /// [`SyncError::Lapsed`].
+    /// [`SyncError::Lapsed`] or [`SyncError::LibraryLapsed`].
     NotOffered,
     Known(SyncStanding),
 }
@@ -191,8 +191,9 @@ impl Engine {
         .await
         .map_err(entitlement_error)?;
         if status.entitled {
-            self.clear_problem(|e| matches!(e, SyncError::Lapsed));
-            self.resume_automatic_sync(|e| matches!(e, SyncError::Lapsed));
+            let lapse = |e: &SyncError| matches!(e, SyncError::Lapsed | SyncError::LibraryLapsed);
+            self.clear_problem(lapse);
+            self.resume_automatic_sync(lapse);
         }
         Ok(standing(status))
     }

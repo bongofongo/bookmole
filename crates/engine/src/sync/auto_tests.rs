@@ -250,6 +250,84 @@ async fn a_refusal_of_standing_stops_automatic_sync_until_one_asked_for_succeeds
     assert_eq!(schedule.why, Some(SyncDue::Idle));
 }
 
+/// A server that says it deleted the library stops automatic sync for good, as one that holds no
+/// such library does, but says which it was, across a restart; what this device holds stays.
+#[tokio::test]
+async fn a_library_the_server_deleted_stops_automatic_sync_and_keeps_what_is_here() {
+    let server = TestServer::default();
+    let t = base();
+    let d = opened_and_synced(&server, t).await;
+    write_at(&d, "Romola", t + 1_000).await;
+    server.refuse_appends(Some(RefusalCode::LibraryDeleted));
+    set_clock(&d, t + 1_000 + ms(SETTLE));
+    assert!(matches!(
+        if_due(&d, &server).await,
+        Err(EngineError::Sync(SyncError::LibraryDeleted))
+    ));
+    let d = reopen(d).await;
+    set_clock(&d, t + 10 * ms(INTERVAL));
+    assert_eq!(not_due(&d, &server).await, (None, SyncDue::Stopped));
+    let schedule = d.engine.sync_schedule().await.unwrap();
+    assert_eq!(schedule.stopped_by, Some(SyncError::LibraryDeleted));
+    assert_eq!(schedule.next_at, None);
+    let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM books ORDER BY title")
+        .fetch_all(d.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(titles, ["Middlemarch", "Romola"]);
+}
+
+/// A deletion kept from before names its library, so it stops nothing for another: a schedule
+/// left over from a library this device left does not hold the one it syncs with now.
+#[tokio::test]
+async fn a_deletion_kept_for_another_library_stops_nothing() {
+    let server = TestServer::default();
+    let t = base();
+    let d = opened_and_synced(&server, t).await;
+    write_at(&d, "Romola", t + 1_000).await;
+    let stop = |library: String| {
+        let mut kept = super::read(d.engine.data_dir());
+        kept.stopped = Some(Stop::LibraryDeleted { library });
+        super::write(d.engine.data_dir(), &kept).unwrap();
+    };
+    let here = d.engine.library_here().unwrap();
+    stop(here.clone());
+    assert_eq!(
+        d.engine.sync_schedule().await.unwrap().stopped_by,
+        Some(SyncError::LibraryDeleted)
+    );
+    stop("0".repeat(here.len()));
+    assert_eq!(d.engine.sync_schedule().await.unwrap().stopped_by, None);
+    set_clock(&d, t + 1_000 + ms(SETTLE) + ms(MAX_WAIT));
+    let SyncIfDue::Ran(outcome) = if_due(&d, &server).await.unwrap() else {
+        panic!("another library's deletion stops nothing");
+    };
+    assert!(outcome.sent);
+    assert_eq!(super::read(d.engine.data_dir()).stopped, None);
+}
+
+/// A server that serves nothing of a lapsed library says so, apart from the read-only lapse:
+/// automatic sync tries again on the slow timer, so a renewal made elsewhere is found.
+#[tokio::test]
+async fn a_library_the_server_stopped_serving_for_a_lapse_is_tried_again_on_the_slow_timer() {
+    let server = TestServer::default();
+    let t = base();
+    let d = opened_and_synced(&server, t).await;
+    write_at(&d, "Romola", t + 1_000).await;
+    server.refuse_appends(Some(RefusalCode::LibraryLapsed));
+    set_clock(&d, t + 1_000 + ms(SETTLE));
+    assert!(matches!(
+        if_due(&d, &server).await,
+        Err(EngineError::Sync(SyncError::LibraryLapsed))
+    ));
+    let schedule = d.engine.sync_schedule().await.unwrap();
+    assert_eq!(schedule.stopped_by, Some(SyncError::LibraryLapsed));
+    assert!(schedule.next_at.is_some(), "{schedule:?}");
+    server.refuse_appends(None);
+    set_clock(&d, t + 1_000 + ms(SETTLE) + ms(INTERVAL) + 1_000);
+    assert!(ran(&d, &server).await);
+}
+
 #[tokio::test]
 async fn a_renewal_starts_automatic_sync_again() {
     let server = TestServer::default();

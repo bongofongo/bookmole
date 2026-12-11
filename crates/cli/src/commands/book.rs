@@ -193,6 +193,18 @@ pub async fn remove_now(engine: &Engine, selector: &str, title: Option<&str>) ->
         bookmole::RemovedNow::Removed => {
             println!("removed {title} for good; other devices follow at their next sync");
         }
+        bookmole::RemovedNow::AfterSync
+            if engine
+                .sync_schedule()
+                .await
+                .is_ok_and(|s| s.stopped_by == Some(bookmole::SyncError::LibraryDeleted)) =>
+        {
+            println!(
+                "{title} waits in Recently deleted: the sync server deleted the library, so it \
+                 goes for good once this device leaves it; `bookmole sync leave` lets it go at \
+                 once and keeps everything else"
+            );
+        }
         bookmole::RemovedNow::AfterSync => println!(
             "{title} waits in Recently deleted and goes for good after the next sync \
              (bookmole sync)"

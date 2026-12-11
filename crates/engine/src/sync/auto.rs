@@ -100,7 +100,12 @@ enum Stop {
     DeviceRemoved,
     NotAMember,
     NoSuchLibrary,
+    /// `library` is the library the server deleted; a stop for another one is no stop.
+    LibraryDeleted {
+        library: String,
+    },
     Lapsed,
+    LibraryLapsed,
     /// `version` is the version that was refused; an update ends the stop.
     NeedsUpdate {
         version: String,
@@ -113,12 +118,14 @@ enum Stop {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Stop {
-    fn of(error: &SyncError) -> Option<Stop> {
+    fn of(error: &SyncError, library: Option<String>) -> Option<Stop> {
         Some(match error {
             SyncError::DeviceRemoved => Stop::DeviceRemoved,
             SyncError::NotAMember => Stop::NotAMember,
             SyncError::NoSuchLibrary => Stop::NoSuchLibrary,
+            SyncError::LibraryDeleted => Stop::LibraryDeleted { library: library? },
             SyncError::Lapsed => Stop::Lapsed,
+            SyncError::LibraryLapsed => Stop::LibraryLapsed,
             SyncError::SchemaMismatch => Stop::NeedsUpdate {
                 version: VERSION.to_owned(),
             },
@@ -132,7 +139,9 @@ impl Stop {
             Stop::DeviceRemoved => SyncError::DeviceRemoved,
             Stop::NotAMember => SyncError::NotAMember,
             Stop::NoSuchLibrary => SyncError::NoSuchLibrary,
+            Stop::LibraryDeleted { .. } => SyncError::LibraryDeleted,
             Stop::Lapsed => SyncError::Lapsed,
+            Stop::LibraryLapsed => SyncError::LibraryLapsed,
             Stop::NeedsUpdate { .. } => SyncError::SchemaMismatch,
             Stop::ServerLogChanged { at } => SyncError::ServerLogChanged { at: *at },
         }
@@ -269,7 +278,9 @@ fn next(kept: &Kept, attempted: bool, unsent: Option<Unsent>, now: i64) -> Next 
     if let Some(stop) = kept.stop() {
         return Next {
             at: match stop {
-                Stop::Lapsed => Some(ended_at.unwrap_or(now).saturating_add(ms(INTERVAL))),
+                Stop::Lapsed | Stop::LibraryLapsed => {
+                    Some(ended_at.unwrap_or(now).saturating_add(ms(INTERVAL)))
+                }
                 _ => None,
             },
             why: SyncDue::Stopped,
@@ -339,7 +350,7 @@ impl Engine {
             }
             return Ok(SyncIfDue::Off);
         }
-        let kept = read(self.data_dir());
+        let kept = self.kept();
         if kept.only_when_asked {
             return Ok(SyncIfDue::Off);
         }
@@ -377,7 +388,7 @@ impl Engine {
         if !self.sync_installed().await? {
             return Err(SyncError::Off.into());
         }
-        let kept = read(self.data_dir());
+        let kept = self.kept();
         let running = self.sync.held.try_lock().is_err();
         let stopped_by = kept.stop().map(Stop::error);
         if kept.only_when_asked {
@@ -399,6 +410,26 @@ impl Engine {
             backoff: next.backoff,
             stopped_by,
         })
+    }
+
+    /// What is kept of the schedule, but a deletion that names a library other than the one this
+    /// device syncs with now, which a file left over from before can hold.
+    fn kept(&self) -> Kept {
+        let mut kept = read(self.data_dir());
+        if let Some(Stop::LibraryDeleted { library }) = &kept.stopped
+            && self.library_here().as_ref() != Some(library)
+        {
+            kept.stopped = None;
+        }
+        kept
+    }
+
+    /// The library this device syncs with, as a deletion's stop names it.
+    fn library_here(&self) -> Option<String> {
+        match self.identities().peek() {
+            Ok(Stored::Found(header)) => Some(header.library.to_hex()),
+            _ => None,
+        }
     }
 
     /// Turns automatic sync on or off for this device alone. Off, the device syncs only when
@@ -472,21 +503,25 @@ impl Engine {
         }
         self.sync.auto.seen().attempted = true;
         let dir = self.data_dir();
-        let mut kept = read(dir);
+        let mut kept = self.kept();
         if attempt.started_write.is_some() {
             kept.started_write = attempt.started_write;
         }
         kept.ended_at = Some(self.sync.auto.now());
-        match error {
-            None => {
+        let stop = match error {
+            Some(EngineError::Sync(e)) => Stop::of(e, self.library_here()),
+            _ => None,
+        };
+        match (error, stop) {
+            (None, _) => {
                 kept.failures = 0;
                 kept.stopped = None;
             }
-            Some(EngineError::Sync(e)) if Stop::of(e).is_some() => {
+            (Some(_), Some(stop)) => {
                 kept.failures = 0;
-                kept.stopped = Stop::of(e);
+                kept.stopped = Some(stop);
             }
-            Some(_) => kept.failures = kept.failures.saturating_add(1),
+            (Some(_), None) => kept.failures = kept.failures.saturating_add(1),
         }
         if let Err(error) = write(dir, &kept) {
             tracing::warn!(%error, "could not record when to sync next");
@@ -496,8 +531,8 @@ impl Engine {
     /// Records a refusal of standing learned outside a sync.
     pub(super) fn stop_automatic_sync(&self, by: &SyncError) {
         let dir = self.data_dir();
-        let mut kept = read(dir);
-        kept.stopped = Stop::of(by);
+        let mut kept = self.kept();
+        kept.stopped = Stop::of(by, self.library_here());
         if let Err(error) = write(dir, &kept) {
             tracing::warn!(%error, "could not record that automatic sync stopped");
         }
@@ -507,7 +542,7 @@ impl Engine {
     /// was put right.
     pub(super) fn resume_automatic_sync(&self, solved: impl Fn(&SyncError) -> bool) {
         let dir = self.data_dir();
-        let mut kept = read(dir);
+        let mut kept = self.kept();
         if !kept.stopped.as_ref().is_some_and(|s| solved(&s.error())) {
             return;
         }
