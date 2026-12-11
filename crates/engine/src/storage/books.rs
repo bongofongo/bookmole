@@ -981,6 +981,31 @@ async fn holding(conn: &mut SqliteConnection, going: &Past) -> Result<Option<i64
     .await?)
 }
 
+/// The row that holds now the book `id` was when a sync step took `mark` ([`ids_gone_mark`]):
+/// where the step removed it, the row sync joined it to, and none where it went otherwise or the
+/// sync kernel cannot say; otherwise `id`, while it stays.
+pub(crate) async fn holding_since(
+    conn: &mut SqliteConnection,
+    id: i64,
+    mark: i64,
+) -> Result<Option<i64>> {
+    let going: Option<Past> = sqlx::query_as(
+        "SELECT rowid, created_at, gid, redated FROM book_ids_gone
+          WHERE id = ? AND NOT redated AND rowid > ? ORDER BY rowid LIMIT 1",
+    )
+    .bind(id)
+    .bind(mark)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(going) = going {
+        return holding(conn, &going).await;
+    }
+    Ok(sqlx::query_scalar("SELECT id FROM books WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?)
+}
+
 /// Gives the latest going of the id of each book `touched` lists as removed its sync id, unless
 /// it has one.
 pub(crate) async fn ids_gone_by_sync(
@@ -2247,13 +2272,12 @@ async fn move_dependents(
         .await?
         .rows_affected() as usize;
 
-    // `store_files` has no foreign key: a row left on `goes` (the remaining book holds the same
-    // bytes) becomes unreferenced when `goes` is deleted, and its file stays.
     sqlx::query("UPDATE OR IGNORE store_files SET book_id = ? WHERE book_id = ?")
         .bind(stays)
         .bind(goes)
         .execute(&mut *conn)
         .await?;
+    same_bytes_left(conn, goes, stays).await?;
 
     // `external_ids`, `book_tags` and `reading_events` cascade on `books`; losing `external_ids`
     // would make the next Goodreads import recreate the duplicate. `UPDATE OR IGNORE` where a key
@@ -2277,6 +2301,53 @@ async fn move_dependents(
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
     super::item_fields::repoint_items(conn, goes, stays, keep).await
+}
+
+/// Makes each record of the book store still on `goes`, which holds bytes `stays` holds too, a
+/// file of no book, named by no synced field, as a removal leaves one. Its file stays where it
+/// is, and stays recorded: sync would otherwise make it one record with `stays`'s and drop its
+/// place. `stays`'s record takes its place, and an ask for it, where it has none.
+async fn same_bytes_left(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
+    let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM store_files WHERE book_id = ?")
+        .bind(goes)
+        .fetch_all(&mut *conn)
+        .await?;
+    for file in left {
+        hand_place_to(conn, file, stays).await?;
+    }
+    sqlx::query(
+        "UPDATE store_files
+            SET book_id = NULL, content = NULL,
+                unreferenced_since = coalesce(unreferenced_since, ?2)
+          WHERE book_id = ?1",
+    )
+    .bind(goes)
+    .bind(now_unix())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Gives the place and the ask here of the record `file` to `book`'s record of the same bytes,
+/// each where that record has none.
+pub(crate) async fn hand_place_to(conn: &mut SqliteConnection, file: i64, book: i64) -> Result<()> {
+    for table in ["store_file_places", "store_file_asks"] {
+        sqlx::query(&format!(
+            "UPDATE OR IGNORE {table}
+                SET file_id = (SELECT s.id FROM store_files g JOIN store_files s
+                                   ON s.sha256 = g.sha256 AND s.book_id = ?2
+                                WHERE g.id = ?1)
+              WHERE file_id = ?1
+                AND EXISTS (SELECT 1 FROM store_files g JOIN store_files s
+                                   ON s.sha256 = g.sha256 AND s.book_id = ?2
+                             WHERE g.id = ?1)"
+        ))
+        .bind(file)
+        .bind(book)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

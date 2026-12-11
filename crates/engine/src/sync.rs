@@ -1194,6 +1194,8 @@ mod remove_now_tests;
 mod removed_for_good_tests;
 #[cfg(test)]
 mod replace_tests;
+#[cfg(test)]
+mod same_bytes_fold_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
 #[cfg(any(test, feature = "internals"))]

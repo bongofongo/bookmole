@@ -23,10 +23,10 @@ struct Cover {
 }
 
 /// Temporary triggers on this connection record a book's cover as it stood before the apply
-/// removed the row or changed its cover URL, the path of every note it removed or moved, and the
-/// date of each file of no book it removed or gave a book, so the repair reads only the rows the
-/// apply touched. Made inside the apply's transaction and
-/// dropped by [`repair`] in it. [`watch_arrivals`] adds more.
+/// removed the row or changed its cover URL, the path of every note it removed or moved, the
+/// date of each file of no book it removed or gave a book, and the book of each file it left with
+/// none, so the repair reads only the rows the apply touched. Made inside the apply's transaction
+/// and dropped by [`repair`] in it. [`watch_arrivals`] adds more.
 const WATCH_COVERS: &[&str] = &[
     "CREATE TEMP TABLE IF NOT EXISTS bookmole_cover_before (
         id INTEGER PRIMARY KEY,
@@ -68,6 +68,17 @@ const WATCH_COVERS: &[&str] = &[
         INSERT INTO bookmole_file_left_before VALUES (old.sha256, old.unreferenced_since)
             ON CONFLICT (sha256) DO UPDATE SET since = min(since, excluded.since);
      END",
+    "CREATE TEMP TABLE IF NOT EXISTS bookmole_file_left_book (
+        id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL)",
+    "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_file_left_book
+     BEFORE UPDATE OF book_id ON main.store_files
+     WHEN old.book_id IS NOT NULL AND new.book_id IS NULL
+     BEGIN
+        INSERT OR IGNORE INTO bookmole_file_left_book VALUES (old.id, old.book_id);
+     END",
+    "DROP TABLE IF EXISTS temp.bookmole_ids_gone_mark",
+    "CREATE TEMP TABLE bookmole_ids_gone_mark AS
+        SELECT coalesce(max(rowid), 0) AS mark FROM main.book_ids_gone",
     "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_cover_moved BEFORE UPDATE OF cover_url ON main.books
      WHEN old.cover_url IS NOT new.cover_url
      BEGIN
@@ -359,12 +370,37 @@ async fn date_files_of_no_book(conn: &mut SqliteConnection, touched: &[Touched])
     Ok(())
 }
 
-/// Stops recording what [`date_files_of_no_book`] reads.
+/// Gives the place and the ask here of each record the apply left with no book to the record of
+/// the same bytes of the book its book became, where that one has none, as a fold made here does:
+/// a fold elsewhere of two books holding the same bytes arrives as the record of the book that
+/// went left with no book. A book removed for good became none, so its record keeps its place, as
+/// on the device that removed it.
+async fn places_to_kept_books(conn: &mut SqliteConnection) -> Result<()> {
+    let left: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT l.id, l.book_id, m.mark
+           FROM temp.bookmole_file_left_book l JOIN main.store_files f ON f.id = l.id,
+                temp.bookmole_ids_gone_mark m
+          WHERE f.book_id IS NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (file, book, mark) in left {
+        if let Some(kept) = super::books::holding_since(conn, book, mark).await? {
+            super::books::hand_place_to(conn, file, kept).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Stops recording what [`date_files_of_no_book`] and [`places_to_kept_books`] read.
 async fn forget_files_left_before(conn: &mut SqliteConnection) -> Result<()> {
     for sql in [
         "DROP TRIGGER IF EXISTS temp.bookmole_file_left_gone",
         "DROP TRIGGER IF EXISTS temp.bookmole_file_left_taken",
         "DROP TABLE IF EXISTS temp.bookmole_file_left_before",
+        "DROP TRIGGER IF EXISTS temp.bookmole_file_left_book",
+        "DROP TABLE IF EXISTS temp.bookmole_file_left_book",
+        "DROP TABLE IF EXISTS temp.bookmole_ids_gone_mark",
     ] {
         sqlx::query(sql).execute(&mut *conn).await?;
     }
@@ -372,7 +408,8 @@ async fn forget_files_left_before(conn: &mut SqliteConnection) -> Result<()> {
 }
 
 /// Brings what this device derives from synced rows in line after an apply that wrote
-/// `touched`, which ran after [`watch_covers`]: the date a file was left by its book; sort keys;
+/// `touched`, which ran after [`watch_covers`]: the date a file was left by its book, and its place
+/// given to the record of the same bytes of the book its book became; sort keys;
 /// a cover file carried from a row a merge gave up; a downloaded cover whose URL changed
 /// elsewhere forgotten here, so the book reads as one whose cover is to be fetched and the old
 /// file as unused (a cover from a file on this device is its own origin and stays); the notes
@@ -399,6 +436,7 @@ pub(crate) async fn repair(
         .any(|t| matches!(t.collection.as_str(), "books" | "store_files"))
     {
         date_files_of_no_book(conn, touched).await?;
+        places_to_kept_books(conn).await?;
     }
     forget_files_left_before(conn).await?;
     let books: BTreeSet<i64> = keys_of(touched, &["books"])
