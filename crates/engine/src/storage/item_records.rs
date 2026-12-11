@@ -84,11 +84,7 @@ async fn survivor_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> R
 /// The book holding an ISBN of `book`, in the library or not.
 async fn isbn_holder(conn: &mut SqliteConnection, book: &Book) -> Result<Option<i64>> {
     for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
-        let held: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM books WHERE isbn_10 = ?1 OR isbn_13 = ?1")
-                .bind(isbn)
-                .fetch_optional(&mut *conn)
-                .await?;
+        let held = books::isbn_holder_in(&mut *conn, isbn, None).await?;
         if held.is_some() {
             return Ok(held);
         }
@@ -101,17 +97,12 @@ async fn isbn_holder(conn: &mut SqliteConnection, book: &Book) -> Result<Option<
 async fn without_others_isbns(conn: &mut SqliteConnection, id: i64, book: &Book) -> Result<Book> {
     let mut book = book.clone();
     for isbn in [&mut book.isbn_13, &mut book.isbn_10] {
-        if let Some(value) = isbn.as_deref() {
-            let other: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM books WHERE (isbn_10 = ?1 OR isbn_13 = ?1) AND id != ?2",
-            )
-            .bind(value)
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if other.is_some() {
-                *isbn = None;
-            }
+        if let Some(value) = isbn.as_deref()
+            && books::isbn_holder_in(&mut *conn, value, Some(id))
+                .await?
+                .is_some()
+        {
+            *isbn = None;
         }
     }
     Ok(book)

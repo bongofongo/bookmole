@@ -2078,28 +2078,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let by_isbn_10 = b
-                .upsert_book(
-                    &Book {
-                        title: Some("Middlemarch".into()),
-                        isbn_10: Some("0141439548".into()),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .unwrap();
-            let by_isbn_13 = b
-                .upsert_book(
-                    &Book {
-                        title: Some("Middlemarch".into()),
-                        isbn_13: Some("9780141439549".into()),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await
-                .unwrap();
+            let [by_isbn_10, by_isbn_13] =
+                split_book(&b, "Middlemarch", "0141439548", "9780141439549").await;
             let dir = tempfile::tempdir().unwrap();
             let cover = dir.path().join(cover_name(1));
             std::fs::write(&cover, b"cover").unwrap();
@@ -2128,25 +2108,30 @@ mod tests {
     }
 
     /// Two rows on `b` for the book `a` holds with both ISBNs, one by each.
-    async fn split_book(b: &Storage, title: &str, isbn_10: &str, isbn_13: &str) -> [i64; 2] {
+    /// Two rows of one book on `b`, one holding its ISBN-10 and one its ISBN-13, as a device
+    /// that held the two forms apart has them; saving the second form now fills the first row.
+    pub(super) async fn split_book(
+        b: &Storage,
+        title: &str,
+        isbn_10: &str,
+        isbn_13: &str,
+    ) -> [i64; 2] {
         use crate::book::Book;
 
-        let mut rows = [0; 2];
-        for (row, book) in rows.iter_mut().zip([
-            Book {
-                title: Some(title.into()),
-                isbn_10: Some(isbn_10.into()),
-                ..Default::default()
-            },
-            Book {
-                title: Some(title.into()),
-                isbn_13: Some(isbn_13.into()),
-                ..Default::default()
-            },
-        ]) {
-            *row = b.upsert_book(&book, None).await.unwrap();
-        }
-        rows
+        let book = |isbn_10: Option<&str>| Book {
+            title: Some(title.into()),
+            isbn_10: isbn_10.map(Into::into),
+            ..Default::default()
+        };
+        let by_isbn_10 = b.upsert_book(&book(Some(isbn_10)), None).await.unwrap();
+        let by_isbn_13 = b.upsert_book(&book(None), None).await.unwrap();
+        sqlx::query("UPDATE books SET isbn_13 = ? WHERE id = ?")
+            .bind(isbn_13)
+            .bind(by_isbn_13)
+            .execute(b.pool())
+            .await
+            .unwrap();
+        [by_isbn_10, by_isbn_13]
     }
 
     async fn cover_of(s: &Storage, title: &str) -> Option<String> {

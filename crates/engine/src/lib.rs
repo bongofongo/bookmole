@@ -1400,12 +1400,15 @@ impl Engine {
     /// Writes user-supplied fields and records them as the user's, so a hand correction survives the
     /// next provider merge. Sets only; it cannot clear a field.
     pub async fn set_book_fields(&self, book_id: i64, fields: &Book) -> Result<Book> {
-        if self.storage.get_book(book_id).await?.is_none() {
+        let Some(current) = self.storage.get_book(book_id).await? else {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
-        }
+        };
         let mut fields = fields.clone();
         kinds::normalise_in(&mut fields)?;
         let fields = &fields;
+        if let Some(refusal) = self.isbn_held_elsewhere(&current, fields, false).await? {
+            return Err(refusal);
+        }
         if let Err(e) = self
             .storage
             .enrich_book(book_id, fields, Some(Source::User))
@@ -1413,7 +1416,7 @@ impl Engine {
         {
             if let EngineError::Db(sqlx::Error::Database(db)) = &e
                 && db.is_unique_violation()
-                && let Some(refusal) = self.isbn_held_elsewhere(book_id, fields).await?
+                && let Some(refusal) = self.isbn_held_elsewhere(&current, fields, true).await?
             {
                 return Err(refusal);
             }
@@ -1428,22 +1431,33 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
     }
 
-    /// The refusal of giving `book_id` an ISBN of `fields` that another book holds, as written or
-    /// normalised, naming that book.
+    /// The refusal of giving `book` an ISBN of `fields` that another book holds however either
+    /// spells it, in either form, naming that book. An ISBN the same column of `book` holds
+    /// already, in any spelling, is refused only `even_its_own`: two books that came to hold one
+    /// ISBN in two spellings or forms before this was refused can still be edited, though neither
+    /// takes the other's.
     async fn isbn_held_elsewhere(
         &self,
-        book_id: i64,
+        book: &Book,
         fields: &Book,
+        even_its_own: bool,
     ) -> Result<Option<EngineError>> {
-        let given = [&fields.isbn_13, &fields.isbn_10].into_iter().flatten();
-        for isbn in given.flat_map(|raw| {
-            [Some(raw.clone()), normalize_isbn(raw)]
-                .into_iter()
-                .flatten()
-        }) {
-            if let Some(other) = self.storage.find_book_by_isbn(&isbn).await?
-                && let Some(id) = other.id
-                && id != book_id
+        use crate::storage::same_isbn;
+        let Some(book_id) = book.id else {
+            return Ok(None);
+        };
+        let given = [
+            (&fields.isbn_13, &book.isbn_13),
+            (&fields.isbn_10, &book.isbn_10),
+        ];
+        let asked = given.into_iter().filter_map(|(given, held)| {
+            let given = given.as_deref()?;
+            let its_own = held.as_deref().is_some_and(|h| same_isbn(h, given));
+            (even_its_own || !its_own).then_some(given)
+        });
+        for isbn in asked {
+            if let Some(id) = self.storage.isbn_holder(isbn, Some(book_id)).await?
+                && let Some(other) = self.storage.get_book(id).await?
             {
                 let title = other.display_title();
                 return Ok(Some(EngineError::InvalidInput(
@@ -5570,5 +5584,119 @@ mod tests {
         let saved = engine.save_book_unrecorded(&book).await.unwrap();
         let copies = engine.copies_for_book(saved.id.unwrap()).await.unwrap();
         assert_eq!(copies.len(), 1, "the retry leaves the book in the library");
+    }
+
+    /// Two books that came to hold one ISBN in its two forms, one the ISBN-10 and one the
+    /// ISBN-13, stay two: each can still be edited while its own column is unchanged, and
+    /// neither takes the other's column of it, which is refused naming the other.
+    #[tokio::test]
+    async fn two_books_holding_one_isbn_in_its_two_forms_stay_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_at(tmp.path()).await;
+        let titled = |title: &str, isbn_10: Option<&str>| Book {
+            title: Some(title.into()),
+            isbn_10: isbn_10.map(Into::into),
+            ..Default::default()
+        };
+        let save = |book: Book| {
+            let engine = &engine;
+            async move { engine.save_book(&book).await.unwrap().id.unwrap() }
+        };
+        let ten = save(titled("Middlemarch", Some("1900000172"))).await;
+        let thirteen = save(titled("Romola", None)).await;
+        sqlx::query("UPDATE books SET isbn_13 = '978-1-900000-17-8' WHERE id = ?")
+            .bind(thirteen)
+            .execute(engine.storage().pool())
+            .await
+            .unwrap();
+
+        let edit = titled("Middlemarch, a Study", Some("1-900000-17-2"));
+        let edited = engine.set_book_fields(ten, &edit).await.unwrap();
+        assert_eq!(edited.title.as_deref(), Some("Middlemarch, a Study"));
+        let takes = |book: i64, other: i64, isbn: Book| {
+            let engine = &engine;
+            async move {
+                match engine.set_book_fields(book, &isbn).await {
+                    Err(EngineError::InvalidInput(m)) => {
+                        assert!(m.contains(&format!("#{other}")), "{m}");
+                    }
+                    r => panic!("{r:?}"),
+                }
+            }
+        };
+        let isbn_13 = Book {
+            isbn_13: Some("9781900000178".into()),
+            ..Default::default()
+        };
+        takes(ten, thirteen, isbn_13).await;
+        takes(thirteen, ten, titled("Romola", Some("1-900000-17-2"))).await;
+    }
+
+    /// Two books that came to hold one ISBN in two spellings before that was refused stay two:
+    /// each can still be edited while its ISBN is unchanged, giving one the other's spelling is
+    /// refused naming the other, a lookup finds the one spelt as asked, else the older, and a
+    /// provider's book merges into that one.
+    #[tokio::test]
+    async fn two_books_holding_one_isbn_in_two_spellings_stay_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_at(tmp.path()).await;
+        let saved = |title: &str, isbn: &str| Book {
+            title: Some(title.into()),
+            isbn_13: Some(isbn.into()),
+            ..Default::default()
+        };
+        let older = engine
+            .save_book(&saved("Middlemarch", "9781900000178"))
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        let newer = engine
+            .save_book(&saved("Romola", "9780316769488"))
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        sqlx::query("UPDATE books SET isbn_13 = '978-1-900000-17-8' WHERE id = ?")
+            .bind(newer)
+            .execute(engine.storage().pool())
+            .await
+            .unwrap();
+
+        let edit = saved("Romola, a Novel", "978-1-900000-17-8");
+        let edited = engine.set_book_fields(newer, &edit).await.unwrap();
+        assert_eq!(edited.title.as_deref(), Some("Romola, a Novel"));
+        match engine
+            .set_book_fields(newer, &saved("Romola", "9781900000178"))
+            .await
+        {
+            Err(EngineError::InvalidInput(m)) => {
+                assert!(m.contains(&format!("#{older}")), "{m}");
+            }
+            r => panic!("{r:?}"),
+        }
+        let find = |isbn: &'static str| {
+            let engine = &engine;
+            async move {
+                engine
+                    .storage
+                    .find_book_by_isbn(isbn)
+                    .await
+                    .unwrap()
+                    .and_then(|b| b.id)
+            }
+        };
+        assert_eq!(find("9781900000178").await, Some(older));
+        assert_eq!(find("978-1-900000-17-8").await, Some(newer));
+        assert_eq!(find("978 1900000178").await, Some(older));
+        let merged = engine
+            .storage
+            .upsert_book(
+                &saved("Middlemarch", "978 1900000178"),
+                Some(Source::OpenLibrary),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged, older);
     }
 }

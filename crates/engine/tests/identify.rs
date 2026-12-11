@@ -14,7 +14,10 @@ use bookmole::providers::{
     ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest,
 };
 use bookmole::storage::{FIRST_RETRY_WAIT, LONGEST_RETRY_WAIT};
-use bookmole::{Book, Engine, EngineError, FileImportOptions, FileMatch, RecordSaved, Source};
+use bookmole::{
+    Book, CopyForm, Engine, EngineError, FileImportOptions, FileMatch, LearnedFrom, NewCopy,
+    RecordSaved, Source, Tenure,
+};
 use common::engine;
 
 /// A provider that answers from a script, or fails while `down` is set.
@@ -2549,7 +2552,13 @@ async fn an_isbn_another_book_holds_is_refused_naming_that_book() {
     engine.set_book_fields(typed, &by_hand).await.unwrap();
     for (given, holder, title) in [
         (MONOGRAPH_ISBN, held, "Bulstrode's Bank and Its Failure"),
+        (
+            "978-1-900000-17-8",
+            held,
+            "Bulstrode's Bank and Its Failure",
+        ),
         (hyphenated, typed, "Felix Holt, the Radical"),
+        ("9780316769488", typed, "Felix Holt, the Radical"),
     ] {
         let edit = Book {
             title: Some("Romola".into()),
@@ -2571,6 +2580,124 @@ async fn an_isbn_another_book_holds_is_refused_naming_that_book() {
         (book.title.as_deref(), book.isbn_13),
         (Some("Daniel Deronda"), None)
     );
+}
+
+/// An ISBN the reader typed with hyphens is the same ISBN to every lookup by its plain
+/// spelling: the shelf of a book carrying it, a record carrying it, and a provider's book carrying
+/// it all find the reader's book, whose spelling stays as typed.
+#[tokio::test]
+async fn an_isbn_typed_with_hyphens_is_found_by_its_plain_spelling() {
+    let (_tmp, engine) = engine().await;
+    let typed = common::seed_book(&engine, TITLE).await;
+    let hyphenated = "978-1-900000-17-8";
+    let by_hand = Book {
+        isbn_13: Some(hyphenated.into()),
+        ..Default::default()
+    };
+    engine.set_book_fields(typed, &by_hand).await.unwrap();
+    let print = NewCopy::new(typed, Some(CopyForm::Print), Tenure::Own, LearnedFrom::User);
+    engine.add_copy(&print).await.unwrap();
+    let plain = Book {
+        title: Some(TITLE.into()),
+        isbn_13: Some(MONOGRAPH_ISBN.into()),
+        publisher: Some("Example Press".into()),
+        ..Default::default()
+    };
+    assert_eq!(engine.shelf_of(&plain).await.unwrap(), Some(typed));
+    for query in [MONOGRAPH_ISBN, "1900000172"] {
+        let found: Vec<i64> = engine
+            .search_library(query, 5)
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m.book_id)
+            .collect();
+        assert_eq!(found, [typed], "{query}");
+    }
+
+    install(&engine, vec![monograph("10.5555/mono.7", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/mono.7").await.unwrap();
+    assert_eq!(found.results[0].shelf_id, Some(typed));
+    let (book, how) = engine
+        .save_item_record_reported(&found.results[0].record)
+        .await
+        .unwrap();
+    assert_eq!((book.id, how), (Some(typed), RecordSaved::Written));
+
+    let merged = engine
+        .storage()
+        .upsert_book(&plain, Some(Source::OpenLibrary))
+        .await
+        .unwrap();
+    assert_eq!(merged, typed);
+    assert_eq!(live_books(&engine).await, 1);
+    let book = engine.get_book(typed).await.unwrap().unwrap();
+    assert_eq!(book.isbn_13.as_deref(), Some(hyphenated));
+}
+
+/// An ISBN-10 is the ISBN-13 it is another form of, however spelt: another book given it is
+/// refused naming the book holding the ISBN-13, the book's own ISBN-10 is not refused it, and a
+/// lookup by it finds that book.
+#[tokio::test]
+async fn an_isbn_in_its_other_form_is_one_isbn() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    let other = common::seed_book(&engine, "Daniel Deronda").await;
+    let ten = |isbn: &str| Book {
+        isbn_10: Some(isbn.into()),
+        ..Default::default()
+    };
+    for isbn in ["1900000172", "1-900000-17-2"] {
+        match engine.set_book_fields(other, &ten(isbn)).await {
+            Err(EngineError::InvalidInput(m)) => assert!(m.contains(&format!("#{held}")), "{m}"),
+            r => panic!("{isbn}: {r:?}"),
+        }
+    }
+    assert_eq!(
+        engine.shelf_of(&ten("1-900000-17-2")).await.unwrap(),
+        Some(held)
+    );
+    let own = engine
+        .set_book_fields(held, &ten("1-900000-17-2"))
+        .await
+        .unwrap();
+    assert_eq!(own.isbn_10.as_deref(), Some("1-900000-17-2"));
+}
+
+/// A provider's book carrying a book's ISBN in the other form, alone or beside the form the book
+/// holds, fills that book with it: no second book holds the ISBN, and the upsert does not fail
+/// on the form the book holds.
+#[tokio::test]
+async fn a_providers_book_with_an_isbn_in_its_other_form_fills_the_book_holding_it() {
+    for thirteen in [None, Some(MONOGRAPH_ISBN)] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+        let provided = Book {
+            title: Some("Bulstrode's Bank".into()),
+            isbn_10: Some("1900000172".into()),
+            isbn_13: thirteen.map(Into::into),
+            publisher: Some("Example Press".into()),
+            ..Default::default()
+        };
+        let merged = engine
+            .storage()
+            .upsert_book(&provided, Some(Source::OpenLibrary))
+            .await
+            .unwrap();
+        assert_eq!(merged, held, "{thirteen:?}");
+        assert_eq!(live_books(&engine).await, 1, "{thirteen:?}");
+        let book = engine.get_book(held).await.unwrap().unwrap();
+        assert_eq!(
+            (book.isbn_10.as_deref(), book.isbn_13.as_deref()),
+            (Some("1900000172"), Some(MONOGRAPH_ISBN)),
+            "{thirteen:?}"
+        );
+        assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+        assert_eq!(
+            book.title.as_deref(),
+            Some("Bulstrode's Bank and Its Failure")
+        );
+    }
 }
 
 /// A record whose title differs from the reader's only in Unicode form or in diacritics is the

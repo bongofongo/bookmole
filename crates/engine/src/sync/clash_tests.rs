@@ -1144,12 +1144,9 @@ async fn book_rows_to_become_one(n: usize, reading_here: bool) -> Net {
     if reading_here {
         open_reading_of(net.s(0), one, 100, 3000).await;
     }
-    for (i, row) in [book(isbn_10, None), book(None, isbn_13)]
-        .iter()
-        .enumerate()
-    {
-        let s = net.s(1);
-        let id = s.upsert_book(row, None).await.unwrap();
+    let s = net.s(1);
+    let rows = super::tests::split_book(s, "Middlemarch", "0141439548", "9780141439549").await;
+    for (i, id) in rows.into_iter().enumerate() {
         open_reading_of(s, id, 200 + 100 * i as i64, 1000 + 1000 * i as i64).await;
     }
     net.publish_all().await;

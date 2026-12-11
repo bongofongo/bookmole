@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use strsim::jaro_winkler;
 
 use super::query::{ParsedQuery, Reading, fold, is_filler, title_key};
-use crate::book::{Book, isbn10_to_13};
+use crate::book::Book;
 use crate::matching::title_similarity;
 use crate::providers::{ProviderId, WorkFacts};
 
@@ -204,18 +204,10 @@ impl Side {
     }
 
     fn has_isbn(&self, book: &Book, want: &str) -> bool {
-        let thirteen = |i: &str| {
-            if i.len() == 13 {
-                Some(i.to_string())
-            } else {
-                isbn10_to_13(i)
-            }
-        };
-        let want13 = thirteen(want);
         [book.isbn_13.as_deref(), book.isbn_10.as_deref()]
             .into_iter()
             .flatten()
-            .any(|have| have == want || (want13.is_some() && thirteen(have) == want13))
+            .any(|have| crate::storage::same_isbn(have, want))
     }
 
     fn title(&self, reading_title: &str) -> f64 {
@@ -439,6 +431,9 @@ mod tests {
         assert!(score("0441172717", &b, &none, 9) >= IDENTITY);
         assert!(score("978-0-441-17271-9", &b, &none, 9) >= IDENTITY);
         assert!(score("9780441013593", &b, &none, 0) < IDENTITY);
+        b.isbn_13 = Some("978-0-441-17271-9".into());
+        assert!(score("9780441172719", &b, &none, 9) >= IDENTITY);
+        assert!(score("0441172717", &b, &none, 9) >= IDENTITY);
     }
 }
 

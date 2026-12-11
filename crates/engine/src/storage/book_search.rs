@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use sqlx::Row;
 
-use super::books::{BOOK_COLUMNS, bind_all, book_current_join, row_to_book};
+use super::books::{BOOK_COLUMNS, bind_all, book_current_join, isbn_spelling_sql, row_to_book};
 use super::query::{Bind, BookFilter, LibraryScope};
 use super::{Storage, in_library_sql};
 use crate::book::{Book, isbn10_to_13};
@@ -65,7 +65,7 @@ enum Ask {
     Trigrams(String),
 }
 
-fn isbn13_to_10(isbn13: &str) -> Option<String> {
+pub(super) fn isbn13_to_10(isbn13: &str) -> Option<String> {
     let body = isbn13.strip_prefix("978")?.get(..9)?;
     let mut sum = 0u32;
     for (i, c) in body.chars().enumerate() {
@@ -182,10 +182,10 @@ impl Storage {
             match &ask {
                 Ask::Nothing => return Ok(Vec::new()),
                 Ask::Isbn { thirteen, ten } => {
-                    let mut c = "books.isbn_13 = ?".to_string();
+                    let mut c = format!("{} = ?", isbn_spelling_sql("books.isbn_13"));
                     let mut b = vec![Bind::Text(thirteen.clone())];
                     if let Some(ten) = ten {
-                        c = format!("({c} OR books.isbn_10 = ?)");
+                        c = format!("({c} OR {} = ?)", isbn_spelling_sql("books.isbn_10"));
                         b.push(Bind::Text(ten.clone()));
                     }
                     (
