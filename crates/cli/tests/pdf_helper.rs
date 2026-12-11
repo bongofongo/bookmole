@@ -18,9 +18,10 @@ use bookmole::preview::{MAX_FILE_BYTES, SyntheticPage};
 
 const MIB: u64 = 1 << 20;
 
+/// Each helper first asked to read the program's own file, as a program's is.
 fn helper(root: &Path, limits: Limits) -> TestHelper {
     let root = root.to_path_buf();
-    TestHelper::new(move || sandbox::command(&root), limits)
+    TestHelper::tried(move || sandbox::command(&root), limits)
 }
 
 /// Nothing but what a test turns on: no heap count, no system limits, and clocks far away.
@@ -372,7 +373,7 @@ fn a_helper_starts_with_none_of_the_programs_environment_in_the_temporary_folder
         bin = quoted(Path::new(sandbox::BIN)),
     );
     let at = root.path().to_path_buf();
-    let helper = TestHelper::new(
+    let helper = TestHelper::tried(
         move || {
             let mut sh = sandbox::command_of_script(&at, &script);
             sh.env(SENTINEL, "set by the program");
@@ -413,7 +414,7 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     let held = root.path().join("held");
     std::fs::write(&held, "held open by the program").unwrap();
     let r = root.path().to_path_buf();
-    let helper = TestHelper::new(
+    let helper = TestHelper::tried(
         move || sandbox::command_holding(&r, &held),
         Limits::default(),
     );
@@ -436,6 +437,11 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
         for a in attempts.iter().filter(|a| a.act != "inherit") {
             let why = a.refused.clone().unwrap_or_default();
             assert!(why.contains("Operation not permitted"), "{attempts:?}");
+        }
+    }
+    if seccomp {
+        for act in ["stat", "clock"] {
+            assert!(refused(act).is_some(), "{act}: {attempts:?}");
         }
     }
     if landlock || seccomp {
@@ -462,6 +468,37 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     // And it still reads.
     let p = plain(root.path());
     let (read, route) = helper.evidence(&p, &Operation::batch());
+    assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap().titles, ["Middlemarch"]);
+}
+
+/// A fault off any stack's guard, as a reading gone wrong in a way no limit catches, ends the
+/// helper at once rather than at the end of the file's time.
+#[cfg(unix)]
+#[test]
+fn a_fault_in_a_helper_ends_it_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let helper = helper(
+        root.path(),
+        Limits {
+            file_timeout: Duration::from_secs(60),
+            ..bare()
+        },
+    );
+    let started = Instant::now();
+    let route = helper.fault(&plain(root.path()));
+    assert_eq!(
+        route,
+        Route::Refused(Stop::Signal(11)),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    let (read, route) = helper.evidence(&plain(root.path()), &Operation::batch());
     assert_eq!(route, Route::Helper);
     assert_eq!(read.unwrap().titles, ["Middlemarch"]);
 }

@@ -21,7 +21,9 @@
 //! - Address space, Linux: `RLIMIT_AS` at one and a half times the heap cap, room for the
 //!   program's own mappings and the allocator's slack: a firm bound under the count.
 //! - CPU time, Linux and macOS: `RLIMIT_CPU`, raised before each file to what the files before it
-//!   used and [`FILE_TIMEOUT`] more.
+//!   used and [`FILE_TIMEOUT`] more. On Linux its hard limit is a second past that, so `SIGKILL`
+//!   follows `SIGXCPU`; raising a hard limit takes a privilege, so a helper whose next file would
+//!   need it raised is ended, and another reads the file.
 //! - Wall-clock time, everywhere: this process kills a helper that has not answered within
 //!   [`FILE_TIMEOUT`], and the helper ends itself [`GRACE`] after that, should this process be
 //!   gone.
@@ -37,7 +39,12 @@
 //! Landlock refuses it opening any file, a seccomp filter lets through only the few calls a read
 //! needs, and its process limit refuses it any process or thread more; on Linux the program sets
 //! its CPU limit before each file. It says what of that the kernel could not hold it to, which
-//! the program logs once as a warning, and reads all the same. Elsewhere a helper is held by its
+//! the program logs once as a warning, and reads all the same. On Linux, until one has, each
+//! helper is first asked to read a file the program makes, whose reading needs every call a read
+//! of any file does: where one cannot, as where this system's C library needs a call the filter
+//! refuses, the file it was asked for is left unread as though no helper started, and the log
+//! says once that its sandbox refuses a call this system needs. So is a file whose read the
+//! helper was refused (`EPERM`) once it held the file open. Elsewhere a helper is held by its
 //! limits and no process more, and may otherwise do whatever its user may: macOS's
 //! `sandbox_init` and a Windows Job Object are still to come.
 //!
@@ -150,6 +157,9 @@ pub const EXIT_SYSTEM_MEMORY: i32 = 71;
 pub const EXIT_DEADLINE: i32 = 72;
 /// A helper's exit code: the program sent what it cannot read.
 pub const EXIT_GARBLED: i32 = 73;
+/// A helper's exit code: a read of the file it was handed was refused (`EPERM`), its sandbox
+/// refusing a call this system needs.
+pub const EXIT_REFUSED: i32 = 74;
 
 /// The signal the system's out-of-memory killer sends. The program kills a helper only when it
 /// takes too long, which is [`Stop::TimedOut`].
@@ -158,6 +168,12 @@ const SIGKILL: i32 = 9;
 const TOO_COMPLEX: &str = "too complex to read";
 const TOO_LARGE: &str = "too large to read on this device";
 const NOT_STARTED: &str = "not read: the PDF reader did not start";
+/// Why no helper reads where its sandbox refuses a call this system needs, for the log.
+const REFUSES: &str = "its sandbox refuses a call this system needs";
+/// What the file a helper is first asked to read says of itself: its title, in `/Info`, and its
+/// page's heading.
+const TRIAL_TITLE: &str = "Middlemarch";
+const TRIAL_HEADING: &str = "A Study of Provincial Life";
 
 /// Set by [`run_helper_if_asked`]: this program answers as a helper when started as one.
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -209,7 +225,8 @@ pub struct Limits {
     pub heap_bytes: Option<u64>,
     /// Linux: the helper's address space; past it, it ends with [`EXIT_SYSTEM_MEMORY`].
     pub address_space_bytes: Option<u64>,
-    /// Unix: CPU seconds one file may take; past them the system ends the helper (`SIGXCPU`).
+    /// Unix: CPU seconds one file may take; past them the system ends the helper (`SIGXCPU`), on
+    /// Linux a second later whatever it does with that signal (`SIGKILL`).
     pub cpu_seconds: Option<u64>,
     /// How long the helper gives one file before it ends with [`EXIT_DEADLINE`].
     pub helper_deadline: Option<Duration>,
@@ -273,7 +290,8 @@ pub enum Route {
     /// this one waited on, or twice within [`REFUSAL_MEMORY`] while the file is unchanged. The
     /// file is refused.
     Refused(Stop),
-    /// Nowhere: no helper started, or none answered as one.
+    /// Nowhere: no helper started, none answered as one, or its sandbox refused a call this
+    /// system needs.
     Unread,
     /// In this process: read there, or refused there before it was opened.
     Here,
@@ -284,8 +302,9 @@ pub enum Route {
 pub enum Stop {
     /// It exited with this code: one of the `EXIT_` codes where a limit of its own ended it.
     Exited(i32),
-    /// Unix: a signal ended it, `SIGXCPU` for its CPU limit, `SIGABRT` for a stack overflow and
-    /// `SIGKILL` from the system's out-of-memory killer.
+    /// Unix: a signal ended it: `SIGXCPU` for its CPU limit, and on Linux `SIGKILL` a second
+    /// after should it go on; `SIGSEGV` for a stack overflow; `SIGKILL` from the system's
+    /// out-of-memory killer.
     Signal(i32),
     /// It ended without saying how.
     Ended,
@@ -451,8 +470,12 @@ struct Helpers {
 }
 
 impl Helpers {
-    fn new(launch: Launch, limits: Limits, armed: fn() -> bool) -> Helpers {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+    /// With `trial`, each helper is first asked to read the program's own file, until one has.
+    fn new(launch: Launch, limits: Limits, armed: fn() -> bool, trial: bool) -> Helpers {
+        let shared = Arc::new(Mutex::new(Shared {
+            trial: if trial { Trial::Due } else { Trial::Done },
+            ..Shared::default()
+        }));
         Helpers {
             batch: Helper::new(Arc::clone(&launch), limits, armed, Arc::clone(&shared)),
             interactive: Helper::new(launch, limits.halved(), armed, shared),
@@ -475,9 +498,12 @@ fn global() -> &'static Helpers {
         return helpers;
     }
     GLOBAL.get_or_init(|| {
-        Helpers::new(Arc::new(this_program), Limits::default(), || {
-            ARMED.load(Relaxed)
-        })
+        Helpers::new(
+            Arc::new(this_program),
+            Limits::default(),
+            || ARMED.load(Relaxed),
+            true,
+        )
     })
 }
 
@@ -566,6 +592,17 @@ struct Shared {
     /// What of its sandbox the last helper started was not held to, if any.
     unsandboxed: Option<String>,
     said_unsandboxed: bool,
+    trial: Trial,
+}
+
+/// Whether the next helper started is first asked to read the program's own file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Trial {
+    /// Asked until one has read it.
+    Due,
+    /// One has, or none is to be asked.
+    #[default]
+    Done,
 }
 
 /// A helper's stop on a file.
@@ -831,7 +868,10 @@ impl Helper {
             }
         };
         // Twice: a helper kept from an earlier file may have ended while idle.
-        for _ in 0..2 {
+        let mut tries = 0;
+        #[cfg(target_os = "linux")]
+        let mut retired = false;
+        while tries < 2 {
             let kept = state.running.take().and_then(|r| {
                 if r.quiet() {
                     return Some(r);
@@ -850,6 +890,18 @@ impl Helper {
                     }
                 },
             };
+            // A helper kept from an earlier file may have no room left under its hard limit; one
+            // just started has.
+            #[cfg(target_os = "linux")]
+            if !running.give_cpu(&self.limits) && !std::mem::replace(&mut retired, true) {
+                tracing::debug!(
+                    "the PDF helper's CPU limit would have to be raised for another file; \
+                     starting another"
+                );
+                self.end(running, false);
+                continue;
+            }
+            tries += 1;
             state.last_id += 1;
             match running.ask(state.last_id, &full, pdf, read, &self.limits, &take) {
                 Asked::Answered(t) => {
@@ -869,6 +921,10 @@ impl Helper {
                             other
                         }
                     };
+                    if stop == Stop::Exited(EXIT_REFUSED) {
+                        self.not_started(REFUSES);
+                        return (None, Route::Unread);
+                    }
                     tracing::info!(?stop, "the PDF helper stopped on a file, which is refused");
                     departed.stop = Some(stop);
                     return (None, Route::Refused(stop));
@@ -1035,6 +1091,8 @@ impl Helper {
             reaped: false,
             #[cfg(target_os = "linux")]
             channel,
+            #[cfg(target_os = "linux")]
+            fresh: true,
         };
         match running.next(self.limits.start_timeout) {
             Some(Line::Text(l)) if l == handshake().as_bytes() => {}
@@ -1062,15 +1120,59 @@ impl Helper {
                 return Err("it did not take its limits");
             }
         };
-        let mut shared = lock(&self.shared);
-        if let Some(m) = &missing
-            && !shared.said_unsandboxed
-        {
-            shared.said_unsandboxed = true;
-            tracing::warn!(missing = %m, "the PDF helper reads without part of its sandbox");
+        self.ready(running, missing)
+    }
+
+    /// A helper that said it is ready, without what of its sandbox is `missing`: noted, and on
+    /// Linux first asked to read the program's own file while that is due.
+    fn ready(
+        &self,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut running: Running,
+        missing: Option<String>,
+    ) -> std::result::Result<Running, &'static str> {
+        let trial = {
+            let mut shared = lock(&self.shared);
+            if let Some(m) = &missing
+                && !shared.said_unsandboxed
+            {
+                shared.said_unsandboxed = true;
+                tracing::warn!(missing = %m, "the PDF helper reads without part of its sandbox");
+            }
+            shared.unsandboxed = missing;
+            shared.trial
+        };
+        #[cfg(target_os = "linux")]
+        if trial == Trial::Due {
+            if !self.trial(&mut running) {
+                self.end(running, false);
+                return Err(REFUSES);
+            }
+            lock(&self.shared).trial = Trial::Done;
         }
-        shared.unsandboxed = missing;
+        #[cfg(not(target_os = "linux"))]
+        let _ = trial;
         Ok(running)
+    }
+
+    /// Linux: whether `running` reads, as its sandbox holds it, a file of this program's own
+    /// whose reading needs every call a read of any file does. Where a call the sandbox refuses
+    /// is one this system needs, every file would otherwise be refused, each as though for its
+    /// own sake. Where the file cannot be made, it is not asked.
+    #[cfg(target_os = "linux")]
+    fn trial(&self, running: &mut Running) -> bool {
+        let path = Path::new("trial.pdf");
+        let Some(pdf) = trial_file().ok().and_then(|f| Pdf::of(f, path).ok()) else {
+            return true;
+        };
+        running.give_cpu(&self.limits);
+        let take = |b| match b {
+            Body::Identity(Ok(i)) => i.identity().map(|(_, evidence)| evidence),
+            _ => None,
+        };
+        matches!(
+            running.ask(0, path, &pdf, Read::Identity, &self.limits, take),
+            Asked::Answered(e) if trial_read(&e)
+        )
     }
 
     /// Ends a helper; with `ended`, one that has closed its output, so it is given a moment to
@@ -1152,6 +1254,9 @@ struct Running {
     /// Linux: where each file goes to the helper, open.
     #[cfg(target_os = "linux")]
     channel: std::os::unix::net::UnixStream,
+    /// Linux: whether it has been given CPU time for no file yet.
+    #[cfg(target_os = "linux")]
+    fresh: bool,
 }
 
 impl Running {
@@ -1193,13 +1298,8 @@ impl Running {
             return Asked::NotTaken;
         };
         #[cfg(target_os = "linux")]
-        {
-            if let Some(seconds) = limits.cpu_seconds {
-                give_cpu(self.process.id(), seconds);
-            }
-            if send_file(&self.channel, pdf.file()).is_err() {
-                return Asked::NotTaken;
-            }
+        if send_file(&self.channel, pdf.file()).is_err() {
+            return Asked::NotTaken;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = pdf;
@@ -1324,15 +1424,50 @@ fn send_file(
     Ok(())
 }
 
-/// Linux: lets the helper's next file take `seconds` of CPU time more than its files before it
-/// took. Set here, since the helper's filter refuses it any change to its own limits. `pid` is a
-/// child not yet waited for, so it is the helper's still, ended or not.
+impl Running {
+    /// Linux: lets the helper's next file take [`Limits::cpu_seconds`] more CPU time than its
+    /// files before it took, and ends it a second after that whatever it does with `SIGXCPU`. Set
+    /// here, since the helper's filter refuses it any change to its own limits. `false` where
+    /// that would raise its hard limit, which takes a privilege the program does not have.
+    #[cfg(target_os = "linux")]
+    fn give_cpu(&mut self, limits: &Limits) -> bool {
+        let Some(seconds) = limits.cpu_seconds else {
+            return true;
+        };
+        let fresh = std::mem::replace(&mut self.fresh, false);
+        let pid = self.process.id();
+        let Some((used, hard)) = cpu_spent(pid) else {
+            return true;
+        };
+        match cpu_limits(used, seconds, hard, fresh) {
+            Some(given) => {
+                set_cpu(pid, given);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The CPU limits, soft then hard, that let a helper that has used `used` seconds take `seconds`
+/// more, and end it a second after; `None` where they would raise its hard limit, `hard`. One
+/// given time for no file yet takes what its hard limit leaves it.
+#[cfg(any(target_os = "linux", test))]
+fn cpu_limits(used: u64, seconds: u64, hard: u64, fresh: bool) -> Option<[u64; 2]> {
+    let soft = used.saturating_add(seconds);
+    match soft.checked_add(1) {
+        Some(end) if end <= hard => Some([soft, end]),
+        _ if fresh => Some([soft.min(hard), hard]),
+        _ => None,
+    }
+}
+
+/// Linux: the CPU seconds the helper `pid` has used, rounded up, and its hard CPU limit. `pid` is
+/// a child not yet waited for, so it is the helper's still, ended or not.
 #[cfg(target_os = "linux")]
-fn give_cpu(pid: u32, seconds: u64) {
+fn cpu_spent(pid: u32) -> Option<(u64, u64)> {
     use nix::libc;
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return;
-    };
+    let pid = libc::pid_t::try_from(pid).ok()?;
     let mut clock: libc::clockid_t = 0;
     let mut used = libc::timespec {
         tv_sec: 0,
@@ -1352,11 +1487,16 @@ fn give_cpu(pid: u32, seconds: u64) {
                 limit.as_mut_ptr(),
             ) == 0
     };
-    if !read {
+    read.then(|| (u64::try_from(used.tv_sec).unwrap_or(0) + 1, limit[1]))
+}
+
+/// Linux: sets the CPU limits of the helper `pid`, soft then hard.
+#[cfg(target_os = "linux")]
+fn set_cpu(pid: u32, given: [u64; 2]) {
+    use nix::libc;
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
         return;
-    }
-    let used = u64::try_from(used.tv_sec).unwrap_or(0) + 1;
-    let given = [used.saturating_add(seconds).min(limit[1]), limit[1]];
+    };
     // SAFETY: reads only `given`, which outlives the call.
     unsafe {
         libc::syscall(
@@ -1375,6 +1515,90 @@ impl Drop for Running {
     }
 }
 
+/// Linux: the file a helper is first asked to read ([`trial_pdf`]), in memory alone.
+#[cfg(target_os = "linux")]
+fn trial_file() -> std::io::Result<std::fs::File> {
+    use nix::libc;
+    use std::os::fd::FromRawFd;
+    // SAFETY: the name outlives the call, which only reads it, and makes a descriptor owned
+    // below.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"bookmole-pdf-trial".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    };
+    let fd = i32::try_from(fd)
+        .ok()
+        .filter(|fd| *fd >= 0)
+        .ok_or_else(std::io::Error::last_os_error)?;
+    // SAFETY: made for this process just now, and held nowhere else.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(&trial_pdf()?)?;
+    Ok(file)
+}
+
+/// What a helper is first asked to read: a page whose text, under a heading, is compressed and
+/// inflates past where memory comes from mappings of its own; `/Info` states its title.
+#[cfg(any(target_os = "linux", test))]
+fn trial_pdf() -> std::io::Result<Vec<u8>> {
+    // A heading is the page's largest text, larger than most of it.
+    let mut text = format!(
+        "BT /F1 24 Tf 72 700 Td ({TRIAL_HEADING}) Tj ET\n\
+         BT /F1 10 Tf 72 660 Td (Miss Brooke had that kind of beauty which seems to be thrown \
+         into relief by poor dress.) Tj ET\n"
+    )
+    .into_bytes();
+    text.resize(text.len() + (1 << 20), b' ');
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&text)?;
+    let content = z.finish()?;
+    let mut stream = format!(
+        "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+        content.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&content);
+    stream.extend_from_slice(b"\nendstream");
+    let info = format!("<< /Title ({TRIAL_TITLE}) >>");
+    let objects: [&[u8]; 6] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        &stream,
+        info.as_bytes(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut at = Vec::new();
+    for (n, body) in (1..).zip(objects) {
+        at.push(out.len());
+        out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let (xref, size) = (out.len(), at.len() + 1);
+    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for o in at {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    Ok(out)
+}
+
+/// Whether `e` is what [`trial_pdf`] says of itself.
+#[cfg(any(target_os = "linux", test))]
+fn trial_read(e: &PdfEvidence) -> bool {
+    [TRIAL_TITLE, TRIAL_HEADING]
+        .iter()
+        .all(|t| e.titles.iter().any(|said| said.as_str() == *t))
+}
+
 /// A program's helpers started by a command of the test's own, so a test can read through a
 /// program that calls [`run_helper_if_asked`] and through ones that misbehave.
 #[cfg(any(test, feature = "internals"))]
@@ -1383,12 +1607,25 @@ pub struct TestHelper(Helpers);
 #[cfg(any(test, feature = "internals"))]
 impl TestHelper {
     /// `command` names the program; the helper's argument and pipes are added to it. `limits`
-    /// are the import helper's; the interactive helper has half their memory.
+    /// are the import helper's; the interactive helper has half their memory. No helper is first
+    /// asked to read the program's own file, which one written for a test would not answer.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static, limits: Limits) -> Self {
         TestHelper(Helpers::new(
             Arc::new(move || Ok(command())),
             limits,
             || true,
+            false,
+        ))
+    }
+
+    /// As [`TestHelper::new`], with each helper first asked to read the program's own file until
+    /// one has, as a program's is.
+    pub fn tried(command: impl Fn() -> Command + Send + Sync + 'static, limits: Limits) -> Self {
+        TestHelper(Helpers::new(
+            Arc::new(move || Ok(command())),
+            limits,
+            || true,
+            true,
         ))
     }
 
@@ -1398,6 +1635,7 @@ impl TestHelper {
             Arc::new(|| Err("no program")),
             Limits::default(),
             || false,
+            false,
         ))
     }
 
@@ -1453,6 +1691,18 @@ impl TestHelper {
                 Body::Probe(attempts) => Some(attempts),
                 _ => None,
             })
+    }
+
+    /// How a helper stops on a fault off any stack's guard, made while it reads `path`.
+    #[cfg(feature = "internals")]
+    pub fn fault(&self, path: &Path) -> Route {
+        let Ok(pdf) = Pdf::open(path) else {
+            return Route::Here;
+        };
+        self.0
+            .batch
+            .read(&pdf, &Operation::batch(), Read::Fault, |_| None::<()>)
+            .1
     }
 
     /// What of its sandbox the last helper started said it was not held to; `None` where it was

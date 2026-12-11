@@ -7,18 +7,21 @@
 //!   outside (ABI 6), no unix socket connected to (ABI 9), no UDP (ABI 10); and no process outside
 //!   is traced or its `/proc` files read.
 //! - A seccomp filter, on x86_64 and aarch64, lets through only what reading a file it holds open
-//!   needs: reading it and the program's requests, answering on its output, memory that is
-//!   neither run nor shared, waiting, the time, random bytes, a signal to itself, and ending.
-//!   Every other call is refused, those no one thought to list among them.
+//!   needs: reading it and the program's requests, what its descriptor tells of it, answering on
+//!   its output, memory that is neither run nor shared, waiting, the time and its own clocks,
+//!   random bytes, a signal to itself, and ending. Every other call is refused, those no one
+//!   thought to list among them, and none it lets through takes a path.
 //! - `RLIMIT_NPROC` at 0, on Unix: no process or thread more. It does not bind a helper run as
 //!   root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
 //!
 //! Without the filter, Landlock and the process limit leave UDP and unix sockets (before ABI 10
 //! and 9); signals to other processes (before ABI 6), sent or asked for by `fcntl`; System V and
 //! POSIX IPC; other processes' scheduling and priority; locks on the files it holds; changes to a
-//! file's mode, owner, times and extended attributes; the user's keyrings; raising its CPU limit
-//! as far as the hard limit; and whether it may be traced. Without Landlock, the filter leaves
-//! what a path tells without opening it: whether something is there, its size and its times.
+//! file's mode, owner, times and extended attributes; the user's keyrings; what a path tells
+//! without opening it (whether something is there, its size and times, and on a FUSE mount the
+//! name itself, sent to the mount's server); other processes' CPU clocks; raising its CPU limit
+//! to the hard limit, a second above it; and whether it may be traced. Without Landlock, the
+//! filter holds what Landlock does.
 
 /// What [`enter`] gave up, for [`finish`] to report.
 pub(crate) struct Entered {
@@ -51,6 +54,7 @@ pub(crate) fn finish(entered: Entered) -> Vec<&'static str> {
     no_more_processes();
     #[cfg(target_os = "linux")]
     {
+        faults_end_it();
         let filtered = entered.privs && seccomp();
         let mut missing = match entered.landlock {
             None => vec!["landlock"],
@@ -92,6 +96,18 @@ fn no_more_processes() {
     {
         use nix::sys::resource::{Resource, setrlimit};
         let _ = setrlimit(Resource::RLIMIT_NPROC, 0, 0);
+    }
+}
+
+/// A fault ends the helper. The standard library's handler for one off a stack's guard puts the
+/// default back by a call the filter refuses, and returns to the fault, again and again.
+#[cfg(target_os = "linux")]
+fn faults_end_it() {
+    use nix::libc;
+    for signal in [libc::SIGSEGV, libc::SIGBUS] {
+        // SAFETY: puts back the system's own handling of a signal; no handler of this process's
+        // runs.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
 }
 
@@ -151,33 +167,42 @@ mod bpf {
     const AUDIT_ARCH: u32 = 0xC000_00B7;
 
     /// Let through, whatever their arguments: reading what the helper holds open, its memory,
-    /// waiting, the time, random bytes, and ending. Found by tracing reads of real and hostile
-    /// files; numbered by the C library for each machine, with no call missing on either.
+    /// waiting, random bytes, and ending. Found by tracing reads of real and hostile files;
+    /// numbered by the C library for each machine, with no call missing on either. Only `fstat`
+    /// tells of a file, by its descriptor: `newfstatat` and `statx` take a path, and the C
+    /// library builds its `fstat` on one, so the helper makes the call itself.
     const ALLOWED: &[c_long] = &[
         libc::SYS_read,
         libc::SYS_pread64,
         libc::SYS_lseek,
         libc::SYS_close,
         libc::SYS_fstat,
-        libc::SYS_newfstatat,
-        libc::SYS_statx,
         libc::SYS_brk,
         libc::SYS_munmap,
         libc::SYS_mremap,
         libc::SYS_madvise,
-        libc::SYS_futex,
         libc::SYS_sched_yield,
         libc::SYS_rt_sigreturn,
         libc::SYS_rt_sigprocmask,
         libc::SYS_sigaltstack,
-        libc::SYS_clock_gettime,
-        libc::SYS_clock_nanosleep,
+        libc::SYS_restart_syscall,
         libc::SYS_nanosleep,
         libc::SYS_getrandom,
         libc::SYS_getpid,
         libc::SYS_gettid,
         libc::SYS_exit,
         libc::SYS_exit_group,
+    ];
+
+    /// The `futex` operations a lock and a wait make, flags aside: none that lends a priority.
+    const FUTEX_OPS: [i32; 7] = [
+        libc::FUTEX_WAIT,
+        libc::FUTEX_WAKE,
+        libc::FUTEX_REQUEUE,
+        libc::FUTEX_CMP_REQUEUE,
+        libc::FUTEX_WAKE_OP,
+        libc::FUTEX_WAIT_BITSET,
+        libc::FUTEX_WAKE_BITSET,
     ];
 
     /// Answered as though the kernel had none, so the C library falls back to the older call,
@@ -197,6 +222,8 @@ mod bpf {
     pub(super) enum Step {
         /// Reads the word at this offset of `struct seccomp_data`.
         Load(u32),
+        /// Keeps only these bits of the word read.
+        And(u32),
         If(Test, u32, End),
         Unless(Test, u32, End),
         /// Unless the call is this one, skips the steps that follow for it, which end in a
@@ -269,8 +296,26 @@ mod bpf {
                 Return(Allow),
             ],
         ));
-        // An abort signals the helper itself.
-        for nr in [libc::SYS_kill, libc::SYS_tgkill] {
+        // Its own clocks, not another process's, which a negative id names.
+        for nr in [libc::SYS_clock_gettime, libc::SYS_clock_nanosleep] {
+            steps.extend(call(
+                nr,
+                vec![
+                    Load(arg(0)),
+                    If(AtLeast, 0x8000_0000, Refuse),
+                    Return(Allow),
+                ],
+            ));
+        }
+        let mut futex = vec![
+            Load(arg(1)),
+            And(!(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32),
+        ];
+        futex.extend(FUTEX_OPS.map(|op| If(Equal, op as u32, Allow)));
+        futex.push(Return(Refuse));
+        steps.extend(call(libc::SYS_futex, futex));
+        // An abort signals the helper itself, as the C library makes one.
+        for nr in [libc::SYS_kill, libc::SYS_tgkill, libc::SYS_tkill] {
             steps.extend(call(
                 nr,
                 vec![Load(arg(0)), If(Equal, pid, Allow), Return(Refuse)],
@@ -316,6 +361,7 @@ mod bpf {
             .enumerate()
             .map(|(i, step)| match step {
                 Step::Load(at) => op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, *at, 0, 0),
+                Step::And(k) => op(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, *k, 0, 0),
                 Step::If(t, k, end) => op(jmp(t), *k, jump(i, *end), 0),
                 Step::Unless(t, k, end) => op(jmp(t), *k, 0, jump(i, *end)),
                 Step::Call(nr, n) => op(jmp(&Test::Equal), *nr, 0, *n),
@@ -401,6 +447,11 @@ mod bpf {
                 at += 1;
                 continue;
             }
+            if code == libc::BPF_ALU | libc::BPF_AND | libc::BPF_K {
+                word &= i.k;
+                at += 1;
+                continue;
+            }
             let holds = match code & !(libc::BPF_JMP | libc::BPF_K) {
                 libc::BPF_JEQ => word == i.k,
                 libc::BPF_JGE => word >= i.k,
@@ -426,6 +477,10 @@ mod bpf {
             libc::SYS_mprotect,
             libc::SYS_kill,
             libc::SYS_tgkill,
+            libc::SYS_tkill,
+            libc::SYS_clock_gettime,
+            libc::SYS_clock_nanosleep,
+            libc::SYS_futex,
         ];
         for nr in 0..1024 {
             let expected = if ALLOWED.contains(&nr) {
@@ -458,6 +513,33 @@ mod bpf {
             (libc::SYS_kill, [u64::from(u32::MAX), 9, 0, 0, 0, 0], refuse),
             (libc::SYS_tgkill, [4242, 4243, 6, 0, 0, 0], allow),
             (libc::SYS_tgkill, [4243, 4243, 6, 0, 0, 0], refuse),
+            (libc::SYS_tkill, [4242, 6, 0, 0, 0, 0], allow),
+            (libc::SYS_tkill, [4243, 6, 0, 0, 0, 0], refuse),
+            (libc::SYS_clock_gettime, [1, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_clock_gettime, [2, 0, 0, 0, 0, 0], allow),
+            // Pid 1's CPU clock: `!1 << 3 | 2`, as the C library makes it.
+            (
+                libc::SYS_clock_gettime,
+                [0xFFFF_FFF2, 0, 0, 0, 0, 0],
+                refuse,
+            ),
+            (libc::SYS_clock_nanosleep, [1, 0, 0, 0, 0, 0], allow),
+            (
+                libc::SYS_clock_nanosleep,
+                [0xFFFF_FFF2, 0, 0, 0, 0, 0],
+                refuse,
+            ),
+            // Waits and wakes, private or shared, by either clock.
+            (libc::SYS_futex, [0, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_futex, [0, 128 | 9, 0, 0, 0, 0], allow),
+            (libc::SYS_futex, [0, 256 | 9, 0, 0, 0, 0], allow),
+            (libc::SYS_futex, [0, 128 | 1, 0, 0, 0, 0], allow),
+            (libc::SYS_futex, [0, 128 | 5, 0, 0, 0, 0], allow),
+            // Priority inheritance, and what is no operation.
+            (libc::SYS_futex, [0, 128 | 6, 0, 0, 0, 0], refuse),
+            (libc::SYS_futex, [0, 7, 0, 0, 0, 0], refuse),
+            (libc::SYS_futex, [0, 128 | 13, 0, 0, 0, 0], refuse),
+            (libc::SYS_futex, [0, 0x200 | 9, 0, 0, 0, 0], refuse),
         ] {
             assert_eq!(call(nr, args), expected, "call {nr} {args:?}");
         }

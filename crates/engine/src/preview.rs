@@ -250,6 +250,9 @@ pub(crate) struct Pdf<'a> {
     file: std::fs::File,
     len: u64,
     modified: Option<std::time::SystemTime>,
+    /// Whether the system refused a read of it as no property of the file: a call refused
+    /// (`EPERM`) where it is open to be read.
+    refused: std::cell::Cell<bool>,
 }
 
 impl<'a> Pdf<'a> {
@@ -268,16 +271,15 @@ impl<'a> Pdf<'a> {
             nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY,
         );
         let file = options.open(path).map_err(|e| unreadable_at(path, &e))?;
-        let pdf = Pdf::of(file, path)?;
+        let opened = Seen::of(&file).map_err(|e| unreadable_at(path, &e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let opened = pdf.file.metadata().map_err(|e| unreadable_at(path, &e))?;
-            if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            if opened.id != Some((seen.dev(), seen.ino())) {
                 return Err(changed(path));
             }
         }
-        Ok(pdf)
+        Pdf::seen(file, path, &opened)
     }
 
     /// A file another process opened, refused unless it is a regular file within the limit.
@@ -285,13 +287,27 @@ impl<'a> Pdf<'a> {
         file: std::fs::File,
         path: &'a Path,
     ) -> std::result::Result<Pdf<'a>, Diagnostic> {
-        let meta = file.metadata().map_err(|e| unreadable_at(path, &e))?;
-        checked(path, &meta)?;
+        let seen = Seen::of(&file).map_err(|e| unreadable_at(path, &e))?;
+        Pdf::seen(file, path, &seen)
+    }
+
+    fn seen(
+        file: std::fs::File,
+        path: &'a Path,
+        seen: &Seen,
+    ) -> std::result::Result<Pdf<'a>, Diagnostic> {
+        if !seen.regular {
+            return Err(not_a_file(path));
+        }
+        if seen.len > MAX_FILE_BYTES {
+            return Err(too_large(path));
+        }
         Ok(Pdf {
             path,
             file,
-            len: meta.len(),
-            modified: meta.modified().ok(),
+            len: seen.len,
+            modified: seen.modified,
+            refused: std::cell::Cell::new(false),
         })
     }
 
@@ -305,6 +321,7 @@ impl<'a> Pdf<'a> {
             file,
             len: meta.len(),
             modified: meta.modified().ok(),
+            refused: std::cell::Cell::new(false),
         })
     }
 
@@ -317,24 +334,34 @@ impl<'a> Pdf<'a> {
         (self.len, self.modified)
     }
 
+    /// Whether the system refused a read of it as no property of the file: in a helper, its
+    /// sandbox refusing a call the read needs.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused.get()
+    }
+
     /// All it holds, from its start. Refused if it grew, shrank or changed while it was read.
     pub(crate) fn bytes(&self) -> std::result::Result<Vec<u8>, Diagnostic> {
         let len = usize::try_from(self.len).map_err(|_| too_large(self.path))?;
         let mut bytes = vec![0; len + 1];
         let mut read = 0;
+        let unreadable = |e: std::io::Error| {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(nix::libc::EPERM) {
+                self.refused.set(true);
+            }
+            unreadable_at(self.path, &e)
+        };
         while read < bytes.len() {
             match read_at(&self.file, &mut bytes[read..], read as u64) {
                 Ok(0) => break,
                 Ok(n) => read += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(unreadable_at(self.path, &e)),
+                Err(e) => return Err(unreadable(e)),
             }
         }
-        let after = self
-            .file
-            .metadata()
-            .map_err(|e| unreadable_at(self.path, &e))?;
-        if read != len || after.len() != self.len || after.modified().ok() != self.modified {
+        let after = Seen::of(&self.file).map_err(unreadable)?;
+        if read != len || after.len != self.len || after.modified != self.modified {
             return Err(changed(self.path));
         }
         bytes.truncate(len);
@@ -342,18 +369,82 @@ impl<'a> Pdf<'a> {
     }
 }
 
+/// What an open file's descriptor tells of it.
+struct Seen {
+    regular: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// Unix: its device and inode.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    id: Option<(u64, u64)>,
+}
+
+impl Seen {
+    /// On Linux by `fstat` itself, which a helper's filter lets through: the C library builds its
+    /// `fstat` on calls that take a path, which the filter refuses.
+    #[cfg(target_os = "linux")]
+    fn of(file: &std::fs::File) -> std::io::Result<Seen> {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: the kernel writes the descriptor's `struct stat`, as `libc::stat` lays it out on
+        // this machine, to `st`, which outlives the call; it reads nothing.
+        if unsafe { libc::syscall(libc::SYS_fstat, file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: written whole by the call, and zeroed before it.
+        let st = unsafe { st.assume_init() };
+        let whole = Duration::from_secs(st.st_mtime.unsigned_abs());
+        let modified = if st.st_mtime >= 0 {
+            UNIX_EPOCH.checked_add(whole)
+        } else {
+            UNIX_EPOCH.checked_sub(whole)
+        }
+        .and_then(|t| {
+            t.checked_add(Duration::from_nanos(
+                u64::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ))
+        });
+        Ok(Seen {
+            regular: st.st_mode & libc::S_IFMT == libc::S_IFREG,
+            len: u64::try_from(st.st_size).unwrap_or(0),
+            modified,
+            id: Some((st.st_dev, st.st_ino)),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of(file: &std::fs::File) -> std::io::Result<Seen> {
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let id = None;
+        Ok(Seen {
+            regular: meta.is_file(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            id,
+        })
+    }
+}
+
 fn checked(path: &Path, meta: &std::fs::Metadata) -> std::result::Result<(), Diagnostic> {
     if !meta.is_file() {
-        return Err(Diagnostic::pdf_unreadable(
-            path.to_path_buf(),
-            ErrorClass::Io,
-            "not a file",
-        ));
+        return Err(not_a_file(path));
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(too_large(path));
     }
     Ok(())
+}
+
+fn not_a_file(path: &Path) -> Diagnostic {
+    Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Io, "not a file")
 }
 
 fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
