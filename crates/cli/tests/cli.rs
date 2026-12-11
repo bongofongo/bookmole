@@ -1127,7 +1127,7 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
     assert!(!refused.ok);
     refused
         .has("Romola notes.txt is a .txt file, which is not added")
-        .has("a PDF, an EPUB");
+        .has("a PDF (.pdf), an EPUB (.epub, .kepub)");
 }
 
 #[test]

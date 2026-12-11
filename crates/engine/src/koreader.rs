@@ -706,7 +706,10 @@ pub async fn match_book(
         && sdr_dir.extension().and_then(|e| e.to_str()) == Some("sdr")
         && let (Some(parent), Some(stem)) = (sdr_dir.parent(), sdr_dir.file_stem())
     {
-        for ext in ["epub", "EPUB"] {
+        let exts = crate::files::EPUB_FORMATS
+            .iter()
+            .flat_map(|f| [f.to_string(), f.to_uppercase()]);
+        for ext in exts {
             let candidate = parent.join(format!("{}.{ext}", stem.to_string_lossy()));
             if candidate.is_file()
                 && let Ok(Some(isbn)) = crate::epub::epub_info(&candidate).map(|i| i.isbn)

@@ -517,6 +517,93 @@ async fn a_format_we_cannot_read_is_still_ours_to_keep() {
     );
 }
 
+/// A Kobo `kepub` is read as the EPUB it is: the same file named `.kepub` comes in with the
+/// title, author and kind it has as `.epub`, and its contents are read; one stating an ISBN a
+/// book holds is that book's, which is then told an EPUB's kind.
+#[tokio::test]
+async fn a_kepub_is_read_as_the_epub_it_is() {
+    let mut seen = Vec::new();
+    for ext in ["epub", "kepub", "KEPUB"] {
+        let (tmp, engine) = engine().await;
+        engine.replace_providers(Vec::new());
+        let src = tmp.path().join(format!("mm.{ext}"));
+        common::write_epub(&src, "Middlemarch", "George Eliot", None);
+        let id = engine
+            .import_file(&src, FileImportOptions::default())
+            .await
+            .unwrap()
+            .book_id
+            .unwrap();
+        let book = engine.storage().get_book(id).await.unwrap().unwrap();
+        assert!(
+            engine.table_of_contents(id).await.unwrap().is_some(),
+            "{ext}: its contents are read"
+        );
+        seen.push((book.title, book.authors, book.kind));
+
+        let held = engine
+            .save_book(&Book {
+                // Nothing like the file's own title, so only the ISBN it states can match.
+                title: Some("Zzz Nothing Like The Title".into()),
+                isbn_13: Some("9780316769488".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        let romola = tmp.path().join(format!("romola.{ext}"));
+        common::write_epub(&romola, "Romola", "George Eliot", Some("9780316769488"));
+        let report = engine
+            .import_file(&romola, FileImportOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.book_id, report.matched_by),
+            (held, Some(FileMatch::Isbn)),
+            "{ext}"
+        );
+        assert_eq!(engine.identify_pending().await.unwrap().kinds, 1, "{ext}");
+        let held = engine
+            .storage()
+            .get_book(held.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.kind.as_deref(), Some("book"), "{ext}");
+    }
+    assert_eq!(
+        seen[0],
+        (
+            Some("Middlemarch".to_string()),
+            vec!["George Eliot".to_string()],
+            Some("book".to_string())
+        )
+    );
+    assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+}
+
+/// An empty file is refused by name, whatever its extension says, with nothing written: a book
+/// still being downloaded or copied is added once it is whole.
+#[tokio::test]
+async fn an_empty_book_file_is_refused_by_name() {
+    let (tmp, engine) = engine().await;
+    engine.replace_providers(Vec::new());
+    for name in ["Middlemarch.mobi", "Middlemarch.epub", "Middlemarch.PDF"] {
+        let src = tmp.path().join(name);
+        write(&src, b"");
+        match engine
+            .import_file(&src, FileImportOptions { new: true })
+            .await
+        {
+            Err(bookmole::EngineError::InvalidInput(m)) => {
+                assert!(m.starts_with(&format!("{name} is empty")), "{m}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert_eq!(engine.count_books(&Default::default()).await.unwrap(), 0);
+}
+
 /// Each ebook and scanned-document format comes in as an unidentified item titled from its file
 /// name, kept as the format it is; anything else is refused by name, with nothing written.
 #[tokio::test]
@@ -524,7 +611,7 @@ async fn an_ebook_of_any_known_format_comes_in_and_another_file_is_refused() {
     let (tmp, engine) = engine().await;
     engine.replace_providers(Vec::new());
     for (i, ext) in bookmole::folders::BOOK_EXTENSIONS.iter().enumerate() {
-        if matches!(*ext, "pdf" | "epub") {
+        if *ext == "pdf" || bookmole::files::is_epub(ext) {
             continue;
         }
         let shouted = if i % 2 == 0 {
@@ -566,7 +653,10 @@ async fn an_ebook_of_any_known_format_comes_in_and_another_file_is_refused() {
         {
             Err(bookmole::EngineError::InvalidInput(m)) => {
                 assert!(m.contains(said), "{m}");
-                assert!(m.contains("a PDF, an EPUB") && m.contains("DjVu"), "{m}");
+                assert!(
+                    m.contains("an EPUB (.epub, .kepub)") && m.contains("a DjVu (.djvu, .djv)"),
+                    "{m}"
+                );
             }
             other => panic!("{name}: {other:?}"),
         }

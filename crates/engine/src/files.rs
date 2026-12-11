@@ -110,6 +110,14 @@ pub fn content_path(files_dir: &Path, sha256: &str, format: &str) -> PathBuf {
     files_dir.join(shard).join(format!("{sha256}.{format}"))
 }
 
+/// The formats ([`format_of`]) read as EPUBs: Kobo's `kepub` is one.
+pub const EPUB_FORMATS: &[&str] = &["epub", "kepub"];
+
+/// Whether a file of `format` ([`format_of`]) is read as an EPUB.
+pub fn is_epub(format: &str) -> bool {
+    EPUB_FORMATS.contains(&format)
+}
+
 /// The stored extension, lowercased, or `bin`. Sanitized to ASCII alphanumerics because it becomes
 /// a path component.
 pub fn format_of(path: &Path) -> String {
@@ -248,7 +256,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
 
     // A metadata failure (corrupt epub, encrypted pdf) is a fact about the file, not an error: the
     // bytes are still the user's book.
-    let info = (format == "epub")
+    let info = is_epub(&format)
         .then(|| crate::epub::epub_info(path).ok())
         .flatten();
     let pdf = (format == "pdf")
@@ -671,8 +679,8 @@ pub async fn keep_copy_here(storage: &Storage, files_dir: &Path, copy_id: i64) -
 /// Identify, attach to the matching book, and create one only when nothing plausible exists. A
 /// near-miss with `new` unset
 /// returns `Unmatched` with candidates and writes nothing, to avoid a silent duplicate. A file
-/// that is not a book file ([`crate::folders::BOOK_EXTENSIONS`]) is refused before anything is
-/// read.
+/// that is not a book file ([`crate::folders::BOOK_EXTENSIONS`]), or is empty, is refused before
+/// anything is read.
 pub async fn import(
     engine: &crate::Engine,
     path: &Path,
@@ -681,6 +689,11 @@ pub async fn import(
     let storage = &engine.storage;
     if path.is_file() && !crate::folders::is_book_file(path) {
         return Err(EngineError::InvalidInput(crate::folders::not_a_book_file(
+            path,
+        )));
+    }
+    if path.is_file() && std::fs::metadata(path)?.len() == 0 {
+        return Err(EngineError::InvalidInput(crate::folders::empty_book_file(
             path,
         )));
     }
@@ -742,7 +755,7 @@ pub async fn import(
                     return finish(engine, &id, &answers, None).await;
                 }
                 Landing::On(home) => (Some(home), false),
-                Landing::Nowhere if id.format == "epub" => {
+                Landing::Nowhere if is_epub(&id.format) => {
                     (Some(create_book_for(engine, &id).await?), true)
                 }
                 Landing::Nowhere => (None, true),
@@ -796,7 +809,7 @@ async fn settled(
     book_id: i64,
     created: bool,
 ) -> Result<FileImportReport> {
-    if id.format == "epub" {
+    if is_epub(&id.format) {
         engine.fill_epub_kind(book_id).await?;
     }
     let report =
@@ -808,7 +821,7 @@ async fn settled(
 }
 
 async fn create_book_for(engine: &crate::Engine, id: &FileIdentity) -> Result<i64> {
-    if id.format == "epub" {
+    if is_epub(&id.format) {
         match engine.import_epub(&id.path).await {
             Ok(book) => {
                 if let Some(book_id) = book.id {
