@@ -356,7 +356,10 @@ fn name_of(stored: &str) -> Name {
     let segments: Vec<&str> = stored.split(',').map(str::trim).collect();
     let body = words.first().is_some_and(|w| w == "the")
         || words.iter().any(|w| w == "and")
-        || segments.iter().any(|s| names_a_body(s));
+        || segments
+            .iter()
+            .enumerate()
+            .any(|(i, s)| names_a_body(s, i > 0));
     if body || words.len() < 2 {
         return Name::Literal(stored);
     }
@@ -384,11 +387,17 @@ fn name_of(stored: &str) -> Name {
     }
 }
 
-/// Whether one part of a name between commas reads as a body's: it has two words or more, and one
-/// of them is of [`BODIES`], unless that one is its last after an initial (`William H. Press`,
-/// `W. H. Press Jr.`). So `W. K. Kellogg Foundation` and `University of California, Berkeley`
-/// are bodies, and `Press, William H.` and `Council, Ann` people.
-fn names_a_body(segment: &str) -> bool {
+/// A company's form, which as a part of a name of its own after the first (`Apple, Inc.`) makes the
+/// name a body's. Never the first: a family name may be one (`Co, Zaldy`).
+const COMPANY_FORMS: &[&str] = &["inc", "ltd", "llc", "co", "corp", "plc", "gmbh"];
+
+/// Whether one part of a name between commas reads as a body's: it is a company's form alone,
+/// after the first part (`after_first`, [`COMPANY_FORMS`]), or it has two words or more and one of
+/// them is of [`BODIES`], unless that one is its last after an initial (`William H. Press`,
+/// `W. H. Press Jr.`). So `W. K. Kellogg Foundation`, `University of California, Berkeley` and
+/// `Wolfram Research, Inc.` are bodies, and `Press, William H.`, `Council, Ann` and `Co, Zaldy`
+/// people.
+fn names_a_body(segment: &str, after_first: bool) -> bool {
     let mut words: Vec<String> = segment
         .split(' ')
         .map(|w| {
@@ -397,6 +406,12 @@ fn names_a_body(segment: &str) -> bool {
         })
         .filter(|w| !w.is_empty())
         .collect();
+    if after_first
+        && let [only] = words.as_slice()
+        && COMPANY_FORMS.contains(&only.as_str())
+    {
+        return true;
+    }
     if words.len() > 2 && words.last().is_some_and(|w| is_suffix(w)) {
         words.pop();
     }
@@ -1426,6 +1441,8 @@ mod tests {
         }
         assert_eq!(name_of("W. H. Press"), person("Press", "W. H."));
         assert_eq!(name_of("Council, Ann"), person("Council", "Ann"));
+        assert_eq!(name_of("Co, Zaldy"), person("Co", "Zaldy"));
+        assert_eq!(name_of("Co, Ramon S."), person("Co", "Ramon S."));
         assert_eq!(
             name_of("William H. Press Jr."),
             suffixed("Press", "William H.")
@@ -1462,6 +1479,16 @@ mod tests {
             "World Health Organization, Regional Office for Europe",
             "Press, Cambridge University",
             "CMS Collaboration, The",
+            "Wolfram Research, Inc.",
+            "Apple, Inc.",
+            "O'Reilly Media, Inc.",
+            "SPSS, Inc.",
+            "Hodder & Stoughton, Ltd.",
+            "Acme Widgets, LLC",
+            "Harper & Brothers, Co.",
+            "Dun & Bradstreet, Corp",
+            "Rolls-Royce Holdings, PLC",
+            "Springer-Verlag, GmbH",
         ] {
             assert_eq!(name_of(whole), Name::Literal(whole.into()), "{whole}");
         }
