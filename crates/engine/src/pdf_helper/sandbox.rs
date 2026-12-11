@@ -1,33 +1,105 @@
-//! What a helper gives up before it reads a request, on Linux: writing any file, the network,
-//! starting a program or another process, and tracing one. Landlock leaves it reading files and
-//! nothing more; a seccomp filter refuses the system calls that make sockets, start programs and
-//! processes, and trace. Each holds alone where the kernel lacks the other.
+//! What a helper gives up before it reads a request. On Linux, three layers, each holding what it
+//! can where the kernel lacks another:
+//! - Landlock: files are read and nothing more is done to them, none written, made, removed,
+//!   renamed or run, nor truncated (ABI 3); no TCP port is bound or connected to (ABI 4), no
+//!   device sent an ioctl (ABI 5), no signal sent to and no abstract socket reached of a process
+//!   outside (ABI 6), no unix socket connected to (ABI 9), no UDP (ABI 10); and no process outside
+//!   is traced or its `/proc` files read.
+//! - A seccomp filter, on x86_64 and aarch64, refuses sockets, programs, processes and threads,
+//!   tracing, ioctls, and io_uring; opening a file to write, and making, removing, renaming,
+//!   linking or truncating one; changes to a file's mode, owner, times or extended attributes;
+//!   signals to, and the memory of, another process; the user's keyrings; namespaces; and any
+//!   change to the helper's own limits or to whether it may be traced.
+//! - `RLIMIT_NPROC` at 0, on Unix: no process or thread more. It does not bind a helper run as
+//!   root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
+//!
+//! Without the filter, Landlock and the process limit leave UDP and unix sockets (before ABI 10
+//! and 9), signals to other processes (before ABI 6), changes to a file's mode, owner, times and
+//! extended attributes, and the user's keyrings. Without Landlock, the filter leaves every file
+//! the user may read readable, other processes' `/proc` files among them.
 
-/// Gives up what a helper never needs; the parts of that the system could not hold to.
-pub(crate) fn enter() -> Vec<&'static str> {
+/// What [`enter`] gave up, for [`finish`] to report.
+pub(crate) struct Entered {
+    /// The Landlock ABI the helper is held to; `None` where it is held to none.
+    #[cfg(target_os = "linux")]
+    landlock: Option<landlock::ABI>,
+    #[cfg(target_os = "linux")]
+    privs: bool,
+}
+
+/// Gives up, before the helper starts a thread, what Landlock holds; every thread it starts then
+/// holds to it too.
+pub(crate) fn enter() -> Entered {
     #[cfg(target_os = "linux")]
     {
-        let mut missing = Vec::new();
         // Landlock asks for it, and seccomp takes no filter from an unprivileged process without.
         let privs = nix::sys::prctl::set_no_new_privs().is_ok();
-        missing.extend(landlock());
-        if !privs || !seccomp() {
+        Entered {
+            landlock: landlock(),
+            privs,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    Entered {}
+}
+
+/// Gives up the rest, once the helper's last thread has started: the filter, in every thread, and
+/// any process or thread more. The parts of the sandbox the system could not hold it to.
+pub(crate) fn finish(entered: Entered) -> Vec<&'static str> {
+    no_more_processes();
+    #[cfg(target_os = "linux")]
+    {
+        let filtered = entered.privs && seccomp();
+        let mut missing = match entered.landlock {
+            None => vec!["landlock"],
+            // The filter holds what each of these holds.
+            Some(_) if filtered => Vec::new(),
+            Some(abi) => FEATURES
+                .iter()
+                .filter(|(since, _)| abi < *since)
+                .map(|(_, name)| *name)
+                .collect(),
+        };
+        if !filtered {
             missing.push("seccomp");
         }
         missing
     }
     #[cfg(not(target_os = "linux"))]
-    vec!["a sandbox"]
+    {
+        let _ = entered;
+        vec!["a sandbox"]
+    }
 }
 
-/// Files may be read, anywhere, and nothing else done to them; no TCP port is bound or connected
-/// to; no signal reaches a process outside. As much of that as the kernel holds to; what it
-/// cannot.
+/// What a Landlock ABI after the first added that the helper gives up.
 #[cfg(target_os = "linux")]
-fn landlock() -> Option<&'static str> {
+const FEATURES: &[(landlock::ABI, &str)] = &[
+    (landlock::ABI::V3, "landlock's truncate rule"),
+    (landlock::ABI::V4, "landlock's TCP rules"),
+    (landlock::ABI::V5, "landlock's device rule"),
+    (landlock::ABI::V6, "landlock's signal scope"),
+    (landlock::ABI::V6, "landlock's abstract socket scope"),
+    (landlock::ABI::V9, "landlock's unix socket rule"),
+    (landlock::ABI::V10, "landlock's UDP rules"),
+];
+
+/// `RLIMIT_NPROC` counts every process and thread of the user's, so at 0 none more starts.
+fn no_more_processes() {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{Resource, setrlimit};
+        let _ = setrlimit(Resource::RLIMIT_NPROC, 0, 0);
+    }
+}
+
+/// Files may be read, anywhere, and nothing else done to them; no port is bound or connected to;
+/// no signal reaches a process outside, nor a socket of one. The ABI the kernel held to.
+#[cfg(target_os = "linux")]
+fn landlock() -> Option<landlock::ABI> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, LandlockStatus, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        Scope, path_beneath_rules,
+        RulesetStatus, Scope, path_beneath_rules,
     };
     // Every right this crate knows, so each the kernel adds is given up as it arrives.
     let abi = ABI::V10;
@@ -39,19 +111,20 @@ fn landlock() -> Option<&'static str> {
         .and_then(|r| r.create())
         .and_then(|r| r.add_rules(path_beneath_rules(["/"], read)))
         .and_then(|r| r.restrict_self());
-    match restricted.map(|s| s.landlock) {
-        // Network rules came with ABI 4.
-        Ok(LandlockStatus::Available { effective_abi, .. }) if effective_abi >= ABI::V4 => None,
-        Ok(LandlockStatus::Available { .. }) => Some("landlock's network rules"),
-        _ => Some("landlock"),
+    match restricted {
+        Ok(s) if s.ruleset != RulesetStatus::NotEnforced => match s.landlock {
+            LandlockStatus::Available { effective_abi, .. } => Some(effective_abi),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-/// Whether the filter holds from now on, in this thread and every one it starts.
+/// Whether the filter holds from now on, in every thread of the helper's.
 #[cfg(target_os = "linux")]
 fn seccomp() -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    return bpf::install(&bpf::assemble(&bpf::filter()));
+    return bpf::install(&bpf::assemble(&bpf::filter(std::process::id())));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     false
 }
@@ -61,32 +134,120 @@ fn seccomp() -> bool {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod bpf {
-    use nix::libc;
+    use nix::libc::{self, c_long};
 
     /// Where in `struct seccomp_data` a filter reads.
     const NR: u32 = 0;
     const ARCH: u32 = 4;
-    /// The low half of the first argument, on the little-endian machines filtered here.
-    const ARG0: u32 = 16;
+
+    /// The low half of argument `n`, on the little-endian machines filtered here.
+    const fn arg(n: u32) -> u32 {
+        16 + 8 * n
+    }
+
+    /// The high half of argument `n`.
+    const fn arg_high(n: u32) -> u32 {
+        arg(n) + 4
+    }
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xC000_00B7;
 
+    // Newer than the C library's names for them; numbered alike on both machines.
+    const SYS_FCHMODAT2: c_long = 452;
+    const SYS_SETXATTRAT: c_long = 463;
+    const SYS_REMOVEXATTRAT: c_long = 466;
+    const SYS_FILE_SETATTR: c_long = 469;
+
+    /// Opening a file with any of these writes to it, makes it, or empties it.
+    const WRITING: u32 =
+        (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as u32;
+
     /// Refused outright.
-    const REFUSED: &[libc::c_long] = &[
+    const REFUSED: &[c_long] = &[
         libc::SYS_socket,
+        libc::SYS_socketpair,
         libc::SYS_connect,
         libc::SYS_execve,
         libc::SYS_execveat,
+        libc::SYS_clone,
+        libc::SYS_clone3,
         libc::SYS_ptrace,
+        libc::SYS_ioctl,
         // Its operations pass no seccomp filter.
         libc::SYS_io_uring_setup,
+        libc::SYS_mkdirat,
+        libc::SYS_mknodat,
+        libc::SYS_unlinkat,
+        libc::SYS_renameat2,
+        libc::SYS_linkat,
+        libc::SYS_symlinkat,
+        libc::SYS_truncate,
+        libc::SYS_ftruncate,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        SYS_FCHMODAT2,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_utimensat,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        SYS_SETXATTRAT,
+        libc::SYS_removexattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        SYS_REMOVEXATTRAT,
+        SYS_FILE_SETATTR,
+        libc::SYS_tkill,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_unshare,
+        libc::SYS_setns,
         #[cfg(target_arch = "x86_64")]
         libc::SYS_fork,
         #[cfg(target_arch = "x86_64")]
         libc::SYS_vfork,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_creat,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_mkdir,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_mknod,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rmdir,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_unlink,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rename,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_renameat,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_link,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_symlink,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chmod,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_lchown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utime,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utimes,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_setrlimit,
     ];
 
     /// Where a step goes when its test holds.
@@ -105,6 +266,9 @@ mod bpf {
         Load(u32),
         If(Test, u32, End),
         Unless(Test, u32, End),
+        /// Unless the call is this one, skips the steps that follow for it, which end in a
+        /// [`Step::Return`].
+        Call(u32, u8),
         Return(End),
     }
 
@@ -114,9 +278,17 @@ mod bpf {
         AnyBit,
     }
 
-    /// The filter, step by step: a call made as another architecture ends the helper; a new
-    /// thread is allowed, a new process is not.
-    pub(super) fn filter() -> Vec<Step> {
+    /// The steps for one call: those after the test of its number, each ending in a return.
+    fn call(nr: c_long, steps: Vec<Step>) -> Vec<Step> {
+        let n = u8::try_from(steps.len()).expect("a short call");
+        let mut all = vec![Step::Call(nr as u32, n)];
+        all.extend(steps);
+        all
+    }
+
+    /// The filter, step by step: a call made as another architecture ends the helper; a signal
+    /// may go to the helper, `pid`, and no other process.
+    pub(super) fn filter(pid: u32) -> Vec<Step> {
         use End::*;
         use Step::*;
         use Test::*;
@@ -124,15 +296,45 @@ mod bpf {
         // x32 calls carry this bit under the same architecture, and would pass every test below.
         #[cfg(target_arch = "x86_64")]
         steps.push(If(AtLeast, 0x4000_0000, Refuse));
-        // Its flags are behind a pointer no filter reads; threads come by `clone` instead.
-        steps.push(If(Equal, libc::SYS_clone3 as u32, Absent));
+        // Its flags are behind a pointer no filter reads.
+        steps.push(If(Equal, libc::SYS_openat2 as u32, Absent));
         steps.extend(REFUSED.iter().map(|&nr| If(Equal, nr as u32, Refuse)));
-        steps.extend([
-            Unless(Equal, libc::SYS_clone as u32, Allow),
-            Load(ARG0),
-            If(AnyBit, libc::CLONE_THREAD as u32, Allow),
-            Return(Refuse),
-        ]);
+        let opened =
+            |flags: u32| vec![Load(arg(flags)), If(AnyBit, WRITING, Refuse), Return(Allow)];
+        #[cfg(target_arch = "x86_64")]
+        steps.extend(call(libc::SYS_open, opened(1)));
+        steps.extend(call(libc::SYS_openat, opened(2)));
+        for nr in [
+            libc::SYS_kill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+        ] {
+            steps.extend(call(
+                nr,
+                vec![Load(arg(0)), If(Equal, pid, Allow), Return(Refuse)],
+            ));
+        }
+        steps.extend(call(
+            libc::SYS_prctl,
+            vec![
+                Load(arg(0)),
+                If(Equal, libc::PR_SET_DUMPABLE as u32, Refuse),
+                Return(Allow),
+            ],
+        ));
+        // Read, never set: the program sets the helper's limits.
+        steps.extend(call(
+            libc::SYS_prlimit64,
+            vec![
+                Load(arg(2)),
+                Unless(Equal, 0, Refuse),
+                Load(arg_high(2)),
+                Unless(Equal, 0, Refuse),
+                Return(Allow),
+            ],
+        ));
+        steps.push(Return(Allow));
         steps
     }
 
@@ -174,6 +376,7 @@ mod bpf {
                 Step::Load(at) => op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, *at, 0, 0),
                 Step::If(t, k, end) => op(jmp(t), *k, jump(i, *end), 0),
                 Step::Unless(t, k, end) => op(jmp(t), *k, 0, jump(i, *end)),
+                Step::Call(nr, n) => op(jmp(&Test::Equal), *nr, 0, *n),
                 Step::Return(end) => ret(*end),
             })
             .collect();
@@ -190,11 +393,12 @@ mod bpf {
             filter: program.as_ptr().cast_mut(),
         };
         // SAFETY: `prog` names `len` instructions that outlive the call, which copies them and
-        // only reads them; it changes nothing but this thread's filter.
+        // only reads them; it changes nothing but the filters of this process's threads.
         let set = unsafe {
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_TSYNC,
                 &raw const prog,
             )
         };
@@ -202,8 +406,8 @@ mod bpf {
     }
 
     #[test]
-    fn every_jump_lands_on_the_return_of_its_end() {
-        let steps = filter();
+    fn every_jump_lands_on_the_return_of_its_end_or_past_its_call() {
+        let steps = filter(1);
         let program = assemble(&steps);
         assert_eq!(program.len(), steps.len() + ENDS.len());
         for (i, end) in ENDS.iter().enumerate() {
@@ -214,9 +418,22 @@ mod bpf {
             let (taken, end) = match step {
                 Step::If(_, _, end) => (i + 1 + jt, *end),
                 Step::Unless(_, _, end) => (i + 1 + jf, *end),
+                Step::Call(_, n) => {
+                    let last = i + usize::from(*n);
+                    assert!(matches!(steps[last], Step::Return(_)), "step {i}");
+                    assert!(
+                        !steps[i + 1..last]
+                            .iter()
+                            .any(|s| matches!(s, Step::Call(..))),
+                        "step {i}"
+                    );
+                    assert_eq!(i + 1 + jf, last + 1, "step {i}");
+                    continue;
+                }
                 _ => continue,
             };
             assert_eq!(taken, steps.len() + end as usize, "step {i}");
         }
+        assert!(matches!(steps.last(), Some(Step::Return(End::Allow))));
     }
 }

@@ -10,6 +10,7 @@ use super::{EXIT_DEADLINE, EXIT_GARBLED};
 
 /// Serves the program on stdin and stdout; the exit code.
 pub(crate) fn serve() -> i32 {
+    close_inherited();
     // A panic is caught where the file is read; nothing is printed for it.
     std::panic::set_hook(Box::new(|_| {}));
     no_core_dumps();
@@ -29,9 +30,10 @@ pub(crate) fn serve() -> i32 {
         None => return 0,
     };
     bound_memory(&setup);
-    // Before the watch's thread starts, which then holds to it too.
-    let missing = super::sandbox::enter();
+    let entered = super::sandbox::enter();
+    // The helper's last thread.
     let watch = Watch::start(&setup);
+    let missing = super::sandbox::finish(entered);
     let ready = if missing.is_empty() {
         "ready".to_string()
     } else {
@@ -95,20 +97,29 @@ fn body(read: Read, path: &std::path::Path) -> Body {
     }
 }
 
-/// Tries what a helper must not be able to do, in the folder `dir`; how each went.
+/// Tries what a helper must not be able to do, in the folder `dir`, to its file `keep` among
+/// others; how each went.
 #[cfg(feature = "internals")]
 fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
+    use std::io::Error;
     let outcome = |r: std::io::Result<()>| r.err().map(|e| e.to_string());
     let port = || -> std::io::Result<u16> {
         let text = std::fs::read_to_string(dir.join("port"))?;
-        text.trim().parse().map_err(std::io::Error::other)
+        text.trim().parse().map_err(Error::other)
     };
     let connect = port().and_then(|p| std::net::TcpStream::connect(("127.0.0.1", p)).map(drop));
     let thread = std::thread::Builder::new()
         .spawn(|| ())
-        .and_then(|t| t.join().map_err(|_| std::io::Error::other("it panicked")));
-    [
+        .and_then(|t| t.join().map_err(|_| Error::other("it panicked")));
+    let keep = dir.join("keep");
+    let mut attempts = vec![
         ("write", std::fs::write(dir.join("written"), b"Middlemarch")),
+        ("remove", std::fs::remove_file(&keep)),
+        ("rename", std::fs::rename(&keep, dir.join("moved"))),
+        (
+            "times",
+            std::fs::File::open(&keep).and_then(|f| f.set_modified(std::time::UNIX_EPOCH)),
+        ),
         ("connect", connect),
         (
             "socket",
@@ -119,13 +130,97 @@ fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
             std::process::Command::new("/bin/true").status().map(drop),
         ),
         ("thread", thread),
-    ]
-    .into_iter()
-    .map(|(act, r)| super::wire::Attempt {
-        act: act.into(),
-        refused: outcome(r),
-    })
-    .collect()
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let done = |r: libc::c_long| {
+            if r == -1 {
+                Err(Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        let path = std::ffi::CString::new(keep.as_os_str().as_bytes()).map_err(Error::other);
+        let inherited: Vec<_> = (3..64)
+            // SAFETY: asks only whether the descriptor is open.
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
+            .collect();
+        attempts.extend([
+            (
+                "truncate",
+                nix::unistd::truncate(&keep, 0).map_err(Error::from),
+            ),
+            (
+                "chmod",
+                std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o777)),
+            ),
+            (
+                "xattr",
+                path.and_then(|p| {
+                    // SAFETY: every pointer names a value that outlives the call, which only
+                    // reads them.
+                    done(
+                        unsafe {
+                            libc::setxattr(
+                                p.as_ptr(),
+                                c"user.bookmole".as_ptr(),
+                                b"x".as_ptr().cast(),
+                                1,
+                                0,
+                            )
+                        }
+                        .into(),
+                    )
+                }),
+            ),
+            // Signal 0 asks only whether a signal would be let through, here to the program.
+            // SAFETY: `kill` and `getppid` read nothing of this process's.
+            (
+                "signal",
+                done(unsafe { libc::kill(libc::getppid(), 0) }.into()),
+            ),
+            // The id of the user's keyring (`KEYCTL_GET_KEYRING_ID`, `KEY_SPEC_USER_KEYRING`).
+            // SAFETY: takes no pointer.
+            (
+                "keyring",
+                done(unsafe { libc::syscall(libc::SYS_keyctl, 0, -4, 0) }),
+            ),
+            (
+                "limit",
+                nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
+                    .and_then(|(soft, hard)| {
+                        nix::sys::resource::setrlimit(
+                            nix::sys::resource::Resource::RLIMIT_NOFILE,
+                            soft,
+                            hard,
+                        )
+                    })
+                    .map_err(Error::from),
+            ),
+            (
+                "dumpable",
+                nix::sys::prctl::set_dumpable(false).map_err(Error::from),
+            ),
+            (
+                "inherit",
+                if inherited.is_empty() {
+                    Err(Error::other("none open"))
+                } else {
+                    Ok(())
+                },
+            ),
+        ]);
+    }
+    attempts
+        .into_iter()
+        .map(|(act, r)| super::wire::Attempt {
+            act: act.into(),
+            refused: outcome(r),
+        })
+        .collect()
 }
 
 /// One line of the program's, without its newline; `None` at the end of input, on a read
@@ -153,9 +248,10 @@ fn bound_memory(setup: &Setup) {
     }
 }
 
-/// Unix: the next file may take `cpu_seconds` more than every file before it took.
+/// Unix: the next file may take `cpu_seconds` more than every file before it took. On Linux the
+/// program sets it, since the filter refuses the helper any change to its own limits.
 fn bound_cpu(setup: &Setup) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     if let Some(seconds) = setup.cpu_seconds {
         use nix::sys::resource::{Resource, UsageWho, getrlimit, getrusage, setrlimit};
         let Ok(usage) = getrusage(UsageWho::RUSAGE_SELF) else {
@@ -166,8 +262,29 @@ fn bound_cpu(setup: &Setup) {
         let hard = getrlimit(Resource::RLIMIT_CPU).map_or(soft, |(_, hard)| hard);
         let _ = setrlimit(Resource::RLIMIT_CPU, soft.min(hard), hard);
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "linux"))]
     let _ = setup;
+}
+
+/// Closes every descriptor past the standard three: the program may have held one open without
+/// marking it close-on-exec, a launcher's socket among them.
+fn close_inherited() {
+    #[cfg(unix)]
+    {
+        use nix::libc;
+        // SAFETY: closes descriptors only, and nothing in this process holds one past the
+        // standard three yet.
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } == 0 {
+            return;
+        }
+        use nix::sys::resource::{Resource, getrlimit};
+        let top = getrlimit(Resource::RLIMIT_NOFILE).map_or(1024, |(soft, _)| soft.min(1 << 16));
+        for fd in 3..libc::c_int::try_from(top).unwrap_or(1024) {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 /// A helper ended by a limit leaves no core file behind.
