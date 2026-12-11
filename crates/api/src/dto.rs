@@ -7742,6 +7742,10 @@ pub enum SyncStatusDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         hosted: Option<HostedLinkStatusDto>,
+        /// See `On`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        keychain_items_left: Option<u32>,
     },
     /// The library syncs, but this device's identity is missing from the data directory, as when
     /// a database is copied without it. Nothing syncs. `LeaveSyncLibrary`, then
@@ -7798,6 +7802,13 @@ pub enum SyncStatusDto {
         #[serde(default)]
         #[cfg_attr(feature = "ts", ts(optional = nullable))]
         stops: Option<SyncStopsDto>,
+        /// How many system keychain items holding sync secrets this device no longer uses are
+        /// left over, because the keychain refused to remove them (locked, or access denied);
+        /// each sync tries again. Show it as a quiet note in the device's sync details. `null`
+        /// when none is left, or from a build that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        keychain_items_left: Option<u32>,
     },
 }
 
@@ -8225,7 +8236,10 @@ impl From<SyncRemoval> for SyncRemovalDto {
 impl From<SyncStatus> for SyncStatusDto {
     fn from(s: SyncStatus) -> Self {
         match s {
-            SyncStatus::Off => SyncStatusDto::Off { hosted: None },
+            SyncStatus::Off => SyncStatusDto::Off {
+                hosted: None,
+                keychain_items_left: None,
+            },
             SyncStatus::NeedsCredentials => SyncStatusDto::NeedsCredentials,
             SyncStatus::On(SyncState {
                 library_id,
@@ -8250,6 +8264,7 @@ impl From<SyncStatus> for SyncStatusDto {
                 secrets_kept: Some(secrets_kept.into()),
                 hosted: None,
                 stops: None,
+                keychain_items_left: None,
             },
         }
     }

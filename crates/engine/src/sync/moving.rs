@@ -47,6 +47,10 @@ pub(crate) enum MoveStop {
 /// Beside the next identity: the library and device of the credentials a create went out with.
 const CREATE_SENT_FILE_NAME: &str = "sync-identity-next-created";
 
+/// The kernel's words for a device list in the documented form that lacks this device, or lists
+/// it removed; any other malformed list is the server's fault.
+const UNLISTED: &str = "the device list lacks this device, or lists it removed";
+
 fn sent_mark(library: LibraryId, device: fongo_sync_client::protocol::DeviceId) -> String {
     format!("{} {}", library.to_hex(), device.to_hex())
 }
@@ -229,10 +233,13 @@ impl Engine {
         }
     }
 
-    /// Drops the stored next credentials with their keychain item, then the mark of a create.
+    /// Drops the stored next credentials with their keychain item, then the mark of a create,
+    /// and tries again to remove keychain items left over.
     pub(super) async fn drop_next(&self) -> Result<()> {
         self.next_identities().remove().await?;
-        self.forget_create_sent()
+        self.forget_create_sent()?;
+        self.remove_keychain_left().await;
+        Ok(())
     }
 
     /// The move itself, under the held and files locks and the sync lock; the caller holds the
@@ -462,14 +469,17 @@ impl Engine {
                 });
             }
             // A create answers `library_exists` both where the library's devices do not list
-            // this one and where they could not be read: the list tells the two apart.
+            // this one and where they could not be read: the list tells the two apart. Only a
+            // list in the documented form that lacks this device drops the credentials; one that
+            // is not is an error, which keeps them.
             Err(
                 refused @ ClientError::Server {
                     code: ErrorCode::LibraryExists,
                     ..
                 },
             ) => match fongo_sync_client::list_devices(transport, credentials, now).await {
-                Err(ClientError::MalformedResponse(_)) => (Err(refused), true),
+                Err(ClientError::MalformedResponse(UNLISTED)) => (Err(refused), true),
+                Err(read @ ClientError::MalformedResponse(_)) => (Err(read), false),
                 Err(
                     read @ ClientError::Server {
                         code:

@@ -388,6 +388,10 @@ fn remake_and_follow_move_both_devices_from_a_deleted_library_doubling_nothing()
     let anew = the_code(&remade);
     assert_ne!(anew, code);
     assert!(remade.stderr.contains("sync follow"), "{}", remade.text());
+    let twice = a.try_run(&["sync", "remake", &url, "--label", "Study"]);
+    assert!(!twice.ok);
+    assert!(twice.stderr.contains("--force"), "{}", twice.text());
+    assert_eq!(server.libraries().len(), 2);
     let followed = b.try_run_with_stdin(&["sync", "follow", &url], &format!("{anew}\n"));
     assert!(followed.ok, "{}", followed.text());
     hides(&followed, &anew);

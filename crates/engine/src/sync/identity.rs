@@ -51,6 +51,9 @@ pub(crate) const FILE_NAME: &str = "sync-identity";
 /// The identity of a library this one is moving to, kept beside the current one until the move
 /// commits ([`super::moving`]); same format.
 pub(crate) const NEXT_FILE_NAME: &str = "sync-identity-next";
+/// Beside the identity: the keychain items of secrets this device no longer uses whose removal
+/// the keychain refused, one name a line, each tried again until the keychain takes it.
+pub(crate) const LEFT_FILE_NAME: &str = "sync-keychain-left";
 
 const MAGIC: &[u8; 4] = b"BMSI";
 const FORMAT: u8 = 3;
@@ -381,18 +384,106 @@ impl Identities {
         };
         if let (Some(name), Some(keychain)) = (replaced, self.keychain.clone())
             && kept.as_ref() != Some(&name)
-            && blocking(move || keychain.delete(&name)).await.is_err()
         {
-            tracing::warn!(
-                "the system keychain could not be asked to remove the sync secret of the library \
-                 this device moved from"
-            );
+            self.delete_item(keychain, name).await;
         }
         Ok(())
     }
 
+    /// Removes the keychain item `name`; one the keychain refuses to remove is listed, and
+    /// [`Identities::remove_left`] tries again.
+    async fn delete_item(&self, keychain: Arc<dyn Keychain>, name: String) {
+        let deleting = name.clone();
+        if blocking(move || keychain.delete(&deleting)).await.is_ok() {
+            return;
+        }
+        tracing::warn!(
+            "the system keychain refused to remove a sync secret this device no longer uses; it is \
+             tried again later"
+        );
+        let listed = self.left().and_then(|mut left| {
+            if left.contains(&name) {
+                return Ok(());
+            }
+            left.push(name);
+            self.keep_left(&left)
+        });
+        if let Err(error) = listed {
+            tracing::warn!(%error, "could not list a keychain item to remove later");
+        }
+    }
+
+    /// The keychain items left to remove, by name. Reads no secret.
+    pub(crate) fn left(&self) -> Result<Vec<String>> {
+        match std::fs::read_to_string(self.path.with_file_name(LEFT_FILE_NAME)) {
+            Ok(text) => Ok(text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn keep_left(&self, left: &[String]) -> Result<()> {
+        let path = self.path.with_file_name(LEFT_FILE_NAME);
+        if left.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::Builder::new()
+            .prefix(".sync-keychain-left.")
+            .tempfile_in(dir)?;
+        for name in left {
+            writeln!(file, "{name}")?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(&path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Tries again to remove the keychain items listed as left; those the keychain still refuses
+    /// stay listed. One naming the identity or the next one stored beside it is only unlisted,
+    /// and while either cannot be read nothing is removed.
+    pub(crate) async fn remove_left(&self) -> Result<()> {
+        let left = self.left()?;
+        let Some(keychain) = self.keychain.clone().filter(|_| !left.is_empty()) else {
+            return Ok(());
+        };
+        let mut live = Vec::new();
+        for file in [FILE_NAME, NEXT_FILE_NAME] {
+            match read_file(&self.path.with_file_name(file))? {
+                Stored::Found(decoded) => {
+                    live.push(item_name(decoded.header.library, decoded.header.device));
+                }
+                Stored::Missing => {}
+                Stored::Newer | Stored::Unreadable => return Ok(()),
+            }
+        }
+        let mut still = Vec::new();
+        for name in left {
+            if live.contains(&name) {
+                continue;
+            }
+            let (keychain, deleting) = (keychain.clone(), name.clone());
+            if blocking(move || keychain.delete(&deleting)).await.is_err() {
+                still.push(name);
+            }
+        }
+        self.keep_left(&still)
+    }
+
     /// Removes the identity: its keychain item, then the file, and any temporary a write that
-    /// stopped part-way left beside it. A keychain that cannot be asked keeps its item.
+    /// stopped part-way left beside it. A keychain that refuses keeps its item, listed as left.
     pub(crate) async fn remove(&self) -> Result<()> {
         if let Stored::Found(Decoded {
             header,
@@ -401,12 +492,8 @@ impl Identities {
         }) = read_file(&self.path)?
             && let Some(keychain) = self.keychain.clone()
         {
-            let name = item_name(header.library, header.device);
-            if blocking(move || keychain.delete(&name)).await.is_err() {
-                tracing::warn!(
-                    "the system keychain could not be asked to remove this device's sync secret"
-                );
-            }
+            self.delete_item(keychain, item_name(header.library, header.device))
+                .await;
         }
         remove(&self.path)
     }

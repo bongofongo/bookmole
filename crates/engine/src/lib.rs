@@ -688,6 +688,7 @@ impl Engine {
         };
         engine.move_sync_secret_to_keychain().await;
         engine.forget_grant_revoked_at_open().await;
+        engine.remove_keychain_left_at_open().await;
         if let Err(e) = engine.remove_due_unsynced().await {
             tracing::warn!(class = ?ErrorClass::from(&e), "could not remove books for good");
         }

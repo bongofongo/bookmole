@@ -146,7 +146,10 @@ async fn two_libraries_sync_through_the_api_and_one_leaves_and_joins_again() {
 
     assert_eq!(
         a.api.sync_status().await.unwrap(),
-        SyncStatusDto::Off { hosted: None }
+        SyncStatusDto::Off {
+            hosted: None,
+            keychain_items_left: None
+        }
     );
     assert_eq!(
         code_of(wire(&a, Request::SyncNow).await),
@@ -221,7 +224,10 @@ async fn two_libraries_sync_through_the_api_and_one_leaves_and_joins_again() {
     assert_eq!(server.requests(), requests);
     assert_eq!(
         wire(&b, Request::SyncStatus).await.unwrap(),
-        Response::SyncStatus(SyncStatusDto::Off { hosted: None })
+        Response::SyncStatus(SyncStatusDto::Off {
+            hosted: None,
+            keychain_items_left: None
+        })
     );
     assert_eq!(titles(&b).await, ["Middlemarch", "Romola"]);
     for refused in [Request::SyncNow, Request::SyncRecoveryCode] {
@@ -320,7 +326,10 @@ async fn a_recovery_code_is_on_the_wire_only_where_it_must_be_and_never_in_debug
     assert!(!shown(&format!("{refused:?}")));
     assert_eq!(
         b.api.sync_status().await.unwrap(),
-        SyncStatusDto::Off { hosted: None }
+        SyncStatusDto::Off {
+            hosted: None,
+            keychain_items_left: None
+        }
     );
 }
 
@@ -377,7 +386,10 @@ async fn a_sync_failure_arrives_as_a_code_a_frontend_can_act_on() {
     }
     assert_eq!(
         a.api.sync_status().await.unwrap(),
-        SyncStatusDto::Off { hosted: None }
+        SyncStatusDto::Off {
+            hosted: None,
+            keychain_items_left: None
+        }
     );
 
     drop(elsewhere);
@@ -1681,7 +1693,13 @@ async fn a_hosted_link_crosses_the_wire_without_its_secrets() {
 #[test]
 fn a_status_without_a_hosted_link_reads_and_writes_as_before() {
     let off: SyncStatusDto = serde_json::from_str(r#"{"state":"off"}"#).unwrap();
-    assert_eq!(off, SyncStatusDto::Off { hosted: None });
+    assert_eq!(
+        off,
+        SyncStatusDto::Off {
+            hosted: None,
+            keychain_items_left: None
+        }
+    );
     assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"state":"off"}"#);
 }
 
@@ -1704,9 +1722,9 @@ async fn the_sync_status_tells_the_hosted_link_and_a_link_is_abandoned() {
         server: Some(http.url()),
     };
     let status = async || match wire(&a, Request::SyncStatus).await.unwrap() {
-        Response::SyncStatus(SyncStatusDto::Off { hosted } | SyncStatusDto::On { hosted, .. }) => {
-            hosted
-        }
+        Response::SyncStatus(
+            SyncStatusDto::Off { hosted, .. } | SyncStatusDto::On { hosted, .. },
+        ) => hosted,
         other => panic!("{other:?}"),
     };
 

@@ -1371,10 +1371,21 @@ impl Api {
 
     pub async fn sync_status(&self) -> ApiResult<SyncStatusDto> {
         let mut status = SyncStatusDto::from(self.engine.sync_status().await?);
-        if let SyncStatusDto::Off { hosted } | SyncStatusDto::On { hosted, .. } = &mut status {
+        let left = u32::try_from(self.engine.sync_keychain_items_left()?).unwrap_or(u32::MAX);
+        if let SyncStatusDto::Off {
+            hosted,
+            keychain_items_left,
+        }
+        | SyncStatusDto::On {
+            hosted,
+            keychain_items_left,
+            ..
+        } = &mut status
+        {
             *hosted = Box::pin(self.engine.hosted_link_status())
                 .await?
                 .map(Into::into);
+            *keychain_items_left = (left > 0).then_some(left);
         }
         if let SyncStatusDto::On { stops, .. } = &mut status {
             *stops = self.engine.sync_stops().await?.map(Into::into);

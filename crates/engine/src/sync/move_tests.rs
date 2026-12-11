@@ -406,7 +406,8 @@ async fn leaving_drops_the_credentials_a_stopped_move_stored() {
 }
 
 /// The keychain item of the library moved from that cannot be removed stays, and the move and
-/// the sync that finishes it succeed all the same.
+/// the sync that finishes it succeed all the same; it is listed as left over, and a later sync
+/// removes it. So is one a leave could not remove, which a later create removes.
 #[tokio::test]
 async fn a_keychain_that_keeps_the_old_item_fails_no_move() {
     let server = TestServer::default();
@@ -433,10 +434,28 @@ async fn a_keychain_that_keeps_the_old_item_fails_no_move() {
         names.iter().any(|n| n.starts_with(&to.to_hex())),
         "{names:?}"
     );
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 1);
+    sync(&a, &server).await;
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 1);
+    assert_eq!(keychain.names().len(), 2);
+    keychain.refuse_deletes.store(false, Ordering::Relaxed);
     let code = a.engine.sync_recovery_code().await.unwrap();
     follow(&b, &server, &code).await;
     converge(&[&a, &b], &server).await;
     assert_eq!(rows(&b, TITLES).await, ["Middlemarch"]);
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 0);
+    assert_eq!(keychain.names().len(), 1);
+
+    keychain.refuse_deletes.store(true, Ordering::Relaxed);
+    a.engine.leave_sync_library().await.unwrap();
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 1);
+    assert_eq!(keychain.names().len(), 1);
+    keychain.refuse_deletes.store(false, Ordering::Relaxed);
+    create(&a, &server).await;
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 0);
+    let names = keychain.names();
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with(&library(&a).to_hex()), "{names:?}");
 }
 
 /// Two moves asked of one library at once make one library, whether two engines share the data
@@ -538,7 +557,8 @@ async fn a_stored_library_the_server_refuses_for_good_is_made_afresh() {
 }
 
 /// Stored credentials for a library whose devices do not list this one, as where other keys
-/// hold its id, go, and the next remake makes a library afresh.
+/// hold its id, go, and the next remake makes a library afresh; a device list that is not in
+/// the documented form keeps them.
 #[tokio::test]
 async fn stored_credentials_of_a_library_other_keys_hold_are_made_afresh() {
     let server = TestServer::default();
@@ -557,6 +577,11 @@ async fn stored_credentials_of_a_library_other_keys_hold_are_made_afresh() {
         format: 0,
     };
     a.engine.next_identities().write(&stored).await.unwrap();
+    // The create's own read of the list, then the move's.
+    server.garble_at("devices", 2);
+    let got = remade(&a, &server).await;
+    assert!(got.is_err(), "{got:?}");
+    assert!(a.root.join(NEXT_FILE_NAME).exists());
     let got = remade(&a, &server).await;
     assert!(got.is_err(), "{got:?}");
     assert!(!a.root.join(NEXT_FILE_NAME).exists());
@@ -662,14 +687,25 @@ async fn a_move_finished_while_the_keychain_cannot_be_asked_is_finished_later() 
     stopped_at(&a, &server, MoveStop::Moved).await;
     let to = next_library(&a).await;
     keychain.fail(Some(KeychainError::Unavailable));
-    refused_with(
-        &sync_with(&a, &server, Receiver::default()).await,
-        &SyncError::KeychainUnavailable,
-    );
+    for _ in 0..2 {
+        refused_with(
+            &sync_with(&a, &server, Receiver::default()).await,
+            &SyncError::KeychainUnavailable,
+        );
+        assert_eq!(last_problem(&a).await, Some(SyncError::KeychainUnavailable));
+    }
     assert_eq!(library(&a), from);
     keychain.fail(None);
     assert!(sync(&a, &server).await.sent);
     assert_eq!(library(&a), to);
+    assert_eq!(last_problem(&a).await, None);
+}
+
+async fn last_problem(d: &Device) -> Option<SyncError> {
+    match d.engine.sync_status().await.unwrap() {
+        crate::SyncStatus::On(state) => state.last_problem,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A move that committed and lost the credentials it stored is finished by making the library

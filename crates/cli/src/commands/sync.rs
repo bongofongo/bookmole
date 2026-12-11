@@ -76,6 +76,9 @@ pub enum SyncCmd {
         /// as `sync remake` moves one; its recovery code is printed for `sync follow`
         #[arg(long, conflicts_with = "server")]
         remake: bool,
+        /// With `--remake`: make it anew even though the server still serves it
+        #[arg(long, requires = "remake")]
+        force: bool,
         /// Drop a link under way instead, with the credentials it stored while sync is off;
         /// nothing is sent to the site
         #[arg(long, conflicts_with_all = ["finish", "label", "site", "server", "remake"])]
@@ -118,6 +121,10 @@ pub enum SyncCmd {
         /// one; read as `sync create --entitlement` reads it
         #[arg(long)]
         entitlement: bool,
+        /// Make it anew even though the server still serves the library this device syncs with,
+        /// which leaves the devices that sync with it behind
+        #[arg(long)]
+        force: bool,
     },
     /// Follow a library another device made with `sync remake` from the one both synced with
     ///
@@ -273,7 +280,11 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             server,
             label,
             entitlement,
-        } => remake(engine, &server, label, entitlement, quiet).await,
+            force,
+        } => {
+            refuse_served(engine, force).await?;
+            remake(engine, &server, label, entitlement, quiet).await
+        }
         SyncCmd::Follow { server, label } => follow(engine, &server, label).await,
         SyncCmd::Link {
             label,
@@ -281,6 +292,7 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             server,
             finish,
             remake,
+            force,
             abandon: false,
         } => {
             let how = match (remake, finish) {
@@ -288,6 +300,9 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
                 (_, true) => Linking::Finish,
                 (false, false) => Linking::Start,
             };
+            if how == Linking::Remake {
+                refuse_served(engine, force).await?;
+            }
             link(engine, label, site, server, how, quiet).await
         }
         SyncCmd::Link { abandon: true, .. } => abandon_link(engine).await,
@@ -432,12 +447,10 @@ fn explain(e: EngineError) -> anyhow::Error {
              `bookmole sync remake <server>` on this one, which makes a library to move on to; \
              everything here is kept"
         }
-        SyncError::LibraryChanged => {
-            "`bookmole sync status` shows the library it syncs with now; nothing was changed"
-        }
+        SyncError::LibraryChanged => "`bookmole sync status` shows the library it syncs with now",
         SyncError::RemakeUnfinished => {
-            "`bookmole sync remake <server>` finishes making it, and the other devices then follow \
-             it; `bookmole sync leave` drops it. nothing was changed"
+            "nothing was changed. `bookmole sync remake <server>` makes it, for the other devices \
+             to follow; `bookmole sync leave` drops it"
         }
         _ => return e.into(),
     };
@@ -529,6 +542,14 @@ async fn status(engine: &Engine) -> Result<()> {
                 schedule_line(&engine.sync_schedule().await?, unix_now())
             );
         }
+    }
+    match engine.sync_keychain_items_left()? {
+        0 => {}
+        left => println!(
+            "{left} system keychain item(s) holding sync secrets this device no longer uses are \
+             left over: the keychain refused to remove them (locked, or access denied). each \
+             sync tries again."
+        ),
     }
     Ok(())
 }
@@ -736,6 +757,34 @@ async fn say_link_again(engine: &Engine) {
              the new one, which renewing from this device needs",
             link.site
         );
+    }
+}
+
+/// Refuses to make anew a library its server still serves this device, unless `force`: the move
+/// would leave the devices that sync with it behind, as a second remake leaves those that
+/// followed the first.
+async fn refuse_served(engine: &Engine, force: bool) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    match engine.sync_devices().await {
+        Ok(_) => bail!(
+            "the server still serves the library this device syncs with, so nothing was made: \
+             making it anew would move this device away from the devices that sync with it. \
+             remaking is for a library the server deleted or no longer finds, or one this device \
+             was removed from; `--force` makes it anew all the same"
+        ),
+        Err(EngineError::Sync(
+            SyncError::LibraryDeleted
+            | SyncError::NoSuchLibrary
+            | SyncError::DeviceRemoved
+            | SyncError::NotAMember,
+        )) => Ok(()),
+        Err(e @ EngineError::Sync(SyncError::Off | SyncError::NeedsCredentials)) => Err(explain(e)),
+        Err(e) => bail!(
+            "could not ask the server whether it still serves this library ({e}), so nothing was \
+             made; `--force` makes it anew all the same"
+        ),
     }
 }
 
@@ -971,6 +1020,11 @@ async fn link(
                     EngineError::Sync(SyncError::SiteUnavailable | SyncError::SiteBusy { .. })
                 );
                 let e = explain(e);
+                if site_trouble && how == Linking::Remake {
+                    bail!(
+                        "{e}. `bookmole sync link --remake` starts it again, for the same library"
+                    );
+                }
                 if site_trouble {
                     bail!(
                         "{e}. if the code was already confirmed, `bookmole sync link --finish` \
