@@ -7830,6 +7830,13 @@ pub struct HostedLinkStatusDto {
     /// Where the link stands; `null` when the system keychain holding it could not be read just
     /// now: ask again later.
     pub stage: Option<HostedLinkStageDto>,
+    /// A remake through the site (`StartHostedRemake`) was started here and nothing carries it
+    /// on: its code expired, or a restart forgot it, confirmed or not. Starting it again asks
+    /// the reader to confirm again and makes the same library; `AbandonHostedLink` drops it.
+    /// `true`, or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub remake_waiting: Option<bool>,
 }
 
 /// Where this device's link to a hosted site stands.
@@ -7869,11 +7876,13 @@ impl From<bookmole::HostedLinkStatus> for HostedLinkStatusDto {
             server,
             account_page,
             stage,
+            remake_waiting,
         } = s;
         HostedLinkStatusDto {
             site,
             server,
             account_page,
+            remake_waiting: remake_waiting.then_some(true),
             stage: stage.map(|stage| match stage {
                 bookmole::HostedLinkStage::Waiting {
                     user_code,

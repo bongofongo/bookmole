@@ -52,7 +52,9 @@ pub(crate) const FILE_NAME: &str = "sync-identity";
 /// commits ([`super::moving`]); same format.
 pub(crate) const NEXT_FILE_NAME: &str = "sync-identity-next";
 /// Beside the identity: the keychain items of secrets this device no longer uses whose removal
-/// the keychain refused, one name a line, each tried again until the keychain takes it.
+/// the keychain refused, one name a line, each tried again until the keychain takes it; and the
+/// item a write is putting in the keychain, which a keychain that does not answer in time may
+/// still store after the secrets went to the file.
 pub(crate) const LEFT_FILE_NAME: &str = "sync-keychain-left";
 
 const MAGIC: &[u8; 4] = b"BMSI";
@@ -288,7 +290,9 @@ impl Identities {
     /// them, else into the file.
     pub(crate) async fn write(&self, identity: &Identity) -> Result<()> {
         if self.to_keychain(identity).await.is_ok() {
-            return write_file(&self.path, identity, Place::Keychain);
+            write_file(&self.path, identity, Place::Keychain)?;
+            self.unlist(&item_of(identity));
+            return Ok(());
         }
         write_file(&self.path, identity, Place::File)
     }
@@ -314,31 +318,60 @@ impl Identities {
             return Ok(false);
         }
         write_file(&self.path, &identity, Place::Keychain)?;
+        self.unlist(&item_of(&identity));
         Ok(true)
     }
 
-    /// Writes the secrets to the keychain and reads them back.
+    /// Writes the secrets to the keychain and reads them back. The item is listed as left
+    /// first, and stays listed where the keychain did not answer in time or took them: the
+    /// caller unlists it once the file names it. A late write is removed once nothing names it.
     async fn to_keychain(&self, identity: &Identity) -> std::result::Result<(), KeychainError> {
         let Some(keychain) = self.keychain.clone() else {
             return Err(KeychainError::Unavailable);
         };
-        let name = item_name(
-            identity.credentials.library_id(),
-            identity.credentials.device_id(),
-        );
+        let name = item_of(identity);
         let item = encode_secrets(
             identity.hosted.as_ref().and_then(|h| h.grant.as_ref()),
             &identity.credentials,
         )
         .ok_or(KeychainError::Failed)?;
-        let stored = blocking(move || {
-            keychain.set(&name, &item)?;
-            match keychain.get(&name)? {
-                Some(back) if back[..] == item[..] => Ok(()),
-                _ => Err(KeychainError::Failed),
+        let listed_here = match self.list(&name) {
+            Ok(added) => added,
+            Err(error) => {
+                tracing::warn!(%error, "could not list a keychain item before writing it");
+                return Err(KeychainError::Failed);
             }
-        })
+        };
+        let setting = name.clone();
+        let answered = tokio::time::timeout(
+            KEYCHAIN_WAIT,
+            tokio::task::spawn_blocking(move || {
+                // `false`: the keychain refused the write, so it holds nothing of it.
+                keychain.set(&setting, &item).map_err(|e| (e, false))?;
+                match keychain.get(&setting) {
+                    Ok(Some(back)) if back[..] == item[..] => Ok(()),
+                    Err(e) => Err((e, true)),
+                    Ok(_) => Err((KeychainError::Failed, true)),
+                }
+            }),
+        )
         .await;
+        let stored = match answered {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err((e, held)))) => {
+                // Listed before, it may name a write that came too late, which this one refused
+                // to replace.
+                if !held && listed_here {
+                    self.unlist(&name);
+                }
+                Err(e)
+            }
+            Ok(Err(_)) => Err(KeychainError::Failed),
+            Err(_) => {
+                tracing::warn!("the system keychain did not answer in time");
+                Err(KeychainError::Unavailable)
+            }
+        };
         *self
             .refusal
             .lock()
@@ -401,14 +434,7 @@ impl Identities {
             "the system keychain refused to remove a sync secret this device no longer uses; it is \
              tried again later"
         );
-        let listed = self.left().and_then(|mut left| {
-            if left.contains(&name) {
-                return Ok(());
-            }
-            left.push(name);
-            self.keep_left(&left)
-        });
-        if let Err(error) = listed {
+        if let Err(error) = self.list(&name) {
             tracing::warn!(%error, "could not list a keychain item to remove later");
         }
     }
@@ -452,27 +478,26 @@ impl Identities {
     }
 
     /// Tries again to remove the keychain items listed as left; those the keychain still refuses
-    /// stay listed. One naming the identity or the next one stored beside it is only unlisted,
-    /// and while either cannot be read nothing is removed.
+    /// stay listed. One naming the identity or the next one stored beside it is not removed: it
+    /// is unlisted where that file says its secrets are in the keychain, and stays listed where
+    /// the file holds them, until the file goes. While either cannot be read nothing is removed.
     pub(crate) async fn remove_left(&self) -> Result<()> {
         let left = self.left()?;
         let Some(keychain) = self.keychain.clone().filter(|_| !left.is_empty()) else {
             return Ok(());
         };
-        let mut live = Vec::new();
-        for file in [FILE_NAME, NEXT_FILE_NAME] {
-            match read_file(&self.path.with_file_name(file))? {
-                Stored::Found(decoded) => {
-                    live.push(item_name(decoded.header.library, decoded.header.device));
-                }
-                Stored::Missing => {}
-                Stored::Newer | Stored::Unreadable => return Ok(()),
-            }
-        }
+        let Some(live) = self.live()? else {
+            return Ok(());
+        };
         let mut still = Vec::new();
         for name in left {
-            if live.contains(&name) {
-                continue;
+            match live.iter().find(|(n, _)| *n == name) {
+                Some((_, true)) => continue,
+                Some((_, false)) => {
+                    still.push(name);
+                    continue;
+                }
+                None => {}
             }
             let (keychain, deleting) = (keychain.clone(), name.clone());
             if blocking(move || keychain.delete(&deleting)).await.is_err() {
@@ -480,6 +505,63 @@ impl Identities {
             }
         }
         self.keep_left(&still)
+    }
+
+    /// How many of the items listed as left are no longer named by the identity or the next
+    /// one: those [`Identities::remove_left`] removes. All of them while either cannot be read.
+    pub(crate) fn left_to_remove(&self) -> Result<usize> {
+        let left = self.left()?;
+        Ok(match self.live()? {
+            Some(live) => left
+                .iter()
+                .filter(|name| !live.iter().any(|(n, _)| n == *name))
+                .count(),
+            None => left.len(),
+        })
+    }
+
+    /// The keychain items the identity and the next one name, each with whether its file says
+    /// the secrets are in the keychain; `None` while either cannot be read.
+    fn live(&self) -> Result<Option<Vec<(String, bool)>>> {
+        let mut live = Vec::new();
+        for file in [FILE_NAME, NEXT_FILE_NAME] {
+            match read_file(&self.path.with_file_name(file))? {
+                Stored::Found(decoded) => live.push((
+                    item_name(decoded.header.library, decoded.header.device),
+                    matches!(decoded.secrets, Secrets::InKeychain),
+                )),
+                Stored::Missing => {}
+                Stored::Newer | Stored::Unreadable => return Ok(None),
+            }
+        }
+        Ok(Some(live))
+    }
+
+    /// Whether `name` was not listed before.
+    fn list(&self, name: &str) -> Result<bool> {
+        let mut left = self.left()?;
+        if left.iter().any(|n| n == name) {
+            return Ok(false);
+        }
+        left.push(name.to_owned());
+        self.keep_left(&left)?;
+        Ok(true)
+    }
+
+    /// Best effort: a name left listed whose file says its secrets are in the keychain is
+    /// unlisted by [`Identities::remove_left`].
+    fn unlist(&self, name: &str) {
+        let unlisted = self.left().and_then(|mut left| {
+            let before = left.len();
+            left.retain(|n| n != name);
+            if left.len() == before {
+                return Ok(());
+            }
+            self.keep_left(&left)
+        });
+        if let Err(error) = unlisted {
+            tracing::warn!(%error, "could not unlist a keychain item");
+        }
     }
 
     /// Removes the identity: its keychain item, then the file, and any temporary a write that
@@ -543,6 +625,13 @@ const KEYCHAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(300)
 /// The keychain item of one device in one library. Names nothing secret.
 fn item_name(library: LibraryId, device: DeviceId) -> String {
     format!("{}.{}", library.to_hex(), device.to_hex())
+}
+
+fn item_of(identity: &Identity) -> String {
+    item_name(
+        identity.credentials.library_id(),
+        identity.credentials.device_id(),
+    )
 }
 
 #[derive(Clone, Copy)]

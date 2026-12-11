@@ -458,6 +458,59 @@ async fn a_keychain_that_keeps_the_old_item_fails_no_move() {
     assert!(names[0].starts_with(&library(&a).to_hex()), "{names:?}");
 }
 
+/// A keychain that stores a create's secret only after the create stopped waiting for it: the
+/// secret is kept in the file, the late item is not counted as left over while the library
+/// syncs, a later write the keychain refuses forgets it not, and it goes once the library is
+/// left. One that refuses at once leaves nothing listed.
+#[tokio::test]
+async fn a_keychain_item_written_too_late_goes_once_its_library_is_left() {
+    let server = TestServer::default();
+    let a = device().await;
+    let keychain = Arc::new(MemoryKeychain::default());
+    *a.engine.sync.keychain.write().unwrap() = Some(keychain.clone());
+
+    keychain.fail(Some(KeychainError::Failed));
+    create(&a, &server).await;
+    assert_eq!(
+        secrets_kept(&a).await,
+        crate::SecretsKept::FileKeychainRefused
+    );
+    assert!(a.engine.identities().left().unwrap().is_empty());
+    keychain.fail(None);
+    a.engine.leave_sync_library().await.unwrap();
+
+    *keychain.stall.lock().unwrap() = Some(std::time::Duration::from_millis(500));
+    create(&a, &server).await;
+    assert_eq!(secrets_kept(&a).await, crate::SecretsKept::FileNoKeychain);
+    while keychain.names().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    *keychain.stall.lock().unwrap() = None;
+    assert_eq!(a.engine.sync_keychain_items_left().unwrap(), 0);
+    keychain.fail(Some(KeychainError::Failed));
+    let Stored::Found(identity) = a.engine.identities().read().await.unwrap() else {
+        panic!("the identity is stored");
+    };
+    a.engine.identities().write(&identity).await.unwrap();
+    keychain.fail(None);
+    sync(&a, &server).await;
+    assert_eq!(
+        keychain.names().len(),
+        1,
+        "removed while the library it holds syncs"
+    );
+    a.engine.leave_sync_library().await.unwrap();
+    assert!(keychain.names().is_empty(), "{:?}", keychain.names());
+    assert!(a.engine.identities().left().unwrap().is_empty());
+}
+
+async fn secrets_kept(d: &Device) -> crate::SecretsKept {
+    match d.engine.sync_status().await.unwrap() {
+        crate::SyncStatus::On(state) => state.secrets_kept,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Two moves asked of one library at once make one library, whether two engines share the data
 /// directory or one engine is asked twice: the second finds the library changed and does nothing.
 #[tokio::test]

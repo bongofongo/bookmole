@@ -282,8 +282,9 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             entitlement,
             force,
         } => {
-            refuse_served(engine, force).await?;
-            remake(engine, &server, label, entitlement, quiet).await
+            let seen = library_seen(engine).await?;
+            refuse_served(engine, &seen, force).await?;
+            remake(engine, &server, label, entitlement, &seen, quiet).await
         }
         SyncCmd::Follow { server, label } => follow(engine, &server, label).await,
         SyncCmd::Link {
@@ -300,10 +301,12 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
                 (_, true) => Linking::Finish,
                 (false, false) => Linking::Start,
             };
+            let mut seen = String::new();
             if how == Linking::Remake {
-                refuse_served(engine, force).await?;
+                seen = library_seen(engine).await?;
+                refuse_served(engine, &seen, force).await?;
             }
-            link(engine, label, site, server, how, quiet).await
+            link(engine, label, site, server, how, &seen, quiet).await
         }
         SyncCmd::Link { abandon: true, .. } => abandon_link(engine).await,
         SyncCmd::ServerStatus => server_status(engine).await,
@@ -591,6 +594,13 @@ fn hosted_lines(hosted: &HostedLinkStatus, now: i64) -> Vec<String> {
              just now"
         )],
     };
+    if hosted.remake_waiting {
+        lines.push(format!(
+            "a remake of this library through {site} was started and is not under way: \
+             `bookmole sync link --remake` starts it again, which asks you to confirm it on the \
+             site again and makes the same library, or `bookmole sync link --abandon` drops it"
+        ));
+    }
     lines.push(format!("account page: {}", hosted.account_page));
     lines
 }
@@ -762,12 +772,17 @@ async fn say_link_again(engine: &Engine) {
 
 /// Refuses to make anew a library its server still serves this device, unless `force`: the move
 /// would leave the devices that sync with it behind, as a second remake leaves those that
-/// followed the first.
-async fn refuse_served(engine: &Engine, force: bool) -> Result<()> {
+/// followed the first. `seen` is the library read before asking, which the remake names: one
+/// that took its place meanwhile, as another remake makes, is refused as changed.
+async fn refuse_served(engine: &Engine, seen: &str, force: bool) -> Result<()> {
     if force {
         return Ok(());
     }
-    match engine.sync_devices().await {
+    let answer = engine.sync_devices().await;
+    if library_seen(engine).await? != seen {
+        return Err(explain(SyncError::LibraryChanged.into()));
+    }
+    match answer {
         Ok(_) => bail!(
             "the server still serves the library this device syncs with, so nothing was made: \
              making it anew would move this device away from the devices that sync with it. \
@@ -781,6 +796,11 @@ async fn refuse_served(engine: &Engine, force: bool) -> Result<()> {
             | SyncError::NotAMember,
         )) => Ok(()),
         Err(e @ EngineError::Sync(SyncError::Off | SyncError::NeedsCredentials)) => Err(explain(e)),
+        Err(EngineError::Sync(SyncError::LibraryLapsed)) => bail!(
+            "the server answered that this library's subscription lapsed, so nothing was made: \
+             renew the subscription, then `bookmole sync renew` with the new token. the library \
+             is kept, and needs no making anew"
+        ),
         Err(e) => bail!(
             "could not ask the server whether it still serves this library ({e}), so nothing was \
              made; `--force` makes it anew all the same"
@@ -793,13 +813,13 @@ async fn remake(
     server: &str,
     label: Option<String>,
     entitlement: bool,
+    seen: &str,
     quiet: bool,
 ) -> Result<()> {
     let label = label.unwrap_or_else(bookmole::default_device_name);
     let token = entitlement.then(read_token).transpose()?;
-    let seen = library_seen(engine).await?;
     let code = match engine
-        .remake_sync_library(server, &label, &seen, token.as_deref())
+        .remake_sync_library(server, &label, seen, token.as_deref())
         .await
     {
         Err(EngineError::Sync(SyncError::EntitlementNeeded))
@@ -939,14 +959,14 @@ async fn link(
     site: Option<String>,
     server: Option<String>,
     how: Linking,
+    seen: &str,
     quiet: bool,
 ) -> Result<()> {
     if how != Linking::Finish {
         let label = label.unwrap_or_else(bookmole::default_device_name);
         let started = if how == Linking::Remake {
-            let seen = library_seen(engine).await?;
             engine
-                .start_hosted_remake(&label, site.as_deref(), &seen)
+                .start_hosted_remake(&label, site.as_deref(), seen)
                 .await
         } else {
             engine
@@ -1915,6 +1935,26 @@ mod tests {
     fn a_library_a_newer_version_used_asks_for_an_update() {
         let said = explain(EngineError::Sync(SyncError::SchemaMismatch)).to_string();
         assert!(said.ends_with("update bookmole, then try again"), "{said}");
+    }
+
+    #[test]
+    fn a_remake_nothing_carries_on_says_how_to_start_it_again_or_drop_it() {
+        let hosted = HostedLinkStatus {
+            site: "https://site.example.test".into(),
+            server: "https://sync.example.test".into(),
+            account_page: "https://site.example.test/account".into(),
+            stage: Some(HostedLinkStage::Linked),
+            remake_waiting: true,
+        };
+        let said = hosted_lines(&hosted, 0).join("\n");
+        assert!(said.contains("`bookmole sync link --remake`"), "{said}");
+        assert!(said.contains("`bookmole sync link --abandon`"), "{said}");
+        let linked = HostedLinkStatus {
+            remake_waiting: false,
+            ..hosted
+        };
+        let said = hosted_lines(&linked, 0).join("\n");
+        assert!(!said.contains("--remake"), "{said}");
     }
 
     #[test]
