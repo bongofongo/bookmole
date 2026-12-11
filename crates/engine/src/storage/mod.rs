@@ -67,7 +67,7 @@ pub use duplicates::{
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};
-pub(crate) use highlights::{DeviceDigest, Revision};
+pub(crate) use highlights::{DeviceDigest, Revision, is_ko_time};
 pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
 pub use identifiers::{ItemCandidate, ItemIdentifier, PendingItem};

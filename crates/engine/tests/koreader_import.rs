@@ -708,13 +708,23 @@ fn middlemarch_sidecar_changed(
     changed: Option<&str>,
     highlights: &[(&str, &str, &str, &str)],
 ) -> String {
-    let changed = changed.map_or(String::new(), |c| {
-        format!(r#"["datetime_updated"] = "{c}","#)
-    });
+    let each: Vec<_> = highlights
+        .iter()
+        .map(|&(made, pos0, pos1, text)| (changed, made, pos0, pos1, text))
+        .collect();
+    middlemarch_sidecar_each(&each)
+}
+
+/// [`middlemarch_sidecar`] with each highlight `(changed, made, pos0, pos1, text)` last changed
+/// on the device at its own `changed`, or never.
+fn middlemarch_sidecar_each(highlights: &[(Option<&str>, &str, &str, &str, &str)]) -> String {
     let entries: String = highlights
         .iter()
         .enumerate()
-        .map(|(i, (made, pos0, pos1, text))| {
+        .map(|(i, (changed, made, pos0, pos1, text))| {
+            let changed = changed.map_or(String::new(), |c| {
+                format!(r#"["datetime_updated"] = "{c}","#)
+            });
             format!(
                 r#"        [{n}] = {{
             ["datetime"] = "{made}",
@@ -805,10 +815,11 @@ async fn a_highlight_whose_boundaries_moved_on_the_device_is_moved_not_doubled()
             .await
             .unwrap();
 
-        let moved = middlemarch_sidecar_changed(
-            Some(MOVED),
-            &[(MADE, moved_pos0, pos1, moved_text), other],
-        );
+        // KOReader stamps only the highlight it moved; the other keeps its version.
+        let moved = middlemarch_sidecar_each(&[
+            (Some(MOVED), MADE, moved_pos0, pos1, moved_text),
+            (Some(CHANGED), other.0, other.1, other.2, other.3),
+        ]);
         assert_eq!(
             import_twice(&storage, &sdr, &moved).await,
             [(0, 1), (0, 1)],
@@ -938,6 +949,192 @@ async fn two_sidecars_holding_two_versions_of_a_highlight_keep_the_later() {
         assert_eq!(now[0].id, held[0].id);
         assert_eq!(now[0].text, "all of us born in moral stupidity.");
         assert_eq!(now[0].annotation.as_deref(), Some("the reader's own"));
+    }
+}
+
+/// [`middlemarch_sidecar_changed`] with one highlight, its note and its drawer as given.
+fn one_version(changed: &str, pos0: &str, text: &str, note: Option<&str>, drawer: &str) -> String {
+    let note = note.map_or(String::new(), |n| format!(r#"["note"] = "{n}", "#));
+    middlemarch_sidecar_changed(
+        Some(changed),
+        &[(
+            MADE,
+            pos0,
+            r#""/body/DocFragment[8]/body/p[12]/text().57""#,
+            text,
+        )],
+    )
+    .replacen(
+        r#"["drawer"] = "lighten","#,
+        &format!(r#"{note}["drawer"] = "{drawer}","#),
+        1,
+    )
+}
+
+/// KOReader stamps a change of note, colour or style as it stamps a move. E-reader A moves a
+/// highlight's start, then writes a note on it; e-reader B, which never moved it, restyles it in
+/// between. KOReader keeps A's, the later: so does the import, whichever is imported last, and
+/// B's copy changes nothing, its place or A's note.
+#[tokio::test]
+async fn an_edit_in_place_is_a_later_version_like_a_move() {
+    let start = r#""/body/DocFragment[8]/body/p[12]/text().0""#;
+    let moved_start = r#""/body/DocFragment[8]/body/p[12]/text().7""#;
+    let born = "We are all of us born in moral stupidity.";
+    let moved = "all of us born in moral stupidity.";
+    let made = middlemarch_sidecar_changed(
+        None,
+        &[(
+            MADE,
+            start,
+            r#""/body/DocFragment[8]/body/p[12]/text().57""#,
+            born,
+        )],
+    );
+    let a_moves = one_version(MOVED, moved_start, moved, None, "lighten");
+    let a_notes = one_version(
+        "2026-03-11 10:00:00",
+        moved_start,
+        moved,
+        Some("A's note"),
+        "lighten",
+    );
+    let b_restyles = one_version("2026-03-10 10:00:00", start, born, None, "underscore");
+
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = ["A.sdr", "B.sdr"].map(|d| {
+        let sdr = tmp.path().join(d);
+        std::fs::create_dir_all(&sdr).unwrap();
+        sdr
+    });
+    assert_eq!(import_twice(&storage, &b, &made).await[1], (1, 0));
+    assert_eq!(import_twice(&storage, &a, &a_moves).await, [(0, 1), (0, 1)]);
+    assert_eq!(import_twice(&storage, &a, &a_notes).await, [(0, 1), (0, 1)]);
+    assert_eq!(
+        import_twice(&storage, &b, &b_restyles).await,
+        [(0, 0), (0, 0)],
+        "B's copy is earlier than A's note"
+    );
+    let book_id = koreader::import(&storage, &a, true).await.unwrap().imported[0].book_id;
+    let held = storage.list_highlights(book_id).await.unwrap();
+    assert_eq!(held.len(), 1, "{held:#?}");
+    assert_eq!(held[0].text, moved);
+    assert_eq!(held[0].origin_note.as_deref(), Some("A's note"));
+    assert_eq!(held[0].mark, Some(bookmole::HighlightMark::Highlight));
+}
+
+/// Two copies of a highlight in one place: a change made on one e-reader is not undone by an
+/// earlier change from the other, imported after it; a later one from the other is taken whole.
+#[tokio::test]
+async fn an_earlier_change_in_place_changes_nothing_and_a_later_one_is_taken() {
+    let start = r#""/body/DocFragment[8]/body/p[12]/text().0""#;
+    let born = "We are all of us born in moral stupidity.";
+    let storage = mem_storage().await;
+    seed_books(
+        &storage,
+        &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let sdr = tmp.path().join("Middlemarch.sdr");
+    std::fs::create_dir_all(&sdr).unwrap();
+    let made = middlemarch_sidecar_changed(
+        None,
+        &[(
+            MADE,
+            start,
+            r#""/body/DocFragment[8]/body/p[12]/text().57""#,
+            born,
+        )],
+    );
+    assert_eq!(import_twice(&storage, &sdr, &made).await[1], (1, 0));
+    let a_notes = one_version(
+        "2026-03-11 10:00:00",
+        start,
+        born,
+        Some("A's note"),
+        "lighten",
+    );
+    assert_eq!(
+        import_twice(&storage, &sdr, &a_notes).await,
+        [(0, 1), (0, 1)]
+    );
+    let b_earlier = one_version("2026-03-10 10:00:00", start, born, None, "underscore");
+    assert_eq!(
+        import_twice(&storage, &sdr, &b_earlier).await,
+        [(0, 0), (0, 0)]
+    );
+    let book_id = koreader::import(&storage, &sdr, true)
+        .await
+        .unwrap()
+        .imported[0]
+        .book_id;
+    let held = &storage.list_highlights(book_id).await.unwrap()[0];
+    assert_eq!(held.origin_note.as_deref(), Some("A's note"));
+    assert_eq!(held.mark, Some(bookmole::HighlightMark::Highlight));
+
+    let b_later = one_version("2026-03-12 10:00:00", start, born, None, "underscore");
+    assert_eq!(
+        import_twice(&storage, &sdr, &b_later).await,
+        [(0, 1), (0, 1)]
+    );
+    let held = &storage.list_highlights(book_id).await.unwrap()[0];
+    assert_eq!(held.origin_note, None);
+    assert_eq!(held.mark, Some(bookmole::HighlightMark::Underline));
+    assert_eq!(
+        import_twice(&storage, &sdr, &a_notes).await,
+        [(0, 0), (0, 0)]
+    );
+}
+
+/// A `datetime_updated` that is not a time ("~", or a number, which Lua gives as text) would
+/// compare later than every date, and a highlight holding it would take no later change. It is
+/// read as none: the highlight's version is its creation time, and a real move takes it.
+#[tokio::test]
+async fn a_version_that_is_not_a_time_holds_no_highlight_still() {
+    let start = r#""/body/DocFragment[8]/body/p[12]/text().0""#;
+    let moved_start = r#""/body/DocFragment[8]/body/p[12]/text().7""#;
+    let born = "We are all of us born in moral stupidity.";
+    let moved = "all of us born in moral stupidity.";
+    for odd in ["20270101", r#""~""#] {
+        let storage = mem_storage().await;
+        seed_books(
+            &storage,
+            &json!([{ "title": "Middlemarch", "authors": ["George Eliot"] }]),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let sdr = tmp.path().join("Middlemarch.sdr");
+        std::fs::create_dir_all(&sdr).unwrap();
+        let made = one_version("ODD", start, born, None, "lighten").replacen(r#""ODD""#, odd, 1);
+        assert_eq!(
+            parse_sidecar(&made).unwrap().unreadable_versions,
+            1,
+            "{odd}"
+        );
+        assert_eq!(import_twice(&storage, &sdr, &made).await[1], (1, 0));
+        let later = one_version(MOVED, moved_start, moved, None, "lighten");
+        assert_eq!(
+            import_twice(&storage, &sdr, &later).await,
+            [(0, 1), (0, 1)],
+            "{odd}"
+        );
+        let book_id = koreader::import(&storage, &sdr, true)
+            .await
+            .unwrap()
+            .imported[0]
+            .book_id;
+        let held = storage.list_highlights(book_id).await.unwrap();
+        assert_eq!(
+            held.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            [moved],
+            "{odd}"
+        );
     }
 }
 

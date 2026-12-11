@@ -11,7 +11,7 @@ use crate::flashcards::single_word;
 use crate::highlight_origin::HighlightMark;
 use crate::matching::{Prepared, Query};
 use crate::storage::{
-    DeviceNews, LinkedBy, NewHighlight, Revision, Source, Storage, ko_datetime_to_unix,
+    DeviceNews, LinkedBy, NewHighlight, Revision, Source, Storage, is_ko_time, ko_datetime_to_unix,
 };
 
 /// Instructions a sidecar chunk may run before it is killed. Kept low so a hostile
@@ -43,6 +43,9 @@ pub struct KoSidecar {
     /// KOReader writes one (see `page_point`), which cannot be stored. A count so a
     /// 300-highlight PDF yields one diagnostic per file, not 300.
     pub unsupported_anchors: usize,
+    /// Count of highlights whose `datetime_updated` is there but not a time as KOReader writes
+    /// one ([`is_ko_time`]), read as none: a highlight with no version but its creation time.
+    pub unreadable_versions: usize,
 }
 
 /// KOReader's per-book reading status. `Other` carries unknown values through so a new
@@ -166,6 +169,7 @@ pub fn parse_sidecar(src: &str) -> Result<KoSidecar> {
         sidecar.highlights = parsed.highlights;
         sidecar.marks = parsed.marks;
         sidecar.unsupported_anchors = parsed.unsupported_anchors;
+        sidecar.unreadable_versions = parsed.unreadable_versions;
     } else if let Some(highlight) = get_table(&root, "highlight") {
         let notes_by_datetime = get_table(&root, "bookmarks")
             .map(|b| bookmark_notes(&b))
@@ -174,6 +178,7 @@ pub fn parse_sidecar(src: &str) -> Result<KoSidecar> {
         sidecar.highlights = parsed.highlights;
         sidecar.marks = parsed.marks;
         sidecar.unsupported_anchors = parsed.unsupported_anchors;
+        sidecar.unreadable_versions = parsed.unreadable_versions;
     }
     Ok(sidecar)
 }
@@ -333,9 +338,32 @@ fn mark_of_drawer(drawer: &str) -> Option<HighlightMark> {
 }
 
 enum Entry {
-    Highlight(Box<NewHighlight>, Option<HighlightMark>),
+    Highlight(Box<NewHighlight>, Option<HighlightMark>, Version),
     NotAHighlight,
     UnsupportedAnchor,
+}
+
+/// What an entry's `datetime_updated` was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Absent,
+    Read,
+    /// There, but not a time as KOReader writes one: "~", a number (which Lua gives as text and
+    /// which compares later than every date), a table. Read as none, so it cannot hold a
+    /// highlight still against every later change.
+    Unreadable,
+}
+
+/// An entry's `datetime_updated`, where it is a time as KOReader writes one.
+fn version_of(item: &Table) -> (Option<String>, Version) {
+    match item.get::<Value>("datetime_updated") {
+        Ok(Value::Nil) => (None, Version::Absent),
+        Ok(Value::String(s)) => match s.to_str() {
+            Ok(t) if is_ko_time(&t) => (Some(t.to_string()), Version::Read),
+            _ => (None, Version::Unreadable),
+        },
+        _ => (None, Version::Unreadable),
+    }
 }
 
 fn entry_to_highlight(item: &Table, page: Option<i64>) -> Entry {
@@ -353,6 +381,7 @@ fn entry_to_highlight(item: &Table, page: Option<i64>) -> Entry {
         Anchor::Unsupported => return Entry::UnsupportedAnchor,
     };
     let mark = get_str(item, "drawer").and_then(|d| mark_of_drawer(&d));
+    let (ko_datetime_updated, version) = version_of(item);
     let highlight = NewHighlight {
         text,
         chapter: get_str(item, "chapter"),
@@ -360,12 +389,12 @@ fn entry_to_highlight(item: &Table, page: Option<i64>) -> Entry {
         pos0: Some(pos0),
         pos1,
         ko_datetime: get_str(item, "datetime"),
-        ko_datetime_updated: get_str(item, "datetime_updated"),
+        ko_datetime_updated,
         color: get_str(item, "color").or_else(|| get_str(item, "drawer")),
         note: get_str(item, "note"),
         source: "koreader".to_string(),
     };
-    Entry::Highlight(Box::new(highlight), mark)
+    Entry::Highlight(Box::new(highlight), mark, version)
 }
 
 /// The creation times only one of `highlights` was made at. Of those, a highlight not kept
@@ -401,12 +430,16 @@ struct Parsed {
     highlights: Vec<NewHighlight>,
     marks: HashMap<String, HighlightMark>,
     unsupported_anchors: usize,
+    unreadable_versions: usize,
 }
 
 impl Parsed {
-    fn mark(&mut self, h: &NewHighlight, mark: Option<HighlightMark>) {
+    fn take(&mut self, h: &NewHighlight, mark: Option<HighlightMark>, version: Version) {
         if let Some(mark) = mark {
             self.marks.insert(h.identity_hash(), mark);
+        }
+        if version == Version::Unreadable {
+            self.unreadable_versions += 1;
         }
     }
 }
@@ -420,8 +453,8 @@ fn parse_annotations(annotations: &Table) -> Result<Parsed> {
         let (idx, item) =
             pair.map_err(|e| EngineError::Sidecar(format!("annotation entry: {e}")))?;
         match entry_to_highlight(&item, None) {
-            Entry::Highlight(h, mark) => {
-                parsed.mark(&h, mark);
+            Entry::Highlight(h, mark, version) => {
+                parsed.take(&h, mark, version);
                 indexed.push((idx, *h));
             }
             Entry::UnsupportedAnchor => parsed.unsupported_anchors += 1,
@@ -443,13 +476,13 @@ fn parse_legacy(highlight: &Table, notes_by_datetime: &HashMap<String, String>) 
             let (_, item) =
                 item.map_err(|e| EngineError::Sidecar(format!("highlight item: {e}")))?;
             match entry_to_highlight(&item, Some(page)) {
-                Entry::Highlight(mut h, mark) => {
+                Entry::Highlight(mut h, mark, version) => {
                     if h.note.is_none()
                         && let Some(dt) = &h.ko_datetime
                     {
                         h.note = notes_by_datetime.get(dt).cloned();
                     }
-                    parsed.mark(&h, mark);
+                    parsed.take(&h, mark, version);
                     out.push(*h);
                 }
                 Entry::UnsupportedAnchor => parsed.unsupported_anchors += 1,
@@ -818,9 +851,7 @@ async fn count_dry_run(
 ) -> Result<()> {
     if storage.highlight_exists(book_id, h).await? {
         // A dry run must count a device edit as updated, or it disagrees with the import.
-        if storage.device_fields_differ(book_id, h).await?
-            || storage.device_mark_differs(book_id, h, mark).await?
-        {
+        if storage.device_copy_changes(book_id, h, mark).await? {
             stats.updated += 1;
         } else {
             stats.skipped += 1;
@@ -850,7 +881,7 @@ async fn write_highlight(
     copy_id: Option<i64>,
     stats: &mut BookImportStats,
 ) -> Result<()> {
-    match revision {
+    let revision = match revision {
         Revision::Later(_) if storage.move_device_highlight(book_id, h).await?.is_some() => {
             if let Some(copy_id) = copy_id {
                 storage.stamp_highlight_copy(book_id, h, copy_id).await?;
@@ -860,12 +891,17 @@ async fn write_highlight(
             stats.updated += 1;
             return Ok(());
         }
-        // A copy of the highlight from before a later move: what it says is out of date.
-        Revision::Earlier => {
-            stats.skipped += 1;
-            return Ok(());
-        }
-        _ => {}
+        // Something wrote the highlight after its revision was asked (a sync, another import):
+        // it is judged as it stands now, and never added beside the version that moved it.
+        Revision::Later(_) => storage.device_revision(book_id, h).await?,
+        other => other,
+    };
+    // A copy of the highlight from before a later move: what it says is out of date. One still
+    // later after its move found nothing to move was written twice meanwhile, and is left to
+    // the next import.
+    if revision != Revision::Unrelated {
+        stats.skipped += 1;
+        return Ok(());
     }
     match storage.insert_highlight_in(book_id, h, copy_id).await? {
         None => {
@@ -939,6 +975,13 @@ async fn import_into(
             sidecar_path.to_path_buf(),
             sc.unsupported_anchors,
         ));
+    }
+    if sc.unreadable_versions > 0 {
+        tracing::warn!(
+            path = %sidecar_path.display(),
+            entries = sc.unreadable_versions,
+            "sidecar highlights whose datetime_updated is not a time; read as unchanged since made"
+        );
     }
 
     let mut stats = BookImportStats {
@@ -2630,5 +2673,129 @@ return {
             1,
             "expected exactly the one real sidecar, got {found:?}"
         );
+    }
+
+    /// A later version of a highlight lands (a sync, another import) between the import asking
+    /// how its sidecar's copy stands and writing it: the copy, now earlier, is skipped, not added
+    /// beside the version that replaced it.
+    #[tokio::test]
+    async fn a_later_version_landing_mid_import_is_not_added_beside_it() {
+        let s = Storage::open("sqlite::memory:").await.unwrap();
+        let book = s
+            .upsert_book(
+                &crate::Book {
+                    title: Some("Middlemarch".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let version = |text: &str, pos0: &str, changed: Option<&str>| NewHighlight {
+            text: text.into(),
+            chapter: None,
+            page: None,
+            pos0: Some(pos0.into()),
+            pos1: None,
+            ko_datetime: Some("2026-03-01 10:00:00".into()),
+            ko_datetime_updated: changed.map(Into::into),
+            color: None,
+            note: None,
+            source: "koreader".into(),
+        };
+        let first = version("We are all of us born", "/body/p[3]/text().0", None);
+        s.insert_highlight(book, &first).await.unwrap().unwrap();
+        let moved = version(
+            "all of us born",
+            "/body/p[3]/text().7",
+            Some("2026-03-05 10:00:00"),
+        );
+        let alone = made_alone(std::slice::from_ref(&moved));
+        let revision = revision_of(&s, book, &moved, &alone).await.unwrap();
+        assert!(matches!(revision, Revision::Later(_)));
+
+        let meanwhile = version(
+            "of us born",
+            "/body/p[3]/text().11",
+            Some("2026-03-09 10:00:00"),
+        );
+        assert!(
+            s.move_device_highlight(book, &meanwhile)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let mut stats = BookImportStats {
+            book_id: book,
+            book_title: String::new(),
+            inserted: 0,
+            updated: 0,
+            skipped: 0,
+            flashcards: 0,
+            matched_by: MatchMethod::Md5,
+            percent_finished: None,
+            status: None,
+            rating: None,
+        };
+        write_highlight(&s, book, &moved, None, revision, None, &mut stats)
+            .await
+            .unwrap();
+        assert_eq!((stats.inserted, stats.updated, stats.skipped), (0, 0, 1));
+        let held: Vec<String> = sqlx::query_scalar("SELECT text FROM highlights")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(held, ["of us born"]);
+    }
+
+    /// Only a time as KOReader writes one is a highlight's version; anything else in its place is
+    /// read as none and counted, and the highlight is read all the same.
+    #[test]
+    fn a_version_that_is_not_a_time_is_read_as_none_and_counted() {
+        let entry = |n: usize, changed: &str| {
+            format!(
+                r#"[{n}] = {{ ["datetime"] = "2026-01-05 21:14:0{n}", {changed}
+                    ["pos0"] = "/body/p[{n}]/text().0", ["pos1"] = "/body/p[{n}]/text().9",
+                    ["text"] = "passage {n}" }},"#
+            )
+        };
+        let changed = [
+            r#"["datetime_updated"] = "2026-03-09 08:00:00","#,
+            "",
+            r#"["datetime_updated"] = "~","#,
+            r#"["datetime_updated"] = 20270101,"#,
+            r#"["datetime_updated"] = { 1 },"#,
+            r#"["datetime_updated"] = "2026-3-9 8:00:00","#,
+            r#"["datetime_updated"] = "2026-03-09 08:00:00 ","#,
+            r#"["datetime_updated"] = "","#,
+        ];
+        let entries: String = changed
+            .iter()
+            .enumerate()
+            .map(|(i, c)| entry(i + 1, c))
+            .collect();
+        let sc = parse_sidecar(&format!(
+            r#"return {{ ["annotations"] = {{ {entries} }} }}"#
+        ))
+        .unwrap();
+        let versions: Vec<Option<&str>> = sc
+            .highlights
+            .iter()
+            .map(|h| h.ko_datetime_updated.as_deref())
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                Some("2026-03-09 08:00:00"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+        assert_eq!(sc.unreadable_versions, 6);
     }
 }
