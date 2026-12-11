@@ -1162,38 +1162,51 @@ pub(super) async fn isbn_holder_in(
     if exact.is_some() {
         return Ok(exact);
     }
-    let [spelt, other] = isbn_forms(isbn);
-    Ok(sqlx::query_scalar(&format!(
-        "SELECT id FROM books WHERE ({} IN (?1, ?3) OR {} IN (?1, ?3)) AND id IS NOT ?2
-          ORDER BY id LIMIT 1",
-        isbn_spelling_sql("isbn_10"),
-        isbn_spelling_sql("isbn_13")
-    ))
-    .bind(spelt)
-    .bind(except)
-    .bind(other)
-    .fetch_optional(&mut *conn)
-    .await?)
+    let holders = books_spelling_isbn(&mut *conn, &isbn_forms(isbn), false).await?;
+    Ok(holders
+        .into_iter()
+        .map(|h| h.0)
+        .find(|&id| Some(id) != except))
 }
 
 /// A book holding an ISBN, as `(id, isbn_10, isbn_13)`.
-type Holder = (i64, Option<String>, Option<String>);
+pub(super) type Holder = (i64, Option<String>, Option<String>);
+
+/// SQL: `(id, isbn_10, isbn_13)` of each book holding, in either column, an ISBN spelt
+/// ([`isbn_spelling_sql`]) as one of the JSON array `?1`, ascending by id; with `live`, only
+/// books in the library. Each column is read through its index of spellings (migration 0056),
+/// whose expression is the one [`isbn_spelling_sql`] writes: a lookup, not a pass over `books`.
+pub(super) fn spelt_holders_sql(live: bool) -> String {
+    let live = if live { " AND removed_at IS NULL" } else { "" };
+    let arm = |col: &str| {
+        format!(
+            "SELECT id, isbn_10, isbn_13 FROM books
+              WHERE {col} IS NOT NULL{live}
+                AND {} IN (SELECT value FROM json_each(?1))",
+            isbn_spelling_sql(col)
+        )
+    };
+    format!("{} UNION {} ORDER BY id", arm("isbn_10"), arm("isbn_13"))
+}
+
+/// The books holding, in either column, an ISBN spelt as one of `spellings`
+/// ([`spelt_holders_sql`]).
+pub(super) async fn books_spelling_isbn(
+    conn: &mut SqliteConnection,
+    spellings: &[String],
+    live: bool,
+) -> Result<Vec<Holder>> {
+    Ok(sqlx::query_as(&spelt_holders_sql(live))
+        .bind(serde_json::to_string(spellings)?)
+        .fetch_all(&mut *conn)
+        .await?)
+}
 
 /// Every book holding one of `isbns` in either column, however spelt there and in either form,
 /// in the library or not.
 async fn isbn_holders_in(conn: &mut SqliteConnection, isbns: &[String]) -> Result<Vec<Holder>> {
     let spellings: Vec<String> = isbns.iter().flat_map(|i| isbn_forms(i)).collect();
-    Ok(sqlx::query_as(&format!(
-        "SELECT id, isbn_10, isbn_13 FROM books
-          WHERE {} IN (SELECT value FROM json_each(?1))
-             OR {} IN (SELECT value FROM json_each(?1))
-          ORDER BY id",
-        isbn_spelling_sql("isbn_10"),
-        isbn_spelling_sql("isbn_13")
-    ))
-    .bind(serde_json::to_string(&spellings)?)
-    .fetch_all(&mut *conn)
-    .await?)
+    books_spelling_isbn(conn, &spellings, false).await
 }
 
 /// `book` made ready for the upsert's conflict on one ISBN column to find the book holding one of
@@ -2735,6 +2748,58 @@ mod tests {
         for isbn in ["9781900000178", "1900000172", "urn:isbn:978-1900000178"] {
             let found = s.find_book_by_isbn(isbn).await.unwrap();
             assert_eq!(found.and_then(|b| b.id), Some(id), "{isbn}");
+        }
+    }
+
+    /// Each index of ISBN spellings is on the expression [`isbn_spelling_sql`] writes for its
+    /// column, the one the lookups name, so SQLite can use it: a change to the function that the
+    /// migration does not follow is caught here.
+    #[tokio::test]
+    async fn the_indexes_of_isbn_spellings_are_on_the_expression_the_lookups_name() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let squeeze = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        for col in ["isbn_10", "isbn_13"] {
+            let name = format!("idx_books_{col}_spelt");
+            let sql: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            )
+            .bind(&name)
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                squeeze(&sql),
+                squeeze(&format!(
+                    "CREATE INDEX {name} ON books({}) WHERE {col} IS NOT NULL",
+                    isbn_spelling_sql(col)
+                ))
+            );
+        }
+    }
+
+    /// The books holding an ISBN, as a save and a join ask for them, are found through the
+    /// indexes of spellings and never by reading every book.
+    #[tokio::test]
+    async fn isbn_holders_are_looked_up_through_the_indexes_of_spellings() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        for live in [false, true] {
+            let plan: Vec<String> =
+                sqlx::query(&format!("EXPLAIN QUERY PLAN {}", spelt_holders_sql(live)))
+                    .bind("[\"9781900000178\"]")
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.try_get::<String, _>("detail").unwrap())
+                    .collect();
+            let plan = plan.join("\n");
+            for index in ["idx_books_isbn_10_spelt", "idx_books_isbn_13_spelt"] {
+                assert!(
+                    plan.contains(&format!("SEARCH books USING INDEX {index}")),
+                    "live: {live}\n{plan}"
+                );
+            }
+            assert!(!plan.contains("SCAN books"), "live: {live}\n{plan}");
         }
     }
 

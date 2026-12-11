@@ -25,6 +25,9 @@ pub(crate) const MOST_TRIES: usize = 256;
 /// Most pairs one pass tries in one group, so a group of many books that keep failing cannot
 /// use up the pass; the books of such a group past this many are not reached.
 pub(crate) const MOST_TRIES_PER_GROUP: usize = 16;
+/// Most groups one pass passes over, unjoined and untried: a group whose books carry
+/// different ISBNs, or whose titles disagree. The next pass goes on after the last of them.
+pub(crate) const MOST_PASSED_OVER: usize = 1024;
 /// Shared identifiers read at once while a pass looks for pairs to join.
 const PAGE: usize = 256;
 
@@ -53,9 +56,11 @@ type Key = (String, String);
 
 /// Joins, in the caller's transaction, each pair of books in the library sharing a joining
 /// identifier; with `only`, just the identifiers that book holds. Groups that cannot be joined
-/// are passed over without counting towards [`MOST_TRIES`], so they never hide one that can.
-/// A whole-library pass starts after the identifier the last one stopped at and wraps round
-/// once, so pairs tried and refused take their turn with the rest.
+/// are passed over without counting towards [`MOST_TRIES`], so they never hide one that can,
+/// up to [`MOST_PASSED_OVER`] of them. A whole-library pass starts after the identifier the
+/// last one stopped at and wraps round once, so pairs tried and refused take their turn with
+/// the rest. The ISBNs of every book are read once for a whole-library pass and never for
+/// `only`'s, whose own are looked up.
 pub(crate) async fn join(
     conn: &mut SqliteConnection,
     only: Option<i64>,
@@ -64,8 +69,13 @@ pub(crate) async fn join(
     let mut pass = Pass {
         done: Joined::default(),
         tries: 0,
+        passed: 0,
         survivors: None,
         on_error,
+    };
+    let isbns = match only {
+        Some(book) => identifiers::isbns_shared_by(&mut *conn, book).await?,
+        None => identifiers::shared_isbns(&mut *conn).await?,
     };
     let start = match only {
         Some(_) => None,
@@ -77,7 +87,7 @@ pub(crate) async fn join(
     let mut stopped_at: Option<Key> = None;
     'pages: loop {
         let from = after.as_ref().map(|(s, v)| (s.as_str(), v.as_str()));
-        let page = identifiers::shared(&mut *conn, only, from, PAGE).await?;
+        let page = identifiers::shared(&mut *conn, only, from, PAGE, &isbns).await?;
         let more = page.len() == PAGE;
         after = page.last().map(|l| (l.scheme.clone(), l.value.clone()));
         for listed in page {
@@ -111,6 +121,8 @@ pub(crate) async fn join(
 struct Pass {
     done: Joined,
     tries: usize,
+    /// Groups passed over ([`MOST_PASSED_OVER`]).
+    passed: usize,
     survivors: Option<Survivors>,
     on_error: OnError,
 }
@@ -119,8 +131,12 @@ impl Pass {
     /// Joins the books sharing `listed`'s identifier where they may be joined. False when the
     /// pass reached a cap before finishing the group.
     async fn group(&mut self, conn: &mut SqliteConnection, listed: &Shared) -> Result<bool> {
+        if self.passed >= MOST_PASSED_OVER {
+            return Ok(false);
+        }
         // ISBNs are only ever added by a join, so a group in conflict stays in conflict.
         if listed.isbns_conflict() {
+            self.passed += 1;
             return Ok(true);
         }
         // Read again: a join earlier in this pass may have moved or merged its books.
@@ -129,6 +145,7 @@ impl Pass {
             || group.isbns_conflict()
             || super::books::user_values_differ(conn, &group.books).await?
         {
+            self.passed += 1;
             return Ok(true);
         }
         if self.survivors.is_none() {
@@ -137,7 +154,7 @@ impl Pass {
         let Some(survivors) = &self.survivors else {
             return Ok(true);
         };
-        let members = members(conn, survivors, &listed.scheme, &listed.value).await?;
+        let members = members(conn, survivors, &group).await?;
         let mut tried = 0;
         for item in plan(&members, reader_titles_agree) {
             for (keep, other) in item {
@@ -160,6 +177,9 @@ impl Pass {
                 self.done.orphaned_covers.extend(report.orphaned_cover);
             }
         }
+        if tried == 0 {
+            self.passed += 1;
+        }
         Ok(true)
     }
 }
@@ -171,22 +191,21 @@ struct Member {
     title: Option<String>,
 }
 
-/// The live books holding the identifier by a source that joins, in the order survivors are
-/// chosen: the first of any two remains.
+/// The live books holding `group`'s identifier by a source that joins, `group` as [`holders`]
+/// read it, in the order survivors are chosen: the first of any two remains.
 async fn members(
     conn: &mut SqliteConnection,
     survivors: &Survivors,
-    scheme: &str,
-    value: &str,
+    group: &Shared,
 ) -> Result<Vec<Member>> {
+    let (scheme, value) = (&group.scheme, &group.value);
     // Books sharing an ISBN are one item only where their titles agree, whoever gave it.
     let rows: Vec<(i64, bool, Option<String>)> = if scheme == identifiers::ISBN {
-        let books = holders(conn, scheme, value).await?.books;
         sqlx::query_as(
             "SELECT id, 0, title FROM books WHERE id IN (SELECT value FROM json_each(?))
               ORDER BY id",
         )
-        .bind(serde_json::to_string(&books)?)
+        .bind(serde_json::to_string(&group.books)?)
         .fetch_all(&mut *conn)
         .await?
     } else {
@@ -353,13 +372,7 @@ async fn set_cursor(conn: &mut SqliteConnection, at: Option<Key>) -> Result<()> 
 /// The live books holding one identifier by a source that joins, as they stand now.
 async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Result<Shared> {
     if scheme == identifiers::ISBN {
-        let held = identifiers::shared_isbns(&mut *conn, None, Some(value)).await?;
-        return Ok(held.into_iter().next().unwrap_or_else(|| Shared {
-            scheme: scheme.to_owned(),
-            value: value.to_owned(),
-            books: Vec::new(),
-            isbns: Vec::new(),
-        }));
+        return identifiers::isbn_key_holders(&mut *conn, value).await;
     }
     let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT b.id, b.isbn_10, b.isbn_13 FROM item_identifiers i
@@ -996,29 +1009,7 @@ mod tests {
     async fn groups_that_cannot_be_joined_never_hide_one_that_can() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
         let unjoinable = PAGE.max(MOST_TRIES) + 40;
-        let mut tx = s.pool().begin().await.unwrap();
-        for n in 0..unjoinable {
-            for side in ["a", "b"] {
-                let id: i64 = sqlx::query_scalar(
-                    "INSERT INTO books (title, isbn_13, created_at, last_modified)
-                     VALUES (?1, ?1, 0, 0) RETURNING id",
-                )
-                .bind(format!("{side}{n:05}"))
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-                sqlx::query(
-                    "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
-                     VALUES (?, 'doi', ?, 'crossref', 0)",
-                )
-                .bind(id)
-                .bind(format!("10.5555/a{n:05}"))
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-        }
-        tx.commit().await.unwrap();
+        unjoinable_pairs(&s, unjoinable, true).await;
         let keep = paper(&s, "Middlemarch", None, "10.5555/z").await;
         paper(&s, "Middlemarch, again", None, "10.5555/z").await;
         let joined = pass(&s).await;
@@ -1028,6 +1019,148 @@ mod tests {
             scalar(&s, "SELECT count(*) FROM books").await,
             i64::try_from(2 * unjoinable + 1).unwrap()
         );
+    }
+
+    /// `pairs` pairs of books sharing a DOI that are never joined, the DOIs ordered by `n`: with
+    /// `isbns`, a provider's DOI on books whose ISBNs differ; else the reader's on books whose
+    /// titles disagree.
+    async fn unjoinable_pairs(s: &Storage, pairs: usize, isbns: bool) {
+        let (prefix, isbn, source) = if isbns {
+            ("a", "?1", "crossref")
+        } else {
+            ("t", "NULL", "user")
+        };
+        let mut tx = s.pool().begin().await.unwrap();
+        for n in 0..pairs {
+            for side in ["a", "b"] {
+                let id: i64 = sqlx::query_scalar(&format!(
+                    "INSERT INTO books (title, isbn_13, created_at, last_modified)
+                     VALUES (?1, {isbn}, 0, 0) RETURNING id"
+                ))
+                .bind(format!("{side}{n:05}"))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+                     VALUES (?, 'doi', ?, ?, 0)",
+                )
+                .bind(id)
+                .bind(format!("10.5555/{prefix}{n:05}"))
+                .bind(source)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+    }
+
+    /// A pass passes over at most [`MOST_PASSED_OVER`] groups that can never be joined, whether
+    /// their books carry different ISBNs or their titles disagree, and the next pass goes on
+    /// after the last of them, to the group that can.
+    #[tokio::test]
+    async fn a_pass_passes_over_so_many_groups_and_the_next_goes_on_after_them() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let half = MOST_PASSED_OVER / 2 + 5;
+        unjoinable_pairs(&s, half, true).await;
+        unjoinable_pairs(&s, half, false).await;
+        let keep = paper(&s, "Middlemarch", None, "10.5555/z").await;
+        paper(&s, "Middlemarch, again", None, "10.5555/z").await;
+        assert_eq!(pass(&s).await.joined, 0);
+        let joined = pass(&s).await;
+        assert_eq!(joined.joined, 1);
+        assert!(joined.remains.contains(&keep));
+    }
+
+    /// A pass over a library of many books with ISBNs reads every book's ISBNs once, however many
+    /// groups it passes over and pages it reads; linking books one at a time reads them never,
+    /// each book's own ISBNs looked up.
+    #[tokio::test]
+    async fn every_books_isbns_are_read_once_a_pass_and_never_for_a_link() {
+        let s = synced().await;
+        let isbn = |n: usize| {
+            let twelve = format!("978{n:09}");
+            let sum: u32 = twelve
+                .chars()
+                .enumerate()
+                .map(|(i, c)| c.to_digit(10).unwrap() * if i % 2 == 0 { 1 } else { 3 })
+                .sum();
+            format!("{twelve}{}", (10 - sum % 10) % 10)
+        };
+        // 5,000 books with ISBNs. The first 100 are 50 pairs holding one ISBN, a form each,
+        // whose titles disagree; the next 600 are 300 pairs sharing a DOI whose ISBNs differ:
+        // more groups than a page, none of which can be joined.
+        let mut ids = Vec::new();
+        let mut tx = s.pool().begin().await.unwrap();
+        for n in 0..5000 {
+            let (title, isbn_10, isbn_13) = if n < 100 {
+                let thirteen = isbn(n / 2);
+                if n % 2 == 0 {
+                    (format!("Middlemarch {n}"), None, Some(thirteen))
+                } else {
+                    let ten = super::super::book_search::isbn13_to_10(&thirteen);
+                    (format!("Romola {n}"), ten, None)
+                }
+            } else {
+                (format!("Felix Holt {n}"), None, Some(isbn(n)))
+            };
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO books (title, isbn_10, isbn_13, created_at, last_modified)
+                 VALUES (?, ?, ?, 0, 0) RETURNING id",
+            )
+            .bind(title)
+            .bind(isbn_10)
+            .bind(isbn_13)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        for (n, &id) in ids[100..700].iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at)
+                 VALUES (?, 'doi', ?, 'crossref', 0)",
+            )
+            .bind(id)
+            .bind(format!("10.5555/pair.{:03}", n / 2))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let scans = || identifiers::ISBN_SCANS.with(std::cell::Cell::get);
+
+        let mut conn = s.pool().acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let shared = identifiers::shared(&mut tx, None, None, usize::MAX, &[])
+            .await
+            .unwrap()
+            .len()
+            + identifiers::shared_isbns(&mut tx).await.unwrap().len();
+        assert_eq!(shared, 350, "more groups than a page");
+        assert!(shared > PAGE);
+        let before_pass = scans();
+        let joined = join(&mut tx, None, OnError::Stop).await.unwrap();
+        tx.commit().await.unwrap();
+        drop(conn);
+        assert_eq!(joined.joined, 0);
+        assert_eq!(
+            scans() - before_pass,
+            1,
+            "one read of every book's ISBNs for a pass"
+        );
+
+        let before_links = scans();
+        for (n, &id) in ids[..500].iter().enumerate() {
+            let linked = s
+                .link_and_join(id, "doi", &format!("10.5555/bulk.{n:03}"), Source::Crossref)
+                .await
+                .unwrap();
+            assert_eq!(linked.joined, 0);
+        }
+        assert_eq!(scans(), before_links, "no link reads every book's ISBNs");
+        assert_eq!(scalar(&s, "SELECT count(*) FROM books").await, 5000);
     }
 
     /// A fold that fails for another reason than a refusal stops a link, which then leaves
