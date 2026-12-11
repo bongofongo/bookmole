@@ -859,6 +859,11 @@ impl Engine {
             if patience == Patience::NoWait && off > IMPATIENT_WAIT {
                 return (Asked::Unanswered, Vec::new());
             }
+            // A turn within the budget is waited for before the budget starts, so the answer has
+            // all of it; one further off is not waited for ([`Engine::ask_identifier`]).
+            if patience == Patience::Wait && !off.is_zero() && off <= search::PROVIDER_TIMEOUT {
+                tokio::time::sleep(off).await;
+            }
             let call = async {
                 match &arxiv {
                     Some(id) => p.by_arxiv(id).await,
