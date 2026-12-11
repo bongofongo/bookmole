@@ -170,9 +170,11 @@ impl Storage {
         let book_id = if joined.remains.contains(&id) || joined.remains.is_empty() {
             id
         } else {
-            survivor_of(&mut tx, record.identifiers)
-                .await?
-                .unwrap_or(id)
+            match survivor_of(&mut tx, record.identifiers).await? {
+                Some(survivor) => survivor,
+                // Joined by an ISBN alone.
+                None => isbn_holder(&mut tx, record.book).await?.unwrap_or(id),
+            }
         };
         tx.commit().await?;
         Ok(RecordWritten {
@@ -181,5 +183,58 @@ impl Storage {
             joined,
             skipped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of an ISBN two books hold, one form each, joins them where their titles agree,
+    /// and names the book that remains, though the record has no other identifier to find it by.
+    #[tokio::test]
+    async fn a_record_joined_by_its_isbn_alone_names_the_book_that_remains() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let middlemarch = |isbn_10: Option<&str>| Book {
+            title: Some("Middlemarch".into()),
+            isbn_10: isbn_10.map(Into::into),
+            ..Default::default()
+        };
+        s.upsert_book(&middlemarch(Some("0141439548")), None)
+            .await
+            .unwrap();
+        let newer = s.upsert_book(&middlemarch(None), None).await.unwrap();
+        sqlx::query("UPDATE books SET isbn_13 = '9780141439549' WHERE id = ?")
+            .bind(newer)
+            .execute(s.pool())
+            .await
+            .unwrap();
+        let record = Book {
+            isbn_13: Some("9780141439549".into()),
+            publisher: Some("Penguin".into()),
+            ..middlemarch(Some("0141439548"))
+        };
+        let written = s
+            .write_item_record(
+                RecordWrite {
+                    book: &record,
+                    claims: &[],
+                    fields: &[],
+                    identifiers: &[],
+                    related: &[],
+                    source: Source::OpenLibrary,
+                    related_source: "",
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.joined.joined, 1);
+        let books: Vec<i64> = sqlx::query_scalar("SELECT id FROM books")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(books, [written.book_id]);
     }
 }

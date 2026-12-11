@@ -317,10 +317,25 @@ fn merge_facts(into: &mut WorkFacts, from: WorkFacts) {
 }
 
 pub fn normalize(s: &str) -> String {
+    words_of(s, char::is_alphanumeric)
+}
+
+/// [`normalize`] with a combining mark kept in the word it is on, where `normalize` makes it a
+/// space: in many scripts a mark ending a word makes another word (Japanese かぎ/かき, Tamil
+/// பல்/பல, Thai ไก่/ไก), so titles compared as works keep it.
+pub(crate) fn normalize_keeping_marks(s: &str) -> String {
+    words_of(s, |c| {
+        c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+    })
+}
+
+/// `s` lowercased, as the words made of the characters `keep` takes, the first dropped where it
+/// is an article.
+fn words_of(s: &str, keep: impl Fn(char) -> bool) -> String {
     let lowered = s.to_lowercase();
     let cleaned: String = lowered
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if keep(c) { c } else { ' ' })
         .collect();
     let mut words: Vec<&str> = cleaned.split_whitespace().collect();
     if words.first().is_some_and(|w| is_article(w)) {

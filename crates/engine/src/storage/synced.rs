@@ -144,6 +144,16 @@ fn watch_arrivals() -> Vec<String> {
             old.join(", ")
         ));
     }
+    // A book given another ISBN may now share it with another: recorded with its ISBNs before.
+    sql.push(format!(
+        "CREATE TEMP TRIGGER IF NOT EXISTS bookmole_{ISBN_GIVEN}_changed
+         AFTER UPDATE OF isbn_10, isbn_13 ON main.books
+         WHEN old.isbn_10 IS NOT new.isbn_10 OR old.isbn_13 IS NOT new.isbn_13
+         BEGIN
+            INSERT OR IGNORE INTO bookmole_arrived
+                VALUES ('{ISBN_GIVEN}', new.id, 0, old.isbn_10, old.isbn_13, NULL);
+         END"
+    ));
     // A book given an identifier may now share it with another: recorded by the row's rowid.
     for (name, event) in [("arrived", "INSERT"), ("changed", "UPDATE OF book_id")] {
         sql.push(format!(
@@ -160,6 +170,10 @@ fn watch_arrivals() -> Vec<String> {
 
 /// What [`watch_arrivals`] records an identifier given to a book under, by its row's rowid.
 pub(super) const IDENTIFIED: &str = "item_identifiers";
+
+/// What [`watch_arrivals`] records a book whose ISBNs changed under, with its ISBNs before as
+/// its first two keys.
+pub(super) const ISBN_GIVEN: &str = "books_isbn";
 
 /// The paths of notes the apply removed or moved, as [`watch_covers`] recorded them.
 async fn paths_before(conn: &mut SqliteConnection) -> Result<Vec<String>> {
@@ -209,7 +223,7 @@ async fn arrived(conn: &mut SqliteConnection) -> Result<Arrived> {
     for table in duplicates::KEYS
         .iter()
         .map(|(table, _, _)| *table)
-        .chain([IDENTIFIED])
+        .chain([IDENTIFIED, ISBN_GIVEN])
     {
         for change in ["arrived", "changed"] {
             sqlx::query(&format!(

@@ -269,8 +269,8 @@ pub(crate) fn isbns_labelled_in(text: &str) -> Vec<String> {
 /// A title before its subtitle's colon, where it has one.
 fn main_title(title: &str) -> Option<String> {
     let (main, subtitle) = title.split_once(':')?;
-    let main = search::normalize(main);
-    (!main.is_empty() && !search::normalize(subtitle).is_empty()).then_some(main)
+    let main = search::normalize_keeping_marks(main);
+    (!main.is_empty() && !search::normalize_keeping_marks(subtitle).is_empty()).then_some(main)
 }
 
 /// Words that make a title another work about the one it names (a reply to it, a correction of
@@ -511,7 +511,10 @@ pub(crate) fn numbers_differ(a: &BTreeSet<u32>, b: &BTreeSet<u32>) -> bool {
 pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     let (a, b) = (&without_marks(a), &without_marks(b));
     let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
-    let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
+    let (whole_a, whole_b) = (
+        search::normalize_keeping_marks(a),
+        search::normalize_keeping_marks(b),
+    );
     if whole_a.is_empty()
         || whole_b.is_empty()
         || answers_differ(a, b)
@@ -555,8 +558,8 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
 /// `title` in compatibility form with the diacritics on its Latin letters dropped, so that two
 /// titles differing only in Unicode form or in those read alike ("Café", "Cafe\u{301}", "Cafe";
 /// Vietnamese tones). A mark on any other letter stays: in other scripts it makes another word
-/// (Japanese ガラス/カラス, Russian Война/Воина, Hindi कमला/कमल). `search::normalize` is left as
-/// it is: what it gives is kept.
+/// (Japanese ガラス/カラス, Russian Война/Воина, Hindi कमला/कमल). Composed again, so that a letter
+/// and its marks, or a Hangul syllable, are weighed as the one letter they are read as.
 fn without_marks(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let diacritic = |c: char| {
@@ -587,7 +590,7 @@ fn without_marks(title: &str) -> String {
         }
         out.push(c);
     }
-    out
+    out.nfc().collect()
 }
 
 /// Whether two titles name one work, a subtitle dropped where one has it.
@@ -2054,6 +2057,35 @@ mod tests {
             (
                 "\u{412}\u{43e}\u{439}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
                 "\u{412}\u{43e}\u{438}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
+            ),
+            // A mark ending a word or the title. Japanese dakuten: riddles of a key, of a
+            // persimmon; blowfish, luck.
+            (
+                "\u{306a}\u{305e}\u{306a}\u{305e}\u{30fb}\u{304b}\u{304e}",
+                "\u{306a}\u{305e}\u{306a}\u{305e}\u{30fb}\u{304b}\u{304d}",
+            ),
+            ("\u{3075}\u{3050}", "\u{3075}\u{304f}"),
+            // Japanese handakuten before a comma: bread and pa, bread and ha.
+            (
+                "\u{30d1}\u{30f3}\u{3068}\u{30d1}\u{3001}\u{65c5}",
+                "\u{30d1}\u{30f3}\u{3068}\u{30cf}\u{3001}\u{65c5}",
+            ),
+            // Tamil virama: tooth, many.
+            ("\u{baa}\u{bb2}\u{bcd}", "\u{baa}\u{bb2}"),
+            // Hindi virama: kamal written with it and without.
+            ("\u{915}\u{92e}\u{932}\u{94d}", "\u{915}\u{92e}\u{932}"),
+            // Hindi nukta: za, ja.
+            (
+                "\u{91c}\u{93c}\u{930}\u{93e} \u{938}\u{93e}",
+                "\u{91c}\u{930}\u{93e} \u{938}\u{93e}",
+            ),
+            // Thai tone mark: chicken, the same letters without it.
+            ("\u{e44}\u{e01}\u{e48}", "\u{e44}\u{e01}"),
+            // Korean, one final consonant: spring, summer, river; spring, summer, persimmon.
+            // Weighed as decomposed letters the two are near enough to agree.
+            (
+                "\u{bd04} \u{c5ec}\u{b984} \u{ac15}",
+                "\u{bd04} \u{c5ec}\u{b984} \u{ac10}",
             ),
         ] {
             for drop_subtitle in [false, true] {
