@@ -199,9 +199,16 @@ pub fn assign_keys(seeds: &[KeySeed], books: Option<&[i64]>) -> HashMap<i64, Cit
         let asked = books
             .as_ref()
             .is_none_or(|b| group.iter().any(|(.., s)| b.contains(&s.book_id)));
+        // Every number below the last one given in the group is given or refused, so the next
+        // item starts above it: starting each at 1 is quadratic in the group's size.
+        let mut n = 0;
         for (key, generated, seed) in group {
-            let mut given = key.clone();
-            let mut n = 1;
+            n += 1;
+            let mut given = if n == 1 {
+                key.clone()
+            } else {
+                numbered(&key, n)
+            };
             // Wanted is asked first, so a key refused as another's is not marked as given.
             while (n > 1 && wanted.contains(&given.to_lowercase()))
                 || !taken.insert(given.to_lowercase())
@@ -332,9 +339,11 @@ const BODIES: &[&str] = &[
 /// A stored name as a citation needs it. `Surname, Given` and `Surname, Given, Jr.` are taken at
 /// their word. A name with no comma is split before its surname, particles kept with it; in
 /// Chinese, Japanese or Korean script after its first word, the family's. One word, or a name
-/// that reads as a body's (`The Middlemarch Society`, `Marks and Spencer`), is kept whole.
+/// that reads as a body's (`The Middlemarch Society`, `Marks and Spencer`), is kept whole. A word
+/// of [`BODIES`] makes a body only in a name with no comma, and not as the last word after an
+/// initial: `William H. Press` and `Press, William H.` are a person.
 fn name_of(stored: &str) -> Name {
-    let stored = stored.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stored = plain(stored);
     let stored = stored
         .trim_matches(|c: char| c == ',' || c == ' ')
         .to_string();
@@ -346,10 +355,21 @@ fn name_of(stored: &str) -> Name {
         })
         .filter(|w| !w.is_empty())
         .collect();
-    let body = words.first().is_some_and(|w| w == "the")
-        || words
+    let segments: Vec<&str> = stored.split(',').map(str::trim).collect();
+    let in_order = match segments.as_slice() {
+        [_] => true,
+        [_, suffix] => is_suffix(suffix),
+        _ => false,
+    };
+    let initial = words.iter().any(|w| w.chars().count() == 1);
+    let organisation = in_order
+        && words
             .iter()
-            .any(|w| w == "and" || BODIES.contains(&w.as_str()));
+            .enumerate()
+            .any(|(i, w)| BODIES.contains(&w.as_str()) && !(initial && i + 1 == words.len()));
+    let body = words.first().is_some_and(|w| w == "the")
+        || words.iter().any(|w| w == "and")
+        || organisation;
     if body || words.len() < 2 {
         return Name::Literal(stored);
     }
@@ -365,7 +385,6 @@ fn name_of(stored: &str) -> Name {
             }
         }
     };
-    let segments: Vec<&str> = stored.split(',').map(str::trim).collect();
     match segments.as_slice() {
         [whole] => written_in_order(whole, None).unwrap_or_else(|| Name::Literal(stored.clone())),
         [whole, suffix] if is_suffix(suffix) => {
@@ -420,17 +439,17 @@ fn csl_names(value: &str) -> Vec<Name> {
             let part = |k: &str| {
                 n.get(k)
                     .and_then(Value::as_str)
-                    .map(str::trim)
+                    .map(plain)
                     .filter(|v| !v.is_empty())
             };
             match (part("family"), part("given"), part("literal")) {
-                (Some(f), Some(g), _) => Some(Name::Person {
-                    family: f.into(),
-                    given: g.into(),
-                    suffix: part("suffix").map(Into::into),
+                (Some(family), Some(given), _) => Some(Name::Person {
+                    family,
+                    given,
+                    suffix: part("suffix"),
                 }),
                 (Some(one), None, _) | (None, Some(one), _) | (None, None, Some(one)) => {
-                    Some(Name::Literal(one.into()))
+                    Some(Name::Literal(one))
                 }
                 (None, None, None) => None,
             }
@@ -978,7 +997,7 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
     let title = Some(one_line(item.display_title()))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "(untitled)".to_owned());
-    let mut out = format!("# {}\n\n", md_exact(&title));
+    let mut out = format!("# {}\n\n", heading(&title));
     let mut by = Vec::new();
     let authors: Vec<String> = item
         .authors
@@ -1003,21 +1022,14 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
 
     for h in highlights {
         let words = cleaned(&h.text);
-        // The reader's own note is their Markdown; an app's is plain text, written as it reads,
-        // each line from its first character so no indent makes a list, a quote or code.
+        let words = words.trim();
+        // The reader's own note is their Markdown; an app's is plain text, written as it reads.
         let said = match h.annotation.as_deref().map(cleaned) {
-            Some(own) if !own.is_empty() => Some(own),
+            Some(own) if !own.trim().is_empty() => Some(own.trim().to_owned()),
             _ => h
                 .origin_note
                 .as_deref()
-                .map(cleaned)
-                .filter(|s| !s.is_empty())
-                .map(|note| {
-                    note.lines()
-                        .map(|line| md_exact(line.trim()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }),
+                .and_then(|note| line_block(&cleaned(note))),
         };
         if h.text_unavailable || (words.is_empty() && said.is_none()) {
             without_words.push(h.id);
@@ -1055,7 +1067,7 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
         };
         out.push('\n');
         if !words.is_empty() {
-            out.push_str(&block_quote(&words));
+            out.push_str(&block_quote(words));
             out.push('\n');
         }
         out.push_str(&citation);
@@ -1073,24 +1085,97 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
     }
 }
 
-/// Text with no control but line breaks and tabs, trimmed. Done before escaping: a control taken
-/// out after would leave what followed it at the start of a line, unescaped.
+/// Text with no control but line breaks and tabs: a form feed, a vertical tab, a carriage return
+/// not before a line break, or a next-line parts words, so it is a space. Nothing where only
+/// white space and characters that show nothing are left (a byte-order mark, a zero-width
+/// space). Done before escaping: a control taken out after would leave what followed it at the
+/// start of a line, unescaped.
 fn cleaned(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\u{b}' | '\u{c}' | '\u{85}' => out.push(' '),
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    if out.chars().all(|c| c.is_whitespace() || shows_nothing(c)) {
+        out.clear();
+    }
+    out
+}
+
+/// Whether `c` is drawn as nothing: Unicode's default-ignorable code points.
+fn shows_nothing(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF0..=0xFFF8
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
+}
+
+/// Plain text as a Pandoc line block, `| ` before each line, which keeps its lines and their
+/// indent, each escaped; `None` where it has no words. Blank lines before and after are left out.
+fn line_block(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|l| !l.trim_start().is_empty())?;
+    let last = lines.iter().rposition(|l| !l.trim_start().is_empty())?;
+    let block: Vec<String> = lines
+        .get(first..=last)?
+        .iter()
+        .map(|line| {
+            if line.is_empty() {
+                "|".to_owned()
+            } else {
+                format!("| {}", md_exact(line))
+            }
+        })
+        .collect();
+    Some(block.join("\n"))
+}
+
+/// A title as an ATX heading's text: escaped as any text, and a closing run of `#` (after a
+/// space, or the whole title) escaped too, which Pandoc would otherwise drop.
+fn heading(title: &str) -> String {
+    let body = title.trim_end_matches('#');
+    let run = title.len() - body.len();
+    if run == 0 || !(body.is_empty() || body.ends_with(char::is_whitespace)) {
+        return md_exact(title);
+    }
+    format!("{}{}", md_exact(body), "\\#".repeat(run))
 }
 
 /// Text on one line, as a heading or a by-line needs it: each run of white space, line breaks
-/// among it, is one space, and no control is kept.
+/// among it, is one space, and no control is kept. Nothing where nothing would show.
 fn one_line(text: &str) -> String {
-    text.split_whitespace()
+    let line = text
+        .split_whitespace()
         .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if line.chars().all(|c| c == ' ' || shows_nothing(c)) {
+        return String::new();
+    }
+    line
 }
 
 #[cfg(test)]
@@ -1317,6 +1402,16 @@ mod tests {
         );
         assert_eq!(name_of("Smith,"), Name::Literal("Smith".into()));
         assert_eq!(name_of(", John"), Name::Literal("John".into()));
+        assert_eq!(name_of("\u{7}, George"), Name::Literal("George".into()));
+        // Numerical Recipes: an organisation's word as a surname.
+        for stored in ["William H. Press", "Press, William H."] {
+            assert_eq!(name_of(stored), person("Press", "William H."), "{stored}");
+        }
+        assert_eq!(name_of("W. H. Press"), person("Press", "W. H."));
+        assert_eq!(
+            name_of("Teukolsky, Saul A."),
+            person("Teukolsky", "Saul A.")
+        );
         for whole in [
             "Voltaire",
             "村上春樹",
@@ -1324,6 +1419,9 @@ mod tests {
             "ATLAS Collaboration",
             "Marks and Spencer",
             "Procter AND Gamble",
+            "Cambridge University Press",
+            "University of Chicago",
+            "University College London",
         ] {
             assert_eq!(name_of(whole), Name::Literal(whole.into()), "{whole}");
         }
@@ -1669,9 +1767,8 @@ mod tests {
     }
 
     /// Whatever a passage, an app's note, a title or an author holds, no line of the quotes
-    /// begins a block but the title's heading and the passage's own `> `: controls are taken out
-    /// before escaping, an app's note loses each line's indent, and a title or an author is one
-    /// line.
+    /// begins a block but the title's heading, the passage's own `> ` and the note's own line
+    /// block: controls are taken out before escaping, and a title or an author is one line.
     #[test]
     fn no_text_cited_begins_a_block_of_its_own() {
         let probes = [
@@ -1707,7 +1804,13 @@ mod tests {
             let heading = lines.next().unwrap_or_default();
             let title = heading.strip_prefix("# ").unwrap_or("# missing");
             assert!(!begins_a_block(title), "{probe:?}: {heading:?}");
+            let mut noted = 0;
             for line in lines {
+                // The app's note, as a line block: what follows `| ` is text.
+                if line == "|" || line.starts_with("| ") {
+                    noted += 1;
+                    continue;
+                }
                 let text = match line.strip_prefix('>') {
                     Some(quoted) => quoted.strip_prefix(' ').unwrap_or(quoted),
                     None => line,
@@ -1715,19 +1818,84 @@ mod tests {
                 assert!(!begins_a_block(text), "{probe:?}: {line:?}\n{}", q.markdown);
             }
             assert_eq!(q.markdown.lines().filter(|l| l.starts_with('#')).count(), 1);
+            assert_eq!(
+                noted,
+                cleaned(probe).trim().lines().count(),
+                "{}",
+                q.markdown
+            );
         }
 
-        // Nothing left once the controls are out is no passage.
+        // Nothing left once the controls are out, or nothing that shows, is no passage.
         let book = Book {
             id: Some(1),
-            title: Some("Middlemarch".into()),
+            title: Some("\u{feff}\u{200b}".into()),
+            authors: vec!["\u{2060}".into()],
             ..Default::default()
         };
         let mut bell = passage(1, "\u{7}", Some("3"), None);
         bell.origin_note = Some("\u{7}\r\n\u{7}".into());
-        let q = quotes(&book, &held(1, "eliot1871"), &[], &[bell]);
-        assert_eq!(q.without_words, [1]);
-        assert!(!q.markdown.contains('>'), "{}", q.markdown);
+        let mut unseen = passage(2, "\u{feff}\u{200b}\u{2060} \u{ad}", Some("3"), None);
+        unseen.origin_note = Some("\u{200b}\n\u{feff}".into());
+        let q = quotes(&book, &held(1, "eliot1871"), &[], &[bell, unseen]);
+        assert_eq!(q.without_words, [1, 2]);
+        assert_eq!(q.markdown, "# (untitled)\n\n[@eliot1871]\n");
+    }
+
+    /// A form feed, a vertical tab, a lone carriage return or a next-line parts words; a carriage
+    /// return before a line break is the line break. An app's note keeps its lines, their indent
+    /// and its blank lines between, as a line block. A closing run of `#` in a title is kept.
+    #[test]
+    fn what_parts_words_or_lines_is_kept_as_it_reads() {
+        let book = Book {
+            id: Some(1),
+            title: Some("C #".into()),
+            ..Default::default()
+        };
+        let mut from_app = passage(
+            1,
+            "Miss\u{c}Brooke\u{b}had\rthat\u{85}kind\r\nof beauty",
+            Some("3"),
+            None,
+        );
+        from_app.origin_note = Some("\n  \nfirst *one*\n  indented\n\n\tlast\r\n  \n".into());
+        let q = quotes(&book, &held(1, "eliot1871"), &[], &[from_app]);
+        assert_eq!(
+            q.markdown,
+            "# C \\#\n\
+             \n\
+             [@eliot1871]\n\
+             \n\
+             > Miss Brooke had that kind\n\
+             > of beauty\n\
+             \n\
+             [@eliot1871, p. 3]\n\
+             \n\
+             | first \\*one\\*\n\
+             |   indented\n\
+             |\n\
+             | \tlast\n"
+        );
+        assert_eq!(heading("###"), "\\#\\#\\#");
+        assert_eq!(heading("C#"), "C#");
+        assert_eq!(heading("# C"), "\\# C");
+    }
+
+    /// Twenty thousand items wanting one key are numbered at once: each starts above the last
+    /// number given, not at 1 (items with no author, year or Latin title all want `item`).
+    #[test]
+    fn many_items_wanting_one_key_are_numbered_at_once() {
+        const MANY: i64 = 20_000;
+        let seeds: Vec<KeySeed> = (1..=MANY).map(|id| seed(id, None, "", 0, "")).collect();
+        let started = std::time::Instant::now();
+        let keys = assign_keys(&seeds, None);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        let given: HashSet<&str> = keys.values().map(|k| k.key.as_str()).collect();
+        assert_eq!(given.len(), keys.len());
+        assert_eq!(keys.len(), seeds.len());
+        assert_eq!(key_of(&keys, 1), "item");
+        assert_eq!(key_of(&keys, MANY), format!("item-{MANY}"));
     }
 
     /// Two held keys alike in their first 126 bytes are cut to one before `-2`; the second is
@@ -1793,7 +1961,7 @@ mod tests {
              \n\
              [@{eliot..1871}, p. 3]\n\
              \n\
-             \\*not\\* emphasis \\[\\@nobody\\]\n\
+             | \\*not\\* emphasis \\[\\@nobody\\]\n\
              \n\
              > had that kind of beauty\n\
              \n\
@@ -1960,5 +2128,8 @@ mod tests {
             csl_name(&name_of("Eliot\u{7}, George")),
             json!({ "family": "Eliot", "given": "George" })
         );
+        let names = csl_names(r#"[{"family": "\u0007", "given": "George"}]"#);
+        assert_eq!(names, [Name::Literal("George".into())]);
+        assert_eq!(bib_names(&names), "{George}");
     }
 }

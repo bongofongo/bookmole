@@ -525,8 +525,14 @@ fn write_new(path: &Path, text: &str, force: bool) -> Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let mut temp = tempfile::Builder::new()
-        .prefix(".bookmole-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".bookmole-");
+    // The mode a new file is given (the umask taken off), not the temporary file's 0600, which
+    // the rename would keep.
+    #[cfg(unix)]
+    builder
+        .permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o666));
+    let mut temp = builder
         .tempfile_in(dir)
         .map_err(|e| anyhow::anyhow!("could not write in {}: {e}", dir.display()))?;
     temp.write_all(text.as_bytes())
@@ -576,4 +582,24 @@ pub async fn citekey(engine: &Engine, selector: &str, key: Option<&str>) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A file written has the mode any new file is given, the umask taken off, not the 0600 of
+    /// the file it was first written to; replaced, too.
+    #[test]
+    fn a_file_written_has_the_mode_of_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("made");
+        std::fs::File::create(&made).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let written = dir.path().join("refs.bib");
+        super::write_new(&written, "@book{eliot1871,}\n", false).unwrap();
+        assert_eq!(mode(&written), mode(&made));
+        super::write_new(&written, "@book{eliot1872,}\n", true).unwrap();
+        assert_eq!(mode(&written), mode(&made));
+    }
 }

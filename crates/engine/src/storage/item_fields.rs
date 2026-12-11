@@ -139,8 +139,9 @@ impl Storage {
         .await?)
     }
 
-    /// What every book in the library, not in Recently deleted, is cited by or would be: the
-    /// key it holds, and what one is made from where it holds none.
+    /// What every book in the library is cited by or would be: the key it holds, and what one
+    /// is made from where it holds none. Books in Recently deleted are among them, marked, since
+    /// they keep their place among the items wanting their key.
     pub async fn cite_key_seeds(&self) -> Result<Vec<crate::cite::KeySeed>> {
         let rows = sqlx::query(
             "SELECT b.id, b.title, b.authors, b.publish_year, b.created_at,
