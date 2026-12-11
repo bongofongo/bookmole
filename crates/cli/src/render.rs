@@ -199,9 +199,11 @@ mod highlight_words_tests {
 /// what is printed after it. A line break and a tab stay. Every print of this program uses it.
 pub fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         let turns = matches!(u32::from(ch), 0x202A..=0x202E | 0x2066..=0x2069);
-        if (ch.is_control() && ch != '\n' && ch != '\t') || turns {
+        let line_end = ch == '\n' || ch == '\t' || (ch == '\r' && chars.peek() == Some(&'\n'));
+        if (ch.is_control() && !line_end) || turns {
             out.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
         } else {
             out.push(ch);
@@ -221,6 +223,11 @@ mod tests {
             "Dorothea\\u{1b}[2J\\u{0} said \\u{202e}olleh\\u{2066}x\\u{9b}"
         );
         assert_eq!(shown("a line\n\tand the next"), "a line\n\tand the next");
+        assert_eq!(
+            shown("a note\r\nwritten on Windows"),
+            "a note\r\nwritten on Windows"
+        );
+        assert_eq!(shown("a\rb\r\r\nc\r"), "a\\u{d}b\\u{d}\r\nc\\u{d}");
         assert_eq!(shown("Middlemarch — ﬁne"), "Middlemarch — ﬁne");
     }
 }
