@@ -978,6 +978,88 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Book;
+    use crate::highlight_origin::HighlightOrigin;
+
+    /// A highlight carried to a book that already holds one by the name it now has folds into
+    /// that one, and its cards go along to that book, as a merge takes them: a card of a word the
+    /// book has a card of gives way to it. No card is left on a book its highlight is not on.
+    #[tokio::test]
+    async fn a_highlight_folded_into_one_the_new_book_holds_takes_its_cards_along() {
+        let (here, there) = (
+            "here/0a1b2c3d4e5f6071/items/ANNOTAT1",
+            "users/42/items/ANNOTAT1",
+        );
+        let named = |name: &str| {
+            let mut h = ImportedHighlight::new(HighlightOrigin::Zotero, name, "Miss Brooke");
+            h.origin_id = Some(name.into());
+            h
+        };
+        for clash in [false, true] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let mut books = Vec::new();
+            for title in ["Middlemarch", "Provincial Life in Middlemarch"] {
+                let book = Book {
+                    title: Some(title.into()),
+                    ..Default::default()
+                };
+                books.push(s.upsert_book(&book, None).await.unwrap());
+            }
+            let (from, to) = (books[0], books[1]);
+            let written = s
+                .write_zotero_highlights("library", &[], &[(from, named(here)), (to, named(there))])
+                .await
+                .unwrap();
+            assert!(written.iter().all(Result::is_ok), "{written:?}");
+            let on = |book: i64| {
+                let pool = s.pool().clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT id FROM highlights WHERE book_id = ?")
+                        .bind(book)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            };
+            let (carried, twin) = (on(from).await, on(to).await);
+            s.insert_flashcard(from, Some(carried), "Brooke", None)
+                .await
+                .unwrap();
+            let theirs = if clash { "Brooke" } else { "Dorothea" };
+            s.insert_flashcard(to, Some(twin), theirs, None)
+                .await
+                .unwrap();
+
+            let was = ZoteroWritten {
+                book: from,
+                highlight: here.into(),
+            };
+            let moved = s
+                .carry_zotero_highlight("library", "ANNOTAT1", &was, to, &named(there))
+                .await
+                .unwrap();
+            assert!(moved);
+            let highlights: Vec<(i64, i64)> = sqlx::query_as("SELECT id, book_id FROM highlights")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(highlights, [(twin, to)], "{clash}");
+            let cards: Vec<(i64, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+                "SELECT f.book_id, f.highlight_id, h.book_id, f.word FROM flashcards f
+                   LEFT JOIN highlights h ON h.id = f.highlight_id ORDER BY f.word",
+            )
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+            let card = |word: &str| (to, Some(twin), Some(to), word.to_string());
+            let expected = if clash {
+                vec![card("Brooke")]
+            } else {
+                vec![card("Brooke"), card("Dorothea")]
+            };
+            assert_eq!(cards, expected, "{clash}");
+        }
+    }
 
     /// Several folds at once, as one apply brings them: each record moves to the book that
     /// remains of its own book's fold, in one read of the records, and no other record moves.
