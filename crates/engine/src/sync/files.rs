@@ -14,7 +14,6 @@ use super::cover_store::CoverFiles;
 use super::file_store::{BookFiles, LibraryFiles};
 use super::http::{HttpTransport, Origin};
 use super::identity::{Identity, Stored};
-use super::queue_hold::{Hold, Queue};
 use super::replica;
 use super::session::{SyncError, engine_error, now};
 use crate::Engine;
@@ -518,9 +517,8 @@ impl Engine {
 
     /// The kernel's runs of uploads, then downloads, over the store of every kind of file this
     /// device can hold now: book files only where `location` is the book store and can be read
-    /// from (and, for downloads, written to). Where it cannot, the rows of `book_files` are held
-    /// for the run as another run holds a file it works on, which the kernel leaves alone: they
-    /// are neither tried nor set aside, and the first run once the store is back takes them up.
+    /// from (and, for downloads, written to). Where it cannot, the store answers each of
+    /// `book_files` "not now", and the runs leave them due.
     async fn transfer<T: Transport>(
         &self,
         transport: &T,
@@ -535,19 +533,11 @@ impl Engine {
                 .filter(|l| usable(l))
                 .map(|l| BookFiles::new(self.storage.clone(), l.clone(), None)),
             covers: CoverFiles::new(self.storage.clone(), self.config.images_dir.clone()),
+            book_files: book_files.iter().copied().collect(),
         };
-        let library = identity.credentials.library_id();
-        let hold = Hold::new().map_err(failure_of)?;
         let mut conn = self.file_connection().await.map_err(failure_of)?;
         let moved = async {
             let sending = store(|l| readable(l.state));
-            let held = if sending.books.is_none() {
-                hold.take(&mut conn, library, Queue::Uploads, book_files, now())
-                    .await
-                    .map_err(failure_of)?
-            } else {
-                0
-            };
             for _ in 0..RUNS {
                 let run = fongo_sync_client::upload(
                     &mut conn,
@@ -556,7 +546,7 @@ impl Engine {
                     &identity.credentials,
                     &sending,
                     now,
-                    RUN_FILES + held,
+                    RUN_FILES,
                 )
                 .await
                 .map_err(failure)?;
@@ -568,18 +558,11 @@ impl Engine {
                     report.stopped = Some(refusal(stopped));
                     break;
                 }
-                if run.waiting <= held || run.done + run.parked == 0 {
+                if run.waiting <= run.away || run.done + run.parked == 0 {
                     break;
                 }
             }
             let fetching = store(writable);
-            let held = if fetching.books.is_none() {
-                hold.take(&mut conn, library, Queue::Downloads, book_files, now())
-                    .await
-                    .map_err(failure_of)?
-            } else {
-                0
-            };
             for _ in 0..RUNS {
                 let run = fongo_sync_client::download(
                     &mut conn,
@@ -588,12 +571,12 @@ impl Engine {
                     &identity.credentials,
                     &fetching,
                     now,
-                    RUN_FILES + held,
+                    RUN_FILES,
                 )
                 .await
                 .map_err(failure)?;
                 report.downloaded |= run.done > 0;
-                if run.waiting <= held || run.done + run.parked == 0 {
+                if run.waiting <= run.away || run.done + run.parked == 0 {
                     break;
                 }
             }
@@ -603,7 +586,6 @@ impl Engine {
             Ok(())
         }
         .await;
-        hold.release(&mut conn, library).await.ok();
         conn.close().await.ok();
         moved
     }

@@ -1113,7 +1113,6 @@ pub(crate) mod http;
 pub(crate) mod identity;
 pub(crate) mod keychain;
 mod notices;
-mod queue_hold;
 mod report;
 mod session;
 
