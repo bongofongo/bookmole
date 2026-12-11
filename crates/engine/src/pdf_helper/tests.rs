@@ -526,6 +526,52 @@ fn a_read_of_a_file_another_is_reading_waits_for_that_read_and_takes_its_stop() 
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_read_waiting_for_its_helper_waits_too_for_its_file_begun_meanwhile_in_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = pdf_named(dir.path(), "one.pdf");
+    let two = pdf_named(dir.path(), "two.pdf");
+    let tally = dir.path().join("scans");
+    // Stops on every page's annotations after two seconds, counting each such read; answers
+    // metadata after one.
+    let script = format!(
+        "case \"$request\" in *'\"read\":\"info\"'*) sleep 1; {INFO};; *) echo >> '{}'; sleep 2; exit 72;; esac",
+        tally.display()
+    );
+    let unhurried = Limits {
+        file_timeout: Duration::from_secs(20),
+        ..quick()
+    };
+    let helper = TestHelper::new(fake(&script), unhurried);
+    let deadline = Route::Refused(Stop::Exited(EXIT_DEADLINE));
+    let scans = || {
+        std::fs::read_to_string(&tally)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    // An import's scan of one.pdf waits for the import helper, busy with two.pdf, while a reader
+    // begins the same scan in the other: the import takes the reader's stop, and scans it no
+    // second time.
+    let read = at_once(
+        Duration::from_millis(300),
+        vec![
+            Box::new(|| helper.info(&two, &batch()).1),
+            Box::new(|| helper.marks(&one, &batch()).1),
+            Box::new(|| helper.marks(&one, &Operation::interactive()).1),
+        ],
+    );
+    assert_eq!(read[0].0, Route::Helper);
+    assert_eq!(read[1].0, deadline);
+    assert_eq!(read[2].0, deadline);
+    assert_eq!(scans(), 1);
+    // One stop, so another operation reads it again.
+    assert_eq!(helper.marks(&one, &batch()).1, deadline);
+    assert_eq!(scans(), 2);
+}
+
 #[test]
 fn a_helpers_heap_is_a_quarter_of_the_machines_memory_within_bounds() {
     const GIB: u64 = 1 << 30;
@@ -540,7 +586,6 @@ fn a_helpers_heap_is_a_quarter_of_the_machines_memory_within_bounds() {
     let limits = Limits::default();
     assert_eq!(limits.heap_bytes, Some(heap_limit()));
     assert_eq!(limits.address_space_bytes, Some(heap_limit() / 2 * 3));
-    // The interactive helper's half, so the two hold at most three eighths of the machine's.
     let halved = limits.halved();
     assert_eq!(halved.heap_bytes, Some(heap_limit() / 2));
     assert_eq!(halved.address_space_bytes, Some(heap_limit() / 2 * 3 / 2));
