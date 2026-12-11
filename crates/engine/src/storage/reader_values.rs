@@ -59,7 +59,9 @@ fn now_millis() -> i64 {
 
 /// Writes the reader's say on `field` of `book_id`: a value, '' to clear it, or `None` to give it
 /// back to the providers. Written whatever this device holds, so it orders against an act made
-/// elsewhere that has not arrived; dated later than the act it replaces here, whatever the clock.
+/// elsewhere that has not arrived. Dated later than every act on `field` held here, of any item,
+/// whatever the clock: a fold weighs two items' acts on a field by their dates, and an act from a
+/// device whose clock runs ahead must not outweigh a correction made after it arrived.
 pub(super) async fn say(
     conn: &mut SqliteConnection,
     book_id: i64,
@@ -74,10 +76,12 @@ pub(super) async fn say(
         return Err(EngineError::NotFound(format!("book id {book_id}")));
     }
     sqlx::query(
-        "INSERT INTO item_reader_values (book_id, field, value, set_at) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO item_reader_values (book_id, field, value, set_at)
+         VALUES (?1, ?2, ?3,
+                 max(?4, COALESCE((SELECT max(set_at) + 1 FROM item_reader_values
+                                    WHERE field = ?2), ?4)))
          ON CONFLICT (book_id, field) DO UPDATE
-            SET value = excluded.value,
-                set_at = max(excluded.set_at, item_reader_values.set_at + 1)",
+            SET value = excluded.value, set_at = excluded.set_at",
     )
     .bind(book_id)
     .bind(field)
@@ -193,6 +197,43 @@ mod tests {
             .unwrap();
         let (_, at, _) = row(&s, id, "page").await.unwrap();
         assert!(at >= before && at <= now_millis(), "{at}");
+    }
+
+    /// A say dated by a clock an hour ahead, held on one book, does not outlive a correction made
+    /// here afterwards on another book of the same item: an act is dated after every act on its
+    /// field held here, so the correction wins when the two are made one, whichever stays.
+    #[tokio::test]
+    async fn a_correction_outlives_a_say_from_a_clock_ahead_whichever_book_stays() {
+        for ahead_goes in [true, false] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let held = book(&s, "Middlemarch").await;
+            let here = book(&s, "Middlemarch (2)").await;
+            let ahead = now_millis() + 3_600_000;
+            sqlx::query(
+                "INSERT INTO item_reader_values (book_id, field, value, set_at)
+                 VALUES (?, 'volume', '2', ?)",
+            )
+            .bind(held)
+            .bind(ahead)
+            .execute(s.pool())
+            .await
+            .unwrap();
+            s.set_item_field(here, "volume", "3", Source::User)
+                .await
+                .unwrap();
+            assert_eq!(row(&s, here, "volume").await.unwrap().1, ahead + 1);
+            let (src, dst) = if ahead_goes {
+                (held, here)
+            } else {
+                (here, held)
+            };
+            let remains = s.merge_books(src, dst).await.unwrap().remains;
+            let shown = s.item_field(remains, "volume").await.unwrap().unwrap();
+            assert_eq!(
+                shown.value, "3",
+                "the book a clock ahead said it of goes: {ahead_goes}"
+            );
+        }
     }
 
     /// A clearing and a giving back are written where this device holds no say, and a giving

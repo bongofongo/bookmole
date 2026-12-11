@@ -890,33 +890,29 @@ impl Storage {
         claims: &[(&'static str, Source)],
     ) -> Result<i64> {
         let mut tx = begin::write(self.pool()).await?;
-        let mut by_isbn = false;
-        for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
-            by_isbn |= sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM books WHERE isbn_10 = ?1 OR isbn_13 = ?1)",
-            )
-            .bind(isbn)
-            .fetch_one(&mut *tx)
-            .await?;
+        let id = save_in(&mut tx, book, claims).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// [`Storage::save_book_attributed`] of a book the reader sends as it is shown, whose kind is
+    /// the reader's and never the providers': where it is not the kind the book shows, it is the
+    /// reader's say, as a kind the reader sets is; where it is, nothing is written of it. A copy
+    /// of the book held since the reader gave its kind back elsewhere never gives the providers
+    /// the kind it showed then.
+    pub async fn save_book_shown(&self, book: &Book) -> Result<i64> {
+        let kind = book.kind.as_deref().and_then(crate::kinds::stored);
+        let rest = Book {
+            kind: None,
+            ..book.clone()
+        };
+        let mut tx = begin::write(self.pool()).await?;
+        let id = save_in(&mut tx, &rest, &[]).await?;
+        if let Some(kind) = kind
+            && shown_kind_in(&mut tx, id).await?.as_deref() != Some(kind.as_str())
+        {
+            reader_values::say(&mut tx, id, reader_values::KIND, Some(&kind)).await?;
         }
-        let stored = match book.id {
-            Some(id) if !by_isbn => {
-                saved_by_id(
-                    &mut tx,
-                    id,
-                    book.created_at.map(OffsetDateTime::unix_timestamp),
-                )
-                .await?
-            }
-            _ => None,
-        };
-        let id = match stored {
-            Some(id) => {
-                enrich_in(&mut tx, id, book, claims).await?;
-                id
-            }
-            None => upsert_book_in(&mut tx, book, claims, None).await?,
-        };
         tx.commit().await?;
         Ok(id)
     }
@@ -947,6 +943,42 @@ impl Storage {
         tx.commit().await?;
         Ok(id)
     }
+}
+
+/// [`Storage::save_book_attributed`] inside the caller's transaction.
+async fn save_in(
+    conn: &mut SqliteConnection,
+    book: &Book,
+    claims: &[(&'static str, Source)],
+) -> Result<i64> {
+    let mut by_isbn = false;
+    for isbn in [&book.isbn_13, &book.isbn_10].into_iter().flatten() {
+        by_isbn |= sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE isbn_10 = ?1 OR isbn_13 = ?1)",
+        )
+        .bind(isbn)
+        .fetch_one(&mut *conn)
+        .await?;
+    }
+    let stored = match book.id {
+        Some(id) if !by_isbn => {
+            saved_by_id(
+                &mut *conn,
+                id,
+                book.created_at.map(OffsetDateTime::unix_timestamp),
+            )
+            .await?
+        }
+        _ => None,
+    };
+    let id = match stored {
+        Some(id) => {
+            enrich_in(&mut *conn, id, book, claims).await?;
+            id
+        }
+        None => upsert_book_in(&mut *conn, book, claims, None).await?,
+    };
+    Ok(id)
 }
 
 /// [`Storage::enrich_book_attributed`] inside the caller's transaction.
@@ -1541,6 +1573,24 @@ impl Storage {
             .await?
             .is_some();
         reader_values::say(&mut tx, book_id, reader_values::KIND, None).await?;
+        // A kind the reader gave before the reader's layer is `books.kind` under a `user` claim,
+        // which would keep the providers' kind from being filled or merged in: given back, it
+        // goes.
+        let legacy = sqlx::query(
+            "DELETE FROM field_provenance WHERE book_id = ? AND field = 'kind' AND source = ?",
+        )
+        .bind(book_id)
+        .bind(Source::User.as_str())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if legacy > 0 {
+            sqlx::query("UPDATE books SET kind = NULL, last_modified = ? WHERE id = ?")
+                .bind(now_unix())
+                .bind(book_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(had)
     }

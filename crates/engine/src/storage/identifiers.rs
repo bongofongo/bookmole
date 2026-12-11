@@ -740,6 +740,89 @@ mod tests {
         );
     }
 
+    /// A book whose kind the reader gave before the reader's layer, the kind given back: its
+    /// file's kind is filled in, and a book merged with it brings a provider's kind, whichever
+    /// book stays.
+    #[tokio::test]
+    async fn a_kind_given_before_the_readers_layer_and_given_back_takes_the_providers() {
+        for into_legacy in [true, false] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let legacy = book(&s, "Middlemarch", None).await;
+            let filed = book(&s, "Romola", None).await;
+            let provided = s
+                .upsert_book(
+                    &Book {
+                        title: Some("Middlemarch".into()),
+                        kind: Some("article-journal".into()),
+                        ..Default::default()
+                    },
+                    Some(Source::Crossref),
+                )
+                .await
+                .unwrap();
+            // As the reader's layer found them: the reader's kind in `books.kind` under a
+            // `user` claim, and the say back-filled from it.
+            for id in [legacy, filed] {
+                for sql in [
+                    "UPDATE books SET kind = 'essay' WHERE id = ?1",
+                    "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+                     VALUES (?1, 'kind', 'user', 100)",
+                    "INSERT INTO item_reader_values (book_id, field, value, set_at)
+                     VALUES (?1, 'kind', 'essay', 100000)",
+                ] {
+                    sqlx::query(sql).bind(id).execute(s.pool()).await.unwrap();
+                }
+            }
+            s.add_book_file(&crate::storage::BookFile {
+                sha256: "a".repeat(64),
+                book_id: filed,
+                format: "epub".into(),
+                original_name: None,
+                size: 1,
+                added_at: 0,
+            })
+            .await
+            .unwrap();
+            for id in [legacy, filed] {
+                assert_eq!(
+                    s.get_book(id).await.unwrap().unwrap().shown_kind(),
+                    Some("essay")
+                );
+                assert!(s.reset_item_kind(id).await.unwrap());
+                assert_eq!(s.get_book(id).await.unwrap().unwrap().shown_kind(), None);
+            }
+
+            assert_eq!(s.epub_books_without_kind(10).await.unwrap(), [filed]);
+            let epub = Book {
+                kind: Some("book".into()),
+                ..Default::default()
+            };
+            s.fill_book(filed, &epub, Some(Source::Epub)).await.unwrap();
+            assert_eq!(
+                s.get_book(filed).await.unwrap().unwrap().shown_kind(),
+                Some("book")
+            );
+
+            let (src, dst) = if into_legacy {
+                (provided, legacy)
+            } else {
+                (legacy, provided)
+            };
+            let remains = s.merge_books(src, dst).await.unwrap().remains;
+            let got = s.get_book(remains).await.unwrap().unwrap();
+            assert_eq!(
+                (got.shown_kind(), got.reader_kind.as_deref()),
+                (Some("article-journal"), None),
+                "merged into the legacy book: {into_legacy}"
+            );
+            assert_eq!(
+                s.field_source(remains, "kind").await.unwrap().as_deref(),
+                Some("crossref"),
+                "merged into the legacy book: {into_legacy}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn linking_normalises_is_idempotent_and_adds_what_it_implies() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();

@@ -728,6 +728,69 @@ async fn a_readers_value_holds_through_a_join_made_in_the_sync() {
     }
 }
 
+/// The reader's value on one book, dated by a clock an hour ahead, arrives on the other device,
+/// where the reader corrects it on another book of the same item; the two are joined in the
+/// sync that brings the correction: the correction is shown on both devices.
+#[tokio::test]
+async fn a_correction_outlives_a_say_from_a_clock_ahead_through_a_join_in_the_sync() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    let held = book(&a, "Middlemarch", None).await;
+    book(&a, "Middlemarch", Some("9780141439549")).await;
+    let ahead = time::OffsetDateTime::now_utc().unix_timestamp() * 1000 + 3_600_000;
+    sqlx::query(
+        "INSERT INTO item_reader_values (book_id, field, value, set_at)
+         VALUES (?, 'volume', '2', ?)",
+    )
+    .bind(held)
+    .bind(ahead)
+    .execute(a.pool())
+    .await
+    .unwrap();
+    assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+    let held_on_b = async |held: bool| -> i64 {
+        sqlx::query_scalar("SELECT id FROM books WHERE (isbn_13 IS NULL) = ?")
+            .bind(held)
+            .fetch_one(b.pool())
+            .await
+            .unwrap()
+    };
+    let on_b = [held_on_b(true).await, held_on_b(false).await];
+    assert_eq!(
+        b.item_field(on_b[0], "volume")
+            .await
+            .unwrap()
+            .map(|f| f.value),
+        Some("2".into())
+    );
+    later().await;
+    b.set_item_field(on_b[1], "volume", "3", Source::User)
+        .await
+        .unwrap();
+    for id in &on_b {
+        b.link_item_identifier(*id, "doi", "10.5555/same", Source::Crossref)
+            .await
+            .unwrap();
+    }
+    for _ in 0..6 {
+        let mut moved = false;
+        for (from, to) in [((&rb, &b), (&ra, &a)), ((&ra, &a), (&rb, &b))] {
+            moved |= arrive(from, to).await || !outbox(from).await.changes.is_empty();
+        }
+        if !moved {
+            break;
+        }
+    }
+    for s in [&a, &b] {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM books ORDER BY id")
+            .fetch_all(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1, "joined");
+        let shown = s.item_field(ids[0], "volume").await.unwrap().unwrap();
+        assert_eq!((shown.value, shown.source), ("3".into(), "user".into()));
+    }
+}
+
 /// Applies what `from` wrote on `to` as a sync does, its pull read whole, and says whether it
 /// brought in something that may now be held twice.
 async fn arrive(from: Side<'_>, to: Side<'_>) -> bool {

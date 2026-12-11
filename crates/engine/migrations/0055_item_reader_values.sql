@@ -12,8 +12,9 @@
 --   clearing and a giving back are rows, not deletions: sync orders them
 --   against an edit made elsewhere only as writes to the same row.
 -- * `set_at`: when the reader acted, in Unix milliseconds, and always later
---   than the act it replaced on the device that made it. When two books are
---   made one, the later act on each field is kept.
+--   than every act on the same field of any item that the device holding it
+--   held then. When two books are made one, the later act on each field is
+--   kept.
 --
 -- Back-filled from what the reader said before this table, which was written
 -- over the providers' values: each `item_fields` row whose source is `user`,
@@ -34,6 +35,9 @@ CREATE TABLE item_reader_values (
     set_at  INTEGER NOT NULL,
     PRIMARY KEY (book_id, field)
 );
+
+CREATE INDEX idx_item_reader_values_field_set_at
+    ON item_reader_values(field, set_at);
 
 CREATE INDEX idx_item_reader_values_citation_key
     ON item_reader_values(value COLLATE NOCASE)

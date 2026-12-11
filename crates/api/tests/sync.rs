@@ -1717,12 +1717,25 @@ async fn paper(d: &Device, title: &str, isbn_13: Option<&str>, doi: Option<&str>
             title: Some(title.into()),
             authors: vec!["George Eliot".into()],
             isbn_13: isbn_13.map(Into::into),
-            kind: Some("paper".into()),
             ..Default::default()
         })
         .await
         .unwrap()
         .id
+        .unwrap();
+    // A provider's kind: one sent with the save would be the reader's say.
+    d.api
+        .engine()
+        .storage()
+        .enrich_book(
+            id,
+            &bookmole::Book {
+                kind: Some("paper".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
         .unwrap();
     d.api
         .add_copy(NewCopyDto {

@@ -425,7 +425,8 @@ async fn other_columns(
 /// A new book in Recently deleted with `from`'s title and details, removed at `removed_at`, that
 /// records `from`'s title as where its work was rescued from. Its ISBNs are kept in `held_isbn`,
 /// not as ISBNs: on another device a book the reader added again with that ISBN would be joined
-/// to it, and hidden with it in Recently deleted.
+/// to it, and hidden with it in Recently deleted. It keeps the kind `from` showed: the
+/// providers' in its row, and the reader's say on it.
 async fn new_book_from(
     conn: &mut SqliteConnection,
     from: i64,
@@ -448,7 +449,7 @@ async fn new_book_from(
         ],
     )
     .await?;
-    Ok(sqlx::query_scalar(&format!(
+    let new: i64 = sqlx::query_scalar(&format!(
         "INSERT INTO books ({columns}, held_isbn, removed_at, last_modified, rescued_from)
          SELECT {columns}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2, title
            FROM books WHERE id = ?3
@@ -458,7 +459,17 @@ async fn new_book_from(
     .bind(now)
     .bind(from)
     .fetch_one(&mut *conn)
-    .await?)
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_reader_values (book_id, field, value, set_at)
+         SELECT ?1, field, value, set_at FROM item_reader_values
+          WHERE book_id = ?2 AND field = 'kind' AND value IS NOT NULL",
+    )
+    .bind(new)
+    .bind(from)
+    .execute(&mut *conn)
+    .await?;
+    Ok(new)
 }
 
 /// Those of `books` whose row the apply of `changes` leaves standing, as one record with a book
