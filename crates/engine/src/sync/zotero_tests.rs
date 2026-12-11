@@ -839,6 +839,94 @@ async fn a_zotero_signing_out_takes_no_highlight_s_name_away() {
     }
 }
 
+/// Each highlight a device holds, as `(book, text, name, Zotero's note, the reader's note)`.
+async fn placed_highlights(
+    d: &Device,
+) -> Vec<(i64, String, Option<String>, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT book_id, text, origin_id, origin_note, annotation FROM highlights ORDER BY id",
+    )
+    .fetch_all(d.engine.storage().pool())
+    .await
+    .unwrap()
+}
+
+/// Two devices read one zotero.org library, and the reader writes a note on its highlight. A's
+/// Zotero moves to another zotero.org account, keeping its keys, and signs out before A reads; B's
+/// moves to that account and reads, which takes the work and its highlight to the new library's
+/// book. An edit of the annotation in A's Zotero is then written on that one highlight, the note
+/// kept, and an annotation A's Zotero adds later lands beside it.
+#[tokio::test]
+async fn a_signed_out_zotero_follows_its_highlight_to_another_account() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let items = [
+        article_with_doi("ARTICLE2"),
+        pdf("PDFATTA3", "ARTICLE2"),
+        annotation("ANNOTAT1", "Miss Brooke"),
+    ];
+    let (on_a, a_zotero) = Zotero::of(42, items.clone()).await;
+    let (on_b, b_zotero) = Zotero::of(42, items).await;
+    read(&a, &on_a).await;
+    converge(&[&a, &b], &server).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    let h: i64 = sqlx::query_scalar("SELECT id FROM highlights WHERE text = 'Miss Brooke'")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    b.engine
+        .set_annotation(h, Some("the reader's own thought"))
+        .await
+        .unwrap();
+    converge(&[&a, &b], &server).await;
+
+    a_zotero.sign_in(43);
+    a_zotero.sign_in(0);
+    b_zotero.sign_in(43);
+    read(&a, &on_a).await;
+    converge(&[&a, &b], &server).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+
+    let mut edit = edited(annotation("ANNOTAT1", "Miss Brooke"), false);
+    edit["data"]["annotationComment"] = json!("edited in Zotero on A");
+    a_zotero.put(edit);
+    let r = read(&a, &on_a).await;
+    assert_eq!(
+        (r.highlights.inserted, r.highlights.updated),
+        (0, 1),
+        "{r:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    // On each device, on the book its Zotero's work is on: the new library's.
+    for d in [&a, &b] {
+        assert_eq!(
+            placed_highlights(d).await,
+            [(
+                placed_on(d, "ARTICLE2").await,
+                "Miss Brooke".to_string(),
+                Some("users/43/items/ANNOTAT1".to_string()),
+                Some("edited in Zotero on A".to_string()),
+                Some("the reader's own thought".to_string()),
+            )],
+        );
+    }
+
+    a_zotero.put(edited(
+        annotation("ANNOTAT2", "had that kind of beauty"),
+        false,
+    ));
+    let r = read(&a, &on_a).await;
+    assert_eq!(r.highlights.inserted, 1, "{r:?}");
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        let held = placed_highlights(d).await;
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert_eq!(held[0].0, held[1].0, "{held:?}");
+    }
+}
+
 /// Two Zoteros never signed in, each holding one paper under keys of its own and naming one DOI:
 /// the two books join in sync, and each device's later annotations are written on the book
 /// that remains, each once, wherever the books were joined.

@@ -281,6 +281,18 @@ fn work_id(scope: &str, key: &str) -> String {
     format!("{scope}/items/{key}")
 }
 
+/// The key of the work a kept annotation hangs under: its attachment's work, or the attachment
+/// itself where it stands alone.
+async fn annotation_work(st: &Storage, annotation: &ZoteroRow) -> Result<Option<String>> {
+    let Some(attachment) = &annotation.parent_key else {
+        return Ok(None);
+    };
+    let Some(attachment) = st.zotero_item(LIBRARY, attachment).await? else {
+        return Ok(None);
+    };
+    Ok(Some(attachment.parent_key.unwrap_or(attachment.key)))
+}
+
 /// The library an item is of, where zotero.org numbers it: `users/<id>`.
 fn scope_of(item: &Value) -> Option<String> {
     let library = item.get("library")?;
@@ -1980,21 +1992,16 @@ impl Engine {
             let was: Option<ZoteroWritten> = data
                 .get("bookmole")
                 .and_then(|w| serde_json::from_value(w.clone()).ok());
+            let (h, book_id) = match &was {
+                Some(was) => self.follow_written(st, &a, was, h, book_id).await?,
+                None => (h, book_id),
+            };
             writing.push((key, h, book_id, was));
         }
         let mut first = Vec::new();
         let mut carried = Vec::with_capacity(writing.len());
         let mut batch = Vec::with_capacity(writing.len());
-        for (key, mut h, book_id, was) in writing {
-            // A highlight once named in a zotero.org library keeps that name where this Zotero
-            // now gives a weaker one, as when it signs out: other devices know it by that name.
-            if let Some(was) = &was
-                && name_strength(&was.highlight)
-                    > name_strength(h.origin_id.as_deref().unwrap_or_default())
-            {
-                h.identity.clone_from(&was.highlight);
-                h.origin_id = Some(was.highlight.clone());
-            }
+        for (key, h, book_id, was) in writing {
             let here = ZoteroWritten {
                 book: book_id,
                 highlight: h.origin_id.clone().unwrap_or_default(),
@@ -2042,6 +2049,57 @@ impl Engine {
         Ok(())
     }
 
+    /// The name and book an annotation this device wrote before is written under now, where the
+    /// read names it `h` and finds its work on `book`:
+    /// - A highlight once named in a zotero.org library keeps that name where this Zotero now
+    ///   gives a weaker one, as when it signs out: other devices know it by that name.
+    /// - Where neither `book` nor the book recorded holds the highlight, it goes where another
+    ///   device took it: by its name, or, for a Zotero that names it no better, into the
+    ///   zotero.org library another device's Zotero moved it to, its work with it where that
+    ///   library's book of the work holds it. A Zotero naming its own zotero.org library never
+    ///   follows a highlight into another: two libraries keep two highlights.
+    async fn follow_written(
+        &self,
+        st: &Storage,
+        annotation: &ZoteroRow,
+        was: &ZoteroWritten,
+        mut h: ImportedHighlight,
+        mut book: i64,
+    ) -> Result<(ImportedHighlight, i64)> {
+        let renamed = name_strength(&was.highlight)
+            > name_strength(h.origin_id.as_deref().unwrap_or_default());
+        if renamed {
+            h.identity.clone_from(&was.highlight);
+            h.origin_id = Some(was.highlight.clone());
+        }
+        let name = h.origin_id.clone().unwrap_or_default();
+        if st.zotero_highlight_on(book, &name).await?
+            || st.zotero_highlight_on(was.book, &was.highlight).await?
+        {
+            return Ok((h, book));
+        }
+        let Some((to, name)) = st
+            .zotero_highlight_went(&annotation.key, &was.highlight, renamed)
+            .await?
+        else {
+            return Ok((h, book));
+        };
+        if name != was.highlight
+            && let Some((library, _)) = name.split_once("/items/")
+            && let Some(work) = annotation_work(st, annotation).await?
+            && st
+                .books_holding_zotero(&work_id(library, &work), MAX_NEAR)
+                .await?
+                .contains(&to)
+        {
+            st.move_zotero_placed(LIBRARY, &work, to).await?;
+        }
+        h.identity.clone_from(&name);
+        h.origin_id = Some(name);
+        book = to;
+        Ok((h, book))
+    }
+
     /// The book of the work an annotation hangs under: its attachment's work, or the attachment
     /// itself where it stands alone.
     async fn book_of_annotation(
@@ -2050,14 +2108,10 @@ impl Engine {
         annotation: &ZoteroRow,
         scope: Option<&str>,
     ) -> Result<Option<i64>> {
-        let Some(attachment) = &annotation.parent_key else {
+        let Some(work) = annotation_work(st, annotation).await? else {
             return Ok(None);
         };
-        let Some(attachment) = st.zotero_item(LIBRARY, attachment).await? else {
-            return Ok(None);
-        };
-        let work = attachment.parent_key.as_deref().unwrap_or(&attachment.key);
-        self.zotero_book_of(st, work, scope).await
+        self.zotero_book_of(st, &work, scope).await
     }
 
     /// The book of the kept work `key`: the one this device placed it on, else one holding its

@@ -1742,6 +1742,9 @@ impl Engine {
             self.follow_book_in_store(book).await;
         }
         self.remove_cover_files(&receiver.orphaned_covers).await;
+        if let Err(error) = self.storage.fill_record_syncs().await {
+            tracing::warn!(%error, "could not give Zotero records their books' ids in sync");
+        }
         let fresh = self.conflicts_of(replica, conflicts.to_vec()).await?;
         let mut reported = Vec::with_capacity(carried.len() + fresh.len());
         if !carried.is_empty() {
