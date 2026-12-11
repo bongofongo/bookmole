@@ -1,4 +1,5 @@
-//! Two items holding the same identifier of a scheme that joins (a DOI, an arXiv id) are one item.
+//! Two items holding the same identifier of a scheme that joins (a DOI, an arXiv id) are one item,
+//! and so are two books holding one ISBN, in either form however spelt, whose titles agree.
 //! Each such pair of books in the library is folded as a reader's fold is ([`fold_books`]), with
 //! two differences: a value the user gave either book wins, and where sync refuses to declare
 //! the two one record the fold is undone and nothing is deleted. It is tried again by a later
@@ -178,24 +179,37 @@ async fn members(
     scheme: &str,
     value: &str,
 ) -> Result<Vec<Member>> {
-    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT b.id, i.source, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
-          WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
-          ORDER BY b.id",
-        identifiers::joins_sql("i.source")
-    ))
-    .bind(scheme)
-    .bind(value)
-    .fetch_all(&mut *conn)
-    .await?;
+    // Books sharing an ISBN are one item only where their titles agree, whoever gave it.
+    let rows: Vec<(i64, bool, Option<String>)> = if scheme == identifiers::ISBN {
+        let books = holders(conn, scheme, value).await?.books;
+        sqlx::query_as(
+            "SELECT id, 0, title FROM books WHERE id IN (SELECT value FROM json_each(?))
+              ORDER BY id",
+        )
+        .bind(serde_json::to_string(&books)?)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT b.id, {}, b.title FROM item_identifiers i JOIN books b ON b.id = i.book_id
+              WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL AND {}
+              ORDER BY b.id",
+            identifiers::by_provider_record_sql("i.source"),
+            identifiers::joins_sql("i.source")
+        ))
+        .bind(scheme)
+        .bind(value)
+        .fetch_all(&mut *conn)
+        .await?
+    };
     let mut ranked = Vec::with_capacity(rows.len());
-    for (id, source, title) in rows {
+    for (id, by_record, title) in rows {
         let rank = survivors.rank(conn, "books", id).await?;
         ranked.push((
             rank,
             Member {
                 id,
-                by_record: identifiers::by_provider_record(&source),
+                by_record,
                 title,
             },
         ));
@@ -338,6 +352,15 @@ async fn set_cursor(conn: &mut SqliteConnection, at: Option<Key>) -> Result<()> 
 
 /// The live books holding one identifier by a source that joins, as they stand now.
 async fn holders(conn: &mut SqliteConnection, scheme: &str, value: &str) -> Result<Shared> {
+    if scheme == identifiers::ISBN {
+        let held = identifiers::shared_isbns(&mut *conn, None, Some(value)).await?;
+        return Ok(held.into_iter().next().unwrap_or_else(|| Shared {
+            scheme: scheme.to_owned(),
+            value: value.to_owned(),
+            books: Vec::new(),
+            isbns: Vec::new(),
+        }));
+    }
     let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT b.id, b.isbn_10, b.isbn_13 FROM item_identifiers i
            JOIN books b ON b.id = i.book_id
@@ -430,7 +453,7 @@ mod tests {
 
     use super::*;
     use crate::book::Book;
-    use crate::storage::{NewHighlight, Source, Storage};
+    use crate::storage::{BookDuplicates, BooksAlike, NewHighlight, Source, Storage};
 
     async fn synced() -> Storage {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
@@ -1155,6 +1178,84 @@ mod tests {
                 );
                 let listed = s.possible_duplicates().await.unwrap().books;
                 assert_eq!(listed.is_empty(), joins, "{isbn_10} {isbn_13}: {listed:?}");
+            }
+        }
+    }
+
+    /// Two books holding one ISBN, one in each form however spelt, are one where their titles
+    /// agree, whoever gave the ISBNs; where they do not, both stay and are listed as possible
+    /// duplicates. A wrong check digit is no ISBN: it lists nothing.
+    #[tokio::test]
+    async fn books_holding_one_isbn_in_two_forms_are_one_where_their_titles_agree() {
+        for source in [None, Some(Source::User)] {
+            for (title, isbn_10, joins, listed) in [
+                ("Middlemarch", "0141439548", true, false),
+                ("Middlemarch", "ISBN: 0-14-143954-8", true, false),
+                ("Romola", "0141439548", false, true),
+                ("Middlemarch", "0141439549", false, false),
+            ] {
+                for s in [
+                    Storage::connect("sqlite::memory:").await.unwrap(),
+                    synced().await,
+                ] {
+                    let first = s
+                        .upsert_book(
+                            &Book {
+                                title: Some("Middlemarch".into()),
+                                isbn_13: Some("9780141439549".into()),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let other = s
+                        .upsert_book(
+                            &Book {
+                                title: Some(title.into()),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    s.enrich_book(
+                        other,
+                        &Book {
+                            isbn_10: Some(isbn_10.into()),
+                            ..Default::default()
+                        },
+                        source,
+                    )
+                    .await
+                    .unwrap();
+                    let case = format!("{title} {isbn_10} {source:?}");
+                    let found = s.possible_duplicates().await.unwrap().books;
+                    let shared = vec![BookDuplicates {
+                        book_ids: vec![first, other],
+                        alike: vec![BooksAlike::SameIdentifier],
+                    }];
+                    let before = if joins || listed {
+                        shared.clone()
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(found, before, "{case}");
+                    let joined = pass(&s).await;
+                    assert_eq!(joined.joined, usize::from(joins), "{case}");
+                    let books = scalar(&s, "SELECT count(*) FROM books").await;
+                    assert_eq!(books, if joins { 1 } else { 2 }, "{case}");
+                    let found = s.possible_duplicates().await.unwrap().books;
+                    assert_eq!(found, if listed { shared } else { vec![] }, "{case}");
+                    if let Some(&remains) = joined.remains.first() {
+                        let book = s.get_book(remains).await.unwrap().unwrap();
+                        assert_eq!(
+                            (book.isbn_10.as_deref(), book.isbn_13.as_deref()),
+                            (Some(isbn_10), Some("9780141439549")),
+                            "{case}"
+                        );
+                    }
+                }
             }
         }
     }

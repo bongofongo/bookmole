@@ -1,5 +1,5 @@
 //! Identifiers of items other than their ISBNs (`item_identifiers`), each stored as its scheme
-//! normalises it (`crate::identifiers`).
+//! normalises it (`crate::identifiers`), and the ISBNs books share.
 
 use sqlx::{Row, SqliteConnection};
 
@@ -47,6 +47,60 @@ pub(crate) struct Shared {
 }
 
 pub(crate) type Isbns = (Option<String>, Option<String>);
+
+/// The scheme an ISBN that books hold in their own columns is listed under among shared
+/// identifiers, its value the ISBN's [`isbn_key`]. No scheme of `item_identifiers` has this name.
+pub(crate) const ISBN: &str = "isbn";
+
+/// The key one ISBN has in either form however it is spelt: the first twelve digits of its
+/// ISBN-13. `None` where `isbn` is no ISBN, a wrong check digit among them.
+pub(crate) fn isbn_key(isbn: &str) -> Option<String> {
+    let isbn = crate::normalize_isbn(&super::books::isbn_spelling(isbn))?;
+    Some(match isbn.len() {
+        10 => format!("978{}", &isbn[..9]),
+        _ => isbn[..12].to_owned(),
+    })
+}
+
+/// The ISBNs ([`isbn_key`]) held by more than one live book, in either column however spelt
+/// there and in either form, each as a [`Shared`] of scheme [`ISBN`], in order of key. With
+/// `only`, just those that book holds; with `key`, just that one.
+pub(crate) async fn shared_isbns(
+    conn: &mut SqliteConnection,
+    only: Option<i64>,
+    key: Option<&str>,
+) -> Result<Vec<Shared>> {
+    let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, isbn_10, isbn_13 FROM books
+          WHERE (isbn_10 IS NOT NULL OR isbn_13 IS NOT NULL) AND removed_at IS NULL
+          ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut by_key: std::collections::BTreeMap<String, Shared> = Default::default();
+    for (id, isbn_10, isbn_13) in rows {
+        let keys: std::collections::BTreeSet<String> = [&isbn_10, &isbn_13]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| isbn_key(i))
+            .filter(|k| key.is_none_or(|key| key == k))
+            .collect();
+        for k in keys {
+            let shared = by_key.entry(k.clone()).or_insert_with(|| Shared {
+                scheme: ISBN.to_owned(),
+                value: k,
+                books: Vec::new(),
+                isbns: Vec::new(),
+            });
+            shared.books.push(id);
+            shared.isbns.push((isbn_10.clone(), isbn_13.clone()));
+        }
+    }
+    Ok(by_key
+        .into_values()
+        .filter(|s| s.books.len() > 1 && only.is_none_or(|b| s.books.contains(&b)))
+        .collect())
+}
 
 impl Shared {
     /// Whether two of the books carry ISBNs of different books: then none of them is joined.
@@ -580,8 +634,9 @@ pub(crate) async fn link_in_as(
     Ok(all)
 }
 
-/// Joining identifiers held by more than one live book by a source that joins, at most `limit` of them, in order of
-/// scheme and value, starting after `after`. With `only`, just the identifiers that book holds.
+/// Joining identifiers held by more than one live book by a source that joins, and ISBNs held by
+/// more than one ([`shared_isbns`]), at most `limit` of them, in order of scheme and value,
+/// starting after `after`. With `only`, just the identifiers that book holds.
 pub(crate) async fn shared(
     conn: &mut SqliteConnection,
     only: Option<i64>,
@@ -612,7 +667,8 @@ pub(crate) async fn shared(
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
-    rows.into_iter()
+    let mut page = rows
+        .into_iter()
         .map(|(scheme, value, members)| {
             let mut members: Vec<(i64, Option<String>, Option<String>)> =
                 serde_json::from_str(&members)?;
@@ -627,7 +683,16 @@ pub(crate) async fn shared(
                     .collect(),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    let isbns = shared_isbns(&mut *conn, only, None).await?;
+    page.extend(
+        isbns
+            .into_iter()
+            .filter(|s| after.is_none_or(|(a, v)| (s.scheme.as_str(), s.value.as_str()) > (a, v))),
+    );
+    page.sort_by(|a, b| (&a.scheme, &a.value).cmp(&(&b.scheme, &b.value)));
+    page.truncate(limit);
+    Ok(page)
 }
 
 /// Whether two books each carry an ISBN and the ISBNs name different books. Each ISBN of one is

@@ -1097,21 +1097,32 @@ async fn holding(conn: &mut SqliteConnection, going: &Past) -> Result<Option<i64
     .await?)
 }
 
-/// SQL: the ISBN in `col` as it compares, its spelling dropped: no hyphens or spaces, and `x`
-/// as `X`. A reader's ISBN is kept as typed, so a lookup that compared it as written would miss
-/// it and make a second book of it.
+/// What [`isbn_spelling`] drops from an ISBN wherever it stands in it.
+const ISBN_SPACING: [char; 6] = ['-', ' ', '\t', '\n', '\x0c', '\r'];
+
+/// SQL: the ISBN in `col` as it compares, its spelling dropped, as [`isbn_spelling`] gives it. A
+/// reader's ISBN is kept as typed, so a lookup that compared it as written would miss it and
+/// make a second book of it.
 pub(crate) fn isbn_spelling_sql(col: &str) -> String {
-    format!("upper(replace(replace({col}, '-', ''), ' ', ''))")
+    // Past the last colon: `rtrim` by every other character of the value leaves what ends there.
+    let mut spelt = format!("substr({col}, length(rtrim({col}, replace({col}, ':', ''))) + 1)");
+    for c in ISBN_SPACING {
+        spelt = format!("replace({spelt}, char({}), '')", u32::from(c));
+    }
+    format!("upper({spelt})")
 }
 
-/// `isbn` as [`isbn_spelling_sql`] reads a column: normalised where it is an ISBN.
+/// `isbn` as it compares, its spelling dropped: what follows its last colon (`ISBN:`,
+/// `urn:isbn:`), as [`crate::normalize_isbn`] reads it, with no hyphens or spaces, and `x` as
+/// `X`. [`isbn_spelling_sql`] reads a column alike.
 pub(crate) fn isbn_spelling(isbn: &str) -> String {
-    crate::normalize_isbn(isbn).unwrap_or_else(|| {
-        isbn.chars()
-            .filter(|c| !matches!(c, '-' | ' '))
-            .map(|c| c.to_ascii_uppercase())
-            .collect()
-    })
+    isbn.rsplit(':')
+        .next()
+        .unwrap_or(isbn)
+        .chars()
+        .filter(|c| !ISBN_SPACING.contains(c))
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// `isbn`'s spelling ([`isbn_spelling`]) and the spelling of its other form, an ISBN-10's
@@ -1165,40 +1176,81 @@ pub(super) async fn isbn_holder_in(
     .await?)
 }
 
+/// A book holding an ISBN, as `(id, isbn_10, isbn_13)`.
+type Holder = (i64, Option<String>, Option<String>);
+
+/// Every book holding one of `isbns` in either column, however spelt there and in either form,
+/// in the library or not.
+async fn isbn_holders_in(conn: &mut SqliteConnection, isbns: &[String]) -> Result<Vec<Holder>> {
+    let spellings: Vec<String> = isbns.iter().flat_map(|i| isbn_forms(i)).collect();
+    Ok(sqlx::query_as(&format!(
+        "SELECT id, isbn_10, isbn_13 FROM books
+          WHERE {} IN (SELECT value FROM json_each(?1))
+             OR {} IN (SELECT value FROM json_each(?1))
+          ORDER BY id",
+        isbn_spelling_sql("isbn_10"),
+        isbn_spelling_sql("isbn_13")
+    ))
+    .bind(serde_json::to_string(&spellings)?)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// `book` made ready for the upsert's conflict on one ISBN column to find the book holding one of
 /// its ISBNs, however spelt and in either form: that ISBN spelt as the holder spells it in the
-/// column, given in the holder's form where `book` lacks it. Returns the column to conflict on,
-/// `None` where no book holds one.
+/// column, given in the holder's form where `book` lacks it. Where two books hold it, one in
+/// each form, the book holding the ISBN-13 is the one written, and `book` loses the form the
+/// other holds, so no two books come to hold one. Returns the column to conflict on, `None` where
+/// no book holds one.
 async fn as_held(conn: &mut SqliteConnection, book: &Book) -> Result<(Book, Option<&'static str>)> {
     let mut book = book.clone();
-    let given = [book.isbn_10.clone(), book.isbn_13.clone()];
-    for given in given.into_iter().flatten() {
-        let Some(id) = isbn_holder_in(&mut *conn, &given, None).await? else {
+    let given: Vec<String> = [book.isbn_10.clone(), book.isbn_13.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if given.is_empty() {
+        return Ok((book, None));
+    }
+    let holders = isbn_holders_in(&mut *conn, &given).await?;
+    let held = |h: &Holder| [h.1.clone(), h.2.clone()].into_iter().flatten();
+    let form = |isbn: &str| isbn_spelling(isbn).len();
+    let holds_13 =
+        |h: &Holder| held(h).any(|v| form(&v) == 13 && given.iter().any(|g| same_isbn(g, &v)));
+    let spelt_as_given = |h: &Holder| held(h).any(|v| given.contains(&v));
+    let mut order: Vec<&Holder> = holders.iter().collect();
+    order.sort_by_key(|h| (!holds_13(h), !spelt_as_given(h), h.0));
+    for holder in order {
+        let found = given.iter().find_map(|g| {
+            [
+                ("isbn_10", &holder.1, book.isbn_10.as_deref()),
+                ("isbn_13", &holder.2, book.isbn_13.as_deref()),
+            ]
+            .into_iter()
+            .find_map(|(col, held, mine)| {
+                let held = held.as_ref()?;
+                (same_isbn(g, held) && mine.is_none_or(|m| same_isbn(m, held)))
+                    .then(|| (col, held.clone()))
+            })
+        });
+        let Some((on, spelt)) = found else {
             continue;
         };
-        let (ten, thirteen): (Option<String>, Option<String>) =
-            sqlx::query_as("SELECT isbn_10, isbn_13 FROM books WHERE id = ?")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await?;
-        let found = [
-            ("isbn_10", ten, book.isbn_10.as_deref()),
-            ("isbn_13", thirteen, book.isbn_13.as_deref()),
-        ]
-        .into_iter()
-        .find_map(|(col, held, mine)| {
-            let held = held?;
-            (same_isbn(&given, &held) && mine.is_none_or(|m| same_isbn(m, &held)))
-                .then_some((col, held))
-        });
-        if let Some((col, held)) = found {
-            if col == "isbn_10" {
-                book.isbn_10 = Some(held);
-            } else {
-                book.isbn_13 = Some(held);
+        for (col, isbn) in [
+            ("isbn_10", &mut book.isbn_10),
+            ("isbn_13", &mut book.isbn_13),
+        ] {
+            if col == on {
+                *isbn = Some(spelt.clone());
+            } else if isbn.as_deref().is_some_and(|mine| {
+                holders.iter().any(|other| {
+                    other.0 != holder.0
+                        && held(other).any(|v| form(&v) == form(mine) && same_isbn(mine, &v))
+                })
+            }) {
+                *isbn = None;
             }
-            return Ok((book, Some(col)));
         }
+        return Ok((book, Some(on)));
     }
     Ok((book, None))
 }
@@ -2641,6 +2693,115 @@ mod tests {
         ] {
             assert!(!same_isbn(a, b), "{a} {b}");
             assert!(!same_isbn(b, a), "{b} {a}");
+        }
+    }
+
+    /// A column's ISBN compares in SQL as `isbn_spelling` spells it, whatever comes before a
+    /// colon in it: a book whose ISBN was typed after `ISBN:` is found by that ISBN in either
+    /// form.
+    #[tokio::test]
+    async fn an_isbn_is_spelt_alike_in_sql_and_in_rust() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        for typed in [
+            "ISBN: 978-1-900000-17-8",
+            "urn:isbn:1900000172",
+            "isbn:0-8044-2957-x",
+            "978 1 900000 17 8",
+            "a:b:9781900000178",
+            "9781900000178\t",
+            "\r\n1900000172",
+            "ISBN:",
+            ":",
+            "",
+            "Middlemarch",
+        ] {
+            let sql: String = sqlx::query_scalar(&format!("SELECT {}", isbn_spelling_sql("?1")))
+                .bind(typed)
+                .fetch_one(s.pool())
+                .await
+                .unwrap();
+            assert_eq!(sql, isbn_spelling(typed), "{typed:?}");
+        }
+        let id = s
+            .upsert_book(
+                &Book {
+                    isbn_13: Some("ISBN: 978-1-900000-17-8".into()),
+                    ..sample()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        for isbn in ["9781900000178", "1900000172", "urn:isbn:978-1900000178"] {
+            let found = s.find_book_by_isbn(isbn).await.unwrap();
+            assert_eq!(found.and_then(|b| b.id), Some(id), "{isbn}");
+        }
+    }
+
+    /// A record carrying both forms of an ISBN that two books hold, one form each, is written
+    /// onto the book holding the ISBN-13, and the ISBN-10 the other holds is not given to it,
+    /// however either spells its ISBN.
+    #[tokio::test]
+    async fn a_record_of_an_isbn_two_books_hold_a_form_each_is_written_onto_the_isbn_13s() {
+        for (thirteen, ten) in [
+            ("9781900000178", "1900000172"),
+            ("978-1-900000-17-8", "1-900000-17-2"),
+            ("978-1-900000-17-8", "1900000172"),
+        ] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let a = s
+                .upsert_book(
+                    &Book {
+                        isbn_13: Some(thirteen.into()),
+                        ..sample()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let b = s
+                .upsert_book(
+                    &Book {
+                        title: Some("Middlemarch: A Study of Provincial Life".into()),
+                        authors: vec!["George Eliot".into()],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            // As a sync leaves them: each device gave the book one form.
+            sqlx::query("UPDATE books SET isbn_10 = ? WHERE id = ?")
+                .bind(ten)
+                .bind(b)
+                .execute(s.pool())
+                .await
+                .unwrap();
+            let record = Book {
+                isbn_10: Some("1900000172".into()),
+                isbn_13: Some("9781900000178".into()),
+                publisher: Some("Penguin".into()),
+                ..sample()
+            };
+            let id = s
+                .upsert_book(&record, Some(Source::OpenLibrary))
+                .await
+                .unwrap();
+            assert_eq!(id, a, "{thirteen}");
+            for (book, isbns) in [
+                (a, (None, Some(thirteen.to_owned()))),
+                (b, (Some(ten.to_owned()), None)),
+            ] {
+                let held: (Option<String>, Option<String>) =
+                    sqlx::query_as("SELECT isbn_10, isbn_13 FROM books WHERE id = ?")
+                        .bind(book)
+                        .fetch_one(s.pool())
+                        .await
+                        .unwrap();
+                assert_eq!(held, isbns, "{thirteen}");
+            }
+            let publisher = s.get_book(a).await.unwrap().and_then(|b| b.publisher);
+            assert_eq!(publisher.as_deref(), Some("Penguin"));
         }
     }
 

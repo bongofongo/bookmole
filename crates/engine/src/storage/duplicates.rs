@@ -69,8 +69,8 @@ pub enum BooksAlike {
     TitleAndAuthor,
     OpenLibraryId,
     GoogleBooksId,
-    /// The same identifier of a scheme that makes items one (a DOI, an arXiv id), held by books
-    /// that were not made one, ISBNs or not.
+    /// The same identifier of a scheme that makes items one (a DOI, an arXiv id), or one ISBN in
+    /// either form however spelt, held by books that were not made one.
     SameIdentifier,
 }
 
@@ -574,7 +574,7 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
         .bind(joining)
         .fetch_all(&mut *conn)
         .await?;
-    let identified = runs(
+    let mut identified: Vec<Vec<i64>> = runs(
         rows.into_iter()
             .map(|(book, scheme, value)| (book, (scheme, value)))
             .collect(),
@@ -582,6 +582,18 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
     .into_iter()
     .map(|(_, ids)| ids)
     .collect();
+    let named: Option<BTreeSet<i64>> = books.map(serde_json::from_str).transpose()?;
+    identified.extend(
+        super::identifiers::shared_isbns(&mut *conn, None, None)
+            .await?
+            .into_iter()
+            .map(|shared| shared.books)
+            .filter(|ids| {
+                named
+                    .as_ref()
+                    .is_none_or(|n| ids.iter().any(|id| n.contains(id)))
+            }),
+    );
     out.books = book_groups(bare, identified);
     Ok(out)
 }
@@ -656,6 +668,10 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
             }
         }
     }
+    for holders in isbns_shared_anew(conn, arrived).await? {
+        books.extend(&holders);
+        sharing.push(holders);
+    }
     if joined.is_empty() && sharing.is_empty() {
         return Ok(false);
     }
@@ -690,6 +706,40 @@ pub(crate) async fn any_arrived(conn: &mut SqliteConnection, arrived: &Arrived) 
                 any(&g.book_ids, joined_by("books", kind))
             })
         }))
+}
+
+/// Of the books `arrived` made or gave another ISBN, the groups of books sharing an ISBN one of
+/// them did not hold before: each a group of books sharing an identifier that the book is new to.
+async fn isbns_shared_anew(
+    conn: &mut SqliteConnection,
+    arrived: &Arrived,
+) -> Result<Vec<Vec<i64>>> {
+    let renamed: Vec<(i64, Vec<String>)> = arrived
+        .of("books")
+        .filter(|(_, before)| before.is_none())
+        .map(|(id, _)| (id, Vec::new()))
+        .chain(arrived.of(super::synced::ISBN_GIVEN).map(|(id, before)| {
+            let was = before
+                .iter()
+                .flat_map(|b| b[..2].iter().flatten())
+                .filter_map(|isbn| super::identifiers::isbn_key(isbn))
+                .collect();
+            (id, was)
+        }))
+        .collect();
+    if renamed.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(super::identifiers::shared_isbns(&mut *conn, None, None)
+        .await?
+        .into_iter()
+        .filter(|shared| {
+            renamed
+                .iter()
+                .any(|(id, was)| shared.books.contains(id) && !was.contains(&shared.value))
+        })
+        .map(|shared| shared.books)
+        .collect())
 }
 
 impl Storage {

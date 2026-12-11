@@ -852,6 +852,87 @@ async fn an_unjoined_pair_sharing_an_identifier_is_told_of_as_arriving() {
     assert_eq!(books, 3);
 }
 
+/// One book given its ISBN-10 on one device and its ISBN-13 on the other is one book on both
+/// once they sync.
+#[tokio::test]
+async fn a_book_given_one_isbn_in_a_form_on_each_device_is_one_after_a_sync() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    a.upsert_book(
+        &Book {
+            title: Some("Middlemarch".into()),
+            isbn_10: Some("0-14-143954-8".into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    book(&b, "Middlemarch", Some("9780141439549")).await;
+    sync_both((&ra, &a), (&rb, &b)).await;
+    for s in [&a, &b] {
+        let held: Vec<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT isbn_10, isbn_13 FROM books")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            held,
+            [(Some("0-14-143954-8".into()), Some("9780141439549".into()))]
+        );
+    }
+}
+
+/// Books newly sharing an ISBN, in either form, that are not made one, since their titles
+/// differ, are told of as duplicates arriving, once; a pair arriving that is made one is not.
+#[tokio::test]
+async fn an_unjoined_pair_sharing_an_isbn_is_told_of_as_arriving() {
+    let ((ra, a), (rb, b)) = installed_pair().await;
+    book(&a, "Middlemarch", Some("9780141439549")).await;
+    let romola = book(&a, "Romola", None).await;
+    assert!(!arrive((&ra, &a), (&rb, &b)).await);
+    let isbn_10 = |isbn: &str| Book {
+        isbn_10: Some(isbn.into()),
+        ..Default::default()
+    };
+    a.enrich_book(romola, &isbn_10("0141439548"), Some(Source::User))
+        .await
+        .unwrap();
+    assert!(
+        arrive((&ra, &a), (&rb, &b)).await,
+        "a pair newly sharing one"
+    );
+    a.enrich_book(
+        romola,
+        &Book {
+            publisher: Some("Penguin".into()),
+            ..Default::default()
+        },
+        Some(Source::User),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !arrive((&ra, &a), (&rb, &b)).await,
+        "the pair was already told of"
+    );
+
+    book(&a, "Felix Holt", Some("9780140434354")).await;
+    let again = book(&a, "Felix Holt", None).await;
+    assert!(!arrive((&ra, &a), (&rb, &b)).await);
+    a.enrich_book(again, &isbn_10("0140434356"), Some(Source::OpenLibrary))
+        .await
+        .unwrap();
+    assert!(
+        !arrive((&ra, &a), (&rb, &b)).await,
+        "made one as it arrived, so not a duplicate"
+    );
+    let books: i64 = sqlx::query_scalar("SELECT count(*) FROM books")
+        .fetch_one(b.pool())
+        .await
+        .unwrap();
+    assert_eq!(books, 3);
+}
+
 /// An offer the reader dismissed on the book folded away stays dismissed on the one that
 /// remains.
 #[tokio::test]

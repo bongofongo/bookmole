@@ -8878,8 +8878,8 @@ pub enum BooksAlikeDto {
     TitleAndAuthor,
     OpenLibraryId,
     GoogleBooksId,
-    /// The same DOI or arXiv id, on books that were not made one: they carry ISBNs of different
-    /// books, or sync refused.
+    /// The same DOI or arXiv id, or one ISBN in either form, on books that were not made one:
+    /// they carry ISBNs of different books, their titles differ, or sync refused.
     SameIdentifier,
     /// A way of being alike that a client's build is too old to name.
     #[serde(other)]
