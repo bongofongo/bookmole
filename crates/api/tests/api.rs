@@ -5526,6 +5526,36 @@ async fn the_reader_gives_a_kind_and_a_detail_back_across_the_seam() {
     );
 }
 
+/// A kind sent with `SaveBook` is the reader's act: a copy read before the reader gave the kind
+/// back says it again as the reader's; a copy of the kind the book shows changes nothing.
+#[tokio::test]
+async fn a_kind_saved_from_an_old_copy_is_the_readers_again() {
+    let (api, _tmp) = api().await;
+    let book = seed(&api).await;
+    let old = api.set_item_kind(book, "essay").await.unwrap();
+    assert_eq!(api.reset_item_kind(book).await.unwrap().kind, None);
+    let fresh = api.get_book(book).await.unwrap().unwrap();
+    assert_eq!(api.save_book(fresh).await.unwrap().kind, None);
+    assert!(
+        !api.field_provenance(book)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "kind"),
+        "nobody says a kind"
+    );
+    let saved = api.save_book(old).await.unwrap();
+    assert_eq!(saved.kind.as_deref(), Some("essay"));
+    assert!(
+        api.field_provenance(book)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "kind" && c.source == "user"),
+        "the reader says it"
+    );
+}
+
 /// The reader's kind, details and links: each is the reader's, kept against providers, and a
 /// kind filters the library's books.
 #[tokio::test]

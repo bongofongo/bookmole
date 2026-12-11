@@ -34,7 +34,7 @@ use fongo_sync_sqlite::core::{Change, DELETED, Gid, Value};
 use fongo_sync_sqlite::{Made, Replica};
 use sqlx::SqliteConnection;
 
-use crate::storage::{GoneBook, RemovalNoticeKind};
+use crate::storage::{GoneBook, RemovalNoticeKind, providers_kind_sql};
 
 /// Minted collections of work under a book, each with the field its making writes.
 const MINTED_WORK: [(&str, &str); 6] = [
@@ -426,7 +426,8 @@ async fn other_columns(
 /// records `from`'s title as where its work was rescued from. Its ISBNs are kept in `held_isbn`,
 /// not as ISBNs: on another device a book the reader added again with that ISBN would be joined
 /// to it, and hidden with it in Recently deleted. It keeps the kind `from` showed: the
-/// providers' in its row, and the reader's say on it.
+/// providers' in its row (none where the reader owned `books.kind` before the reader's layer),
+/// and the reader's say on it.
 async fn new_book_from(
     conn: &mut SqliteConnection,
     from: i64,
@@ -446,12 +447,14 @@ async fn new_book_from(
             "rescued_from",
             // A new book, folded with nothing and removed by no one: it stays in Recently deleted.
             "removal_token",
+            "kind",
         ],
     )
     .await?;
+    let providers_kind = providers_kind_sql("books");
     let new: i64 = sqlx::query_scalar(&format!(
-        "INSERT INTO books ({columns}, held_isbn, removed_at, last_modified, rescued_from)
-         SELECT {columns}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2, title
+        "INSERT INTO books ({columns}, kind, held_isbn, removed_at, last_modified, rescued_from)
+         SELECT {columns}, {providers_kind}, coalesce(isbn_13, isbn_10, held_isbn), ?1, ?2, title
            FROM books WHERE id = ?3
          RETURNING id"
     ))
@@ -552,4 +555,72 @@ fn first_key(key: &str) -> Option<i64> {
         .ok()?
         .first()?
         .as_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::Book;
+    use crate::storage::Storage;
+
+    /// A book made to hold rescued work keeps the providers' kind and the reader's say on it,
+    /// and never takes a kind the reader gave before the reader's layer for the providers'.
+    #[tokio::test]
+    async fn a_rescued_book_keeps_each_layers_kind_and_no_old_readers_kind_as_the_providers() {
+        for legacy in [false, true] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let from = s
+                .upsert_book(
+                    &Book {
+                        title: Some("Middlemarch".into()),
+                        kind: Some("article-journal".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let said = if legacy { "essay" } else { "paper" };
+            if legacy {
+                // As the reader's layer found it: the reader's kind in `books.kind` under a
+                // `user` claim.
+                for sql in [
+                    "UPDATE books SET kind = 'essay' WHERE id = ?1",
+                    "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+                     VALUES (?1, 'kind', 'user', 100)",
+                ] {
+                    sqlx::query(sql).bind(from).execute(s.pool()).await.unwrap();
+                }
+            }
+            sqlx::query(
+                "INSERT INTO item_reader_values (book_id, field, value, set_at)
+                 VALUES (?, 'kind', ?, 100000)",
+            )
+            .bind(from)
+            .bind(said)
+            .execute(s.pool())
+            .await
+            .unwrap();
+            let mut conn = s.pool().acquire().await.unwrap();
+            let new = new_book_from(&mut conn, from, 10, 20).await.unwrap();
+            drop(conn);
+            let got = s.get_book(new).await.unwrap().unwrap();
+            let providers = if legacy {
+                None
+            } else {
+                Some("article-journal")
+            };
+            assert_eq!(
+                (got.kind.as_deref(), got.shown_kind()),
+                (providers, Some(said)),
+                "legacy: {legacy}"
+            );
+            s.reset_item_kind(new).await.unwrap();
+            assert_eq!(
+                s.get_book(new).await.unwrap().unwrap().shown_kind(),
+                providers,
+                "legacy: {legacy}"
+            );
+        }
+    }
 }
