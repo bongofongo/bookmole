@@ -6,18 +6,19 @@
 //!   device sent an ioctl (ABI 5), no signal sent to and no abstract socket reached of a process
 //!   outside (ABI 6), no unix socket connected to (ABI 9), no UDP (ABI 10); and no process outside
 //!   is traced or its `/proc` files read.
-//! - A seccomp filter, on x86_64 and aarch64, refuses opening any file; sockets, and sending on
-//!   one; programs, processes and threads; tracing, ioctls and io_uring; making, removing,
-//!   renaming, linking or truncating a file; changes to a file's mode, owner, times or extended
-//!   attributes; signals to, and the memory of, another process; the user's keyrings;
-//!   namespaces; and any change to the helper's own limits or to whether it may be traced.
+//! - A seccomp filter, on x86_64 and aarch64, lets through only what reading a file it holds open
+//!   needs: reading it and the program's requests, answering on its output, memory that is
+//!   neither run nor shared, waiting, the time, random bytes, a signal to itself, and ending.
+//!   Every other call is refused, those no one thought to list among them.
 //! - `RLIMIT_NPROC` at 0, on Unix: no process or thread more. It does not bind a helper run as
 //!   root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
 //!
 //! Without the filter, Landlock and the process limit leave UDP and unix sockets (before ABI 10
-//! and 9), signals to other processes (before ABI 6), changes to a file's mode, owner, times and
-//! extended attributes, and the user's keyrings. Without Landlock, the filter leaves what a path
-//! tells without opening it: whether something is there, its size and its times.
+//! and 9); signals to other processes (before ABI 6), sent or asked for by `fcntl`; System V and
+//! POSIX IPC; other processes' scheduling and priority; locks on the files it holds; changes to a
+//! file's mode, owner, times and extended attributes; the user's keyrings; raising its CPU limit
+//! as far as the hard limit; and whether it may be traced. Without Landlock, the filter leaves
+//! what a path tells without opening it: whether something is there, its size and its times.
 
 /// What [`enter`] gave up, for [`finish`] to report.
 pub(crate) struct Entered {
@@ -144,121 +145,52 @@ mod bpf {
         16 + 8 * n
     }
 
-    /// The high half of argument `n`.
-    const fn arg_high(n: u32) -> u32 {
-        arg(n) + 4
-    }
-
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xC000_003E;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xC000_00B7;
 
-    // Newer than the C library's names for them; numbered alike on both machines.
-    const SYS_FCHMODAT2: c_long = 452;
-    const SYS_SETXATTRAT: c_long = 463;
-    const SYS_REMOVEXATTRAT: c_long = 466;
-    const SYS_FILE_SETATTR: c_long = 469;
-
-    /// Refused outright.
-    const REFUSED: &[c_long] = &[
-        libc::SYS_openat,
-        libc::SYS_openat2,
-        libc::SYS_open_by_handle_at,
-        libc::SYS_name_to_handle_at,
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_connect,
-        libc::SYS_sendto,
-        libc::SYS_sendmsg,
-        libc::SYS_sendmmsg,
-        libc::SYS_execve,
-        libc::SYS_execveat,
-        libc::SYS_clone,
-        libc::SYS_clone3,
-        libc::SYS_ptrace,
-        libc::SYS_ioctl,
-        // Its operations pass no seccomp filter.
-        libc::SYS_io_uring_setup,
-        libc::SYS_mkdirat,
-        libc::SYS_mknodat,
-        libc::SYS_unlinkat,
-        libc::SYS_renameat2,
-        libc::SYS_linkat,
-        libc::SYS_symlinkat,
-        libc::SYS_truncate,
-        libc::SYS_ftruncate,
-        libc::SYS_fchmod,
-        libc::SYS_fchmodat,
-        SYS_FCHMODAT2,
-        libc::SYS_fchown,
-        libc::SYS_fchownat,
-        libc::SYS_utimensat,
-        libc::SYS_setxattr,
-        libc::SYS_lsetxattr,
-        libc::SYS_fsetxattr,
-        SYS_SETXATTRAT,
-        libc::SYS_removexattr,
-        libc::SYS_lremovexattr,
-        libc::SYS_fremovexattr,
-        SYS_REMOVEXATTRAT,
-        SYS_FILE_SETATTR,
-        libc::SYS_tkill,
-        libc::SYS_pidfd_open,
-        libc::SYS_pidfd_send_signal,
-        libc::SYS_pidfd_getfd,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        libc::SYS_keyctl,
-        libc::SYS_add_key,
-        libc::SYS_request_key,
-        libc::SYS_unshare,
-        libc::SYS_setns,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_fork,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_vfork,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_open,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_creat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_mkdir,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_mknod,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_rmdir,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_unlink,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_rename,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_renameat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_link,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_symlink,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_chmod,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_chown,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_lchown,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_utime,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_utimes,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_futimesat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_setrlimit,
+    /// Let through, whatever their arguments: reading what the helper holds open, its memory,
+    /// waiting, the time, random bytes, and ending. Found by tracing reads of real and hostile
+    /// files; numbered by the C library for each machine, with no call missing on either.
+    const ALLOWED: &[c_long] = &[
+        libc::SYS_read,
+        libc::SYS_pread64,
+        libc::SYS_lseek,
+        libc::SYS_close,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_brk,
+        libc::SYS_munmap,
+        libc::SYS_mremap,
+        libc::SYS_madvise,
+        libc::SYS_futex,
+        libc::SYS_sched_yield,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_sigaltstack,
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_nanosleep,
+        libc::SYS_nanosleep,
+        libc::SYS_getrandom,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
     ];
+
+    /// Answered as though the kernel had none, so the C library falls back to the older call,
+    /// which is refused, rather than failing on a refusal it does not expect.
+    const ABSENT: &[c_long] = &[libc::SYS_clone3, libc::SYS_openat2];
 
     /// Where a step goes when its test holds.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum End {
         Allow,
         Refuse,
+        /// Refused as a call the kernel does not have.
+        Absent,
         Kill,
     }
 
@@ -276,6 +208,7 @@ mod bpf {
     pub(super) enum Test {
         Equal,
         AtLeast,
+        AnyBit,
     }
 
     /// The steps for one call: those after the test of its number, each ending in a return.
@@ -286,52 +219,68 @@ mod bpf {
         all
     }
 
-    /// The filter, step by step: a call made as another architecture ends the helper; a signal
-    /// may go to the helper, `pid`, and no other process.
+    /// The filter, step by step: a call made as another architecture ends the helper; what a
+    /// read needs is let through, and nothing else. A signal may go to the helper, `pid`, and no
+    /// other process.
     pub(super) fn filter(pid: u32) -> Vec<Step> {
         use End::*;
         use Step::*;
         use Test::*;
         let mut steps = vec![Load(ARCH), Unless(Equal, AUDIT_ARCH, Kill), Load(NR)];
-        // x32 calls carry this bit under the same architecture, and would pass every test below.
+        // x32 calls carry this bit under the same architecture.
         #[cfg(target_arch = "x86_64")]
         steps.push(If(AtLeast, 0x4000_0000, Refuse));
-        steps.extend(REFUSED.iter().map(|&nr| If(Equal, nr as u32, Refuse)));
-        for nr in [
-            libc::SYS_kill,
-            libc::SYS_tgkill,
-            libc::SYS_rt_sigqueueinfo,
-            libc::SYS_rt_tgsigqueueinfo,
-        ] {
+        steps.extend(ALLOWED.iter().map(|&nr| If(Equal, nr as u32, Allow)));
+        steps.extend(ABSENT.iter().map(|&nr| If(Equal, nr as u32, Absent)));
+        // Its answers, and a panic's words, which go nowhere.
+        steps.extend(call(
+            libc::SYS_write,
+            vec![
+                Load(arg(0)),
+                If(Equal, 1, Allow),
+                If(Equal, 2, Allow),
+                Return(Refuse),
+            ],
+        ));
+        steps.extend(call(
+            libc::SYS_recvmsg,
+            vec![
+                Load(arg(0)),
+                If(Equal, super::super::CHANNEL as u32, Allow),
+                Return(Refuse),
+            ],
+        ));
+        // Memory, never run nor shared.
+        steps.extend(call(
+            libc::SYS_mmap,
+            vec![
+                Load(arg(2)),
+                If(AnyBit, libc::PROT_EXEC as u32, Refuse),
+                Load(arg(3)),
+                If(AnyBit, libc::MAP_SHARED as u32, Refuse),
+                Return(Allow),
+            ],
+        ));
+        steps.extend(call(
+            libc::SYS_mprotect,
+            vec![
+                Load(arg(2)),
+                If(AnyBit, libc::PROT_EXEC as u32, Refuse),
+                Return(Allow),
+            ],
+        ));
+        // An abort signals the helper itself.
+        for nr in [libc::SYS_kill, libc::SYS_tgkill] {
             steps.extend(call(
                 nr,
                 vec![Load(arg(0)), If(Equal, pid, Allow), Return(Refuse)],
             ));
         }
-        steps.extend(call(
-            libc::SYS_prctl,
-            vec![
-                Load(arg(0)),
-                If(Equal, libc::PR_SET_DUMPABLE as u32, Refuse),
-                Return(Allow),
-            ],
-        ));
-        // Read, never set: the program sets the helper's limits.
-        steps.extend(call(
-            libc::SYS_prlimit64,
-            vec![
-                Load(arg(2)),
-                Unless(Equal, 0, Refuse),
-                Load(arg_high(2)),
-                Unless(Equal, 0, Refuse),
-                Return(Allow),
-            ],
-        ));
-        steps.push(Return(Allow));
+        steps.push(Return(Refuse));
         steps
     }
 
-    const ENDS: [End; 3] = [End::Allow, End::Refuse, End::Kill];
+    const ENDS: [End; 4] = [End::Allow, End::Refuse, End::Absent, End::Kill];
 
     /// `steps` as BPF, then one return for each end, in the order of [`End`].
     pub(super) fn assemble(steps: &[Step]) -> Vec<libc::sock_filter> {
@@ -350,12 +299,14 @@ mod bpf {
                 | match t {
                     Test::Equal => libc::BPF_JEQ,
                     Test::AtLeast => libc::BPF_JGE,
+                    Test::AnyBit => libc::BPF_JSET,
                 }
         };
         let ret = |end: End| {
             let action = match end {
                 End::Allow => libc::SECCOMP_RET_ALLOW,
                 End::Refuse => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+                End::Absent => libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
                 End::Kill => libc::SECCOMP_RET_KILL_PROCESS,
             };
             op(libc::BPF_RET | libc::BPF_K, action, 0, 0)
@@ -425,6 +376,100 @@ mod bpf {
             };
             assert_eq!(taken, steps.len() + end as usize, "step {i}");
         }
-        assert!(matches!(steps.last(), Some(Step::Return(End::Allow))));
+        assert!(matches!(steps.last(), Some(Step::Return(End::Refuse))));
+    }
+
+    /// What `program` answers a call of `nr` with `args`, made as `arch`, as the kernel runs it.
+    #[cfg(test)]
+    fn run(program: &[libc::sock_filter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
+        for (n, a) in args.iter().enumerate() {
+            data[16 + 8 * n..24 + 8 * n].copy_from_slice(&a.to_le_bytes());
+        }
+        let (mut at, mut word) = (0, 0u32);
+        loop {
+            let i = program[at];
+            let code = u32::from(i.code);
+            if code == libc::BPF_RET | libc::BPF_K {
+                return i.k;
+            }
+            if code == libc::BPF_LD | libc::BPF_W | libc::BPF_ABS {
+                let k = i.k as usize;
+                word = u32::from_le_bytes(data[k..k + 4].try_into().unwrap());
+                at += 1;
+                continue;
+            }
+            let holds = match code & !(libc::BPF_JMP | libc::BPF_K) {
+                libc::BPF_JEQ => word == i.k,
+                libc::BPF_JGE => word >= i.k,
+                libc::BPF_JSET => word & i.k != 0,
+                other => panic!("no such jump: {other:#x}"),
+            };
+            at += 1 + usize::from(if holds { i.jt } else { i.jf });
+        }
+    }
+
+    #[test]
+    fn the_filter_lets_through_what_a_read_needs_and_nothing_else() {
+        let pid = 4242;
+        let program = assemble(&filter(pid));
+        let allow = libc::SECCOMP_RET_ALLOW;
+        let refuse = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let absent = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+        let call = |nr: c_long, args: [u64; 6]| run(&program, AUDIT_ARCH, nr as u32, args);
+        let checked = [
+            libc::SYS_write,
+            libc::SYS_recvmsg,
+            libc::SYS_mmap,
+            libc::SYS_mprotect,
+            libc::SYS_kill,
+            libc::SYS_tgkill,
+        ];
+        for nr in 0..1024 {
+            let expected = if ALLOWED.contains(&nr) {
+                allow
+            } else if ABSENT.contains(&nr) {
+                absent
+            } else if checked.contains(&nr) {
+                continue;
+            } else {
+                refuse
+            };
+            assert_eq!(call(nr, [0; 6]), expected, "call {nr}");
+        }
+        let channel = super::super::CHANNEL as u64;
+        for (nr, args, expected) in [
+            (libc::SYS_write, [1, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_write, [2, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_write, [0, 0, 0, 0, 0, 0], refuse),
+            (libc::SYS_write, [channel, 0, 0, 0, 0, 0], refuse),
+            (libc::SYS_recvmsg, [channel, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_recvmsg, [0, 0, 0, 0, 0, 0], refuse),
+            (libc::SYS_mmap, [0, 4096, 3, 0x22, u64::MAX, 0], allow),
+            (libc::SYS_mmap, [0, 4096, 7, 0x22, u64::MAX, 0], refuse),
+            (libc::SYS_mmap, [0, 4096, 1, 0x01, 5, 0], refuse),
+            (libc::SYS_mmap, [0, 4096, 1, 0x03, 5, 0], refuse),
+            (libc::SYS_mprotect, [0, 4096, 3, 0, 0, 0], allow),
+            (libc::SYS_mprotect, [0, 4096, 5, 0, 0, 0], refuse),
+            (libc::SYS_kill, [4242, 6, 0, 0, 0, 0], allow),
+            (libc::SYS_kill, [1, 9, 0, 0, 0, 0], refuse),
+            (libc::SYS_kill, [u64::from(u32::MAX), 9, 0, 0, 0, 0], refuse),
+            (libc::SYS_tgkill, [4242, 4243, 6, 0, 0, 0], allow),
+            (libc::SYS_tgkill, [4243, 4243, 6, 0, 0, 0], refuse),
+        ] {
+            assert_eq!(call(nr, args), expected, "call {nr} {args:?}");
+        }
+        assert_eq!(
+            run(&program, 0x4000_0003, libc::SYS_read as u32, [0; 6]),
+            libc::SECCOMP_RET_KILL_PROCESS
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            run(&program, AUDIT_ARCH, 0x4000_0000, [0; 6]),
+            refuse,
+            "an x32 read"
+        );
     }
 }

@@ -34,13 +34,12 @@
 //! only names it.
 //!
 //! A helper then gives up, before its first request, what it never needs (`sandbox`). On Linux
-//! Landlock and a seccomp filter both refuse it opening any file, the filter refuses it sockets,
-//! programs, changes to files and their metadata, signals to other processes and changes to its
-//! own limits, and its process limit refuses it any process or thread more; on Linux the program
-//! sets its CPU limit before each file. It says what of that the kernel could not hold it to,
-//! which the program logs once (as a warning when a whole layer is missing), and reads all the
-//! same. Elsewhere a helper is held by its limits and no process more, and may otherwise do
-//! whatever its user may: macOS's `sandbox_init` and a Windows Job Object are still to come.
+//! Landlock refuses it opening any file, a seccomp filter lets through only the few calls a read
+//! needs, and its process limit refuses it any process or thread more; on Linux the program sets
+//! its CPU limit before each file. It says what of that the kernel could not hold it to, which
+//! the program logs once as a warning, and reads all the same. Elsewhere a helper is held by its
+//! limits and no process more, and may otherwise do whatever its user may: macOS's
+//! `sandbox_init` and a Windows Job Object are still to come.
 //!
 //! A program has two helpers. Each [`Operation`] (an import of one file, a file identified) reads
 //! through one: the import helper for imports, folder imports and identifying in the background;
@@ -1033,13 +1032,7 @@ impl Helper {
             && !shared.said_unsandboxed
         {
             shared.said_unsandboxed = true;
-            if m.split(", ")
-                .any(|part| part == "landlock" || part == "seccomp")
-            {
-                tracing::warn!(missing = %m, "the PDF helper reads without part of its sandbox");
-            } else {
-                tracing::info!(missing = %m, "the PDF helper reads without part of its sandbox");
-            }
+            tracing::warn!(missing = %m, "the PDF helper reads without part of its sandbox");
         }
         shared.unsandboxed = missing;
         Ok(running)
