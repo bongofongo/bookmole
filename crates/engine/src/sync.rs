@@ -386,6 +386,27 @@ pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Opt
         .map(|g| g.to_hex()))
 }
 
+/// The book here that holds the book known in sync as `gid` (in hex), or a book it was folded
+/// into; `None` where the library does not sync or no row holds it.
+pub(crate) async fn book_of_gid(conn: &mut SqliteConnection, gid: &str) -> Result<Option<i64>> {
+    let Some(gid) = fongo_sync_sqlite::core::Gid::from_hex(gid) else {
+        return Ok(None);
+    };
+    if !installed(&mut *conn).await? {
+        return Ok(None);
+    }
+    let key = replica()?
+        .key_for_gid(conn, "books", gid)
+        .await
+        .map_err(kernel)?;
+    Ok(key.as_deref().and_then(|k| {
+        serde_json::from_str::<Vec<serde_json::Value>>(k)
+            .ok()?
+            .first()?
+            .as_i64()
+    }))
+}
+
 /// [`book_gid`] of each of `ids` that has one.
 pub(crate) async fn book_gids(
     conn: &mut SqliteConnection,

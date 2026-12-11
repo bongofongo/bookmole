@@ -350,10 +350,21 @@ impl Storage {
     }
 
     /// Every book, those in Recently deleted too, by id: what an import matches against.
-    pub(crate) async fn every_book(&self) -> Result<Vec<Book>> {
-        let sql = format!("SELECT {BOOK_COLUMNS} {BOOK_FROM} ORDER BY books.id");
-        let rows = sqlx::query(&sql).fetch_all(self.pool()).await?;
-        rows.iter().map(row_to_book).collect()
+    /// Every book's id, title and authors, those in Recently deleted too: what matching reads.
+    pub(crate) async fn every_title(&self) -> Result<Vec<(i64, Option<String>, Vec<String>)>> {
+        let rows: Vec<(i64, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT id, title, authors FROM books ORDER BY id")
+                .fetch_all(self.pool())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, title, authors)| {
+                let authors = authors
+                    .and_then(|a| serde_json::from_str(&a).ok())
+                    .unwrap_or_default();
+                (id, title, authors)
+            })
+            .collect())
     }
 
     /// The rule for every pull from a reader's device (KOReader over USB, a sidecar, a wireless

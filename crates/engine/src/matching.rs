@@ -3,7 +3,7 @@
 //! A match needs a shared title word; disagreeing authors, volumes or numbers veto it outright,
 //! as do words of each title's own that outweigh the words they share.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use strsim::jaro_winkler;
 
@@ -157,6 +157,182 @@ impl Prepared {
             score,
             can_auto: score >= AUTO_MATCH,
         })
+    }
+}
+
+/// The books of a library prepared for matching once, and found by their title words, so that a
+/// match costs no reading or preparing of the books it passes over. It finds every book whose
+/// verdict scores at least [`CANDIDATE_MIN`]: those sharing a title word, through the words; and
+/// those sharing none, whose titles must be near-identical strings, through their lengths and a
+/// bound on Jaro-Winkler that only lengths and letters decide.
+#[derive(Default)]
+pub(crate) struct TitleIndex {
+    books: HashMap<i64, Indexed>,
+    by_word: HashMap<String, BTreeSet<i64>>,
+    by_length: BTreeMap<usize, BTreeSet<i64>>,
+}
+
+struct Indexed {
+    prepared: Prepared,
+    chars: usize,
+    /// The title's characters, sorted, each with its count.
+    letters: Vec<(char, usize)>,
+}
+
+fn letters_of(text: &str) -> Vec<(char, usize)> {
+    let mut all: Vec<char> = text.chars().collect();
+    all.sort_unstable();
+    let mut out: Vec<(char, usize)> = Vec::new();
+    for c in all {
+        match out.last_mut() {
+            Some((last, n)) if *last == c => *n += 1,
+            _ => out.push((c, 1)),
+        }
+    }
+    out
+}
+
+/// How many characters two titles have in common, counted with repeats: Jaro matches no more.
+fn common_letters(a: &[(char, usize)], b: &[(char, usize)]) -> usize {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                n += a[i].1.min(b[j].1);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The most Jaro-Winkler gives two titles of `a` and `b` characters with `common` in common:
+/// Jaro is at most `(m/a + m/b + 1) / 3` with `m <= common`, and a shared prefix raises it to
+/// `0.6 * jaro + 0.4` at most.
+fn jaro_winkler_bound(a: usize, b: usize, common: usize) -> f64 {
+    if a == 0 || b == 0 {
+        return 0.0;
+    }
+    let m = common as f64;
+    let jaro = ((m / a as f64 + m / b as f64 + 1.0) / 3.0).min(1.0);
+    0.6 * jaro + 0.4
+}
+
+/// Below `floor` by more than rounding: a verdict needing `floor` cannot be reached.
+fn short_of(bound: f64, floor: f64) -> bool {
+    bound < floor - 1e-9
+}
+
+impl TitleIndex {
+    /// Adds the book `id`, or prepares it again where its title or authors changed.
+    pub(crate) fn note(&mut self, id: i64, title: Option<&str>, authors: &[String]) {
+        self.forget(id);
+        let Some(prepared) = Prepared::new(&Query::new(title, authors)) else {
+            return;
+        };
+        for word in &prepared.tokens {
+            self.by_word.entry(word.clone()).or_default().insert(id);
+        }
+        let chars = prepared.norm.chars().count();
+        self.by_length.entry(chars).or_default().insert(id);
+        let letters = letters_of(&prepared.norm);
+        self.books.insert(
+            id,
+            Indexed {
+                prepared,
+                chars,
+                letters,
+            },
+        );
+    }
+
+    pub(crate) fn forget(&mut self, id: i64) {
+        let Some(gone) = self.books.remove(&id) else {
+            return;
+        };
+        for word in &gone.prepared.tokens {
+            if let Some(ids) = self.by_word.get_mut(word) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.by_word.remove(word);
+                }
+            }
+        }
+        if let Some(ids) = self.by_length.get_mut(&gone.chars) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.by_length.remove(&gone.chars);
+            }
+        }
+    }
+
+    /// The books whose verdict on `query` scores at least [`CANDIDATE_MIN`], best first, ties
+    /// by id: what [`Prepared::compare`] over every book gives, less the books scoring below
+    /// it, which no caller links or offers.
+    pub(crate) fn matches(&self, query: &Query<'_>) -> Vec<(i64, Verdict)> {
+        let Some(q) = Prepared::new(query) else {
+            return Vec::new();
+        };
+        let (q_chars, q_letters) = (q.norm.chars().count(), letters_of(&q.norm));
+        let mut sharing: BTreeSet<i64> = BTreeSet::new();
+        for word in &q.tokens {
+            if let Some(ids) = self.by_word.get(word) {
+                sharing.extend(ids);
+            }
+        }
+        let mut found: Vec<(i64, Verdict)> = Vec::new();
+        let mut weigh = |id: i64, book: &Indexed, floor: f64| {
+            if authors_disagree(&q.authors, &book.prepared.authors) {
+                return;
+            }
+            let common = common_letters(&q_letters, &book.letters);
+            if short_of(jaro_winkler_bound(q_chars, book.chars, common), floor) {
+                return;
+            }
+            if let Some(v) = q.compare_prepared(&book.prepared)
+                && v.score >= CANDIDATE_MIN
+            {
+                found.push((id, v));
+            }
+        };
+        for &id in &sharing {
+            if let Some(book) = self.books.get(&id) {
+                let shared = q.tokens.intersection(&book.prepared.tokens).count();
+                let dice =
+                    2.0 * shared as f64 / (q.tokens.len() + book.prepared.tokens.len()) as f64;
+                weigh(
+                    id,
+                    book,
+                    (CANDIDATE_MIN - (1.0 - TITLE_WEIGHT) * dice) / TITLE_WEIGHT,
+                );
+            }
+        }
+        // Sharing no word, a title is a candidate only as a near-identical string, which a
+        // length far from the query's cannot be.
+        let floor = TYPO_ONLY.max(CANDIDATE_MIN / TITLE_WEIGHT);
+        let reach = |n: usize| !short_of(jaro_winkler_bound(q_chars, n, q_chars.min(n)), floor);
+        let mut lo = q_chars;
+        while lo > 1 && reach(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = q_chars;
+        while reach(hi + 1) {
+            hi += 1;
+        }
+        for ids in self.by_length.range(lo..=hi).map(|(_, ids)| ids) {
+            for &id in ids {
+                if !sharing.contains(&id)
+                    && let Some(book) = self.books.get(&id)
+                {
+                    weigh(id, book, floor);
+                }
+            }
+        }
+        found.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then(a.0.cmp(&b.0)));
+        found
     }
 }
 
@@ -537,6 +713,52 @@ mod tests {
         assert!(Prepared::new(&Query::new(Some("!!!"), &[])).is_none());
     }
 
+    #[test]
+    fn the_index_finds_typos_split_words_and_stopword_titles_and_forgets() {
+        let books: Vec<(String, Vec<String>)> = [
+            ("Middlemarch", "George Eliot"),
+            ("Midlemarch", "George Eliot"),
+            ("Middle march", "George Eliot"),
+            ("Middlemarch, Volume 2", "George Eliot"),
+            ("The End", ""),
+            ("The Ends", ""),
+            ("Provincial Life in Middlemarch", "Dorothea Brooke"),
+            ("Provincial Life in Midlemarch", "Celia Brooke"),
+            ("Sketches of Rome", "Will Ladislaw"),
+        ]
+        .into_iter()
+        .map(|(t, a)| {
+            let authors = if a.is_empty() {
+                vec![]
+            } else {
+                vec![a.to_string()]
+            };
+            (t.to_string(), authors)
+        })
+        .collect();
+        for (q, a) in [
+            ("Middlemarch", vec!["Eliot, George".to_string()]),
+            ("Middlemarch", vec![]),
+            ("The End", vec![]),
+            ("Provincial Life in Middlemarch", vec!["Brooke".to_string()]),
+            ("Lowick", vec![]),
+        ] {
+            let query = Query::new(Some(q), &a);
+            let found = props::indexed(&books, &query);
+            assert_eq!(found, props::every_book(&books, &query), "{q}");
+        }
+        let near = Query::new(Some("Middlemarch"), &[]);
+        assert!(props::indexed(&books, &near).iter().any(|(id, _)| *id == 1));
+
+        let mut index = TitleIndex::default();
+        index.note(1, Some("Middlemarch"), &[]);
+        index.note(1, Some("Sketches of Rome"), &[]);
+        assert!(index.matches(&near).is_empty());
+        index.note(2, Some("Middlemarch"), &[]);
+        index.forget(2);
+        assert!(index.matches(&near).is_empty());
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;
@@ -545,7 +767,67 @@ mod tests {
             "[a-zA-Z ]{1,40}"
         }
 
+        /// What comparing `query` with every book gives, less what scores below the band, best
+        /// first, ties by id.
+        pub(super) fn every_book(
+            books: &[(String, Vec<String>)],
+            query: &Query<'_>,
+        ) -> Vec<(i64, f64)> {
+            let Some(p) = Prepared::new(query) else {
+                return Vec::new();
+            };
+            let mut all: Vec<(i64, f64)> = books
+                .iter()
+                .enumerate()
+                .filter_map(|(id, (t, a))| {
+                    let b = Book {
+                        title: Some(t.clone()),
+                        authors: a.clone(),
+                        ..Default::default()
+                    };
+                    let v = p.compare(&b)?;
+                    (v.score >= CANDIDATE_MIN).then_some((id as i64, v.score))
+                })
+                .collect();
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            all
+        }
+
+        pub(super) fn indexed(
+            books: &[(String, Vec<String>)],
+            query: &Query<'_>,
+        ) -> Vec<(i64, f64)> {
+            let mut index = TitleIndex::default();
+            for (id, (t, a)) in books.iter().enumerate() {
+                index.note(id as i64, Some(t), a);
+            }
+            index
+                .matches(query)
+                .into_iter()
+                .map(|(id, v)| (id, v.score))
+                .collect()
+        }
+
         proptest! {
+            #[test]
+            fn the_index_finds_what_comparing_every_book_finds(
+                q in "[a-e ]{1,16}",
+                qa in proptest::collection::vec("[a-c ]{1,6}", 0..2),
+                others in proptest::collection::vec(
+                    ("[a-e ]{1,16}", proptest::collection::vec("[a-c ]{1,6}", 0..2)), 0..24),
+                typos in proptest::collection::vec((0usize..16, "[a-e ]", "[a-c ]{0,6}"), 0..8),
+            ) {
+                let mut books = others;
+                for (at, c, author) in typos {
+                    let mut t: Vec<char> = q.chars().collect();
+                    let at = at % t.len();
+                    t[at] = c.chars().next().unwrap();
+                    books.push((t.into_iter().collect(), vec![author]));
+                }
+                let query = Query::new(Some(&q), &qa);
+                prop_assert_eq!(indexed(&books, &query), every_book(&books, &query));
+            }
+
             #[test]
             fn a_title_matches_itself_exactly(t in title()) {
                 let authors: Vec<String> = Vec::new();

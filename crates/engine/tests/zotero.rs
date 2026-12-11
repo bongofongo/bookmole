@@ -71,6 +71,12 @@ struct Library {
     after_listing: Vec<Value>,
     /// Whether the next listing names an item badly.
     garble_listing: bool,
+    /// At most this many items a page, however many were asked for.
+    short_page: Option<usize>,
+    /// Added to every `Total-Results`.
+    total_off_by: i64,
+    /// Requests answered before another installation answers in this one's place.
+    replaced_after: Option<usize>,
 }
 
 impl Zotero {
@@ -300,6 +306,17 @@ impl Respond for Zotero {
             request.url.path(),
             request.url.query().unwrap_or("")
         ));
+        if lib.replaced_after.is_some_and(|n| served >= n) {
+            lib.replaced_after = None;
+            lib.server = "install-3".into();
+        }
+        if lib.release == Release::Ten
+            && let Some(sent) = request.headers.get("Zotero-Server-ID")
+            && sent.to_str().ok() != Some(lib.server.as_str())
+        {
+            return ResponseTemplate::new(412)
+                .set_body_string("Zotero-Server-ID does not match this server");
+        }
         let mut answer = ResponseTemplate::new(200);
         if lib.fail_after.is_some_and(|n| served >= n) {
             match lib.slow {
@@ -341,8 +358,15 @@ impl Respond for Zotero {
             .and_then(|l| l.parse().ok())
             .filter(|_| !versions)
             .unwrap_or(usize::MAX);
-        let (keys, total) = lib.named(&query, trash, start, limit);
+        let (mut keys, total) = lib.named(&query, trash, start, limit);
+        let total = (total as i64 + lib.total_off_by).max(0);
         answer = answer.insert_header("Total-Results", total.to_string());
+        if let Some(n) = lib.short_page
+            && !versions
+            && limit > 1
+        {
+            keys.truncate(n);
+        }
         if versions {
             let mut listed: serde_json::Map<String, Value> = keys
                 .iter()
@@ -1913,4 +1937,510 @@ async fn a_work_naming_a_doi_a_book_holds_under_another_title_stays_apart() {
         source_of(engine.item_identifiers(paper).await.unwrap()).as_deref(),
         Some("zotero-relation")
     );
+}
+
+/// A paper of its own key naming no DOI.
+fn paper(key: &str, title: &str, author: &str) -> Value {
+    item(
+        key,
+        json!({
+            "itemType": "journalArticle", "title": title,
+            "creators": [{"creatorType": "author", "firstName": "Dorothea", "lastName": author}],
+            "publicationTitle": "Journal of Provincial Studies", "date": "1871"
+        }),
+    )
+}
+
+fn lone_pdf(key: &str, filename: &str) -> Value {
+    item(
+        key,
+        json!({"itemType": "attachment", "linkMode": "imported_file",
+               "contentType": "application/pdf", "filename": filename}),
+    )
+}
+
+fn highlight(key: &str, on: &str, text: &str) -> Value {
+    annotation_on(key, on, "highlight", text, "")
+}
+
+async fn save(engine: &Engine, title: &str, author: &str) -> i64 {
+    engine
+        .save_book(&Book {
+            title: Some(title.into()),
+            authors: vec![author.into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap()
+}
+
+/// The book the reader's merge of `src` and `dst` left.
+async fn merge(engine: &Engine, src: i64, dst: i64) -> i64 {
+    engine.merge_books(src, dst).await.unwrap().remains
+}
+
+/// The reader merging the book a work was placed on takes the work along: later reads land on
+/// the book it went into, as often as the reader merges, and no highlight is written twice;
+/// whether or not Zotero is signed in to zotero.org.
+#[tokio::test]
+async fn a_work_follows_its_book_into_the_reader_s_merges() {
+    for user in [0, 42] {
+        let (_tmp, engine) = engine().await;
+        let own = save(&engine, "A Treatise on Fever", "Tertius Lydgate").await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(user);
+        zotero.put([
+            lone_pdf(PDF, "scan-0042.pdf"),
+            highlight("ANNOTAT1", PDF, "C one"),
+            highlight("ANNOTAT2", PDF, "C two"),
+        ]);
+        let made = book_of(&read(&engine, &server).await, PDF);
+        assert_ne!(made, own);
+        let mut on = merge(&engine, made, own).await;
+
+        let second = read(&engine, &server).await;
+        assert!(second.works.is_empty(), "{user}: {second:?}");
+        assert_eq!(live_books(&engine).await, 1, "{user}");
+        assert_eq!(marks(&engine, on).await, ["C one", "C two"], "{user}");
+
+        for (n, words) in ["C three", "C four"].into_iter().enumerate() {
+            zotero.put([highlight(&format!("ANNOTAT{}", n + 3), PDF, words)]);
+            let r = read(&engine, &server).await;
+            assert_eq!(
+                (r.highlights.inserted, r.annotations_waiting),
+                (1, 0),
+                "{user}: {r:?}"
+            );
+            assert_eq!(live_books(&engine).await, 1, "{user}");
+            assert_eq!(marks(&engine, on).await.len(), n + 3, "{user}");
+            let shelf = save(&engine, &format!("Fever, shelf {n}"), "Tertius Lydgate").await;
+            on = merge(&engine, on, shelf).await;
+        }
+        let last = read(&engine, &server).await;
+        assert_eq!((last.read, last.highlights.inserted), (0, 0), "{user}");
+        assert_eq!(
+            marks(&engine, on).await,
+            ["C four", "C one", "C three", "C two"],
+            "{user}"
+        );
+    }
+}
+
+/// Two works of one paper in Zotero, each made a book, merged by the reader: both works stay on
+/// the book that remains, and later annotations of either land there.
+#[tokio::test]
+async fn two_works_of_one_paper_merged_by_the_reader_stay_one_book() {
+    for user in [0, 42] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(user);
+        zotero.put([
+            paper("WORKAAA1", TITLE, "Brooke"),
+            attachment("PDFAAAA1", "WORKAAA1"),
+            highlight("ANNA0001", "PDFAAAA1", "first passage"),
+            paper("WORKBBB2", &format!("{TITLE} (preprint)"), "Brooke"),
+            attachment("PDFBBBB2", "WORKBBB2"),
+            highlight("ANNB0001", "PDFBBBB2", "B one"),
+        ]);
+        let first = read(&engine, &server).await;
+        let (one, two) = (book_of(&first, "WORKAAA1"), book_of(&first, "WORKBBB2"));
+        assert_ne!(one, two, "{user}");
+        let on = merge(&engine, two, one).await;
+
+        let second = read(&engine, &server).await;
+        assert!(second.works.is_empty(), "{user}: {second:?}");
+        zotero.put([highlight("ANNB0002", "PDFBBBB2", "B two")]);
+        let third = read(&engine, &server).await;
+        assert_eq!(
+            (third.highlights.inserted, third.annotations_waiting),
+            (1, 0),
+            "{user}"
+        );
+        assert_eq!(live_books(&engine).await, 1, "{user}");
+        assert_eq!(
+            marks(&engine, on).await,
+            ["B one", "B two", "first passage"],
+            "{user}"
+        );
+    }
+}
+
+/// A work made a book that joins at once the book holding its DOI is on the book it joined:
+/// its annotations are written there, and later reads find it there, without making it again.
+#[tokio::test]
+async fn a_work_joined_at_once_by_its_doi_stays_on_the_book_it_joined() {
+    for user in [0, 42] {
+        let (_tmp, engine) = engine().await;
+        // Its authors are not the work's, so no title finds it; its title agrees, so the DOI
+        // joins them.
+        let identified = save(&engine, TITLE, "Celia Vincy").await;
+        engine
+            .storage()
+            .link_item_identifier(
+                identified,
+                "doi",
+                "10.5555/own.1",
+                bookmole::Source::Crossref,
+            )
+            .await
+            .unwrap();
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(user);
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+        ]);
+        let first = read(&engine, &server).await;
+        assert!(
+            matches!(
+                first.works[0].outcome,
+                ZoteroOutcome::Matched {
+                    by: ZoteroMatch::Joined,
+                    ..
+                }
+            ),
+            "{user}: {first:?}"
+        );
+        let on = book_of(&first, ARTICLE);
+        assert_eq!(live_books(&engine).await, 1, "{user}");
+        assert_eq!(
+            (first.highlights.inserted, first.annotations_waiting),
+            (1, 0),
+            "{user}"
+        );
+        let again = read(&engine, &server).await;
+        assert!(again.works.is_empty(), "{user}: {again:?}");
+
+        zotero.put([annotation(
+            "ANNOTAT2",
+            "highlight",
+            "had that kind of beauty",
+            "",
+        )]);
+        let later = read(&engine, &server).await;
+        assert_eq!(
+            (later.highlights.inserted, later.annotations_waiting),
+            (1, 0),
+            "{user}"
+        );
+        assert_eq!(live_books(&engine).await, 1, "{user}");
+        assert_eq!(
+            marks(&engine, on).await,
+            ["Miss Brooke", "had that kind of beauty"],
+            "{user}"
+        );
+    }
+}
+
+/// Two works of one paper naming one DOI in one Zotero: the second, kept from the first's book
+/// by its name, is made a book that joins the first's at once. Both works are on that book, and
+/// every annotation of either is written there once.
+#[tokio::test]
+async fn two_works_naming_one_doi_in_one_zotero_are_one_book() {
+    for user in [0, 42] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(user);
+        zotero.put([
+            keyed(article(TITLE), "WORKAAA1"),
+            attachment("PDFAAAA1", "WORKAAA1"),
+            highlight("ANNA0001", "PDFAAAA1", "first passage"),
+            keyed(article(TITLE), "WORKBBB2"),
+            attachment("PDFBBBB2", "WORKBBB2"),
+            highlight("ANNB0001", "PDFBBBB2", "B one"),
+        ]);
+        let first = read(&engine, &server).await;
+        let on = book_of(&first, "WORKAAA1");
+        assert_eq!(book_of(&first, "WORKBBB2"), on, "{user}: {first:?}");
+        let made = first
+            .works
+            .iter()
+            .filter(|w| matches!(w.outcome, ZoteroOutcome::Created { .. }))
+            .count();
+        assert_eq!(made, 1, "{user}: {first:?}");
+        assert_eq!(
+            (first.highlights.inserted, first.annotations_waiting),
+            (2, 0),
+            "{user}"
+        );
+        let again = read(&engine, &server).await;
+        assert!(again.works.is_empty(), "{user}: {again:?}");
+        zotero.put([highlight("ANNB0002", "PDFBBBB2", "B two")]);
+        let later = read(&engine, &server).await;
+        assert_eq!(
+            (later.highlights.inserted, later.annotations_waiting),
+            (1, 0),
+            "{user}"
+        );
+        assert_eq!(live_books(&engine).await, 1, "{user}");
+        assert_eq!(
+            marks(&engine, on).await,
+            ["B one", "B two", "first passage"],
+            "{user}"
+        );
+    }
+}
+
+/// A work whose book is gone, folded away by something that left no trail, is not made a book
+/// again while a book holds its name: where its title finds no book, it waits for the reader to
+/// say which book it is.
+#[tokio::test]
+async fn a_work_whose_book_went_where_nothing_says_waits_for_the_reader() {
+    let (_tmp, engine) = engine_on_disk().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        paper(ARTICLE, TITLE, "Brooke"),
+        attachment(PDF, ARTICLE),
+        highlight("ANNOTAT1", PDF, "Miss Brooke"),
+    ]);
+    let on = book_of(&read(&engine, &server).await, ARTICLE);
+    sql(
+        &engine,
+        "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book', 9999)
+          WHERE key = 'ARTICLE2'",
+    )
+    .await;
+    // Retitled in Zotero past what its title would find.
+    zotero.put([paper(
+        ARTICLE,
+        "Sketches of Rome for a Gentleman's Journal",
+        "Ladislaw",
+    )]);
+    let r = read(&engine, &server).await;
+    let [w] = r.works.as_slice() else {
+        panic!("{r:?}")
+    };
+    let ZoteroOutcome::Unmatched { candidates } = &w.outcome else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        candidates.iter().map(|c| c.book_id).collect::<Vec<_>>(),
+        [on]
+    );
+    assert_eq!(live_books(&engine).await, 1);
+
+    let linked = engine.link_zotero_work(ARTICLE, on).await.unwrap();
+    assert_eq!(book_of(&linked, ARTICLE), on);
+    assert!(read(&engine, &server).await.works.is_empty());
+    assert_eq!(live_books(&engine).await, 1);
+    assert_eq!(marks(&engine, on).await, ["Miss Brooke"]);
+}
+
+/// A PDF moved in Zotero to another work, as filing it again or Zotero's Merge Items does,
+/// takes its highlights to that work's book, each once, with what the reader wrote on them.
+#[tokio::test]
+async fn a_pdf_moved_to_another_work_takes_its_highlights_along() {
+    for release in [Release::Seven, Release::Ten] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([
+            paper("WORKAAA1", TITLE, "Brooke"),
+            attachment("PDFAAAA1", "WORKAAA1"),
+            highlight("ANNA0001", "PDFAAAA1", "first passage"),
+            highlight("ANNA0002", "PDFAAAA1", "second passage"),
+            paper("WORKCCC3", "Dorothea's Letters from Rome", "Casaubon"),
+            attachment("PDFCCCC3", "WORKCCC3"),
+        ]);
+        let first = read(&engine, &server).await;
+        let (from, to) = (book_of(&first, "WORKAAA1"), book_of(&first, "WORKCCC3"));
+        let worked = engine
+            .list_highlights(from)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|h| h.text == "second passage")
+            .unwrap();
+        engine
+            .set_annotation(worked.id, Some("the reader's own thought"))
+            .await
+            .unwrap();
+
+        let mut moved = zotero.lib().items["PDFAAAA1"].clone();
+        moved["data"]["parentItem"] = json!("WORKCCC3");
+        zotero.put([moved]);
+        let r = read(&engine, &server).await;
+        assert_eq!(r.highlights.inserted, 0, "{release:?}: {r:?}");
+        assert!(marks(&engine, from).await.is_empty(), "{release:?}");
+        assert_eq!(
+            marks(&engine, to).await,
+            ["first passage", "second passage"],
+            "{release:?}"
+        );
+        let kept = engine.list_highlights(to).await.unwrap();
+        let kept = kept.iter().find(|h| h.text == "second passage").unwrap();
+        assert_eq!(
+            kept.annotation.as_deref(),
+            Some("the reader's own thought"),
+            "{release:?}"
+        );
+        assert_eq!(read(&engine, &server).await.read, 0, "{release:?}");
+        assert_eq!(marks(&engine, to).await.len(), 2, "{release:?}");
+    }
+}
+
+/// Zotero's Merge Items: the duplicate work goes to Zotero's trash, keeping its book, and its
+/// PDF moves under the work kept, taking its highlights to that work's book.
+#[tokio::test]
+async fn zotero_s_merge_items_moves_the_duplicate_s_highlights_to_the_work_kept() {
+    for release in [Release::Seven, Release::Ten] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(release).await;
+        zotero.put([
+            paper("WORKAAA1", TITLE, "Brooke"),
+            attachment("PDFAAAA1", "WORKAAA1"),
+            highlight("ANNA0001", "PDFAAAA1", "first passage"),
+            paper(
+                "WORKBBB2",
+                "Provincial life in Middlemarch [duplicate]",
+                "Brooke",
+            ),
+            attachment("PDFBBBB2", "WORKBBB2"),
+            highlight("ANNB0001", "PDFBBBB2", "B one"),
+        ]);
+        let first = read(&engine, &server).await;
+        let (kept, duplicate) = (book_of(&first, "WORKAAA1"), book_of(&first, "WORKBBB2"));
+        assert_ne!(kept, duplicate);
+        let mut moved = zotero.lib().items["PDFBBBB2"].clone();
+        moved["data"]["parentItem"] = json!("WORKAAA1");
+        zotero.put([moved]);
+        zotero.trash("WORKBBB2", true);
+        let r = read(&engine, &server).await;
+        assert_eq!(r.highlights.inserted, 0, "{release:?}: {r:?}");
+        assert_eq!(
+            marks(&engine, kept).await,
+            ["B one", "first passage"],
+            "{release:?}"
+        );
+        assert!(marks(&engine, duplicate).await.is_empty(), "{release:?}");
+        assert_eq!(live_books(&engine).await, 2, "{release:?}");
+    }
+}
+
+/// The look through what Zotero 7 to 9 edited goes on until it reaches an edit made before the
+/// last read: a page shorter than asked for, or a count of items smaller than the library,
+/// passes over no edit.
+#[tokio::test]
+async fn the_look_through_edits_goes_past_short_pages_and_short_counts() {
+    for (short, off_by) in [(Some(60), 0), (None, -170)] {
+        let (_tmp, engine) = engine().await;
+        let (server, zotero) = Zotero::as_release(Release::Seven).await;
+        zotero.put([
+            article(TITLE),
+            attachment(PDF, ARTICLE),
+            annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+        ]);
+        zotero.put((0..250).map(|i| {
+            item(
+                &format!("NOTE{i:04}"),
+                json!({"itemType": "note", "parentItem": ARTICLE, "note": "<p>a note</p>"}),
+            )
+        }));
+        let paper = book_of(&read(&engine, &server).await, ARTICLE);
+        zotero.put([annotation(
+            "ANNOTAT1",
+            "highlight",
+            "Miss Brooke",
+            "the edit to find",
+        )]);
+        zotero.put((0..170).map(|i| {
+            item(
+                &format!("NOTE{i:04}"),
+                json!({"itemType": "note", "parentItem": ARTICLE, "note": "<p>edited</p>"}),
+            )
+        }));
+        {
+            let mut lib = zotero.lib();
+            lib.short_page = short;
+            lib.total_off_by = off_by;
+        }
+        let r = read(&engine, &server).await;
+        assert!(r.complete, "{short:?} {off_by}: {r:?}");
+        assert_eq!(
+            marks(&engine, paper).await,
+            ["Miss Brooke | the edit to find"],
+            "{short:?} {off_by}"
+        );
+    }
+}
+
+/// Two reads at once, from one engine or from two on one library, take turns: each new work is
+/// made a book once, and each annotation a highlight once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_reads_at_once_take_turns() {
+    let (tmp, engine) = engine_on_disk().await;
+    let mut config = EngineConfig::in_memory(tmp.path());
+    config.db_url = engine.db_url().to_string();
+    let other = Engine::open(config).await.unwrap();
+    let (server, zotero) = Zotero::start().await;
+    let mut works = 0;
+    for engines in [[&engine, &engine], [&engine, &other]] {
+        zotero.put((works..works + 20).flat_map(|n| {
+            let (w, p) = (format!("W{n:07}"), format!("P{n:07}"));
+            [
+                paper(
+                    &w,
+                    &format!("A study of fever number {n}"),
+                    &format!("Author{n}"),
+                ),
+                attachment(&p, &w),
+                highlight(&format!("A{n:07}"), &p, &format!("passage {n}")),
+            ]
+        }));
+        works += 20;
+        let o = options(&server);
+        let (a, b) = tokio::join!(engines[0].read_zotero(&o), engines[1].read_zotero(&o));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(a.complete && b.complete, "{a:?} {b:?}");
+        assert_eq!(a.works.len() + b.works.len(), 20);
+        assert_eq!(live_books(&engine).await, works as i64);
+        let all = every_highlight(&engine).await;
+        assert_eq!(all.len(), works);
+        assert_eq!(
+            all.iter().map(|(_, w)| w).collect::<BTreeSet<_>>().len(),
+            works
+        );
+    }
+}
+
+/// Another installation of Zotero answering in place of the one a read began with stops the
+/// read; the next read takes the new one in whole, each highlight once.
+#[tokio::test]
+async fn an_installation_answering_in_another_s_place_stops_the_read() {
+    let (_tmp, engine) = engine().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        article(TITLE),
+        attachment(PDF, ARTICLE),
+        annotation("ANNOTAT1", "highlight", "Miss Brooke", ""),
+    ]);
+    let paper = book_of(&read(&engine, &server).await, ARTICLE);
+    zotero.put([annotation(
+        "ANNOTAT2",
+        "highlight",
+        "had that kind of beauty",
+        "",
+    )]);
+    let served = zotero.requests().len();
+    zotero.lib().replaced_after = Some(served + 1);
+    let stopped = engine.read_zotero(&options(&server)).await.unwrap();
+    assert!(
+        stopped
+            .stopped
+            .as_deref()
+            .is_some_and(|s| s.contains("another installation")),
+        "{stopped:?}"
+    );
+    assert!(!stopped.complete);
+
+    let next = read(&engine, &server).await;
+    assert_eq!(next.changed, Some(ZoteroChange::Installation));
+    assert!(next.complete);
+    assert_eq!(
+        marks(&engine, paper).await,
+        ["Miss Brooke", "had that kind of beauty"]
+    );
+    assert_eq!(live_books(&engine).await, 1);
 }

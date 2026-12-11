@@ -469,6 +469,16 @@ pub(crate) async fn repair(
             kept.insert(t.gid, id);
         }
     }
+    for t in touched
+        .iter()
+        .filter(|t| t.collection == "books" && t.deleted)
+    {
+        if let (Some(&gone), Some(&to)) = (ids(&t.key).first(), kept.get(&t.gid))
+            && gone != to
+        {
+            super::zotero::follow_fold_in(conn, gone, to).await?;
+        }
+    }
     for &id in &books {
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")
             .bind(id)

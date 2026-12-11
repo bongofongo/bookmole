@@ -49,6 +49,17 @@ pub(crate) struct Joined {
     pub remains: BTreeSet<i64>,
     /// Cover files no book names any longer.
     pub orphaned_covers: Vec<String>,
+    /// Each book folded away and the book it was folded into, in the order made.
+    pub folds: Vec<(i64, i64)>,
+}
+
+impl Joined {
+    /// The book that remains of `id`: itself, or the book it was folded into.
+    pub(crate) fn remaining(&self, id: i64) -> i64 {
+        self.folds
+            .iter()
+            .fold(id, |at, &(goes, stays)| if goes == at { stays } else { at })
+    }
 }
 
 /// A shared identifier, as `(scheme, value)`.
@@ -175,6 +186,8 @@ impl Pass {
                 self.done.remains.remove(&keep);
                 self.done.remains.remove(&other);
                 self.done.remains.insert(report.remains);
+                let goes = if report.remains == keep { other } else { keep };
+                self.done.folds.push((goes, report.remains));
                 self.done.orphaned_covers.extend(report.orphaned_cover);
             }
         }

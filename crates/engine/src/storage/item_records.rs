@@ -37,7 +37,8 @@ const MOST_IDENTIFIERS: usize = 16;
 pub(crate) struct RecordWritten {
     /// The book that holds the record now, after any join.
     pub book_id: i64,
-    /// Whether the record made a new book.
+    /// Whether the record made a new book that remains: one joined at once into another made
+    /// none.
     pub created: bool,
     pub joined: Joined,
     /// Details and identifiers left out because they are not ones the library can hold, as
@@ -56,25 +57,6 @@ async fn holder_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> Res
               ORDER BY i.book_id LIMIT 1",
             identifiers::by_provider_record_sql("i.source")
         ))
-        .bind(scheme)
-        .bind(value)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if held.is_some() {
-            return Ok(held);
-        }
-    }
-    Ok(None)
-}
-
-/// The live book a join left holding one of `ids`, by whatever source.
-async fn survivor_of(conn: &mut SqliteConnection, ids: &[(String, String)]) -> Result<Option<i64>> {
-    for (scheme, value) in ids {
-        let held: Option<i64> = sqlx::query_scalar(
-            "SELECT i.book_id FROM item_identifiers i JOIN books b ON b.id = i.book_id
-              WHERE i.scheme = ? AND i.value = ? AND b.removed_at IS NULL
-              ORDER BY i.book_id LIMIT 1",
-        )
         .bind(scheme)
         .bind(value)
         .fetch_optional(&mut *conn)
@@ -173,22 +155,14 @@ impl Storage {
             }
         }
         let joined = join(&mut tx, Some(id), OnError::Stop).await?;
-        let book_id = if joined.remains.contains(&id) || joined.remains.is_empty() {
-            id
-        } else {
-            match survivor_of(&mut tx, record.identifiers).await? {
-                Some(survivor) => survivor,
-                // Joined by an ISBN alone.
-                None => isbn_holder(&mut tx, record.book).await?.unwrap_or(id),
-            }
-        };
+        let book_id = joined.remaining(id);
         if let Some((library, key)) = record.zotero {
             super::zotero::set_placed_in(&mut tx, library, key, book_id).await?;
         }
         tx.commit().await?;
         Ok(RecordWritten {
             book_id,
-            created,
+            created: created && book_id == id,
             joined,
             skipped,
         })
