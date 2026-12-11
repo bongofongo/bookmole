@@ -126,7 +126,7 @@ pub use history::{
     HistoryRecord, HistoryRecords, HistorySeries, HistorySpan, HistorySplit, KeptRow, SavedCsv,
     SeriesBucket, SeriesPart, SeriesQuery, SourceName,
 };
-pub use identify::{FoundIdentifier, FoundIn, IdentifyReport, ItemLookup, ItemResult};
+pub use identify::{FoundIdentifier, FoundIn, IdentifyReport, ItemLookup, ItemResult, RecordSaved};
 pub use ko_statistics::{StatsImportReport, statistics_db};
 pub use koreader::{
     BookImportStats, ImportReport, KoStats, KoStatus, KoSummary, MatchCandidate, MatchMethod,
@@ -1406,9 +1406,19 @@ impl Engine {
         let mut fields = fields.clone();
         kinds::normalise_in(&mut fields)?;
         let fields = &fields;
-        self.storage
+        if let Err(e) = self
+            .storage
             .enrich_book(book_id, fields, Some(Source::User))
-            .await?;
+            .await
+        {
+            if let EngineError::Db(sqlx::Error::Database(db)) = &e
+                && db.is_unique_violation()
+                && let Some(refusal) = self.isbn_held_elsewhere(book_id, fields).await?
+            {
+                return Err(refusal);
+            }
+            return Err(e);
+        }
         if fields.title.is_some() || !fields.authors.is_empty() {
             self.follow_book_in_store(book_id).await;
         }
@@ -1416,6 +1426,32 @@ impl Engine {
             .get_book(book_id)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
+    }
+
+    /// The refusal of giving `book_id` an ISBN of `fields` that another book holds, as written or
+    /// normalised, naming that book.
+    async fn isbn_held_elsewhere(
+        &self,
+        book_id: i64,
+        fields: &Book,
+    ) -> Result<Option<EngineError>> {
+        let given = [&fields.isbn_13, &fields.isbn_10].into_iter().flatten();
+        for isbn in given.flat_map(|raw| {
+            [Some(raw.clone()), normalize_isbn(raw)]
+                .into_iter()
+                .flatten()
+        }) {
+            if let Some(other) = self.storage.find_book_by_isbn(&isbn).await?
+                && let Some(id) = other.id
+                && id != book_id
+            {
+                return Ok(Some(EngineError::InvalidInput(format!(
+                    "ISBN {isbn} is already book #{id}'s, {}: two books cannot hold one ISBN",
+                    other.display_title()
+                ))));
+            }
+        }
+        Ok(None)
     }
 
     /// Where each field of a book came from, and when. An absent field means nobody has claimed it.

@@ -329,6 +329,20 @@ impl Storage {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Forgets every standing offer, on any item, of the record `provider` gives under `key`:
+    /// written, it is offered no longer. A dismissed one stays recorded.
+    pub async fn drop_offers_of(&self, provider: &str, key: &str) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM item_suggestions
+              WHERE provider = ? AND key = ? AND dismissed_at IS NULL",
+        )
+        .bind(provider)
+        .bind(key)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Whether there was such an offer.
     pub async fn delete_item_suggestion(&self, id: i64) -> Result<bool> {
         let done = sqlx::query("DELETE FROM item_suggestions WHERE id = ?")
