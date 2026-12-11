@@ -1114,6 +1114,18 @@ fn a_file_naming_no_identifier_is_added_unidentified_and_its_kind_can_be_set() {
     cli.run(&["show", &id]).lacks("essay").lacks("Blackwood's");
     cli.run(&["set", &id, "--clear-kind"])
         .has("its kind was not known");
+    let refused = cli.try_run(&["set", &id, "--kind", "essay", "--reset-kind"]);
+    assert!(!refused.ok);
+    cli.run(&[
+        "set",
+        &id,
+        "--reset-kind",
+        "--reset-detail",
+        "container-title",
+    ])
+    .has("its kind is the providers' again; none has said one")
+    .has("container-title is the providers' again");
+    cli.run(&["show", &id]).lacks("essay").lacks("Blackwood's");
 
     cli.run(&["import", path.to_str().unwrap()])
         .has("already in the library");

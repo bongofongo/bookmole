@@ -188,6 +188,7 @@ pub(crate) async fn enrich_metadata(
         .map(|f| f.field)
         .collect();
 
+    let shown_before = as_shown(&before);
     let mut held = Vec::new();
     let mut claim_list: Vec<(&'static str, Source)> = Vec::new();
     for field in merge_columns() {
@@ -199,7 +200,7 @@ pub(crate) async fn enrich_metadata(
             // here would respell the guard.
             claim_list.push((field, source.into()));
         }
-        let kept = field_value(&before, field);
+        let kept = field_value(&shown_before, field);
         // Owning half a pair holds the whole pair (`Rule::pair`); the report must read ownership as the
         // merge does.
         let held_back =
@@ -222,7 +223,7 @@ pub(crate) async fn enrich_metadata(
         .get_book(book_id)
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))?;
-    let filled = changes(&before, &after, &claims);
+    let filled = changes(&shown_before, &as_shown(&after), &claims);
 
     warnings.shrink_to_fit();
     Ok(EnrichReport {
@@ -233,6 +234,13 @@ pub(crate) async fn enrich_metadata(
         cover: None,
         warnings,
     })
+}
+
+/// `book` with the kind it shows, the reader's where the reader has a say, as a report reads it.
+fn as_shown(book: &Book) -> Book {
+    let mut shown = book.clone();
+    shown.kind = book.shown_kind().map(str::to_string);
+    shown
 }
 
 /// "No provider knows this book" may be said only when every provider answered.
@@ -777,6 +785,47 @@ mod tests {
         assert!(
             !report.filled.iter().any(|c| c.field == "series_index"),
             "a held field is not also reported as filled"
+        );
+    }
+
+    /// A kind the reader said is reported held against a provider's, as the book shows it, and
+    /// not as filled, though the provider's is kept behind it.
+    #[tokio::test]
+    async fn a_kind_the_reader_said_is_reported_held_and_not_filled() {
+        let (s, id) = sidecar_seeded("Middlemarch", &["George Eliot"]).await;
+        s.enrich_book(
+            id,
+            &Book {
+                kind: Some("essay".into()),
+                ..Default::default()
+            },
+            Some(Source::User),
+        )
+        .await
+        .unwrap();
+        let providers = vec![
+            Fake::new(ProviderId::OpenLibrary)
+                .finds(vec![Book {
+                    kind: Some("book".into()),
+                    ..record("Middlemarch", &["George Eliot"])
+                }])
+                .boxed(),
+        ];
+        let report = enrich_metadata(&s, &providers, id).await.unwrap();
+        let kind = report
+            .held
+            .iter()
+            .find(|h| h.field == "kind")
+            .unwrap_or_else(|| panic!("{:?}", report.held));
+        assert_eq!(
+            (kind.offered.as_str(), kind.kept.as_deref()),
+            ("book", Some("essay"))
+        );
+        assert!(!report.filled.iter().any(|c| c.field == "kind"));
+        let book = s.get_book(id).await.unwrap().unwrap();
+        assert_eq!(
+            (book.shown_kind(), book.kind.as_deref()),
+            (Some("essay"), Some("book"))
         );
     }
 

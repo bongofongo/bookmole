@@ -31,9 +31,13 @@ pub struct Book {
     pub series: Option<String>,
     /// Fractional on purpose: novellas are numbered 0.5 and 1.5.
     pub series_index: Option<f64>,
-    /// What the item is (`book`, `paper`, ...), lowercase; `None` when nothing has said. A kind
-    /// this build has no profile for is kept as written (see `kinds`).
+    /// What the item is (`book`, `paper`, ...), lowercase, as providers and files say; `None`
+    /// when none has said. A kind this build has no profile for is kept as written (see
+    /// `kinds`). What the item shows is [`Book::shown_kind`].
     pub kind: Option<String>,
+    /// What the reader said the item is, read from storage and never written from here: `None`
+    /// where the reader has no say, `Some("")` where the reader cleared it.
+    pub reader_kind: Option<String>,
     /// Measured by `Storage::set_cover` beside `cover_path`; merges ignore them. `None` means not
     /// measured yet, never "no cover".
     pub cover_width: Option<i64>,
@@ -60,6 +64,16 @@ pub struct Book {
 }
 
 impl Book {
+    /// What the item shows it is: the reader's kind where the reader said one, none where the
+    /// reader cleared it, else the providers'.
+    pub fn shown_kind(&self) -> Option<&str> {
+        match self.reader_kind.as_deref() {
+            Some("") => None,
+            Some(kind) => Some(kind),
+            None => self.kind.as_deref(),
+        }
+    }
+
     /// Sets `created_at` from unix seconds, as the API carries it; a value out of range is none.
     pub fn set_created_at_unix(&mut self, secs: Option<i64>) {
         self.created_at = secs.and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok());

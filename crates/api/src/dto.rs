@@ -190,6 +190,7 @@ impl From<Book> for BookDto {
         let cover_shelf_path = b.shelf_cover_path().map(str::to_string);
         let cover_aspect = b.cover_aspect();
         let cover_accent = b.cover_accent_rgb().map(AccentDto::from);
+        let kind = b.shown_kind().map(str::to_string);
         let shape =
             EditionShapeDto::from(EditionShape::of_book(&b, cover_aspect.map(|a| a as f32)));
         let Book {
@@ -214,7 +215,8 @@ impl From<Book> for BookDto {
             subjects,
             series,
             series_index,
-            kind,
+            kind: _,
+            reader_kind: _,
             cover_width: _,
             cover_height: _,
             cover_accent: _,
@@ -305,6 +307,7 @@ impl From<BookDto> for Book {
             series: d.series,
             series_index: d.series_index,
             kind: d.kind,
+            reader_kind: None,
             // Cover dimensions are not on the wire: `Storage::set_cover` writes them with the file or not
             // at all.
             cover_width: None,
@@ -1269,6 +1272,7 @@ impl From<Book> for BookFaceDto {
             series: _,
             series_index: _,
             kind: _,
+            reader_kind: _,
             cover_width: _,
             cover_height: _,
             cover_accent: _,
@@ -8978,6 +8982,24 @@ mod tests {
         assert_eq!(dto, BookDto::default());
     }
 
+    /// A book is sent with the kind it shows: the reader's where the reader said one or cleared
+    /// it, else the providers'.
+    #[test]
+    fn a_book_is_sent_with_the_kind_it_shows() {
+        for (reader, shown) in [
+            (None, Some("book")),
+            (Some("essay"), Some("essay")),
+            (Some(""), None),
+        ] {
+            let book = Book {
+                kind: Some("book".into()),
+                reader_kind: reader.map(Into::into),
+                ..Default::default()
+            };
+            assert_eq!(BookDto::from(book).kind.as_deref(), shown, "{reader:?}");
+        }
+    }
+
     #[test]
     fn the_trip_through_the_dto_keeps_every_field_but_the_stamps() {
         let book = Book {
@@ -9009,6 +9031,7 @@ mod tests {
             series: Some("Dune".into()),
             series_index: Some(2.0),
             kind: Some("paper".into()),
+            reader_kind: None,
             cover_width: Some(600),
             cover_height: Some(900),
             cover_accent: Some(0x00a0_2020),

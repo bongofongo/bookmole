@@ -57,6 +57,7 @@ impl From<&Book> for KeptBook {
             series,
             series_index,
             kind,
+            reader_kind: _,
             id: _,
             sort_title: _,
             cover_path: _,

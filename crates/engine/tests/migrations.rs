@@ -786,6 +786,120 @@ async fn a_candidate_tried_before_waits_were_kept_is_asked_about_at_once() {
     assert_eq!(pending[0].candidates[0].value, "10.5555/own.1");
 }
 
+/// What the reader said before the reader's layer, written over the providers' values, is
+/// back-filled into it: a detail's value or clearing, and a kind said or cleared, dated when the
+/// reader acted, in milliseconds. A book shows them; given back, a detail shows the next value a
+/// provider gives, the reader's old value passed over.
+#[tokio::test]
+async fn the_readers_layer_back_fills_what_the_reader_said() {
+    let layer = MIGRATIONS
+        .iter()
+        .find(|m| m.description == "item reader values")
+        .expect("the migration that adds the reader's layer")
+        .version;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("app.db").display());
+    let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for m in MIGRATIONS.iter().filter(|m| m.version < layer) {
+        conn.apply(m).await.expect("apply migration");
+    }
+    let said = plain_book(&mut conn, "Middlemarch").await;
+    let cleared = plain_book(&mut conn, "Romola").await;
+    let providers = plain_book(&mut conn, "Daniel Deronda").await;
+    for (book, field, value, source, at) in [
+        (said, "volume", "2", "user", 1000),
+        (said, "page", "98-118", "crossref", 1000),
+        (said, "issue", "", "user", 1500),
+        (providers, "volume", "7", "crossref", 1000),
+    ] {
+        sqlx::query(
+            "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(book)
+        .bind(field)
+        .bind(value)
+        .bind(source)
+        .bind(at)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    for (book, kind, source, at) in [
+        (said, Some("essay"), "user", 1200),
+        (cleared, None, "user", 1300),
+        (providers, Some("book"), "epub", 1400),
+    ] {
+        sqlx::query("UPDATE books SET kind = ? WHERE id = ?")
+            .bind(kind)
+            .bind(book)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+             VALUES (?, 'kind', ?, ?)",
+        )
+        .bind(book)
+        .bind(source)
+        .bind(at)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    apply(&mut conn, layer).await;
+    let rows: Vec<(i64, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT book_id, field, value, set_at FROM item_reader_values ORDER BY book_id, field",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (said, "issue".into(), Some(String::new()), 1_500_000),
+            (said, "kind".into(), Some("essay".into()), 1_200_000),
+            (said, "volume".into(), Some("2".into()), 1_000_000),
+            (cleared, "kind".into(), Some(String::new()), 1_300_000),
+        ]
+    );
+    conn.close().await.unwrap();
+
+    let storage = bookmole::Storage::connect(&url).await.unwrap();
+    let details = |fields: Vec<bookmole::storage::ItemField>| -> Vec<String> {
+        fields
+            .into_iter()
+            .map(|f| format!("{}={} {}", f.field, f.value, f.source))
+            .collect()
+    };
+    assert_eq!(
+        details(storage.item_fields(said).await.unwrap()),
+        ["page=98-118 crossref", "volume=2 user"]
+    );
+    let kinds = async |id| {
+        let book = storage.get_book(id).await.unwrap().unwrap();
+        (book.shown_kind().map(str::to_string), book.kind)
+    };
+    assert_eq!(kinds(said).await, (Some("essay".into()), None));
+    assert_eq!(kinds(cleared).await, (None, None));
+    assert_eq!(
+        kinds(providers).await,
+        (Some("book".into()), Some("book".into()))
+    );
+
+    assert!(storage.reset_item_field(said, "volume").await.unwrap());
+    assert_eq!(storage.item_field(said, "volume").await.unwrap(), None);
+    storage
+        .set_item_field(said, "volume", "3", bookmole::Source::Crossref)
+        .await
+        .unwrap();
+    assert_eq!(
+        details(storage.item_fields(said).await.unwrap()),
+        ["page=98-118 crossref", "volume=3 crossref"]
+    );
+}
+
 type CopyShape = (Option<String>, String, String, Vec<String>);
 
 async fn copy_shape(conn: &mut SqliteConnection, book_id: i64) -> CopyShape {

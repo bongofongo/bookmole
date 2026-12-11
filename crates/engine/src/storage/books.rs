@@ -13,6 +13,7 @@ use super::duplicates::DuplicateKind;
 use super::field_provenance::{self, Source};
 use super::highlights::fold_highlight;
 use super::query::{Bind, BookFilter, BookQuery, BookSummary, LibraryScope};
+use super::reader_values;
 use super::{Storage, now_unix};
 use crate::book::{Book, series_index_text};
 use crate::copies::NewCopy;
@@ -121,7 +122,12 @@ pub(super) const BOOK_COLUMNS: &str = "books.id, books.title, books.sort_title, 
      books.translators, books.publisher, books.publish_year, books.first_published, books.language, books.isbn_10, \
      books.isbn_13, books.openlibrary_key, books.googlebooks_id, books.cover_url, \
      books.cover_path, books.page_count, books.description, books.first_sentence, \
-     books.subjects, books.series, books.series_index, books.kind, \
+     books.subjects, books.series, books.series_index, \
+     CASE WHEN EXISTS (SELECT 1 FROM field_provenance p \
+         WHERE p.book_id = books.id AND p.field = 'kind' AND p.source = 'user') \
+         THEN NULL ELSE books.kind END AS kind, \
+     (SELECT r.value FROM item_reader_values r \
+       WHERE r.book_id = books.id AND r.field = 'kind') AS reader_kind, \
      books.cover_width, books.cover_height, books.cover_accent, books.cover_thumb_path, \
      cur.current_page AS current_page, \
      CASE WHEN cur.status = 'finished' THEN 1 ELSE 0 END AS finished, \
@@ -215,6 +221,7 @@ pub(super) fn row_to_book(row: &SqliteRow) -> Result<Book> {
         series: row.try_get("series")?,
         series_index: row.try_get("series_index")?,
         kind: row.try_get("kind")?,
+        reader_kind: row.try_get("reader_kind")?,
         cover_width: row.try_get("cover_width")?,
         cover_height: row.try_get("cover_height")?,
         cover_accent: row.try_get("cover_accent")?,
@@ -528,9 +535,9 @@ enum Winner {
 
 /// SET clause for `MERGE_RULES`; `src` gives each column's incoming expression, and the caller
 /// appends
-/// `last_modified`. `guard_user` stops user-owned fields being overwritten; `merge_books` turns it
-/// off.
-fn merge_set(winner: Winner, guard_user: bool, src: impl Fn(usize, &str) -> String) -> String {
+/// `last_modified`. `guard` stops user-owned fields being overwritten; `merge_books` holds back
+/// nothing.
+fn merge_set(winner: Winner, guard: Guard, src: impl Fn(usize, &str) -> String) -> String {
     let mut cover_value: Option<String> = None;
     let mut sets: Vec<String> = MERGE_RULES
         .iter()
@@ -538,6 +545,10 @@ fn merge_set(winner: Winner, guard_user: bool, src: impl Fn(usize, &str) -> Stri
         .map(|(i, rule)| {
             let col = rule.col;
             let new = src(i, col);
+            if col == reader_values::KIND {
+                return format!("kind = {}", kind_merged(winner, guard, &new));
+            }
+            let guard_user = guard.user;
             let stored = format!("books.{col}");
             let (a, b) = match winner {
                 Winner::Incoming => (&new, &stored),
@@ -573,6 +584,80 @@ fn merge_set(winner: Winner, guard_user: bool, src: impl Fn(usize, &str) -> Stri
         sets.push(invalidate_cover_metrics(&cover));
     }
     sets.join(",\n            ")
+}
+
+/// What a merge write holds back: the columns the user owns (`user`), and the providers' kind
+/// where the reader has a say on it and no provider claims the kind the write carries
+/// (`readers_kind`), as with a book sent back as it is shown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Guard {
+    user: bool,
+    readers_kind: bool,
+}
+
+impl Guard {
+    const NONE: Guard = Guard {
+        user: false,
+        readers_kind: false,
+    };
+
+    /// The guard of a write whose fields `claims` attributes.
+    fn of(claims: &[(&'static str, Source)]) -> Guard {
+        Guard {
+            user: guards_all(claims),
+            readers_kind: !claims
+                .iter()
+                .any(|&(f, s)| f == reader_values::KIND && s != Source::User),
+        }
+    }
+
+    /// The guard of a write whose every field `source` gives.
+    fn by(source: Option<Source>) -> Guard {
+        Guard {
+            user: guards_user(source),
+            readers_kind: !source.is_some_and(|s| s != Source::User),
+        }
+    }
+}
+
+/// The providers' kind after a merge of `new` into it. A `books.kind` the reader owned before
+/// the reader's layer counts as none, and stays where nothing replaces it.
+fn kind_merged(winner: Winner, guard: Guard, new: &str) -> String {
+    let stored = reader_values::providers_kind_sql("books");
+    let merged = match winner {
+        Winner::Incoming => format!("COALESCE({new}, {stored}, books.kind)"),
+        Winner::Stored => format!("COALESCE({stored}, {new}, books.kind)"),
+    };
+    if guard.readers_kind {
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM item_reader_values r
+                                WHERE r.book_id = books.id AND r.field = '{}'
+                                  AND r.value IS NOT NULL)
+                  THEN books.kind ELSE {merged} END",
+            reader_values::KIND
+        )
+    } else {
+        merged
+    }
+}
+
+/// The kind a write the user claims it of says, which is the reader's say and no provider's:
+/// `book` without it, and the kind to write to the reader's layer.
+fn split_readers_kind<'b>(
+    book: &'b Book,
+    claims: &[(&'static str, Source)],
+) -> (std::borrow::Cow<'b, Book>, Option<String>) {
+    let readers = claims
+        .iter()
+        .any(|&(f, s)| f == reader_values::KIND && s == Source::User);
+    match book.kind.as_deref().and_then(crate::kinds::stored) {
+        Some(kind) if readers => {
+            let mut rest = book.clone();
+            rest.kind = None;
+            (std::borrow::Cow::Owned(rest), Some(kind))
+        }
+        _ => (std::borrow::Cow::Borrowed(book), None),
+    }
 }
 
 /// Cover columns measured from `cover_path`; stale whenever it moves, so any statement that moves
@@ -871,18 +956,22 @@ pub(super) async fn enrich_in(
     book: &Book,
     claims: &[(&'static str, Source)],
 ) -> Result<()> {
-    let guard_user = guards_all(claims);
+    let (book, readers_kind) = split_readers_kind(book, claims);
+    let guard = Guard::of(claims);
     let (modified, id) = tail_params();
     let sql = format!(
         "UPDATE books SET {}, last_modified = {modified} WHERE id = {id}",
-        merge_set(Winner::Incoming, guard_user, |i, _| format!("?{}", i + 1))
+        merge_set(Winner::Incoming, guard, |i, _| format!("?{}", i + 1))
     );
-    bind_merge_columns(sqlx::query(&sql), book)?
+    bind_merge_columns(sqlx::query(&sql), &book)?
         .bind(now_unix())
         .bind(book_id)
         .execute(&mut *conn)
         .await?;
-    stamp_claims(&mut *conn, book_id, book, claims, guard_user).await?;
+    stamp_claims(&mut *conn, book_id, &book, claims, guard.user).await?;
+    if let Some(kind) = readers_kind {
+        reader_values::say(&mut *conn, book_id, reader_values::KIND, Some(&kind)).await?;
+    }
     refresh_sort_keys(&mut *conn, book_id).await?;
     Ok(())
 }
@@ -1060,14 +1149,14 @@ pub(super) async fn upsert_book_in(
     claims: &[(&'static str, Source)],
     created_at: Option<i64>,
 ) -> Result<i64> {
-    let guard_user = guards_all(claims);
+    let (book, readers_kind) = split_readers_kind(book, claims);
+    let book = &*book;
+    let guard = Guard::of(claims);
     // A book in Recently deleted that is added again comes back with all it had, rather than
     // a second book being made beside it.
     let set_clause = format!(
         "{},\n            last_modified = excluded.last_modified,\n            removed_at = NULL",
-        merge_set(Winner::Incoming, guard_user, |_, col| format!(
-            "excluded.{col}"
-        ))
+        merge_set(Winner::Incoming, guard, |_, col| format!("excluded.{col}"))
     );
 
     // Built from `MERGE_RULES` plus `created_at` and `last_modified`, so a column change cannot desync
@@ -1095,7 +1184,10 @@ pub(super) async fn upsert_book_in(
         .fetch_one(&mut *conn)
         .await?;
     let id: i64 = row.try_get("id")?;
-    stamp_claims(&mut *conn, id, book, claims, guard_user).await?;
+    stamp_claims(&mut *conn, id, book, claims, guard.user).await?;
+    if let Some(kind) = readers_kind {
+        reader_values::say(&mut *conn, id, reader_values::KIND, Some(&kind)).await?;
+    }
     // After the stamp: a `Source::User` claim on `sort_title` tells the derivation to leave it alone.
     refresh_sort_keys(&mut *conn, id).await?;
     Ok(id)
@@ -1135,10 +1227,16 @@ impl Storage {
 
     /// Merges a fallback record: the stored row wins and this fills only what it is silent about.
     pub async fn fill_book(&self, book_id: i64, book: &Book, source: Option<Source>) -> Result<()> {
+        let claims: Vec<(&'static str, Source)> = match source {
+            Some(source) => fields_said(book).into_iter().map(|f| (f, source)).collect(),
+            None => Vec::new(),
+        };
+        let (book, readers_kind) = split_readers_kind(book, &claims);
+        let book = &*book;
         let (modified, id) = tail_params();
         let sql = format!(
             "UPDATE books SET {}, last_modified = {modified} WHERE id = {id}",
-            merge_set(Winner::Stored, guards_user(source), |i, _| format!(
+            merge_set(Winner::Stored, Guard::by(source), |i, _| format!(
                 "?{}",
                 i + 1
             ))
@@ -1161,6 +1259,13 @@ impl Storage {
         if let Some(source) = source {
             let gaps = claimable(&mut tx, book_id, &gaps, guards_user(Some(source))).await?;
             field_provenance::stamp(&mut tx, book_id, &gaps, source).await?;
+        }
+        if let Some(kind) = readers_kind
+            && reader_values::said(&mut tx, book_id, reader_values::KIND)
+                .await?
+                .is_none()
+        {
+            reader_values::say(&mut tx, book_id, reader_values::KIND, Some(&kind)).await?;
         }
         refresh_sort_keys(&mut tx, book_id).await?;
         tx.commit().await?;
@@ -1414,26 +1519,30 @@ impl Storage {
         Ok(())
     }
 
-    /// Returns a book to no known kind as the user's: no provider's kind, nor the kind an EPUB
-    /// gives, replaces the clearing, and the user may say a kind again. Returns whether it had
-    /// one; a book of no known kind is left alone.
+    /// Returns a book to no known kind as the reader's say: it shows none, whatever a provider or
+    /// a file says, until the reader says a kind or gives it back. Written even where the book
+    /// shows none here, so it orders against an edit made elsewhere that has not arrived.
+    /// Returns whether the book showed a kind.
     pub async fn clear_item_kind(&self, book_id: i64) -> Result<bool> {
         let mut tx = begin::write(self.pool()).await?;
-        let done = sqlx::query(
-            "UPDATE books SET kind = NULL, last_modified = ?1
-              WHERE id = ?2 AND kind IS NOT NULL",
-        )
-        .bind(now_unix())
-        .bind(book_id)
-        .execute(&mut *tx)
-        .await?;
-        if done.rows_affected() > 0 {
-            // The claim is written, never deleted: sync orders a clearing against a later edit
-            // elsewhere only as a write to the same fields.
-            field_provenance::stamp(&mut tx, book_id, &["kind"], Source::User).await?;
-        }
+        let had = shown_kind_in(&mut tx, book_id).await?.is_some();
+        reader_values::say(&mut tx, book_id, reader_values::KIND, Some("")).await?;
         tx.commit().await?;
-        Ok(done.rows_affected() > 0)
+        Ok(had)
+    }
+
+    /// Gives a book's kind back to the providers: it shows what they or its file say, if
+    /// anything, until the reader says a kind or clears it again. Written even where the reader
+    /// said nothing of it here, so it orders against an act made elsewhere that has not
+    /// arrived. Returns whether the reader had a kind or a clearing for it here.
+    pub async fn reset_item_kind(&self, book_id: i64) -> Result<bool> {
+        let mut tx = begin::write(self.pool()).await?;
+        let had = reader_values::said(&mut tx, book_id, reader_values::KIND)
+            .await?
+            .is_some();
+        reader_values::say(&mut tx, book_id, reader_values::KIND, None).await?;
+        tx.commit().await?;
+        Ok(had)
     }
 
     /// Lets go of the cover the reader chose for a book, so that it shows the cover taken from
@@ -1881,7 +1990,6 @@ pub(crate) async fn fold_books(
     };
     let other = row_to_book(&other_row)?;
     let (keep, user_wins) = kept_details(conn, row_to_book(&keep_row)?, &other, how).await?;
-    let kind_cleared = keeps_a_cleared_kind(conn, &keep, &user_wins, dst).await?;
     report.src_existed = true;
 
     let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
@@ -1930,16 +2038,13 @@ pub(crate) async fn fold_books(
     for &(winner, incoming) in writes {
         let write = format!(
             "UPDATE books SET {}, last_modified = {modified} WHERE id = {id_param}",
-            merge_set(winner, false, |i, _| format!("?{}", i + 1))
+            merge_set(winner, Guard::NONE, |i, _| format!("?{}", i + 1))
         );
         bind_merge_columns(sqlx::query(&write), incoming)?
             .bind(now_unix())
             .bind(stays)
             .execute(&mut *conn)
             .await?;
-    }
-    if kind_cleared {
-        clear_kind_in(conn, stays).await?;
     }
     if declared {
         sqlx::query("UPDATE books SET created_at = ? WHERE id = ?")
@@ -1989,26 +2094,16 @@ pub(crate) async fn fold_books(
     Ok(Some(report))
 }
 
-/// Whether the kind a fold keeps is one the user cleared: the writes of a fold fill a value
-/// missing on one book from the other, which would undo the clearing.
-async fn keeps_a_cleared_kind(
-    conn: &mut SqliteConnection,
-    keep: &Book,
-    user_wins: &[&'static str],
-    dst: i64,
-) -> Result<bool> {
-    Ok(keep.kind.is_none()
-        && (user_wins.contains(&"kind")
-            || field_provenance::user_owns_now(conn, dst, "kind").await?))
-}
-
-/// Clears the kind of `book_id` as the user's.
-async fn clear_kind_in(conn: &mut SqliteConnection, book_id: i64) -> Result<()> {
-    sqlx::query("UPDATE books SET kind = NULL WHERE id = ? AND kind IS NOT NULL")
-        .bind(book_id)
-        .execute(&mut *conn)
-        .await?;
-    field_provenance::stamp(&mut *conn, book_id, &["kind"], Source::User).await
+/// The kind `book_id` shows, if any.
+async fn shown_kind_in(conn: &mut SqliteConnection, book_id: i64) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(&format!(
+        "SELECT {} FROM books WHERE books.id = ?",
+        reader_values::kind_sql("books")
+    ))
+    .bind(book_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
 }
 
 /// What a fold keeps of `keep` (`dst`'s row), and, for a join, the columns whose values it takes
@@ -2114,7 +2209,16 @@ pub(crate) async fn user_values_differ(conn: &mut SqliteConnection, books: &[i64
     let unit = |rule: &Rule| std::iter::once(rule.col).chain(rule.pair);
     for (i, (a, a_owns)) in held.iter().enumerate() {
         for (b, b_owns) in &held[i + 1..] {
+            // A clearing is a say; a giving back is none.
+            if let (Some(x), Some(y)) = (&a.reader_kind, &b.reader_kind)
+                && x != y
+            {
+                return Ok(true);
+            }
             for rule in MERGE_RULES.iter() {
+                if rule.col == reader_values::KIND {
+                    continue;
+                }
                 let owns = |owned: &Vec<String>| unit(rule).any(|c| owned.iter().any(|o| o == c));
                 if !(owns(a_owns) && owns(b_owns)) {
                     continue;
@@ -2149,7 +2253,8 @@ async fn only_user_owned(
 ) -> Result<Vec<&'static str>> {
     let mut out = Vec::new();
     for rule in MERGE_RULES.iter() {
-        if matches!(rule.federated, Federated::Local) {
+        // The reader's kind is in the reader's layer, which the fold moves itself.
+        if matches!(rule.federated, Federated::Local) || rule.col == reader_values::KIND {
             continue;
         }
         let halves = std::iter::once(rule.col).chain(rule.pair);
@@ -2756,7 +2861,12 @@ mod tests {
                 .map(|o| o.key)
                 .collect();
             assert_eq!(offers, ["both", "only"], "dst first: {dst_first}");
-            for table in ["item_identifiers", "item_fields", "item_suggestions"] {
+            for table in [
+                "item_identifiers",
+                "item_fields",
+                "item_reader_values",
+                "item_suggestions",
+            ] {
                 assert_eq!(
                     count(
                         &s,
@@ -2797,17 +2907,119 @@ mod tests {
             .unwrap();
         let got = s.get_book(id).await.unwrap().unwrap();
         assert_eq!(
-            got.kind.as_deref(),
+            got.shown_kind(),
             Some("book"),
-            "stored normalised, the user's kept"
+            "stored normalised, the user's shown"
         );
+        assert_eq!(got.kind.as_deref(), Some("chapter"), "the providers' kept");
         s.enrich_book(id, &said(""), Some(Source::User))
             .await
             .unwrap();
         assert_eq!(
-            s.get_book(id).await.unwrap().unwrap().kind.as_deref(),
+            s.get_book(id).await.unwrap().unwrap().shown_kind(),
             Some("book"),
             "empty text says nothing"
+        );
+    }
+
+    /// A stored book sent back as it is shown, its kind the reader's, writes nothing of that kind
+    /// into the providers': given back, the book shows the providers' kind, however it was saved.
+    #[tokio::test]
+    async fn a_book_sent_back_never_gives_the_providers_the_readers_kind() {
+        for how in ["save", "upsert", "enrich", "fill"] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let id = book(&s, "Middlemarch").await;
+            let kind = |k: &str| Book {
+                kind: Some(k.into()),
+                ..Default::default()
+            };
+            s.enrich_book(id, &kind("book"), Some(Source::OpenLibrary))
+                .await
+                .unwrap();
+            s.enrich_book(id, &kind("essay"), Some(Source::User))
+                .await
+                .unwrap();
+            let stored = s.get_book(id).await.unwrap().unwrap();
+            assert_eq!(
+                (stored.kind.as_deref(), stored.shown_kind()),
+                (Some("book"), Some("essay"))
+            );
+            let sent = Book {
+                kind: stored.shown_kind().map(str::to_string),
+                reader_kind: None,
+                isbn_13: Some("9780141439549".into()),
+                ..stored.clone()
+            };
+            match how {
+                "save" => {
+                    s.save_book_attributed(&sent, &[]).await.unwrap();
+                }
+                "upsert" => {
+                    s.enrich_book(id, &sent, None).await.unwrap();
+                    s.upsert_book_attributed(&sent, &[]).await.unwrap();
+                }
+                "enrich" => s.enrich_book(id, &sent, None).await.unwrap(),
+                _ => s.fill_book(id, &sent, None).await.unwrap(),
+            }
+            assert!(s.reset_item_kind(id).await.unwrap());
+            assert_eq!(
+                s.get_book(id).await.unwrap().unwrap().shown_kind(),
+                Some("book"),
+                "{how}"
+            );
+        }
+    }
+
+    /// Books the reader gave different kinds, or one a kind and the other none by clearing it,
+    /// are kept apart; a kind given back is no obstacle.
+    #[tokio::test]
+    async fn the_readers_kinds_differ_where_both_said_one_a_clearing_being_one() {
+        for (a_says, b_says, differ) in [
+            (Some("essay"), Some("article"), true),
+            (Some("essay"), Some(""), true),
+            (Some("essay"), None, false),
+            (Some("essay"), Some("essay"), false),
+            (Some(""), Some(""), false),
+        ] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let (a, b) = (
+                book(&s, "Middlemarch").await,
+                book(&s, "Middlemarch.").await,
+            );
+            for (id, says) in [(a, a_says), (b, b_says)] {
+                match says {
+                    Some("") => {
+                        s.clear_item_kind(id).await.unwrap();
+                    }
+                    Some(k) => {
+                        let said = Book {
+                            kind: Some(k.into()),
+                            ..Default::default()
+                        };
+                        s.enrich_book(id, &said, Some(Source::User)).await.unwrap();
+                    }
+                    None => {
+                        s.clear_item_kind(id).await.unwrap();
+                        s.reset_item_kind(id).await.unwrap();
+                    }
+                }
+            }
+            let mut conn = s.pool().acquire().await.unwrap();
+            assert_eq!(
+                user_values_differ(&mut conn, &[a, b]).await.unwrap(),
+                differ,
+                "{a_says:?} and {b_says:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_providers_kind_is_read_as_merges_read_it() {
+        assert!(
+            BOOK_COLUMNS
+                .replace(['\\', '\n', ' '], "")
+                .contains(&reader_values::providers_kind_sql("books").replace(['\n', ' '], "")),
+            "{BOOK_COLUMNS}"
         );
     }
 
@@ -3257,7 +3469,7 @@ mod tests {
              generated from its value expression"
         );
         for winner in [Winner::Incoming, Winner::Stored] {
-            for guard in [false, true] {
+            for guard in [Guard::NONE, Guard::by(None)] {
                 let sql = merge_set(winner, guard, |i, _| format!("?{}", i + 1));
                 for col in COVER_METRICS {
                     assert!(sql.contains(&format!("{col} = CASE WHEN")), "{col}: {sql}");
@@ -4299,7 +4511,16 @@ mod tests {
                 s.enrich_book(id, &theirs, None).await.unwrap();
             }
 
-            assert_eq!(columns(&s, id).await, corrected, "{col} was overwritten");
+            let mut now = columns(&s, id).await;
+            if col == reader_values::KIND {
+                // The user's kind is the reader's layer, shown over the providers' own.
+                let book = s.get_book(id).await.unwrap().unwrap();
+                assert_eq!(book.shown_kind(), Some("kind-2"));
+                assert_eq!(book.kind.as_deref(), Some("kind-3"));
+                let at = now.iter().position(|(c, _)| c == col).unwrap();
+                now[at] = corrected[at].clone();
+            }
+            assert_eq!(now, corrected, "{col} was overwritten");
             assert_eq!(
                 s.field_source(id, col).await.unwrap().as_deref(),
                 Some("user"),

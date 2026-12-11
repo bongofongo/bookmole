@@ -1305,8 +1305,9 @@ impl Engine {
         self.storage.dismiss_item_suggestion(suggestion_id).await
     }
 
-    /// Sets what kind of item a book is, as the reader's: no provider's kind replaces it. A book
-    /// in Recently deleted is not changed. [`Engine::clear_item_kind`] clears it.
+    /// Sets what kind of item a book is, as the reader's: the book shows it whatever a provider
+    /// says. A book in Recently deleted is not changed. [`Engine::clear_item_kind`] clears it,
+    /// and [`Engine::reset_item_kind`] gives it back to the providers.
     pub async fn set_item_kind(&self, book_id: i64, kind: &str) -> Result<Book> {
         let kind = crate::kinds::normalise(kind)?;
         self.refuse_removed(book_id).await?;
@@ -1317,8 +1318,9 @@ impl Engine {
         self.set_book_fields(book_id, &fields).await
     }
 
-    /// Sets one detail of an item as the reader's: no provider's value replaces it. An empty
-    /// value is refused; [`Engine::clear_item_field`] clears a detail.
+    /// Sets one detail of an item as the reader's: the item shows it whatever a provider gives.
+    /// An empty value is refused; [`Engine::clear_item_field`] clears a detail, and
+    /// [`Engine::reset_item_field`] gives it back to the providers.
     pub async fn set_item_field(&self, book_id: i64, field: &str, value: &str) -> Result<()> {
         if value.trim().is_empty() {
             return Err(EngineError::InvalidInput(
@@ -1333,9 +1335,9 @@ impl Engine {
     }
 
     /// Returns a book to no known kind, whoever said the one it had, as the reader's choice on
-    /// every device: no provider's kind, nor the kind an EPUB gives, replaces it, and
-    /// [`Engine::set_item_kind`] says one again. A book in Recently deleted is not changed.
-    /// Returns the book.
+    /// every device: it shows none whatever a provider or its EPUB says, until
+    /// [`Engine::set_item_kind`] says one again or [`Engine::reset_item_kind`] gives it back. A
+    /// book in Recently deleted is not changed. Returns the book.
     pub async fn clear_item_kind(&self, book_id: i64) -> Result<Book> {
         self.refuse_removed(book_id).await?;
         if self.storage.get_book(book_id).await?.is_none() {
@@ -1348,15 +1350,42 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
     }
 
-    /// Clears one detail of an item, whoever gave it, as the reader's choice on every device: no
-    /// provider's value replaces it, and [`Engine::set_item_field`] gives one again. A book in
-    /// Recently deleted is not changed. Returns whether the item had that detail.
+    /// Gives a book's kind back to the providers, on every device: it shows what they or its
+    /// file say, if anything, where the reader had said a kind or cleared it. A book in Recently
+    /// deleted is not changed. Returns the book.
+    pub async fn reset_item_kind(&self, book_id: i64) -> Result<Book> {
+        self.refuse_removed(book_id).await?;
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        self.storage.reset_item_kind(book_id).await?;
+        self.storage
+            .get_book(book_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
+    }
+
+    /// Clears one detail of an item, whoever gave it, as the reader's choice on every device: it
+    /// shows none whatever a provider gives, until [`Engine::set_item_field`] gives one again or
+    /// [`Engine::reset_item_field`] gives it back. A book in Recently deleted is not changed.
+    /// Returns whether the item had that detail.
     pub async fn clear_item_field(&self, book_id: i64, field: &str) -> Result<bool> {
         self.refuse_removed(book_id).await?;
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
         self.storage.clear_item_field(book_id, field).await
+    }
+
+    /// Gives one detail of an item back to the providers, on every device: it shows what they
+    /// give, if anything, where the reader had given a value or cleared it. A book in Recently
+    /// deleted is not changed. Returns whether the reader had a value or a clearing for it here.
+    pub async fn reset_item_field(&self, book_id: i64, field: &str) -> Result<bool> {
+        self.refuse_removed(book_id).await?;
+        if self.storage.get_book(book_id).await?.is_none() {
+            return Err(EngineError::NotFound(format!("book id {book_id}")));
+        }
+        self.storage.reset_item_field(book_id, field).await
     }
 
     /// The identifiers a file of the item named that no provider has answered about yet, those

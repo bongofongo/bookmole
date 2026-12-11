@@ -848,7 +848,7 @@ async fn overlapping_folds_and_work_added_meanwhile_meet_in_one_book_on_three_de
 /// Hands what each device wrote to every other, as a server would, until none has anything to
 /// send; nothing may be held. Unlike [`exchange`], a device may send back what it derived from
 /// what it received: with three, the one that first sees two others' rating scales joins them.
-async fn everywhere(sides: &[Side<'_>]) {
+pub(super) async fn everywhere(sides: &[Side<'_>]) {
     for _ in 0..6 {
         let mut moved = false;
         for (i, from) in sides.iter().enumerate() {
@@ -877,7 +877,7 @@ async fn everywhere(sides: &[Side<'_>]) {
     panic!("the libraries kept sending changes");
 }
 
-async fn third() -> (Replica, Storage) {
+pub(super) async fn third() -> (Replica, Storage) {
     let s = Storage::open("sqlite::memory:").await.unwrap();
     let r = super::replica().unwrap();
     r.install(&mut s.pool().acquire().await.unwrap())

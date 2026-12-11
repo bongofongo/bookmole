@@ -758,7 +758,7 @@ async fn accepting_a_suggestion_applies_it_and_keeps_what_the_reader_set() {
     assert_eq!(holder, book_id);
     let book = engine.get_book(book_id).await.unwrap().unwrap();
     assert_eq!(book.title.as_deref(), Some("My Middlemarch"));
-    assert_eq!(book.kind.as_deref(), Some("essay"));
+    assert_eq!(book.shown_kind(), Some("essay"));
     assert_eq!(book.publisher.as_deref(), Some("Example Press"));
     assert_eq!(
         claim_of(&engine, book_id, "title").await.as_deref(),
@@ -852,7 +852,8 @@ async fn an_epub_book_gets_its_kind_and_keeps_the_one_the_reader_gave() {
         Some("epub")
     );
 
-    // A book from before, with its EPUB here and no kind, gets one; the reader's stays.
+    // A book from before, with its EPUB here and no kind, gets one; the reader's is shown over
+    // the file's.
     let old = common::seed_book(&engine, "Daniel Deronda").await;
     let mine = common::seed_book(&engine, "Romola").await;
     engine
@@ -871,20 +872,15 @@ async fn an_epub_book_gets_its_kind_and_keeps_the_one_the_reader_gave() {
         engine.add_file_to_book(book, &p).await.unwrap();
     }
     let report = engine.identify_pending().await.unwrap();
-    assert_eq!(report.kinds, 1);
+    assert_eq!(report.kinds, 2);
     assert_eq!(
         engine.get_book(old).await.unwrap().unwrap().kind.as_deref(),
         Some("book")
     );
+    let mine = engine.get_book(mine).await.unwrap().unwrap();
     assert_eq!(
-        engine
-            .get_book(mine)
-            .await
-            .unwrap()
-            .unwrap()
-            .kind
-            .as_deref(),
-        Some("essay")
+        (mine.shown_kind(), mine.kind.as_deref()),
+        (Some("essay"), Some("book"))
     );
     assert_eq!(engine.identify_pending().await.unwrap().kinds, 0);
     let _ = Source::Epub;
@@ -900,10 +896,21 @@ async fn an_epub_book_s_kind_the_reader_cleared_stays_cleared() {
     let path = tmp.path().join("middlemarch.epub");
     common::write_isbnless_epub(&path, "Middlemarch");
     let book_id = import(&engine, &path).await;
-    let kind = async || engine.get_book(book_id).await.unwrap().unwrap().kind;
+    let kind = async || {
+        engine
+            .get_book(book_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .shown_kind()
+            .map(str::to_string)
+    };
     assert_eq!(kind().await.as_deref(), Some("book"));
 
-    assert_eq!(engine.clear_item_kind(book_id).await.unwrap().kind, None);
+    assert_eq!(
+        engine.clear_item_kind(book_id).await.unwrap().shown_kind(),
+        None
+    );
     assert_eq!(engine.identify_pending().await.unwrap().kinds, 0);
     assert_eq!(kind().await, None);
     assert_eq!(import(&engine, &path).await, book_id);
@@ -916,6 +923,8 @@ async fn an_epub_book_s_kind_the_reader_cleared_stays_cleared() {
 
     engine.set_item_kind(book_id, "essay").await.unwrap();
     assert_eq!(kind().await.as_deref(), Some("essay"));
+    engine.reset_item_kind(book_id).await.unwrap();
+    assert_eq!(kind().await.as_deref(), Some("book"));
 }
 
 /// An annotated e-print: arXiv's stamp names it, its `/Info` states its title, and its reader's
