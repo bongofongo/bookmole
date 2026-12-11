@@ -14,7 +14,7 @@ use bookmole::providers::{
     ItemRecord, Manners, MetadataProvider, ProviderBook, ProviderId, SearchRequest,
 };
 use bookmole::storage::{FIRST_RETRY_WAIT, LONGEST_RETRY_WAIT};
-use bookmole::{Book, Engine, EngineError, FileImportOptions, FileMatch, Source};
+use bookmole::{Book, Engine, EngineError, FileImportOptions, FileMatch, RecordSaved, Source};
 use common::engine;
 
 /// A provider that answers from a script, or fails while `down` is set.
@@ -2486,10 +2486,120 @@ async fn a_dismissed_record_sharing_an_isbn_with_the_reader_s_titled_book_stays_
     engine.save_item_record(record).await.unwrap();
     let offered = engine.item_suggestions(held).await.unwrap();
     assert!(engine.dismiss_item_suggestion(offered[0].id).await.unwrap());
-    let again = engine.save_item_record(record).await.unwrap();
+    let (again, how) = engine.save_item_record_reported(record).await.unwrap();
+    assert_eq!(how, RecordSaved::Dismissed);
     assert_eq!(again.id, Some(held));
     assert_eq!(again.publisher, None);
     assert!(engine.item_suggestions(held).await.unwrap().is_empty());
+}
+
+/// A record added again and again, as a reader does: offered while the book holding its ISBN
+/// has the reader's other title; written once the reader gives the book the record's title, its
+/// offer gone then; and written again after the reader retitles the book once more, since the
+/// book now holds its DOI. Each save says what it did.
+#[tokio::test]
+async fn a_record_saved_again_says_whether_it_was_offered_or_written() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+    let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+    let record = &found.results[0].record;
+    let retitle = async |title: &str| {
+        let book = Book {
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        engine.set_book_fields(held, &book).await.unwrap();
+    };
+    let offers = async || engine.item_suggestions(held).await.unwrap().len();
+
+    for _ in 0..2 {
+        let (book, how) = engine.save_item_record_reported(record).await.unwrap();
+        assert_eq!((book.id, how), (Some(held), RecordSaved::Offered));
+        assert_eq!(offers().await, 1);
+    }
+
+    retitle(TITLE).await;
+    let (book, how) = engine.save_item_record_reported(record).await.unwrap();
+    assert_eq!((book.id, how), (Some(held), RecordSaved::Written));
+    assert_eq!(book.publisher.as_deref(), Some("Example Press"));
+    assert_eq!(offers().await, 0, "the record written is offered no longer");
+
+    retitle("Another Title Entirely").await;
+    let (book, how) = engine.save_item_record_reported(record).await.unwrap();
+    assert_eq!((book.id, how), (Some(held), RecordSaved::Written));
+    assert_eq!(book.title.as_deref(), Some("Another Title Entirely"));
+    assert_eq!(offers().await, 0);
+}
+
+/// The reader giving a book an ISBN another book holds is refused by name, whatever form the
+/// ISBN is written in, and nothing of the edit is written.
+#[tokio::test]
+async fn an_isbn_another_book_holds_is_refused_naming_that_book() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    let other = common::seed_book(&engine, "Daniel Deronda").await;
+    // The reader's ISBN is kept as typed: one typed the same way is refused naming its book too.
+    let typed = common::seed_book(&engine, "Felix Holt, the Radical").await;
+    let hyphenated = "978-0-316-76948-8";
+    let by_hand = Book {
+        isbn_13: Some(hyphenated.into()),
+        ..Default::default()
+    };
+    engine.set_book_fields(typed, &by_hand).await.unwrap();
+    for (given, holder, title) in [
+        (MONOGRAPH_ISBN, held, "Bulstrode's Bank and Its Failure"),
+        (hyphenated, typed, "Felix Holt, the Radical"),
+    ] {
+        let edit = Book {
+            title: Some("Romola".into()),
+            isbn_13: Some(given.into()),
+            ..Default::default()
+        };
+        match engine.set_book_fields(other, &edit).await {
+            Err(EngineError::InvalidInput(m)) => assert!(
+                m.contains(&format!("#{holder}")) && m.contains(title),
+                "{m}"
+            ),
+            r => panic!("{given}: {r:?}"),
+        }
+    }
+    let book = engine.get_book(other).await.unwrap().unwrap();
+    assert_eq!(
+        (book.title.as_deref(), book.isbn_13),
+        (Some("Daniel Deronda"), None)
+    );
+}
+
+/// A record whose title differs from the reader's only in Unicode form or in diacritics is the
+/// reader's book's, and written onto it.
+#[tokio::test]
+async fn a_record_whose_title_differs_only_in_form_or_diacritics_is_written() {
+    let record_title = "Caf\u{e9} Society in Middlemarch";
+    for readers in [
+        "Cafe\u{301} Society in Middlemarch",
+        "Cafe Society in Middlemarch",
+    ] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, readers, true).await;
+        install(&engine, vec![monograph("10.5555/mono.1", record_title)]);
+        let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+        let (book, how) = engine
+            .save_item_record_reported(&found.results[0].record)
+            .await
+            .unwrap();
+        assert_eq!(
+            (book.id, how),
+            (Some(held), RecordSaved::Written),
+            "{readers}"
+        );
+        assert_eq!(
+            book.title.as_deref(),
+            Some(readers),
+            "the reader's title stays"
+        );
+        assert!(engine.item_suggestions(held).await.unwrap().is_empty());
+    }
 }
 
 /// The record is written onto the book holding its ISBN, as before, where the reader did not

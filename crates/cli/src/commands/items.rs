@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use bookmole::cite::{BibliographyFormat, CiteKey};
 use bookmole::{
-    Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, RelatedItem,
+    Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, RecordSaved,
+    RelatedItem,
 };
 
 use super::resolve_one;
@@ -33,22 +34,23 @@ pub async fn add(engine: &Engine, text: &str, no_cover: bool) -> Result<()> {
         }
         bail!("{scheme} {value} could not be looked up now; try again later");
     };
-    let saved = engine.save_item_record(&found.record).await?;
+    let (saved, how) = engine.save_item_record_reported(&found.record).await?;
     match found.shelf_id {
         Some(_) => println!("already in the library: {}", render::book_line(&saved)),
         None => println!("saved {}", render::book_line(&saved)),
     }
-    if let Some(id) = saved.id
-        && engine
-            .item_suggestions(id)
-            .await?
-            .iter()
-            .any(|s| s.key == found.record.key)
-    {
-        println!(
-            "  its record is offered, not taken: the title you gave it is not the record's; \
-             bookmole identify {id}"
-        );
+    if let Some(id) = saved.id {
+        match how {
+            RecordSaved::Written => {}
+            RecordSaved::Offered => println!(
+                "  its record is offered, not taken: the title you gave it is not the record's; \
+                 bookmole identify {id}"
+            ),
+            RecordSaved::Dismissed => println!(
+                "  its record is not taken: the title you gave it is not the record's, and you \
+                 dismissed its offer"
+            ),
+        }
     }
     if let Some(kind) = &saved.kind {
         println!("  kind: {kind}");

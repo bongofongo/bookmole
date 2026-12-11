@@ -452,6 +452,7 @@ fn parts_differ(normalized_a: &str, normalized_b: &str) -> bool {
 /// the same, the part before its colon must be like the other title, with `drop_subtitle`;
 /// otherwise the titles are compared whole.
 pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
+    let (a, b) = (&without_marks(a), &without_marks(b));
     let similar = |x: &str, y: &str| matching::title_similarity(x, y) >= matching::AUTO_MATCH;
     let (whole_a, whole_b) = (search::normalize(a), search::normalize(b));
     if whole_a.is_empty()
@@ -491,6 +492,15 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
         (None, Some(main)) => drop_subtitle && similar(&whole_a, &main),
         _ => similar(&whole_a, &whole_b),
     }
+}
+
+/// `title` in compatibility form with its combining marks dropped, so that two titles differing
+/// only in Unicode form or in diacritics read alike ("Café", "Cafe\u{301}", "Cafe").
+/// `search::normalize` is left as it is: what it gives is kept.
+fn without_marks(title: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_normalization::char::is_combining_mark;
+    title.nfkd().filter(|c| !is_combining_mark(*c)).collect()
 }
 
 /// Whether two titles name one work, a subtitle dropped where one has it.
@@ -741,6 +751,18 @@ fn file_source(f: &FoundIdentifier) -> Source {
         FoundIn::Epub => Source::Epub,
         _ => Source::Pdf,
     }
+}
+
+/// What [`Engine::save_item_record_reported`] did with a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordSaved {
+    /// Written onto the book returned, or made into it.
+    Written,
+    /// Offered to the book returned, which holds one of its ISBNs under a title the reader gave
+    /// it that is not the record's: to accept or dismiss.
+    Offered,
+    /// Not written, as for `Offered`, and not offered again: the reader dismissed its offer.
+    Dismissed,
 }
 
 /// Where a record lands among the books in the library ([`Engine::landing`]).
@@ -1045,6 +1067,9 @@ impl Engine {
                 first_copy,
             )
             .await?;
+        self.storage
+            .drop_offers_of(record.provider.as_str(), &record.key)
+            .await?;
         for &book in &written.joined.remains {
             self.follow_book_in_store(book).await;
         }
@@ -1279,15 +1304,28 @@ impl Engine {
     /// record's is refused ([`ItemRecord::check_own_identifiers`]). Where a book holds one of its
     /// ISBNs under a title the reader gave it that is not the record's ([`Landing::Titled`]),
     /// nothing is written: the record is offered to that book, to accept or dismiss, and that
-    /// book is returned as it was; one dismissed stays dismissed.
+    /// book is returned as it was; one dismissed stays dismissed. A record written is offered
+    /// no longer, to any book.
     pub async fn save_item_record(&self, record: &ItemRecord) -> Result<Book> {
+        Ok(self.save_item_record_reported(record).await?.0)
+    }
+
+    /// [`Engine::save_item_record`], saying whether the record was written or offered.
+    pub async fn save_item_record_reported(
+        &self,
+        record: &ItemRecord,
+    ) -> Result<(Book, RecordSaved)> {
         record.check_own_identifiers()?;
         let first_copy: fn(i64) -> NewCopy =
             |id| NewCopy::new(id, None, Tenure::Unrecorded, LearnedFrom::User);
-        let written = match self.landing(record, None, true).await? {
-            Landing::On(home) => self.write_record(record, Some(home), None).await?,
+        let (id, saved) = match self.landing(record, None, true).await? {
+            Landing::On(home) => (
+                self.write_record(record, Some(home), None).await?.book_id,
+                RecordSaved::Written,
+            ),
             Landing::Titled(home) => {
-                self.storage
+                let offer = self
+                    .storage
                     .suggest_for_item(
                         home,
                         record.provider.as_str(),
@@ -1295,21 +1333,32 @@ impl Engine {
                         &encode(record)?,
                     )
                     .await?;
-                return self
+                let standing = self
                     .storage
-                    .get_book(home)
+                    .item_suggestions(home)
                     .await?
-                    .ok_or_else(|| EngineError::NotFound(format!("book id {home}")));
+                    .iter()
+                    .any(|s| s.id == offer);
+                let saved = if standing {
+                    RecordSaved::Offered
+                } else {
+                    RecordSaved::Dismissed
+                };
+                (home, saved)
             }
-            Landing::Nowhere | Landing::Apart(_) => {
-                self.write_record(record, None, Some(first_copy)).await?
-            }
+            Landing::Nowhere | Landing::Apart(_) => (
+                self.write_record(record, None, Some(first_copy))
+                    .await?
+                    .book_id,
+                RecordSaved::Written,
+            ),
         };
-        let id = written.book_id;
-        self.storage
+        let book = self
+            .storage
             .get_book(id)
             .await?
-            .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))
+            .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))?;
+        Ok((book, saved))
     }
 
     /// The records providers offered for an item and the reader has not dismissed.
@@ -1752,6 +1801,30 @@ mod tests {
         ] {
             assert!(titles_agree(a, b), "{a} / {b}");
         }
+    }
+
+    /// Titles differing only in Unicode form, in diacritics or in compatibility characters
+    /// agree, whichever side has which; a title differing in a letter still does not.
+    #[test]
+    fn titles_agree_whatever_their_unicode_form_or_diacritics() {
+        let nfc = "Caf\u{e9} Society in Middlemarch";
+        for other in [
+            "Cafe\u{301} Society in Middlemarch",
+            "Cafe Society in Middlemarch",
+            "CAF\u{c9} SOCIETY IN MIDDLEMARCH",
+            "\u{ff23}af\u{e9} Society in Middlemarch",
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(titles_agree_as(nfc, other, drop_subtitle), "{other}");
+                assert!(titles_agree_as(other, nfc, drop_subtitle), "{other}");
+            }
+        }
+        assert!(titles_agree("Ad\u{e8}le, Part II", "Adele, Part 2"));
+        assert!(!titles_agree(
+            nfc,
+            "Bulstrode\u{2019}s Bank and Its Failure"
+        ));
+        assert!(!titles_agree("Ad\u{e8}le, Part II", "Adele, Part III"));
     }
 
     #[test]
