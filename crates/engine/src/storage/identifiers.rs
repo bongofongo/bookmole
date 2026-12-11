@@ -62,14 +62,18 @@ pub(crate) fn isbn_key(isbn: &str) -> Option<String> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the ISBNs of every book ([`shared_isbns`]).
+    pub(crate) static ISBN_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The ISBNs ([`isbn_key`]) held by more than one live book, in either column however spelt
-/// there and in either form, each as a [`Shared`] of scheme [`ISBN`], in order of key. With
-/// `only`, just those that book holds; with `key`, just that one.
-pub(crate) async fn shared_isbns(
-    conn: &mut SqliteConnection,
-    only: Option<i64>,
-    key: Option<&str>,
-) -> Result<Vec<Shared>> {
+/// there and in either form, each as a [`Shared`] of scheme [`ISBN`], in order of key. Reads the
+/// ISBNs of every book: once for a pass over the library, never for one book's.
+pub(crate) async fn shared_isbns(conn: &mut SqliteConnection) -> Result<Vec<Shared>> {
+    #[cfg(test)]
+    ISBN_SCANS.with(|n| n.set(n.get() + 1));
     let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT id, isbn_10, isbn_13 FROM books
           WHERE (isbn_10 IS NOT NULL OR isbn_13 IS NOT NULL) AND removed_at IS NULL
@@ -79,13 +83,7 @@ pub(crate) async fn shared_isbns(
     .await?;
     let mut by_key: std::collections::BTreeMap<String, Shared> = Default::default();
     for (id, isbn_10, isbn_13) in rows {
-        let keys: std::collections::BTreeSet<String> = [&isbn_10, &isbn_13]
-            .into_iter()
-            .flatten()
-            .filter_map(|i| isbn_key(i))
-            .filter(|k| key.is_none_or(|key| key == k))
-            .collect();
-        for k in keys {
+        for k in keys_of(&isbn_10, &isbn_13) {
             let shared = by_key.entry(k.clone()).or_insert_with(|| Shared {
                 scheme: ISBN.to_owned(),
                 value: k,
@@ -96,10 +94,69 @@ pub(crate) async fn shared_isbns(
             shared.isbns.push((isbn_10.clone(), isbn_13.clone()));
         }
     }
-    Ok(by_key
-        .into_values()
-        .filter(|s| s.books.len() > 1 && only.is_none_or(|b| s.books.contains(&b)))
-        .collect())
+    Ok(by_key.into_values().filter(|s| s.books.len() > 1).collect())
+}
+
+/// The keys ([`isbn_key`]) of a book's ISBNs.
+fn keys_of(
+    isbn_10: &Option<String>,
+    isbn_13: &Option<String>,
+) -> std::collections::BTreeSet<String> {
+    [isbn_10, isbn_13]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| isbn_key(i))
+        .collect()
+}
+
+/// The live books holding the ISBN whose key is `key`, in either column however spelt there
+/// and in either form, as a [`Shared`] of scheme [`ISBN`] however many there are. A lookup of
+/// the key's two spellings, its ISBN-13 and, from `978`, its ISBN-10: no other spelling of a
+/// valid ISBN has that key.
+pub(crate) async fn isbn_key_holders(conn: &mut SqliteConnection, key: &str) -> Result<Shared> {
+    let thirteen = (0..=9)
+        .map(|d| format!("{key}{d}"))
+        .find(|isbn| crate::normalize_isbn(isbn).is_some());
+    let spellings: Vec<String> = thirteen
+        .iter()
+        .flat_map(|t| std::iter::once(t.clone()).chain(super::book_search::isbn13_to_10(t)))
+        .collect();
+    let mut shared = Shared {
+        scheme: ISBN.to_owned(),
+        value: key.to_owned(),
+        books: Vec::new(),
+        isbns: Vec::new(),
+    };
+    for (id, isbn_10, isbn_13) in
+        super::books::books_spelling_isbn(&mut *conn, &spellings, true).await?
+    {
+        if keys_of(&isbn_10, &isbn_13).contains(key) {
+            shared.books.push(id);
+            shared.isbns.push((isbn_10, isbn_13));
+        }
+    }
+    Ok(shared)
+}
+
+/// The ISBNs `book` holds that another live book holds too, as [`shared_isbns`] lists them: a
+/// lookup of each of its own, never a read of every book's.
+pub(crate) async fn isbns_shared_by(conn: &mut SqliteConnection, book: i64) -> Result<Vec<Shared>> {
+    let held: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT isbn_10, isbn_13 FROM books WHERE id = ? AND removed_at IS NULL")
+            .bind(book)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((isbn_10, isbn_13)) = held else {
+        return Ok(Vec::new());
+    };
+    let mut shared = Vec::new();
+    for key in keys_of(&isbn_10, &isbn_13) {
+        let holders = isbn_key_holders(&mut *conn, &key).await?;
+        if holders.books.len() > 1 {
+            shared.push(holders);
+        }
+    }
+    Ok(shared)
 }
 
 impl Shared {
@@ -634,14 +691,16 @@ pub(crate) async fn link_in_as(
     Ok(all)
 }
 
-/// Joining identifiers held by more than one live book by a source that joins, and ISBNs held by
-/// more than one ([`shared_isbns`]), at most `limit` of them, in order of scheme and value,
-/// starting after `after`. With `only`, just the identifiers that book holds.
+/// Joining identifiers held by more than one live book by a source that joins, and of `isbns`
+/// (as [`shared_isbns`] lists them, read once for the pass), at most `limit` of them, in order
+/// of scheme and value, starting after `after`. With `only`, just the identifiers that book
+/// holds; `isbns` are then that book's ([`isbns_shared_by`]).
 pub(crate) async fn shared(
     conn: &mut SqliteConnection,
     only: Option<i64>,
     after: Option<(&str, &str)>,
     limit: usize,
+    isbns: &[Shared],
 ) -> Result<Vec<Shared>> {
     let mine = if only.is_some() {
         "AND (i.scheme, i.value) IN (SELECT scheme, value FROM item_identifiers WHERE book_id = ?2)"
@@ -684,11 +743,12 @@ pub(crate) async fn shared(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let isbns = shared_isbns(&mut *conn, only, None).await?;
     page.extend(
         isbns
-            .into_iter()
-            .filter(|s| after.is_none_or(|(a, v)| (s.scheme.as_str(), s.value.as_str()) > (a, v))),
+            .iter()
+            .filter(|s| after.is_none_or(|(a, v)| (s.scheme.as_str(), s.value.as_str()) > (a, v)))
+            .take(limit)
+            .cloned(),
     );
     page.sort_by(|a, b| (&a.scheme, &a.value).cmp(&(&b.scheme, &b.value)));
     page.truncate(limit);
@@ -1141,7 +1201,12 @@ mod tests {
                 .is_empty()
         );
         let mut conn = s.pool().acquire().await.unwrap();
-        assert!(shared(&mut conn, None, None, 10).await.unwrap().is_empty());
+        assert!(
+            shared(&mut conn, None, None, 10, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1161,7 +1226,7 @@ mod tests {
             .await
             .unwrap();
         let mut conn = s.pool().acquire().await.unwrap();
-        let found = shared(&mut conn, None, None, 10).await.unwrap();
+        let found = shared(&mut conn, None, None, 10, &[]).await.unwrap();
         assert_eq!(
             found,
             [Shared {
@@ -1171,21 +1236,29 @@ mod tests {
                 isbns: vec![(None, None), (None, None)],
             }]
         );
-        assert_eq!(shared(&mut conn, Some(a), None, 10).await.unwrap(), found);
+        assert_eq!(
+            shared(&mut conn, Some(a), None, 10, &[]).await.unwrap(),
+            found
+        );
         assert!(
-            shared(&mut conn, None, Some(("doi", "10.5555/x")), 10)
+            shared(&mut conn, None, Some(("doi", "10.5555/x")), 10, &[])
                 .await
                 .unwrap()
                 .is_empty(),
             "a page starts after the cursor"
         );
         assert!(
-            shared(&mut conn, Some(c), None, 10)
+            shared(&mut conn, Some(c), None, 10, &[])
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(shared(&mut conn, None, None, 0).await.unwrap().is_empty());
+        assert!(
+            shared(&mut conn, None, None, 0, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -584,7 +584,7 @@ async fn find(conn: &mut SqliteConnection, books: Option<&str>) -> Result<Possib
     .collect();
     let named: Option<BTreeSet<i64>> = books.map(serde_json::from_str).transpose()?;
     identified.extend(
-        super::identifiers::shared_isbns(&mut *conn, None, None)
+        super::identifiers::shared_isbns(&mut *conn)
             .await?
             .into_iter()
             .map(|shared| shared.books)
@@ -730,7 +730,7 @@ async fn isbns_shared_anew(
     if renamed.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(super::identifiers::shared_isbns(&mut *conn, None, None)
+    Ok(super::identifiers::shared_isbns(&mut *conn)
         .await?
         .into_iter()
         .filter(|shared| {
