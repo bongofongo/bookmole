@@ -1205,87 +1205,113 @@ async fn bytes_held_only_as_a_cover_are_still_fetched_for_a_book_file_naming_the
     assert_eq!(std::fs::read(here.path.unwrap()).unwrap(), image);
 }
 
+/// While the book store cannot be used, a run asks of each book file once, leaves it due and goes
+/// on. A kernel that asked again within the run, or set the file aside, would try book files over
+/// and over, or keep them waiting long after the store is back.
 #[tokio::test]
-async fn a_hold_takes_only_a_row_no_one_holds_and_lets_go_only_of_its_own() {
-    use super::queue_hold::{Hold, PREFIX, Queue};
+async fn a_run_without_the_book_store_asks_once_of_each_book_file_and_leaves_it_due() {
+    use fongo_sync_client::protocol::FileRef;
     let (server, a, _b) = pair().await;
-    let book = add_book(&a).await;
-    let bytes = bytes_of(300);
-    let src = a.root.join("Middlemarch.epub");
-    std::fs::write(&src, &bytes).unwrap();
-    a.engine.add_stored_file(book, &src).await.unwrap();
+    let mut books = Vec::new();
+    for n in 0..3 {
+        let book = add_book(&a).await;
+        let src = a.root.join(format!("Middlemarch-{n}.epub"));
+        std::fs::write(&src, bytes_of(300 + n)).unwrap();
+        a.engine.add_stored_file(book, &src).await.unwrap();
+        books.push(book);
+    }
     std::fs::rename(a.root.join("books"), a.root.join("books-away")).unwrap();
-    sync(&a, &server).await;
-    let file = fongo_sync_client::protocol::FileRef::of(&bytes);
+    a_cover_to_send(&a).await;
+    assert!(sync(&a, &server).await.covers.unwrap().sent);
+    let mut files: Vec<FileRef> = (0..3).map(|n| FileRef::of(&bytes_of(300 + n))).collect();
     let super::identity::Stored::Found(identity) = a.engine.identities().read().await.unwrap()
     else {
         panic!("a syncs");
     };
-    let library = identity.credentials.library_id();
-    let pool = a.engine.storage().pool();
-    let row = async || -> (Option<Vec<u8>>, i64) {
-        sqlx::query_as("SELECT lease_owner, lease_until FROM fongo_client_uploads WHERE hash = ?")
-            .bind(&file.hash.0[..])
-            .fetch_one(pool)
-            .await
-            .unwrap()
+    let store = Asked {
+        store: super::file_store::LibraryFiles {
+            books: None,
+            covers: super::cover_store::CoverFiles::new(
+                a.engine.storage().clone(),
+                a.engine.config.images_dir.clone(),
+            ),
+            book_files: files.iter().copied().collect(),
+        },
+        asked: std::sync::Mutex::default(),
     };
-    let lease = async |owner: Option<Vec<u8>>, until: i64| {
-        sqlx::query("UPDATE fongo_client_uploads SET lease_owner = ?, lease_until = ?")
-            .bind(owner)
-            .bind(until)
-            .execute(pool)
-            .await
-            .unwrap();
-    };
-    let now = super::session::now();
-    let at = |t: u64| i64::try_from(t).unwrap();
-    let hold = Hold::new().unwrap();
-    assert_ne!(hold.owner().len(), 16, "never a run's own token");
-    assert!(hold.owner().starts_with(PREFIX));
-    let mut conn = pool.acquire().await.unwrap();
-
-    let stalled = Some(vec![7u8; 16]);
-    for until in [at(now) - 60, at(now) + 600] {
-        lease(stalled.clone(), until).await;
-        let taken = hold
-            .take(&mut conn, library, Queue::Uploads, &[file], now)
-            .await
-            .unwrap();
+    let mut conn = a.engine.storage().pool().acquire().await.unwrap();
+    let run = fongo_sync_client::upload(
+        &mut conn,
+        &super::replica().unwrap(),
+        &server,
+        &identity.credentials,
+        &store,
+        super::session::now,
+        16,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        (run.away, run.parked, run.done, run.waiting),
+        (3, 0, 0, 3),
+        "{run:?}"
+    );
+    let mut asked = store.asked.into_inner().unwrap();
+    asked.sort_by_key(|f| f.hash.0);
+    files.sort_by_key(|f| f.hash.0);
+    assert_eq!(asked, files, "each book file once");
+    for book in books {
+        let file = only_file(&a, book).await;
         assert_eq!(
-            taken, 0,
-            "a row a run holds, its lease run out or not, is not taken"
+            transfer_of(&a, file.id).await,
+            FileTransfer::ToSend { refused: None }
         );
-        hold.release(&mut conn, library).await.unwrap();
-        assert_eq!(row().await, (stalled.clone(), until), "and not let go of");
+    }
+}
+
+/// The store a run is given, noting each file the run asks it to read or write.
+struct Asked {
+    store: super::file_store::LibraryFiles,
+    asked: std::sync::Mutex<Vec<fongo_sync_client::protocol::FileRef>>,
+}
+
+impl fongo_sync_client::FileStore for Asked {
+    type Reader = super::file_store::Reader;
+    type Partial = super::file_store::Partial;
+
+    async fn open(
+        &self,
+        file: &fongo_sync_client::protocol::FileRef,
+    ) -> Result<Option<Self::Reader>, fongo_sync_client::StoreError> {
+        self.asked.lock().unwrap().push(*file);
+        fongo_sync_client::FileStore::open(&self.store, file).await
     }
 
-    lease(None, 5).await;
-    let taken = hold
-        .take(&mut conn, library, Queue::Uploads, &[file], now)
-        .await
-        .unwrap();
-    assert_eq!(taken, 1);
-    let (owner, until) = row().await;
-    assert_eq!(owner.as_deref(), Some(hold.owner()));
-    hold.release(&mut conn, library).await.unwrap();
-    assert_eq!(
-        row().await,
-        (None, until),
-        "let go of back to no one, its lease time as it was"
-    );
+    async fn partial(
+        &self,
+        file: &fongo_sync_client::protocol::FileRef,
+        token: &fongo_sync_client::PartialToken,
+    ) -> Result<Self::Partial, fongo_sync_client::StoreError> {
+        self.asked.lock().unwrap().push(*file);
+        fongo_sync_client::FileStore::partial(&self.store, file, token).await
+    }
 
-    let other = Hold::new().unwrap();
-    other
-        .take(&mut conn, library, Queue::Uploads, &[file], now)
-        .await
-        .unwrap();
-    hold.release(&mut conn, library).await.unwrap();
-    assert_eq!(
-        row().await.0.as_deref(),
-        Some(other.owner()),
-        "another hold's row is left to it"
-    );
+    async fn accept(
+        &self,
+        file: &fongo_sync_client::protocol::FileRef,
+        token: &fongo_sync_client::PartialToken,
+    ) -> Result<(), fongo_sync_client::StoreError> {
+        fongo_sync_client::FileStore::accept(&self.store, file, token).await
+    }
+
+    async fn discard(
+        &self,
+        file: &fongo_sync_client::protocol::FileRef,
+        token: &fongo_sync_client::PartialToken,
+    ) -> Result<(), fongo_sync_client::StoreError> {
+        fongo_sync_client::FileStore::discard(&self.store, file, token).await
+    }
 }
 
 #[tokio::test]

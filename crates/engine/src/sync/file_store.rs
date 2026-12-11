@@ -3,6 +3,7 @@
 //! and, once the kernel has checked it whole, placed as a book's copy by the store's own rules:
 //! at the path the book plans, never over another file.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use fongo_sync_client::protocol::FileRef;
@@ -146,17 +147,31 @@ enum Route {
 /// place; otherwise to the book store when a book's file record names it, else to the covers
 /// folder when a cover names it, and otherwise nowhere. Accepted in the book store, a content a
 /// cover also names is copied to the covers folder through the covers' own checks.
+///
+/// Without the book store, a book file is answered "not now", whether or not a cover names it too:
+/// the kernel then leaves it due, neither tried again in the run nor set aside, and the first run
+/// once the store is back takes it up.
 pub(crate) struct LibraryFiles {
     pub(crate) books: Option<BookFiles>,
     pub(crate) covers: super::cover_store::CoverFiles,
+    /// The files books' file records name.
+    pub(crate) book_files: HashSet<FileRef>,
 }
 
 impl LibraryFiles {
+    fn waits(&self, file: &FileRef) -> std::result::Result<(), StoreError> {
+        if self.books.is_none() && self.book_files.contains(file) {
+            return Err(StoreError::not_now("the book store cannot be used now"));
+        }
+        Ok(())
+    }
+
     async fn route(
         &self,
         file: &FileRef,
         token: &PartialToken,
     ) -> std::result::Result<Route, StoreError> {
+        self.waits(file)?;
         if self.covers.has_partial(file, token) {
             return Ok(Route::Covers);
         }
@@ -184,6 +199,7 @@ impl FileStore for LibraryFiles {
     type Partial = Partial;
 
     async fn open(&self, file: &FileRef) -> std::result::Result<Option<Reader>, StoreError> {
+        self.waits(file)?;
         let Some(books) = &self.books else {
             return self.covers.open(file).await;
         };
