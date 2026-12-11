@@ -82,6 +82,18 @@ impl Respond for Zotero {
 
 impl Zotero {
     async fn start(user: u64) -> (MockServer, Zotero) {
+        Zotero::of(
+            user,
+            [
+                article(),
+                pdf("PDFATTA3", "ARTICLE2"),
+                annotation("ANNOTAT1", "Miss Brooke"),
+            ],
+        )
+        .await
+    }
+
+    async fn of(user: u64, items: impl IntoIterator<Item = Value>) -> (MockServer, Zotero) {
         let server = MockServer::start().await;
         let zotero = Zotero(Arc::new(Mutex::new((user, BTreeMap::new()))));
         Mock::given(method("GET"))
@@ -89,13 +101,9 @@ impl Zotero {
             .respond_with(zotero.clone())
             .mount(&server)
             .await;
-        zotero.put(article());
-        zotero.put(item(
-            "PDFATTA3",
-            json!({"itemType": "attachment", "parentItem": "ARTICLE2",
-                   "contentType": "application/pdf"}),
-        ));
-        zotero.put(annotation("ANNOTAT1", "Miss Brooke"));
+        for i in items {
+            zotero.put(i);
+        }
         (server, zotero)
     }
 
@@ -126,12 +134,41 @@ fn article() -> Value {
 }
 
 fn annotation(key: &str, text: &str) -> Value {
+    on(key, "PDFATTA3", text)
+}
+
+fn on(key: &str, pdf: &str, text: &str) -> Value {
     item(
         key,
-        json!({"itemType": "annotation", "parentItem": "PDFATTA3",
+        json!({"itemType": "annotation", "parentItem": pdf,
                "annotationType": "highlight", "annotationText": text,
                "annotationPosition": "{\"pageIndex\":1,\"rects\":[[72,700,300,712]]}"}),
     )
+}
+
+fn pdf(key: &str, work: &str) -> Value {
+    item(
+        key,
+        json!({"itemType": "attachment", "parentItem": work, "contentType": "application/pdf"}),
+    )
+}
+
+/// The article of `key`, naming a DOI.
+fn article_with_doi(key: &str) -> Value {
+    let mut a = article();
+    a["key"] = json!(key);
+    a["data"]["key"] = json!(key);
+    a["data"]["DOI"] = json!("10.5555/own.1");
+    a
+}
+
+/// `item` as Zotero has it after an edit: at a later version, and in Zotero's trash if `trashed`.
+fn edited(mut item: Value, trashed: bool) -> Value {
+    item["version"] = json!(2);
+    if trashed {
+        item["data"]["deleted"] = json!(1);
+    }
+    item
 }
 
 async fn read(d: &Device, zotero: &MockServer) -> ZoteroReport {
@@ -395,5 +432,221 @@ async fn zoteros_never_signed_in_find_nothing_by_each_other_s_keys() {
             marks[0].0, marks[1].0,
             "one passage on each book: {marks:?}"
         );
+    }
+}
+
+/// Every highlight's passage on a device, sorted.
+async fn passages(d: &Device) -> Vec<String> {
+    let mut all: Vec<String> = sqlx::query_scalar("SELECT text FROM highlights")
+        .fetch_all(d.engine.storage().pool())
+        .await
+        .unwrap();
+    all.sort();
+    all
+}
+
+/// Devices whose Zoteros are signed in to two zotero.org libraries holding an item of the same
+/// key: an annotation one library puts in Zotero's trash removes its own highlight only.
+#[tokio::test]
+async fn a_trash_in_one_zotero_org_library_leaves_the_other_s_highlight() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (of_42, _) = Zotero::start(42).await;
+    let (of_77, library_77) = Zotero::start(77).await;
+    read(&a, &of_42).await;
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    read(&b, &of_77).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(passages(&a).await, ["Miss Brooke", "Miss Brooke"]);
+
+    library_77.put(edited(annotation("ANNOTAT1", "Miss Brooke"), true));
+    assert_eq!(read(&b, &of_77).await.removed, 1);
+    converge(&[&a, &b], &server).await;
+    assert_eq!(read(&a, &of_42).await.highlights.inserted, 0);
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT i.value FROM highlights h JOIN item_identifiers i ON i.book_id = h.book_id
+              WHERE i.scheme = 'zotero' AND i.value LIKE 'users/%'",
+        )
+        .fetch_all(d.engine.storage().pool())
+        .await
+        .unwrap();
+        assert_eq!(left, ["users/42/items/ARTICLE2"]);
+    }
+}
+
+/// One Zotero library, signed in on one device and not yet on the other; its work names a DOI,
+/// so the two devices' books are joined. The device not signed in keeps its work on the book
+/// joined, whichever device read first, and writes its later annotations there; signed in, it
+/// names each highlight as the other device does, and none is there twice.
+#[tokio::test]
+async fn a_work_joined_by_its_doi_with_another_device_s_stays_on_that_book() {
+    for b_first in [false, true] {
+        let server = TestServer::default();
+        let (a, b) = pair(&server).await;
+        let items = || {
+            [
+                article_with_doi("ARTICLE2"),
+                pdf("PDFATTA3", "ARTICLE2"),
+                annotation("ANNOTAT1", "Miss Brooke"),
+            ]
+        };
+        let (signed_in, _) = Zotero::of(475_425, items()).await;
+        let (not_yet, b_zotero) = Zotero::of(0, items()).await;
+        let (first, then, first_zotero, then_zotero) = match b_first {
+            false => (&a, &b, &signed_in, &not_yet),
+            true => (&b, &a, &not_yet, &signed_in),
+        };
+        read(first, first_zotero).await;
+        sync(first, &server).await;
+        sync(then, &server).await;
+        read(then, then_zotero).await;
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            assert_eq!(live_books(d).await, 1, "{b_first}");
+        }
+        let again = read(&b, &not_yet).await;
+        assert!(again.works.is_empty(), "{b_first}: {again:?}");
+        assert_eq!(again.highlights.inserted, 0, "{b_first}");
+
+        b_zotero.put(edited(
+            annotation("ANNOTAT2", "had that kind of beauty"),
+            false,
+        ));
+        let later = read(&b, &not_yet).await;
+        assert_eq!(
+            (later.highlights.inserted, later.annotations_waiting),
+            (1, 0),
+            "{b_first}: {later:?}"
+        );
+        b_zotero.sign_in(475_425);
+        read(&b, &not_yet).await;
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            assert_eq!(
+                one_book(d).await.1,
+                ["Miss Brooke", "had that kind of beauty"],
+                "{b_first}"
+            );
+        }
+    }
+}
+
+/// The reader merges, on one device, the books two devices' Zoteros made of one work (one not
+/// signed in to zotero.org): the merge reaches the other device by sync, and its Zotero's work
+/// goes along, so its later annotations are written on the book that remains.
+#[tokio::test]
+async fn a_merge_made_on_another_device_takes_the_work_along() {
+    for keep_first in [true, false] {
+        let server = TestServer::default();
+        let (a, b) = pair(&server).await;
+        let (signed_in, _) = Zotero::start(42).await;
+        let (not_yet, b_zotero) = Zotero::start(0).await;
+        read(&a, &signed_in).await;
+        read(&b, &not_yet).await;
+        converge(&[&a, &b], &server).await;
+        let books: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NULL ORDER BY id")
+                .fetch_all(a.engine.storage().pool())
+                .await
+                .unwrap();
+        assert_eq!(books.len(), 2);
+        let (src, dst) = match keep_first {
+            true => (books[1], books[0]),
+            false => (books[0], books[1]),
+        };
+        a.engine.merge_books(src, dst).await.unwrap();
+        converge(&[&a, &b], &server).await;
+
+        b_zotero.put(edited(
+            annotation("ANNOTAT2", "had that kind of beauty"),
+            false,
+        ));
+        let r = read(&b, &not_yet).await;
+        assert!(r.works.is_empty(), "{keep_first}: {r:?}");
+        assert_eq!(
+            (r.highlights.inserted, r.annotations_waiting),
+            (1, 0),
+            "{keep_first}: {r:?}"
+        );
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            let (_, marks) = one_book(d).await;
+            assert_eq!(
+                marks
+                    .iter()
+                    .filter(|m| *m == "had that kind of beauty")
+                    .count(),
+                1,
+                "{keep_first}: {marks:?}"
+            );
+        }
+    }
+}
+
+/// Two Zoteros never signed in, each holding one paper under keys of its own and naming one DOI:
+/// the two books join in sync, and each device's later annotations are written on the book
+/// that remains, each once, wherever the books were joined.
+#[tokio::test]
+async fn two_zoteros_holding_one_paper_by_one_doi_keep_to_the_book_joined_in_sync() {
+    for b_reads_after_sync in [false, true] {
+        let server = TestServer::default();
+        let (a, b) = pair(&server).await;
+        let (on_a, a_zotero) = Zotero::of(
+            0,
+            [
+                article_with_doi("ARTICLEA"),
+                pdf("PDFATTAA", "ARTICLEA"),
+                on("ANNOTAA1", "PDFATTAA", "Miss Brooke"),
+            ],
+        )
+        .await;
+        let (on_b, b_zotero) = Zotero::of(
+            0,
+            [
+                article_with_doi("ARTICLEB"),
+                pdf("PDFATTBB", "ARTICLEB"),
+                on("ANNOTBB1", "PDFATTBB", "Miss Brooke"),
+            ],
+        )
+        .await;
+        read(&a, &on_a).await;
+        if b_reads_after_sync {
+            converge(&[&a, &b], &server).await;
+        }
+        read(&b, &on_b).await;
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            assert_eq!(live_books(d).await, 1, "{b_reads_after_sync}");
+        }
+
+        a_zotero.put(edited(on("ANNOTAA2", "PDFATTAA", "a's new passage"), false));
+        b_zotero.put(edited(on("ANNOTBB2", "PDFATTBB", "b's new passage"), false));
+        for round in 0..2 {
+            let (ra, rb) = (read(&a, &on_a).await, read(&b, &on_b).await);
+            converge(&[&a, &b], &server).await;
+            let new = usize::from(round == 0);
+            for r in [&ra, &rb] {
+                assert_eq!(
+                    (r.highlights.inserted, r.annotations_waiting, r.works.len()),
+                    (new, 0, 0),
+                    "{b_reads_after_sync} {round}: {r:?}"
+                );
+            }
+        }
+        for d in [&a, &b] {
+            assert_eq!(
+                one_book(d).await.1,
+                [
+                    "Miss Brooke",
+                    "Miss Brooke",
+                    "a's new passage",
+                    "b's new passage"
+                ],
+                "{b_reads_after_sync}"
+            );
+        }
     }
 }

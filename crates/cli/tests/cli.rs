@@ -1611,10 +1611,10 @@ fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
             "maybe #{near}: Middlemarch: A Study of Provincial Life"
         ))
         .has("bookmole zotero link BOOKKEY4 <book>")
-        .has("1 annotations wait");
+        .has("1 annotation waits");
     cli.run(&["zotero", "link", "BOOKKEY4", &near.to_string()])
         .has(&format!("placed   #{near} Middlemarch (as you said)"))
-        .has("1 highlights added");
+        .has("1 highlight added");
 
     let refusing = rt.block_on(async {
         let server = MockServer::start().await;
@@ -1635,6 +1635,83 @@ fn zotero_read_makes_books_names_what_it_left_and_link_places_it() {
     let out = cli.try_run(&["zotero", "read", "--base", "http://127.0.0.1:9/api"]);
     assert!(!out.ok);
     out.has("Zotero did not answer");
+}
+
+const ZOTERO_DUPLICATES: &str = r##"[
+  {"key": "WORKAAA1", "version": 1, "data": {"key": "WORKAAA1", "version": 1, "itemType": "journalArticle",
+    "title": "Provincial Life in Middlemarch", "DOI": "10.5555/own.1",
+    "creators": [{"creatorType": "author", "firstName": "Dorothea", "lastName": "Brooke"}]}},
+  {"key": "PDFAAAA1", "version": 1, "data": {"key": "PDFAAAA1", "version": 1, "itemType": "attachment",
+    "parentItem": "WORKAAA1", "contentType": "application/pdf"}},
+  {"key": "ANNA0001", "version": 1, "data": {"key": "ANNA0001", "version": 1, "itemType": "annotation",
+    "parentItem": "PDFAAAA1", "annotationType": "highlight", "annotationText": "first passage",
+    "annotationPosition": "{\"pageIndex\":1,\"rects\":[[72,700,300,712]]}"}},
+  {"key": "WORKBBB2", "version": 1, "data": {"key": "WORKBBB2", "version": 1, "itemType": "journalArticle",
+    "title": "Provincial Life in Middlemarch", "DOI": "10.5555/own.1",
+    "creators": [{"creatorType": "author", "firstName": "Dorothea", "lastName": "Brooke"}]}},
+  {"key": "PDFBBBB2", "version": 1, "data": {"key": "PDFBBBB2", "version": 1, "itemType": "attachment",
+    "parentItem": "WORKBBB2", "contentType": "application/pdf"}},
+  {"key": "ANNB0001", "version": 1, "data": {"key": "ANNB0001", "version": 1, "itemType": "annotation",
+    "parentItem": "PDFBBBB2", "annotationType": "highlight", "annotationText": "B one",
+    "annotationPosition": "{\"pageIndex\":1,\"rects\":[[72,700,300,712]]}"}}
+]"##;
+
+/// Two works of one paper naming one DOI: the second's book joins the first's as it is made, so
+/// the read says one book made and the second placed on it, never a book that is not there; a
+/// count of one is said as one.
+#[test]
+fn zotero_read_says_a_work_joined_at_once_is_on_the_book_it_joined() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let cli = Cli::new().offline();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        let answer = |body: &str| {
+            ResponseTemplate::new(200)
+                .insert_header("Last-Modified-Version", "1")
+                .insert_header("Total-Results", "6")
+                .set_body_string(body)
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items/trash"))
+            .respond_with(answer("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items"))
+            .and(query_param("format", "versions"))
+            .respond_with(answer(
+                r#"{"WORKAAA1": 1, "PDFAAAA1": 1, "ANNA0001": 1, "WORKBBB2": 1, "PDFBBBB2": 1, "ANNB0001": 1}"#,
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/users/0/items"))
+            .respond_with(move |request: &wiremock::Request| {
+                let first = request
+                    .url
+                    .query_pairs()
+                    .all(|(k, v)| k != "start" || v == "0");
+                answer(if first { ZOTERO_DUPLICATES } else { "[]" })
+            })
+            .mount(&server)
+            .await;
+        server
+    });
+    let base = format!("{}/api", server.uri());
+    let out = cli.run(&["zotero", "read", "--base", &base]);
+    out.has("new      #1 Provincial Life in Middlemarch")
+        .has("placed   #1 Provincial Life in Middlemarch (the book holding its DOI or arXiv id)")
+        .lacks("new      #2")
+        .has("6 items read from Zotero; 1 book made, 1 placed on a book you had")
+        .has("2 highlights added")
+        .lacks("wait");
+    cli.run(&["zotero", "read", "--base", &base])
+        .has("0 items read from Zotero; 0 books made, 0 placed on books you had")
+        .lacks("wait");
 }
 
 /// A Zotero listing nothing is said, with nothing taken as deleted; a read Zotero stops part way

@@ -9,7 +9,7 @@ use crate::diagnostic::Diagnostic;
 use crate::error::{EngineError, Result};
 use crate::flashcards::single_word;
 use crate::highlight_origin::HighlightMark;
-use crate::matching::{Prepared, Query};
+use crate::matching::{Prepared, Query, TitleIndex, Verdict};
 use crate::storage::{
     DeviceNews, LinkedBy, NewHighlight, Revision, Source, Storage, is_ko_time, ko_datetime_to_unix,
 };
@@ -694,6 +694,16 @@ pub async fn match_book(
     sidecar_path: &Path,
     sc: &KoSidecar,
 ) -> Result<Option<(Book, MatchMethod)>> {
+    match_book_in(storage, None, sidecar_path, sc).await
+}
+
+/// [`match_book`], by `titles` where a pass that makes no book read them once.
+pub(crate) async fn match_book_in(
+    storage: &Storage,
+    titles: Option<&TitleIndex>,
+    sidecar_path: &Path,
+    sc: &KoSidecar,
+) -> Result<Option<(Book, MatchMethod)>> {
     // The recorded link goes first: it is not a guess, and it covers sidecars with no sibling
     // ebook (`hash`/`dir` layouts) and titles edited on either side.
     if let Some(md5) = &sc.partial_md5
@@ -720,16 +730,24 @@ pub async fn match_book(
         }
     }
 
-    let mut scored = title_scores(storage, sc).await?;
+    let mut scored = title_scores(storage, titles, sc).await?;
     if scored.first().is_some_and(|s| s.can_auto) {
         return Ok(Some((scored.remove(0).book, MatchMethod::Title)));
     }
     Ok(None)
 }
 
-async fn title_scores(storage: &Storage, sc: &KoSidecar) -> Result<Vec<Scored>> {
+async fn title_scores(
+    storage: &Storage,
+    titles: Option<&TitleIndex>,
+    sc: &KoSidecar,
+) -> Result<Vec<Scored>> {
     let authors = split_authors(sc.authors.as_deref());
-    scores_for(storage, &Query::new(sc.title.as_deref(), &authors)).await
+    let query = Query::new(sc.title.as_deref(), &authors);
+    match titles {
+        Some(titles) => scored(storage, titles.matches(&query)).await,
+        None => scores_for(storage, &query).await,
+    }
 }
 
 pub(crate) struct Scored {
@@ -740,30 +758,52 @@ pub(crate) struct Scored {
 }
 
 /// The scan, given whatever the other system knows. The one matcher for every source.
-/// Coincidental matches are absent from the result, not present with a low score.
+/// Coincidental matches are absent from the result, not present with a low score: only books
+/// scoring at least [`CANDIDATE_MIN`], the least a caller links or offers.
 pub(crate) async fn scores_for(storage: &Storage, query: &Query<'_>) -> Result<Vec<Scored>> {
     let Some(prepared) = Prepared::new(query) else {
         return Ok(Vec::new());
     };
     // Every book, uncapped, those in Recently deleted too: a book left out would get a
     // duplicate, not a match.
-    let removed = storage.removed_book_ids().await?;
-    let mut scored: Vec<Scored> = storage
-        .every_book()
-        .await?
-        .into_iter()
-        .filter_map(|book| {
-            let v = prepared.compare(&book)?;
-            Some(Scored {
-                score: v.score,
-                can_auto: v.can_auto,
-                removed: book.id.is_some_and(|id| removed.contains(&id)),
-                book,
-            })
-        })
-        .collect();
+    let mut found = Vec::new();
+    for (id, title, authors) in storage.every_title().await? {
+        if let Some(theirs) = Prepared::new(&Query::new(title.as_deref(), &authors))
+            && let Some(v) = prepared.compare_prepared(&theirs)
+            && v.score >= CANDIDATE_MIN
+        {
+            found.push((id, v));
+        }
+    }
     // `total_cmp`: a NaN must not panic mid-import. Ties break on book id for a stable order.
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.book.id.cmp(&b.book.id)));
+    found.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then(a.0.cmp(&b.0)));
+    scored(storage, found).await
+}
+
+/// Every book of the library, those in Recently deleted too, in a [`TitleIndex`]: for a pass
+/// that matches many titles and makes no book.
+pub(crate) async fn title_index(storage: &Storage) -> Result<TitleIndex> {
+    let mut index = TitleIndex::default();
+    for (id, title, authors) in storage.every_title().await? {
+        index.note(id, title.as_deref(), &authors);
+    }
+    Ok(index)
+}
+
+/// The books `found`, as [`scores_for`] gives them.
+pub(crate) async fn scored(storage: &Storage, found: Vec<(i64, Verdict)>) -> Result<Vec<Scored>> {
+    let mut scored = Vec::with_capacity(found.len());
+    for (id, v) in found {
+        let Some(book) = storage.get_book(id).await? else {
+            continue;
+        };
+        scored.push(Scored {
+            score: v.score,
+            can_auto: v.can_auto,
+            removed: storage.is_removed(id).await?,
+            book,
+        });
+    }
     Ok(scored)
 }
 
@@ -785,7 +825,16 @@ pub(crate) fn band(scored: Vec<Scored>) -> Vec<MatchCandidate> {
 }
 
 pub async fn match_candidates(storage: &Storage, sc: &KoSidecar) -> Result<Vec<MatchCandidate>> {
-    Ok(band(title_scores(storage, sc).await?))
+    match_candidates_in(storage, None, sc).await
+}
+
+/// [`match_candidates`], by `titles` as [`match_book_in`].
+pub(crate) async fn match_candidates_in(
+    storage: &Storage,
+    titles: Option<&TitleIndex>,
+    sc: &KoSidecar,
+) -> Result<Vec<MatchCandidate>> {
+    Ok(band(title_scores(storage, titles, sc).await?))
 }
 
 pub async fn import(storage: &Storage, path: &Path, dry_run: bool) -> Result<ImportReport> {
@@ -810,6 +859,8 @@ pub async fn import_for_device(
         return Ok(report);
     }
 
+    // An import makes no book: the library's titles are read once for every sidecar.
+    let titles = title_index(storage).await?;
     for sidecar_path in sidecars {
         let src = match std::fs::read_to_string(&sidecar_path) {
             Ok(src) => src,
@@ -832,8 +883,10 @@ pub async fn import_for_device(
                 continue;
             }
         };
-        let Some((book, matched_by)) = match_book(storage, &sidecar_path, &sc).await? else {
-            let candidates = match_candidates(storage, &sc).await?;
+        let Some((book, matched_by)) =
+            match_book_in(storage, Some(&titles), &sidecar_path, &sc).await?
+        else {
+            let candidates = match_candidates_in(storage, Some(&titles), &sc).await?;
             report.unmatched.push(UnmatchedSidecar {
                 path: sidecar_path,
                 title: sc.title,

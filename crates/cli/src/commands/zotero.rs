@@ -57,6 +57,7 @@ fn print_work(w: &ZoteroWork) {
                 ZoteroMatch::Attachment => "the book of its attachment",
                 ZoteroMatch::Isbn => "by its ISBN",
                 ZoteroMatch::Title => "by its title and authors",
+                ZoteroMatch::Joined => "the book holding its DOI or arXiv id",
             };
             println!("placed   #{book_id} {} ({how})", title(w));
         }
@@ -116,49 +117,54 @@ fn print_summary(r: &ZoteroReport) {
     let placed = count(|o| matches!(o, ZoteroOutcome::Matched { .. }));
     let undecided = count(|o| matches!(o, ZoteroOutcome::Unmatched { .. }));
     println!(
-        "{} items read from Zotero; {made} books made, {placed} placed on books you had, \
-         {undecided} left for you to decide about.",
-        r.read
+        "{} read from Zotero; {} made, {placed} placed on {} you had, {undecided} left for you \
+         to decide about.",
+        many(r.read, "item", "items"),
+        many(made, "book", "books"),
+        if placed == 1 { "a book" } else { "books" },
     );
     println!(
-        "{} highlights added, {} refreshed, {} unchanged.",
-        r.highlights.inserted, r.highlights.updated, r.highlights.unchanged
+        "{} added, {} refreshed, {} unchanged.",
+        many(r.highlights.inserted, "highlight", "highlights"),
+        r.highlights.updated,
+        r.highlights.unchanged
     );
-    if r.annotations_waiting > 0 {
-        println!(
-            "{} annotations wait for their work to have a book here.",
-            r.annotations_waiting
-        );
-    }
-    if r.annotations_left > 0 {
-        println!(
-            "{} annotations are images or drawings, which are not kept.",
-            r.annotations_left
-        );
-    }
-    if r.items_too_large > 0 {
-        println!("{} items were too large to read.", r.items_too_large);
-    }
-    if r.removed > 0 {
-        println!(
-            "{} highlights removed: Zotero put their annotations in its trash.",
-            r.removed
-        );
-    }
-    if r.kept > 0 {
-        println!(
-            "{} highlights kept although Zotero put their annotations in its trash: each carries \
+    say_counts(&[
+        (
+            r.annotations_waiting,
+            "1 annotation waits for its work to have a book here.",
+            "annotations wait for their work to have a book here.",
+        ),
+        (
+            r.annotations_left,
+            "1 annotation is an image or a drawing, which is not kept.",
+            "annotations are images or drawings, which are not kept.",
+        ),
+        (
+            r.items_too_large,
+            "1 item was too large to read.",
+            "items were too large to read.",
+        ),
+        (
+            r.removed,
+            "1 highlight removed: Zotero put its annotation in its trash.",
+            "highlights removed: Zotero put their annotations in its trash.",
+        ),
+        (
+            r.kept,
+            "1 highlight kept although Zotero put its annotation in its trash: it carries \
              something of yours (an annotation, a note, a card or a citation).",
-            r.kept
-        );
-    }
-    if r.passed_over > 0 {
-        println!(
-            "{} works stay without a book, as you removed their books for good; a work gets one \
+            "highlights kept although Zotero put their annotations in its trash: each carries \
+             something of yours (an annotation, a note, a card or a citation).",
+        ),
+        (
+            r.passed_over,
+            "1 work stays without a book, as you removed its book for good; it gets one again \
+             once it changes in Zotero.",
+            "works stay without a book, as you removed their books for good; a work gets one \
              again once it changes in Zotero.",
-            r.passed_over
-        );
-    }
+        ),
+    ]);
     for (key, citekey) in &r.refused_keys {
         println!(
             "Zotero's citation key {citekey:?} for {key} is not one Bookmole can hold; it was \
@@ -168,33 +174,52 @@ fn print_summary(r: &ZoteroReport) {
     for said in &r.diagnostics {
         println!("{said}");
     }
-    if r.missing > 0 {
-        println!(
-            "{} items Zotero listed were gone when asked for; the next read asks again.",
-            r.missing
-        );
-    }
-    if r.unreadable > 0 {
-        println!(
-            "{} items Zotero listed in a form Bookmole does not read.",
-            r.unreadable
-        );
-    }
+    say_counts(&[
+        (
+            r.missing,
+            "1 item Zotero listed was gone when asked for; the next read asks again.",
+            "items Zotero listed were gone when asked for; the next read asks again.",
+        ),
+        (
+            r.unreadable,
+            "1 item Zotero listed is in a form Bookmole does not read.",
+            "items Zotero listed are in a form Bookmole does not read.",
+        ),
+    ]);
     if r.unsteady {
         println!(
             "Zotero's items changed while this read went through them; the next read looks again."
         );
     }
-    if r.left > 0 {
-        println!(
-            "{} changed items are left for the next `bookmole zotero read`, which goes on from \
-             here.",
-            r.left
-        );
-    }
+    say_counts(&[(
+        r.left,
+        "1 changed item is left for the next `bookmole zotero read`, which goes on from here.",
+        "changed items are left for the next `bookmole zotero read`, which goes on from here.",
+    )]);
     if !r.complete && r.stopped.is_none() {
         println!(
             "Not every change was taken in; the next `bookmole zotero read` goes on from here."
         );
+    }
+}
+
+/// `n` of a thing, as `1 book` or `2 books`.
+fn many(n: usize, one: &str, more: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {more}")
+    }
+}
+
+/// Each count that is not 0, as its sentence `one` for one, else the count and its sentence
+/// `more`.
+fn say_counts(counts: &[(usize, &str, &str)]) {
+    for &(n, one, more) in counts {
+        match n {
+            0 => {}
+            1 => println!("{one}"),
+            n => println!("{n} {more}"),
+        }
     }
 }

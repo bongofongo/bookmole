@@ -227,9 +227,10 @@ pub async fn scan_device(storage: &Storage, root: &Path) -> Result<DeviceScan> {
     }
 
     let mut counts = (0usize, 0usize);
+    let titles = crate::koreader::title_index(storage).await?;
     for path in sidecars {
         scan.books
-            .push(scan_one(storage, &path, seen_at, &mut counts).await?);
+            .push(scan_one(storage, &titles, &path, seen_at, &mut counts).await?);
     }
     (scan.parsed, scan.cached) = counts;
 
@@ -250,6 +251,7 @@ pub async fn scan_device(storage: &Storage, root: &Path) -> Result<DeviceScan> {
 
 async fn scan_one(
     storage: &Storage,
+    titles: &crate::matching::TitleIndex,
     path: &Path,
     seen_at: i64,
     counts: &mut (usize, usize),
@@ -317,9 +319,11 @@ async fn scan_one(
         ko_status,
     };
 
-    let Some((matched, matched_by)) = koreader::match_book(storage, path, &probe).await? else {
+    let Some((matched, matched_by)) =
+        koreader::match_book_in(storage, Some(titles), path, &probe).await?
+    else {
         book.state = DeviceState::New {
-            candidates: koreader::match_candidates(storage, &probe).await?,
+            candidates: koreader::match_candidates_in(storage, Some(titles), &probe).await?,
         };
         return Ok(book);
     };

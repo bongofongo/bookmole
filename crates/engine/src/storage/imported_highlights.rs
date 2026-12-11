@@ -512,7 +512,7 @@ impl Storage {
     }
 }
 
-async fn upsert_imported_in(
+pub(super) async fn upsert_imported_in(
     conn: &mut SqliteConnection,
     book_id: i64,
     h: &ImportedHighlight,

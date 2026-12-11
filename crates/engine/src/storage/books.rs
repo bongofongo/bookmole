@@ -2656,6 +2656,7 @@ async fn move_dependents(
 
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
+    super::zotero::follow_fold_in(conn, goes, stays).await?;
     super::item_fields::repoint_items(conn, goes, stays, keep).await
 }
 

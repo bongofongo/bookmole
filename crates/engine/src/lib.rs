@@ -444,6 +444,7 @@ pub struct Engine {
     apple_books_root: Option<PathBuf>,
     sync: sync::Slot,
     covers: images::CoverClient,
+    zotero_turn: zotero::Turn,
 }
 
 async fn reroot_covers(storage: &Storage, images_dir: &Path) {
@@ -670,6 +671,7 @@ impl Engine {
         let keychain: Option<Arc<dyn sync::keychain::Keychain>> = config
             .system_keychain
             .then(|| Arc::new(sync::keychain::SystemKeychain::default()) as _);
+        let zotero_turn = zotero::Turn::of(&config.db_url);
         let engine = Engine {
             storage,
             config,
@@ -686,6 +688,7 @@ impl Engine {
             apple_books_root: apple_books::default_root(),
             sync: sync::Slot::with_keychain(keychain),
             covers: images::CoverClient::new()?,
+            zotero_turn,
         };
         engine.move_sync_secret_to_keychain().await;
         engine.forget_grant_revoked_at_open().await;

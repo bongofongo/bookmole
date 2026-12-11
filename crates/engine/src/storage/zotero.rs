@@ -7,9 +7,12 @@
 //!   with, because the read that took it stopped first or the Zotero read is another now. Such an
 //!   item is fetched and placed again at the next read.
 //! - `zotero_items.data`: the fields the bridge reads, as Zotero gave them; and under `bookmole`,
-//!   for a work, the book this device placed it on ([`ZoteroPlaced`]).
+//!   for a work, the book this device placed it on ([`ZoteroPlaced`]), and for an annotation, the
+//!   book its highlight was written to and the name it was written under ([`ZoteroWritten`]).
+//!   Every fold of two books moves both to the book that remains ([`follow_fold_in`]).
 //! - `zotero_libraries.name`: as JSON, the Zotero the kept versions are of: its
-//!   `Zotero-Server-ID` (Zotero 10 and later) and the zotero.org library it is signed in to.
+//!   `Zotero-Server-ID` (Zotero 10 and later) and the zotero.org library it is signed in to; and
+//!   the name this device gave that Zotero's library, for one that names itself by neither.
 //!   `version`: the library's version at the last read that took in every change. `read_at`:
 //!   Zotero's time of its newest edit as a read began; every edit before it was taken in once a
 //!   read completes.
@@ -19,8 +22,14 @@ use std::collections::HashMap;
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 
+use super::imported_highlights::upsert_imported_in;
 use super::{Storage, now_unix};
-use crate::error::Result;
+use crate::error::{EngineError, Result};
+use crate::highlight_origin::{ImportedHighlight, ImportedOutcome};
+
+/// `+key`: ordered by `key`, the planner walks the library's every item instead of the parent's.
+const CHILDREN_SQL: &str = "SELECT key FROM zotero_items
+     WHERE library = ? AND parent_key = ? AND item_type = ? ORDER BY +key LIMIT ?";
 
 /// One Zotero item as last read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,30 @@ pub(crate) struct ZoteroSource {
     /// Unix seconds by Zotero's clock: its edits before this were all taken in once a read
     /// completes.
     pub since: i64,
+    /// This device's name for the Zotero library read, made once and kept through every change
+    /// of Zotero: what a highlight is known by where Zotero names its library by neither a
+    /// zotero.org library nor its installation.
+    pub here: String,
+}
+
+impl ZoteroSource {
+    /// The library a highlight read from this Zotero is known by: the zotero.org library it is
+    /// signed in to, else the installation, else this device's name for it. Two Zoteros that are
+    /// not one library never give one highlight, however their keys agree.
+    pub(crate) fn highlight_library(&self) -> String {
+        match (&self.library, &self.server) {
+            (Some(scope), _) => scope.clone(),
+            (None, Some(server)) => format!("installation/{server}"),
+            (None, None) => format!("here/{}", self.here),
+        }
+    }
+}
+
+/// A new name for a Zotero library no other name is known by.
+pub(crate) fn new_here() -> String {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).ok();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// An item as kept, for telling what to fetch.
@@ -107,6 +140,15 @@ pub(crate) struct ZoteroPlaced {
     /// Zotero changed the work after it was placed so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
+}
+
+/// The highlight this device wrote of an annotation: on which book, under which name. A read
+/// that finds the annotation's work on another book, or knows it by another name, moves that
+/// highlight rather than writing a second.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ZoteroWritten {
+    pub book: i64,
+    pub highlight: String,
 }
 
 /// What taking an item found of it as kept.
@@ -178,6 +220,44 @@ pub(crate) async fn set_placed_in(
     Ok(())
 }
 
+/// Moves, in the caller's transaction, what this device recorded of Zotero items on the book
+/// `goes`, folded away, to `stays`, the book that remains of the two: the works placed there and
+/// the highlights written there.
+pub(crate) async fn follow_fold_in(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    stays: i64,
+) -> Result<()> {
+    let moved: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book', ?2)
+          WHERE instr(data, '\"bookmole\"') > 0 AND json_extract(data, '$.bookmole.book') = ?1
+          RETURNING library, key",
+    )
+    .bind(goes)
+    .bind(stays)
+    .fetch_all(&mut *conn)
+    .await?;
+    if moved.is_empty() {
+        return Ok(());
+    }
+    // A work's record names its book in sync too, by which a removal for good is known.
+    let sync = crate::sync::book_gid(&mut *conn, stays).await?;
+    for (library, key) in moved {
+        sqlx::query(
+            "UPDATE zotero_items SET data = CASE WHEN ?3 IS NULL
+                     THEN json_remove(data, '$.bookmole.sync')
+                     ELSE json_set(data, '$.bookmole.sync', ?3) END
+              WHERE library = ?1 AND key = ?2 AND item_type <> 'annotation'",
+        )
+        .bind(&library)
+        .bind(&key)
+        .bind(sync.as_deref())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 impl Storage {
     pub(crate) async fn zotero_source(&self, library: &str) -> Result<Option<ZoteroSource>> {
         let row: Option<(Option<String>, i64, i64)> =
@@ -195,6 +275,7 @@ impl Storage {
                 library: text("library"),
                 version,
                 since,
+                here: text("here").unwrap_or_else(new_here),
             }
         }))
     }
@@ -204,7 +285,9 @@ impl Storage {
         library: &str,
         source: &ZoteroSource,
     ) -> Result<()> {
-        let name = serde_json::json!({"server": source.server, "library": source.library});
+        let name = serde_json::json!({
+            "server": source.server, "library": source.library, "here": source.here
+        });
         sqlx::query(
             "INSERT INTO zotero_libraries (library, name, version, read_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (library) DO UPDATE SET name = ?2, version = ?3, read_at = ?4",
@@ -376,16 +459,13 @@ impl Storage {
         item_type: &str,
         limit: usize,
     ) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT key FROM zotero_items
-              WHERE library = ? AND parent_key = ? AND item_type = ? ORDER BY key LIMIT ?",
-        )
-        .bind(library)
-        .bind(parent)
-        .bind(item_type)
-        .bind(limit_of(limit))
-        .fetch_all(self.pool())
-        .await?)
+        Ok(sqlx::query_scalar(CHILDREN_SQL)
+            .bind(library)
+            .bind(parent)
+            .bind(item_type)
+            .bind(limit_of(limit))
+            .fetch_all(self.pool())
+            .await?)
     }
 
     /// Every item kept of `library`, at most `limit`.
@@ -525,14 +605,35 @@ impl Storage {
     /// The books holding the `zotero` identifier `value`, in the library or in Recently deleted,
     /// those in the library first, at most `limit`.
     pub(crate) async fn books_holding_zotero(&self, value: &str, limit: usize) -> Result<Vec<i64>> {
+        self.books_holding_identifier("zotero", value, limit).await
+    }
+
+    /// Every book holding a Zotero item, of any library.
+    pub(crate) async fn books_holding_any_zotero(&self) -> Result<std::collections::HashSet<i64>> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT book_id FROM item_identifiers WHERE scheme = 'zotero'",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// The books holding the identifier `scheme:value`, as [`Storage::books_holding_zotero`].
+    pub(crate) async fn books_holding_identifier(
+        &self,
+        scheme: &str,
+        value: &str,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(&format!(
             "SELECT i.book_id FROM item_identifiers i
-              WHERE i.scheme = 'zotero' AND i.value = ?1
+              WHERE i.scheme = ?3 AND i.value = ?1
               ORDER BY NOT {}, i.book_id LIMIT ?2",
             super::present_sql("i.book_id")
         ))
         .bind(value)
         .bind(limit_of(limit))
+        .bind(scheme)
         .fetch_all(self.pool())
         .await?)
     }
@@ -569,13 +670,207 @@ impl Storage {
         .await?)
     }
 
-    /// The highlights of origin Zotero with `origin_id`, on any book.
-    pub(crate) async fn zotero_highlights(&self, origin_id: &str) -> Result<Vec<i64>> {
+    /// The highlights of origin Zotero known by any of `origin_ids`, on any book.
+    pub(crate) async fn zotero_highlights(&self, origin_ids: &[String]) -> Result<Vec<i64>> {
         Ok(sqlx::query_scalar(
-            "SELECT id FROM highlights WHERE origin = 'zotero' AND origin_id = ? ORDER BY id",
+            "SELECT id FROM highlights
+              WHERE origin = 'zotero' AND origin_id IN (SELECT value FROM json_each(?))
+              ORDER BY id",
         )
-        .bind(origin_id)
+        .bind(serde_json::to_string(origin_ids)?)
         .fetch_all(self.pool())
         .await?)
+    }
+
+    /// The book a book known in sync as `sync`, gone from here, was folded into, where the library
+    /// syncs: the fold's trail.
+    pub(crate) async fn zotero_folded_into(&self, sync: &str) -> Result<Option<i64>> {
+        let mut conn = self.pool().acquire().await?;
+        let Some(id) = crate::sync::book_of_gid(&mut conn, sync).await? else {
+            return Ok(None);
+        };
+        Ok(sqlx::query_scalar("SELECT id FROM books WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?)
+    }
+
+    /// Keeps the name `here` this device gave the Zotero library of `library`, where none is kept.
+    pub(crate) async fn keep_zotero_here(&self, library: &str, here: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE zotero_libraries SET name = json_set(COALESCE(name, '{}'), '$.here', ?2)
+              WHERE library = ?1 AND json_extract(name, '$.here') IS NULL",
+        )
+        .bind(library)
+        .bind(here)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Where this device wrote the highlight of the kept annotation `key`, as it recorded it.
+    pub(crate) async fn zotero_written(
+        &self,
+        library: &str,
+        key: &str,
+    ) -> Result<Option<ZoteroWritten>> {
+        let written: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(data, '$.bookmole') FROM zotero_items
+              WHERE library = ? AND key = ?",
+        )
+        .bind(library)
+        .bind(key)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(written
+            .flatten()
+            .and_then(|w| serde_json::from_str(&w).ok()))
+    }
+
+    /// Writes each of `highlights` as [`Storage::upsert_imported_highlight`] does, and records
+    /// for each kept annotation of `written` where its highlight is; in one transaction, so that
+    /// no highlight is ever where the record does not lead. A highlight refused as invalid is
+    /// refused alone.
+    pub(crate) async fn write_zotero_highlights(
+        &self,
+        library: &str,
+        written: &[(String, ZoteroWritten)],
+        highlights: &[(i64, ImportedHighlight)],
+    ) -> Result<Vec<Result<ImportedOutcome>>> {
+        if written.is_empty() && highlights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        for (key, w) in written {
+            set_written_in(&mut tx, library, key, w).await?;
+        }
+        let mut outcomes = Vec::with_capacity(highlights.len());
+        for (book_id, h) in highlights {
+            match upsert_imported_in(&mut tx, *book_id, h).await {
+                Err(e) if !matches!(e, EngineError::InvalidInput(_)) => return Err(e),
+                outcome => outcomes.push(outcome),
+            }
+        }
+        tx.commit().await?;
+        Ok(outcomes)
+    }
+
+    /// Moves the highlight of the kept annotation `key`, written as `was` says, to the book `to`
+    /// under `h`'s name, with everything the reader hangs off it; where `to` already holds a
+    /// highlight by that name, the two are folded into it. Records where it now is, in the same
+    /// transaction. False where `was` leads to no highlight.
+    pub(crate) async fn carry_zotero_highlight(
+        &self,
+        library: &str,
+        key: &str,
+        was: &ZoteroWritten,
+        to: i64,
+        h: &ImportedHighlight,
+    ) -> Result<bool> {
+        let name = h.origin_id.clone().unwrap_or_default();
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM highlights
+              WHERE book_id = ? AND origin = 'zotero' AND origin_id = ? ORDER BY id LIMIT 1",
+        )
+        .bind(was.book)
+        .bind(&was.highlight)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let written = ZoteroWritten {
+            book: to,
+            highlight: name.clone(),
+        };
+        let Some(id) = found else {
+            set_written_in(&mut tx, library, key, &written).await?;
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let hash = super::imported_highlights::imported_identity_hash(h);
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM highlights WHERE book_id = ? AND identity_hash = ?")
+                .bind(to)
+                .bind(&hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match held {
+            Some(keep) if keep != id => {
+                super::highlights::fold_highlight(&mut tx, id, keep).await?
+            }
+            _ => {
+                // A copy or reading of the book it leaves is not the new book's.
+                sqlx::query(
+                    "UPDATE highlights SET book_id = ?2, origin_id = ?3, identity_hash = ?4,
+                            copy_id = CASE WHEN book_id = ?2 THEN copy_id END,
+                            reading_id = CASE WHEN book_id = ?2 THEN reading_id END
+                      WHERE id = ?1",
+                )
+                .bind(id)
+                .bind(to)
+                .bind(&name)
+                .bind(&hash)
+                .execute(&mut *tx)
+                .await?;
+                if was.book != to {
+                    for sql in [
+                        "UPDATE notes SET book_id = ?3 WHERE highlight_id = ?1 AND book_id = ?2",
+                        "UPDATE OR IGNORE flashcards SET book_id = ?3
+                          WHERE highlight_id = ?1 AND book_id = ?2",
+                        "UPDATE readings SET card_highlight_id = NULL
+                          WHERE card_highlight_id = ?1 AND book_id = ?2 AND ?3 IS NOT NULL",
+                    ] {
+                        sqlx::query(sql)
+                            .bind(id)
+                            .bind(was.book)
+                            .bind(to)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+            }
+        }
+        set_written_in(&mut tx, library, key, &written).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+}
+
+async fn set_written_in(
+    conn: &mut SqliteConnection,
+    library: &str,
+    key: &str,
+    written: &ZoteroWritten,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE zotero_items SET data = json_set(data, '$.bookmole', json(?3))
+          WHERE library = ?1 AND key = ?2",
+    )
+    .bind(library)
+    .bind(key)
+    .bind(serde_json::to_string(written)?)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_children_of_an_item_are_found_by_their_parent_not_the_whole_library() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {CHILDREN_SQL}"))
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_zotero_items_parent (library=? AND parent_key=?)")),
+            "{plan:?}"
+        );
     }
 }
