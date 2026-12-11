@@ -291,11 +291,10 @@ enum Name {
     Literal(String),
 }
 
-/// What follows a surname and is no part of it or of the given names.
-const SUFFIXES: &[&str] = &["jr", "jr.", "sr", "sr.", "ii", "iii", "iv"];
-
+/// What follows a surname and is no part of it or of the given names: as the library's names
+/// read it.
 fn is_suffix(part: &str) -> bool {
-    SUFFIXES.contains(&part.trim().to_lowercase().as_str())
+    crate::names::is_suffix(part.trim())
 }
 
 /// Whether text is written in Chinese, Japanese or Korean, where a name starts with the
@@ -339,9 +338,8 @@ const BODIES: &[&str] = &[
 /// A stored name as a citation needs it. `Surname, Given` and `Surname, Given, Jr.` are taken at
 /// their word. A name with no comma is split before its surname, particles kept with it; in
 /// Chinese, Japanese or Korean script after its first word, the family's. One word, or a name
-/// that reads as a body's (`The Middlemarch Society`, `Marks and Spencer`), is kept whole. A word
-/// of [`BODIES`] makes a body only in a name with no comma, and not as the last word after an
-/// initial: `William H. Press` and `Press, William H.` are a person.
+/// that reads as a body's (`The Middlemarch Society`, `Marks and Spencer`), is kept whole: see
+/// [`names_a_body`].
 fn name_of(stored: &str) -> Name {
     let stored = plain(stored);
     let stored = stored
@@ -356,20 +354,9 @@ fn name_of(stored: &str) -> Name {
         .filter(|w| !w.is_empty())
         .collect();
     let segments: Vec<&str> = stored.split(',').map(str::trim).collect();
-    let in_order = match segments.as_slice() {
-        [_] => true,
-        [_, suffix] => is_suffix(suffix),
-        _ => false,
-    };
-    let initial = words.iter().any(|w| w.chars().count() == 1);
-    let organisation = in_order
-        && words
-            .iter()
-            .enumerate()
-            .any(|(i, w)| BODIES.contains(&w.as_str()) && !(initial && i + 1 == words.len()));
     let body = words.first().is_some_and(|w| w == "the")
         || words.iter().any(|w| w == "and")
-        || organisation;
+        || segments.iter().any(|s| names_a_body(s));
     if body || words.len() < 2 {
         return Name::Literal(stored);
     }
@@ -395,6 +382,30 @@ fn name_of(stored: &str) -> Name {
         [family, suffix, given] if is_suffix(suffix) => person(family, given, Some(suffix)),
         _ => Name::Literal(stored.clone()),
     }
+}
+
+/// Whether one part of a name between commas reads as a body's: it has two words or more, and one
+/// of them is of [`BODIES`], unless that one is its last after an initial (`William H. Press`,
+/// `W. H. Press Jr.`). So `W. K. Kellogg Foundation` and `University of California, Berkeley`
+/// are bodies, and `Press, William H.` and `Council, Ann` people.
+fn names_a_body(segment: &str) -> bool {
+    let mut words: Vec<String> = segment
+        .split(' ')
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() > 2 && words.last().is_some_and(|w| is_suffix(w)) {
+        words.pop();
+    }
+    let initial = |i: usize| words.get(i).is_some_and(|w| w.chars().count() == 1);
+    words.len() >= 2
+        && words.iter().enumerate().any(|(i, w)| {
+            BODIES.contains(&w.as_str())
+                && !(i + 1 == words.len() && i.checked_sub(1).is_some_and(initial))
+        })
 }
 
 /// A name written given names first (`George Eliot`, `John Smith Jr.`), or family first in
@@ -1108,7 +1119,8 @@ fn cleaned(text: &str) -> String {
     out
 }
 
-/// Whether `c` is drawn as nothing: Unicode's default-ignorable code points.
+/// Whether `c` is drawn as nothing: Unicode's default-ignorable code points, and the braille
+/// blank.
 fn shows_nothing(c: char) -> bool {
     matches!(
         u32::from(c),
@@ -1121,6 +1133,7 @@ fn shows_nothing(c: char) -> bool {
             | 0x200B..=0x200F
             | 0x202A..=0x202E
             | 0x2060..=0x206F
+            | 0x2800
             | 0x3164
             | 0xFE00..=0xFE0F
             | 0xFEFF
@@ -1152,15 +1165,19 @@ fn line_block(text: &str) -> Option<String> {
     Some(block.join("\n"))
 }
 
-/// A title as an ATX heading's text: escaped as any text, and a closing run of `#` (after a
-/// space, or the whole title) escaped too, which Pandoc would otherwise drop.
+/// A title as an ATX heading's text: escaped as any text, and what Pandoc would take for the
+/// heading's end escaped too, so it is read as text. That is a run of `#` at the end, with or
+/// without a space before it (`C#`), and attributes in braces (`{#id}`, `{.class}`, `{-}`,
+/// `{key=value}`); a brace in a quoted value may close them, so every `{` goes.
 fn heading(title: &str) -> String {
     let body = title.trim_end_matches('#');
     let run = title.len() - body.len();
-    if run == 0 || !(body.is_empty() || body.ends_with(char::is_whitespace)) {
-        return md_exact(title);
+    let mut out = md_exact(body);
+    if run == 0 && body.ends_with('}') {
+        out = out.replace('{', "\\{");
     }
-    format!("{}{}", md_exact(body), "\\#".repeat(run))
+    out.push_str(&"\\#".repeat(run));
+    out
 }
 
 /// Text on one line, as a heading or a by-line needs it: each run of white space, line breaks
@@ -1408,6 +1425,19 @@ mod tests {
             assert_eq!(name_of(stored), person("Press", "William H."), "{stored}");
         }
         assert_eq!(name_of("W. H. Press"), person("Press", "W. H."));
+        assert_eq!(name_of("Council, Ann"), person("Council", "Ann"));
+        assert_eq!(
+            name_of("William H. Press Jr."),
+            suffixed("Press", "William H.")
+        );
+        assert_eq!(
+            name_of("Smith, John, PhD"),
+            Name::Person {
+                family: "Smith".into(),
+                given: "John".into(),
+                suffix: Some("PhD".into()),
+            }
+        );
         assert_eq!(
             name_of("Teukolsky, Saul A."),
             person("Teukolsky", "Saul A.")
@@ -1422,6 +1452,16 @@ mod tests {
             "Cambridge University Press",
             "University of Chicago",
             "University College London",
+            "W. K. Kellogg Foundation",
+            "Andrew W. Mellon Foundation",
+            "Alfred P. Sloan Foundation",
+            "H. M. Stationery Office",
+            "U. S. Government Printing Office",
+            "Working Group II",
+            "University of California, Berkeley",
+            "World Health Organization, Regional Office for Europe",
+            "Press, Cambridge University",
+            "CMS Collaboration, The",
         ] {
             assert_eq!(name_of(whole), Name::Literal(whole.into()), "{whole}");
         }
@@ -1829,7 +1869,7 @@ mod tests {
         // Nothing left once the controls are out, or nothing that shows, is no passage.
         let book = Book {
             id: Some(1),
-            title: Some("\u{feff}\u{200b}".into()),
+            title: Some("\u{feff}\u{200b}\u{2800}".into()),
             authors: vec!["\u{2060}".into()],
             ..Default::default()
         };
@@ -1837,8 +1877,9 @@ mod tests {
         bell.origin_note = Some("\u{7}\r\n\u{7}".into());
         let mut unseen = passage(2, "\u{feff}\u{200b}\u{2060} \u{ad}", Some("3"), None);
         unseen.origin_note = Some("\u{200b}\n\u{feff}".into());
-        let q = quotes(&book, &held(1, "eliot1871"), &[], &[bell, unseen]);
-        assert_eq!(q.without_words, [1, 2]);
+        let blank = passage(3, "\u{2800} \u{2800}", Some("3"), None);
+        let q = quotes(&book, &held(1, "eliot1871"), &[], &[bell, unseen, blank]);
+        assert_eq!(q.without_words, [1, 2, 3]);
         assert_eq!(q.markdown, "# (untitled)\n\n[@eliot1871]\n");
     }
 
@@ -1876,9 +1917,95 @@ mod tests {
              |\n\
              | \tlast\n"
         );
-        assert_eq!(heading("###"), "\\#\\#\\#");
-        assert_eq!(heading("C#"), "C#");
-        assert_eq!(heading("# C"), "\\# C");
+    }
+
+    /// The text Pandoc reads from an ATX heading line: what follows `# `, up to the first place
+    /// outside an escape from which only a run of `#`, spaces and one group in braces are left
+    /// (its closing sequence, braces taken for attributes whatever they hold), escapes undone.
+    fn read_heading(line: &str) -> String {
+        let chars: Vec<char> = line.strip_prefix("# ").unwrap().chars().collect();
+        let closes = |rest: &[char]| {
+            let mut rest = rest;
+            while let [before @ .., ' '] = rest {
+                rest = before;
+            }
+            let hashes = rest.iter().take_while(|c| **c == '#').count();
+            let rest = &rest[hashes..];
+            let spaces = rest.iter().take_while(|c| **c == ' ').count();
+            let rest = &rest[spaces..];
+            rest.is_empty()
+                || (rest.first() == Some(&'{')
+                    && rest.last() == Some(&'}')
+                    && !rest[1..].contains(&'{'))
+        };
+        let mut end = chars.len();
+        let mut escaped = false;
+        for i in 0..=chars.len() {
+            if !escaped && closes(&chars[i..]) {
+                end = i;
+                break;
+            }
+            escaped = !escaped && chars.get(i) == Some(&'\\');
+        }
+        let mut out = String::new();
+        let mut text = chars[..end].iter().peekable();
+        while let Some(&c) = text.next() {
+            if c == '\\'
+                && let Some(&&next) = text.peek()
+                && next.is_ascii_punctuation()
+            {
+                out.push(next);
+                text.next();
+                continue;
+            }
+            out.push(c);
+        }
+        out.trim().to_string()
+    }
+
+    /// A title is read back whole from its heading: Pandoc ends a heading at a run of `#`, with
+    /// or without a space before it, and at attributes in braces, so those are escaped.
+    #[test]
+    fn a_title_is_read_back_whole_from_its_heading() {
+        assert_eq!(read_heading("# Head First C#"), "Head First C");
+        assert_eq!(read_heading("# Notes {#id}"), "Notes");
+        assert_eq!(read_heading("# Notes{.c}"), "Notes");
+        assert_eq!(read_heading("# C# {.x}"), "C");
+        assert_eq!(read_heading("# a \\# b \\{-}"), "a # b {-}");
+        for title in [
+            "Middlemarch",
+            "C#",
+            "Head First C#",
+            "Programming F#",
+            "C #",
+            "###",
+            "# C",
+            "a \\#",
+            "C# {.x}",
+            "Notes {#id}",
+            "Notes {.c}",
+            "Notes {-}",
+            "Notes {k=v}",
+            "Notes{#id}",
+            "Notes {}",
+            "Notes {k=\"{\"}",
+            "Title {#id} #",
+            "Set {x} theory",
+        ] {
+            let line = format!("# {}", heading(title));
+            assert_eq!(read_heading(&line), title, "{line}");
+        }
+        let book = Book {
+            id: Some(1),
+            title: Some("Head First C#".into()),
+            ..Default::default()
+        };
+        let q = quotes(&book, &held(1, "eliot1871"), &[], &[]);
+        assert!(
+            q.markdown.starts_with("# Head First C\\#\n"),
+            "{}",
+            q.markdown
+        );
     }
 
     /// Twenty thousand items wanting one key are numbered at once: each starts above the last

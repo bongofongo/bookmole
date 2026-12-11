@@ -7,7 +7,7 @@ const PARTICLES: [&str; 18] = [
 
 const SUFFIXES: [&str; 8] = ["jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "phd"];
 
-fn is_suffix(word: &str) -> bool {
+pub(crate) fn is_suffix(word: &str) -> bool {
     SUFFIXES.contains(&word.trim_matches(',').to_lowercase().as_str())
 }
 
