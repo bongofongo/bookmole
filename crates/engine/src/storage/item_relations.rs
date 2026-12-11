@@ -111,6 +111,35 @@ const STANDS: &str = "r.relation = 'part-of'
          WHERE d.book_id = r.book_id AND d.other_id = r.other_id
            AND d.relation = 'not-part-of' AND d.source = 'user'))";
 
+/// The standing ties from an item above `?1` (`?1` too) to one below `?2` (`?2` too), at most
+/// `?3` of each, ordered by pair and then as [`shown`] ranks them.
+fn on_the_way_sql() -> String {
+    format!(
+        "WITH RECURSIVE
+           above(id) AS (
+             SELECT ?1
+             UNION
+             SELECT r.other_id FROM item_relations r JOIN above ON r.book_id = above.id
+              WHERE {STANDS}
+             LIMIT ?3),
+           below(id) AS (
+             SELECT ?2
+             UNION
+             SELECT r.book_id FROM item_relations r JOIN below ON r.other_id = below.id
+              WHERE {STANDS}
+             LIMIT ?3)
+         SELECT r.book_id, r.other_id, r.source FROM item_relations r
+          WHERE r.book_id IN (SELECT id FROM above)
+            -- The `+` keeps SQLite from probing the key for every pair of an item above and one
+            -- below: seconds on a long chain, inside the write's transaction.
+            AND +r.other_id IN (SELECT id FROM below)
+            AND {STANDS}
+          ORDER BY r.book_id, r.other_id, {}, r.source
+          LIMIT ?3",
+        rank("r.source")
+    )
+}
+
 /// Whose statement of a pair shows where several state it: the reader's, then the reader's own
 /// library kept elsewhere, then a public registry, then any other source by its name. Every
 /// device orders alike.
@@ -657,32 +686,12 @@ async fn in_the_way(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<O
         return Ok(None);
     }
     // Every way up from `from` to `to` is made of ties from an item above `from` to one below `to`.
-    let rows: Vec<(i64, i64, String)> = sqlx::query_as(&format!(
-        "WITH RECURSIVE
-           above(id) AS (
-             SELECT ?1
-             UNION
-             SELECT r.other_id FROM item_relations r JOIN above ON r.book_id = above.id
-              WHERE {STANDS}
-             LIMIT ?3),
-           below(id) AS (
-             SELECT ?2
-             UNION
-             SELECT r.book_id FROM item_relations r JOIN below ON r.other_id = below.id
-              WHERE {STANDS}
-             LIMIT ?3)
-         SELECT r.book_id, r.other_id, r.source FROM item_relations r
-          WHERE r.book_id IN (SELECT id FROM above) AND r.other_id IN (SELECT id FROM below)
-            AND {STANDS}
-          ORDER BY r.book_id, r.other_id, {}, r.source
-          LIMIT ?3",
-        rank("r.source")
-    ))
-    .bind(from)
-    .bind(to)
-    .bind(MAX_WALK as i64 + 1)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(&on_the_way_sql())
+        .bind(from)
+        .bind(to)
+        .bind(MAX_WALK as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
     if rows.len() > MAX_WALK {
         return Ok(None);
     }
@@ -1371,6 +1380,28 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(ids(&s.wholes_of(scenes).await.unwrap()), [chapter]);
+    }
+
+    /// The ties on the way to a refused tie are read item by item from those above, not by
+    /// probing the key for every pair of an item above and one below, which on a chain of 4096
+    /// items took seconds inside the write's transaction.
+    #[tokio::test]
+    async fn the_ties_in_the_way_are_not_looked_up_pair_by_pair() {
+        let s = library().await;
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", on_the_way_sql()))
+            .bind(1_i64)
+            .bind(2_i64)
+            .bind(MAX_WALK as i64 + 1)
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.try_get::<i64, _>("parent").unwrap_or(-1) == 0)
+            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
+            .collect();
+        let read: Vec<&String> = plan.iter().filter(|d| d.starts_with("SEARCH r ")).collect();
+        assert!(!read.is_empty(), "{plan:#?}");
+        assert!(read.iter().all(|d| !d.contains("other_id")), "{plan:#?}");
     }
 
     /// The reader's tie that would close a ring only through a provider's hidden tie is refused
