@@ -494,13 +494,42 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     }
 }
 
-/// `title` in compatibility form with its combining marks dropped, so that two titles differing
-/// only in Unicode form or in diacritics read alike ("Café", "Cafe\u{301}", "Cafe").
-/// `search::normalize` is left as it is: what it gives is kept.
+/// `title` in compatibility form with the diacritics on its Latin letters dropped, so that two
+/// titles differing only in Unicode form or in those read alike ("Café", "Cafe\u{301}", "Cafe";
+/// Vietnamese tones). A mark on any other letter stays: in other scripts it makes another word
+/// (Japanese ガラス/カラス, Russian Война/Воина, Hindi कमला/कमल). `search::normalize` is left as
+/// it is: what it gives is kept.
 fn without_marks(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    use unicode_normalization::char::is_combining_mark;
-    title.nfkd().filter(|c| !is_combining_mark(*c)).collect()
+    let diacritic = |c: char| {
+        matches!(
+            u32::from(c),
+            0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+        )
+    };
+    let latin = |c: char| {
+        c.is_ascii_alphabetic()
+            || (c.is_alphabetic()
+                && matches!(
+                    u32::from(c),
+                    0x00C0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F
+                ))
+    };
+    let mut on_latin = false;
+    let mut out = String::with_capacity(title.len());
+    for c in title.nfkd() {
+        if diacritic(c) {
+            if !on_latin {
+                out.push(c);
+            }
+            continue;
+        }
+        if !unicode_normalization::char::is_combining_mark(c) {
+            on_latin = latin(c);
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether two titles name one work, a subtitle dropped where one has it.
@@ -973,7 +1002,8 @@ impl Engine {
     /// book the reader gave the identifier under another title keeps it, and the record lands on
     /// none ([`Landing::Apart`]): nothing of the reader's is overwritten. A book holding one of
     /// its ISBNs under a title the reader gave it that is not the record's is
-    /// [`Landing::Titled`]: the record is offered to it rather than written onto it.
+    /// [`Landing::Titled`]: the record is offered to it rather than written onto it, even in
+    /// Recently deleted, where writing it would bring the book back under the record's title.
     pub(crate) async fn landing(
         &self,
         record: &ItemRecord,
@@ -1014,12 +1044,13 @@ impl Engine {
             if let Some(book) = self.storage.find_book_by_isbn(isbn).await?
                 && let Some(id) = book.id
                 && Some(id) != except
-                && !self.storage.is_removed(id).await?
             {
                 if reader_titled_otherwise(&self.storage, &book, theirs, drop_subtitle).await? {
                     return Ok(Landing::Titled(id));
                 }
-                return Ok(Landing::On(id));
+                if !self.storage.is_removed(id).await? {
+                    return Ok(Landing::On(id));
+                }
             }
         }
         Ok(Landing::Nowhere)
@@ -1290,9 +1321,10 @@ impl Engine {
     /// by its ISBNs.
     pub async fn shelf_of_item(&self, record: &ItemRecord) -> Result<Option<i64>> {
         match self.landing(record, None, true).await? {
-            Landing::On(id) | Landing::Titled(id) => Ok(Some(id)),
+            Landing::On(id) => Ok(Some(id)),
+            Landing::Titled(id) if !self.storage.is_removed(id).await? => Ok(Some(id)),
             Landing::Apart(_) => Ok(None),
-            Landing::Nowhere => self.shelf_of(&record.book).await,
+            Landing::Titled(_) | Landing::Nowhere => self.shelf_of(&record.book).await,
         }
     }
 
@@ -1361,9 +1393,34 @@ impl Engine {
         Ok((book, saved))
     }
 
-    /// The records providers offered for an item and the reader has not dismissed.
+    /// The records providers offered for an item and the reader has not dismissed, less those
+    /// the item already holds: offers stay on the device that found them, so one the reader
+    /// took on another device is taken here once its identifiers arrive.
     pub async fn item_suggestions(&self, book_id: i64) -> Result<Vec<ItemSuggestion>> {
-        self.storage.item_suggestions(book_id).await
+        use crate::storage::identifiers::by_provider_record;
+        let mut standing = Vec::new();
+        for offer in self.storage.item_suggestions(book_id).await? {
+            let mut held = false;
+            if let Ok(mut record) = decode(&offer) {
+                record.hold_own_identifiers_to_one();
+                held = !record.identifiers.is_empty();
+                for (scheme, value) in &record.identifiers {
+                    held = held
+                        && self
+                            .storage
+                            .identifier_holders(scheme, value)
+                            .await?
+                            .iter()
+                            .any(|(book, source, _)| {
+                                *book == book_id && by_provider_record(source)
+                            });
+                }
+            }
+            if !held {
+                standing.push(offer);
+            }
+        }
+        Ok(standing)
     }
 
     /// The item's details beyond its book's columns.
@@ -1825,6 +1882,60 @@ mod tests {
             "Bulstrode\u{2019}s Bank and Its Failure"
         ));
         assert!(!titles_agree("Ad\u{e8}le, Part II", "Adele, Part III"));
+    }
+
+    /// Only the diacritics on Latin letters are dropped: a mark on a letter of another script
+    /// makes another word there, so the two titles are two works.
+    #[test]
+    fn marks_off_latin_letters_make_another_word() {
+        for (a, b) in [
+            // Japanese dakuten: glass, crow.
+            (
+                "\u{30ac}\u{30e9}\u{30b9}\u{306e}\u{4eee}\u{9762}",
+                "\u{30ab}\u{30e9}\u{30b9}\u{306e}\u{4eee}\u{9762}",
+            ),
+            // Japanese dakuten: rose, field.
+            (
+                "\u{3070}\u{3089}\u{7269}\u{8a9e}",
+                "\u{306f}\u{3089}\u{7269}\u{8a9e}",
+            ),
+            // Hindi vowel sign: Kamala, Kamal.
+            ("\u{915}\u{92e}\u{932}\u{93e}", "\u{915}\u{92e}\u{932}"),
+            // Tamil vowel sign and virama: milk, many.
+            ("\u{baa}\u{bbe}\u{bb2}\u{bcd}", "\u{baa}\u{bb2}"),
+            // Russian short i, a breve on a Cyrillic letter: war, warrior.
+            (
+                "\u{412}\u{43e}\u{439}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
+                "\u{412}\u{43e}\u{438}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
+            ),
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(!titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
+                assert!(!titles_agree_as(b, a, drop_subtitle), "{b} / {a}");
+            }
+        }
+        for (a, b) in [
+            (
+                "Caf\u{e9} Society in Middlemarch",
+                "Cafe Society in Middlemarch",
+            ),
+            (
+                "Sch\u{f6}n und Gut in Middlemarch",
+                "Schon und Gut in Middlemarch",
+            ),
+            // Vietnamese tones, two marks on one letter among them.
+            ("B\u{e0} gi\u{e0} v\u{e0} bi\u{1ec3}n", "Ba gia va bien"),
+            // One Cyrillic letter written whole or as a letter and its mark.
+            (
+                "\u{412}\u{43e}\u{439}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
+                "\u{412}\u{43e}\u{438}\u{306}\u{43d}\u{430} \u{438} \u{43c}\u{438}\u{440}",
+            ),
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
+                assert!(titles_agree_as(b, a, drop_subtitle), "{b} / {a}");
+            }
+        }
     }
 
     #[test]

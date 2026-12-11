@@ -2558,7 +2558,9 @@ async fn an_isbn_another_book_holds_is_refused_naming_that_book() {
         };
         match engine.set_book_fields(other, &edit).await {
             Err(EngineError::InvalidInput(m)) => assert!(
-                m.contains(&format!("#{holder}")) && m.contains(title),
+                m.contains(&format!("#{holder}"))
+                    && m.contains(title)
+                    && !m.contains("Recently deleted"),
                 "{m}"
             ),
             r => panic!("{given}: {r:?}"),
@@ -2655,4 +2657,116 @@ async fn a_file_whose_record_shares_an_isbn_with_the_reader_s_titled_book_is_its
     let offered = engine.item_suggestions(mine).await.unwrap();
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].key, "doi:10.5555/mono.2");
+}
+
+/// Giving a book an ISBN a book in Recently deleted holds is refused saying where that book is
+/// and what would free the ISBN; nothing of the edit is written.
+#[tokio::test]
+async fn an_isbn_a_book_in_recently_deleted_holds_is_refused_saying_so() {
+    let (_tmp, engine) = engine().await;
+    let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+    let other = common::seed_book(&engine, "Daniel Deronda").await;
+    engine.remove_book(held).await.unwrap();
+    let edit = Book {
+        isbn_13: Some(MONOGRAPH_ISBN.into()),
+        ..Default::default()
+    };
+    match engine.set_book_fields(other, &edit).await {
+        Err(EngineError::InvalidInput(m)) => assert!(
+            m.contains(&format!("#{held}"))
+                && m.contains("Recently deleted")
+                && m.contains("restore it or remove it for good"),
+            "{m}"
+        ),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(engine.get_book(other).await.unwrap().unwrap().isbn_13, None);
+}
+
+/// A record saved whose ISBN a book in Recently deleted holds under a title the reader gave it,
+/// which is not the record's, is offered to that book, which stays where it is with nothing of
+/// the record written; a book there holding it under a title nobody gave is still filled and
+/// brought back, as before.
+#[tokio::test]
+async fn a_record_sharing_an_isbn_with_a_removed_book_the_reader_titled_otherwise_is_offered() {
+    for (readers, saved) in [(true, RecordSaved::Offered), (false, RecordSaved::Written)] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", readers).await;
+        engine.remove_book(held).await.unwrap();
+        install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+        let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+        assert_eq!(found.results[0].shelf_id, None, "{readers}");
+        let (book, how) = engine
+            .save_item_record_reported(&found.results[0].record)
+            .await
+            .unwrap();
+        assert_eq!((book.id, how), (Some(held), saved), "{readers}");
+        let removed = engine.book_removal(held).await.unwrap().is_some();
+        assert_eq!(removed, readers, "{readers}");
+        if readers {
+            assert_eq!(book.publisher, None);
+            assert!(ids(&engine, held).await.is_empty());
+            assert_eq!(live_books(&engine).await, 0);
+        }
+    }
+}
+
+/// Two books folded while one has an offer dismissed that the other has standing: the dismissal
+/// holds on the book that remains, whichever of the two had it.
+#[tokio::test]
+async fn a_dismissed_offer_stays_dismissed_when_its_book_is_folded() {
+    for dismissed_on_held in [true, false] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+        let other = common::seed_book(&engine, "Daniel Deronda").await;
+        install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+        let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+        engine
+            .save_item_record(&found.results[0].record)
+            .await
+            .unwrap();
+        let on_held = engine.item_suggestions(held).await.unwrap()[0].clone();
+        let on_other = engine
+            .storage()
+            .suggest_for_item(other, &on_held.provider, &on_held.key, &on_held.record)
+            .await
+            .unwrap();
+        let dismissed = if dismissed_on_held {
+            on_held.id
+        } else {
+            on_other
+        };
+        assert!(engine.dismiss_item_suggestion(dismissed).await.unwrap());
+        let remains = engine.merge_books(held, other).await.unwrap().remains;
+        assert!(
+            engine.item_suggestions(remains).await.unwrap().is_empty(),
+            "dismissed on {}",
+            if dismissed_on_held { "held" } else { "other" }
+        );
+    }
+}
+
+/// Offers stay on the device that found them: one standing for a record whose identifiers the
+/// item has since come to hold as that record's, as when the reader took it on another device,
+/// is not shown; one whose identifiers the item holds only on a file's word still is.
+#[tokio::test]
+async fn an_offer_whose_record_the_item_holds_is_offered_no_longer() {
+    for (source, shown) in [(Source::Pdf, true), (ProviderId::Crossref.into(), false)] {
+        let (_tmp, engine) = engine().await;
+        let held = holding_the_isbn(&engine, "Bulstrode's Bank and Its Failure", true).await;
+        install(&engine, vec![monograph("10.5555/mono.1", TITLE)]);
+        let found = engine.lookup_identifier("10.5555/mono.1").await.unwrap();
+        engine
+            .save_item_record(&found.results[0].record)
+            .await
+            .unwrap();
+        assert_eq!(engine.item_suggestions(held).await.unwrap().len(), 1);
+        engine
+            .storage()
+            .link_item_identifier(held, "doi", "10.5555/mono.1", source)
+            .await
+            .unwrap();
+        let offered = engine.item_suggestions(held).await.unwrap();
+        assert_eq!(offered.len(), usize::from(shown), "{source:?}");
+    }
 }

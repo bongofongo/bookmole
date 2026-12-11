@@ -1445,10 +1445,21 @@ impl Engine {
                 && let Some(id) = other.id
                 && id != book_id
             {
-                return Ok(Some(EngineError::InvalidInput(format!(
-                    "ISBN {isbn} is already book #{id}'s, {}: two books cannot hold one ISBN",
-                    other.display_title()
-                ))));
+                let title = other.display_title();
+                return Ok(Some(EngineError::InvalidInput(
+                    if self.storage.is_removed(id).await? {
+                        format!(
+                            "ISBN {isbn} is already book #{id}'s, {title}, which is in Recently \
+                             deleted: two books cannot hold one ISBN, so restore it or remove it \
+                             for good"
+                        )
+                    } else {
+                        format!(
+                            "ISBN {isbn} is already book #{id}'s, {title}: two books cannot hold \
+                             one ISBN"
+                        )
+                    },
+                )));
             }
         }
         Ok(None)
