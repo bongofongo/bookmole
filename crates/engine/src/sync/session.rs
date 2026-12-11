@@ -427,6 +427,9 @@ pub(crate) struct Slot {
     /// The file pass cannot read where its files stand once it has moved them, once.
     #[cfg(test)]
     pub(crate) fail_statuses_after_transfer: std::sync::atomic::AtomicBool,
+    /// How many times a file pass answered a book file "not now".
+    #[cfg(test)]
+    pub(crate) answered_away: Arc<std::sync::atomic::AtomicUsize>,
     /// The turn of the one run of file transfers at a time; taken after `held` where both are.
     pub(crate) files: tokio::sync::Mutex<()>,
     pub(crate) auto: super::auto::Memory,

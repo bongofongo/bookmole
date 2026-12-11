@@ -26,6 +26,17 @@ const RUN_FILES: usize = 16;
 /// Runs one sync makes of each at most, so that files which keep failing cannot keep it going.
 const RUNS: usize = 32;
 
+/// How many runs one sync makes of uploads or downloads, and how many files each takes up at
+/// most. Without the book store, as many files in one run: a run asks of each book file that
+/// waits before it reaches the files behind them, so the book files are asked once a sync.
+fn runs(books: bool, book_files: &[FileRef]) -> (usize, usize) {
+    if books || book_files.is_empty() {
+        (RUNS, RUN_FILES)
+    } else {
+        (1, RUNS * RUN_FILES)
+    }
+}
+
 /// Why a book's file waits to move between devices, as the last attempt found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileRefusal {
@@ -534,11 +545,14 @@ impl Engine {
                 .map(|l| BookFiles::new(self.storage.clone(), l.clone(), None)),
             covers: CoverFiles::new(self.storage.clone(), self.config.images_dir.clone()),
             book_files: book_files.iter().copied().collect(),
+            #[cfg(test)]
+            answered_away: self.sync.answered_away.clone(),
         };
         let mut conn = self.file_connection().await.map_err(failure_of)?;
         let moved = async {
             let sending = store(|l| readable(l.state));
-            for _ in 0..RUNS {
+            let (sends, files) = runs(sending.books.is_some(), book_files);
+            for _ in 0..sends {
                 let run = fongo_sync_client::upload(
                     &mut conn,
                     &replica,
@@ -546,7 +560,7 @@ impl Engine {
                     &identity.credentials,
                     &sending,
                     now,
-                    RUN_FILES,
+                    files,
                 )
                 .await
                 .map_err(failure)?;
@@ -563,7 +577,8 @@ impl Engine {
                 }
             }
             let fetching = store(writable);
-            for _ in 0..RUNS {
+            let (fetches, files) = runs(fetching.books.is_some(), book_files);
+            for _ in 0..fetches {
                 let run = fongo_sync_client::download(
                     &mut conn,
                     &replica,
@@ -571,7 +586,7 @@ impl Engine {
                     &identity.credentials,
                     &fetching,
                     now,
-                    RUN_FILES,
+                    files,
                 )
                 .await
                 .map_err(failure)?;

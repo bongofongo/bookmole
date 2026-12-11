@@ -156,11 +156,16 @@ pub(crate) struct LibraryFiles {
     pub(crate) covers: super::cover_store::CoverFiles,
     /// The files books' file records name.
     pub(crate) book_files: HashSet<FileRef>,
+    #[cfg(test)]
+    pub(crate) answered_away: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LibraryFiles {
     fn waits(&self, file: &FileRef) -> std::result::Result<(), StoreError> {
         if self.books.is_none() && self.book_files.contains(file) {
+            #[cfg(test)]
+            self.answered_away
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(StoreError::not_now("the book store cannot be used now"));
         }
         Ok(())
