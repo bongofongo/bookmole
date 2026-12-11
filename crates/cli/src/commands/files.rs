@@ -558,6 +558,11 @@ fn location_line(l: &StoreLocation) -> String {
     let default = if l.is_default { " (default)" } else { "" };
     let state = match l.state {
         StoreState::Ready => String::new(),
+        StoreState::Missing if l.is_default => {
+            " — missing. No file is taken for gone; to make the folder again: bookmole files \
+             location --default --adopt"
+                .into()
+        }
         StoreState::Missing => {
             " — missing; if it is on a drive, connect it. No file is taken for gone.".into()
         }

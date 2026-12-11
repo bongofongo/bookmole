@@ -1096,6 +1096,63 @@ async fn the_default_folder_is_taken_back_the_same_way() {
     assert_eq!(location.adoption.map(|a| a.present), Some(1));
 }
 
+/// Once the library has a store, its default folder gone is away, as a chosen one is: nothing makes
+/// it anew, so files are not put into an empty folder in its place, until the reader takes the
+/// default folder back, which makes it again with the same marker. Records restored on a computer
+/// that never had the folder come back the same way.
+#[tokio::test]
+async fn a_default_folder_made_and_then_lost_is_away_until_it_is_taken_back() {
+    let (tmp, engine) = engine().await;
+    let id = book(&engine, "Middlemarch", "George Eliot").await;
+    engine
+        .add_stored_file(id, &write(&tmp.path().join("in"), "m.epub", b"epub"))
+        .await
+        .unwrap();
+    let store_id = engine.file_home().await.unwrap().store_id;
+    assert!(store_id.is_some());
+    let root = tmp.path().join("data/books");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(
+        engine.store_location().await.unwrap().state,
+        StoreState::Missing
+    );
+    let romola = book(&engine, "Romola", "George Eliot").await;
+    let added = engine
+        .add_stored_file(romola, &write(&tmp.path().join("in"), "r.epub", b"romola"))
+        .await;
+    assert!(
+        matches!(
+            added,
+            Err(EngineError::StoreUnavailable {
+                state: StoreState::Missing,
+                ..
+            })
+        ),
+        "{added:?}"
+    );
+    engine.check_store_location(None).await.unwrap();
+    engine.set_store_location(None, false).await.unwrap();
+    assert!(!root.exists(), "nothing makes the folder anew unasked");
+
+    let location = engine.set_store_location(None, true).await.unwrap();
+    assert_eq!(location.state, StoreState::Ready);
+    assert_eq!(engine.file_home().await.unwrap().store_id, store_id);
+    assert_eq!(
+        std::fs::read_to_string(root.join(MARKER)).ok(),
+        store_id,
+        "the folder gets the library's own marker again"
+    );
+    assert_ne!(
+        engine.stored_files(id).await.unwrap()[0].presence,
+        Presence::Present
+    );
+    engine
+        .add_stored_file(romola, &write(&tmp.path().join("in"), "r.epub", b"romola"))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn records_restored_without_the_store_adopt_it_and_see_what_they_do_not_know() {
     let (tmp, first) = engine().await;

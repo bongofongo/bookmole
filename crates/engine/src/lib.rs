@@ -2259,13 +2259,23 @@ impl Engine {
     /// Any other folder, including the store's own folder after its marker was lost, is refused
     /// with [`EngineError::StoreNeedsAdopting`] and nothing is written. With `adopt`, the reader's
     /// word, it is checked against the records, marked as this library's store, and the location's
-    /// `adoption` says what it held. `adopt` with `None` takes back the default folder.
+    /// `adoption` says what it held. `adopt` with `None` takes back the default folder, making it
+    /// again when it is gone: once the library has a store, nothing else makes that folder anew,
+    /// and without it the store reads [`StoreState::Missing`].
     pub async fn set_store_location(
         &self,
         root: Option<&Path>,
         adopt: bool,
     ) -> Result<StoreLocation> {
-        let target = self.store_target(root).await?;
+        let mut target = self.store_target(root).await?;
+        if root.is_none() && target.is_none() && adopt {
+            match std::fs::create_dir(&self.config.books_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            target = self.store_target(root).await?;
+        }
         let adoption = match (root, target) {
             (Some(_), Some((chosen, recorded))) => {
                 book_store::adopt(&self.storage, &chosen, adopt, recorded.as_deref()).await?
