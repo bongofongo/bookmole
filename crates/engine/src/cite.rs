@@ -183,22 +183,34 @@ pub fn tied(seeds: &[KeySeed], books: Option<&[i64]>) -> Vec<i64> {
 /// from its first author's surname, its year and the first telling word of its title, in
 /// lowercase ASCII (`eliot1871middlemarch`). Where items want one key, the first in the order of
 /// [`key_groups`] keeps it and the others carry `-2`, `-3`; a key an item holds is never numbered
-/// in favour of one made up. A numbered key is never one another item wants, and is short enough
-/// to be held.
+/// in favour of one made up. A numbered key is never one another item wants, nor one given to
+/// another item, and is short enough to be held. An item's key is the same whichever items are
+/// asked for.
 pub fn assign_keys(seeds: &[KeySeed], books: Option<&[i64]>) -> HashMap<i64, CiteKey> {
-    let (groups, wanted) = key_groups(seeds, books);
+    // Keys alike but for their ends are cut to one before `-2`, so every group is numbered, in
+    // the order of their keys, for any export to give the keys the whole library would.
+    let (mut groups, wanted) = key_groups(seeds, None);
+    groups.sort_by_cached_key(|g| g.first().map(|(key, ..)| key.to_lowercase()));
+    let books: Option<HashSet<i64>> = books.map(|b| b.iter().copied().collect());
+    let mut taken: HashSet<String> = HashSet::new();
     let mut out = HashMap::new();
     for group in groups {
         let clashed = group.len() > 1;
-        let mut taken: HashSet<String> = HashSet::new();
+        let asked = books
+            .as_ref()
+            .is_none_or(|b| group.iter().any(|(.., s)| b.contains(&s.book_id)));
         for (key, generated, seed) in group {
             let mut given = key.clone();
             let mut n = 1;
-            while !taken.insert(given.to_lowercase())
-                || (n > 1 && wanted.contains(&given.to_lowercase()))
+            // Wanted is asked first, so a key refused as another's is not marked as given.
+            while (n > 1 && wanted.contains(&given.to_lowercase()))
+                || !taken.insert(given.to_lowercase())
             {
                 n += 1;
                 given = numbered(&key, n);
+            }
+            if !asked {
+                continue;
             }
             out.insert(
                 seed.book_id,
@@ -963,10 +975,19 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
         .collect();
     let mut cited: Vec<CiteKey> = vec![key.clone()];
     let mut without_words = Vec::new();
-    let mut out = format!("# {}\n\n", md_exact(item.display_title().trim()));
+    let title = Some(one_line(item.display_title()))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "(untitled)".to_owned());
+    let mut out = format!("# {}\n\n", md_exact(&title));
     let mut by = Vec::new();
-    if !item.authors.is_empty() {
-        by.push(item.authors.join(", "));
+    let authors: Vec<String> = item
+        .authors
+        .iter()
+        .map(|a| one_line(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+    if !authors.is_empty() {
+        by.push(authors.join(", "));
     }
     if let Some(year) = item.publish_year {
         by.push(format!("({year})"));
@@ -981,16 +1002,22 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
     out.push('\n');
 
     for h in highlights {
-        let words = h.text.trim();
-        // The reader's own note is their Markdown; an app's is plain text, written as it reads.
-        let said = match h.annotation.as_deref().map(str::trim) {
-            Some(own) if !own.is_empty() => Some(own.to_string()),
+        let words = cleaned(&h.text);
+        // The reader's own note is their Markdown; an app's is plain text, written as it reads,
+        // each line from its first character so no indent makes a list, a quote or code.
+        let said = match h.annotation.as_deref().map(cleaned) {
+            Some(own) if !own.is_empty() => Some(own),
             _ => h
                 .origin_note
                 .as_deref()
-                .map(str::trim)
+                .map(cleaned)
                 .filter(|s| !s.is_empty())
-                .map(|note| note.lines().map(md_exact).collect::<Vec<_>>().join("\n")),
+                .map(|note| {
+                    note.lines()
+                        .map(|line| md_exact(line.trim()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }),
         };
         if h.text_unavailable || (words.is_empty() && said.is_none()) {
             without_words.push(h.id);
@@ -1028,7 +1055,7 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
         };
         out.push('\n');
         if !words.is_empty() {
-            out.push_str(&block_quote(words));
+            out.push_str(&block_quote(&words));
             out.push('\n');
         }
         out.push_str(&citation);
@@ -1040,17 +1067,30 @@ pub fn quotes(item: &Book, key: &CiteKey, parts: &[CitePart], highlights: &[High
         }
     }
     Quotes {
-        markdown: no_controls(&out),
+        markdown: out,
         cited,
         without_words,
     }
 }
 
-/// Markdown with no control but line breaks and tabs, wherever its text came from.
-fn no_controls(text: &str) -> String {
+/// Text with no control but line breaks and tabs, trimmed. Done before escaping: a control taken
+/// out after would leave what followed it at the start of a line, unescaped.
+fn cleaned(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Text on one line, as a heading or a by-line needs it: each run of white space, line breaks
+/// among it, is one space, and no control is kept.
+fn one_line(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -1608,6 +1648,116 @@ mod tests {
             );
             assert!(text.contains('\u{202e}'), "{text}");
         }
+    }
+
+    /// Whether `line` would begin a block of Pandoc's Markdown other than a paragraph.
+    fn begins_a_block(line: &str) -> bool {
+        let text = line.trim_start_matches(' ');
+        if line.starts_with('\t') || line.len() - text.len() >= 4 {
+            return true;
+        }
+        if text.starts_with(['#', '>', '-', '+', '*', ':', '|', '=', '~', '`', '<']) {
+            return true;
+        }
+        let marked = |rest: &str| {
+            list_marker(rest).is_some_and(|n| matches!(rest[n..].chars().next(), Some('.' | ')')))
+        };
+        marked(text)
+            || text
+                .strip_prefix('(')
+                .is_some_and(|rest| list_marker(rest).is_some_and(|n| rest[n..].starts_with(')')))
+    }
+
+    /// Whatever a passage, an app's note, a title or an author holds, no line of the quotes
+    /// begins a block but the title's heading and the passage's own `> `: controls are taken out
+    /// before escaping, an app's note loses each line's indent, and a title or an author is one
+    /// line.
+    #[test]
+    fn no_text_cited_begins_a_block_of_its_own() {
+        let probes = [
+            "\u{7}# A heading",
+            "\u{7}1. one",
+            "\u{7}> quoted",
+            "\u{7}:::",
+            "\u{7}---",
+            "\u{7}| a | b |",
+            "\u{7}+ item",
+            "\u{7}(iv) item",
+            "\u{7}---\n\u{7}title: an injected title\n\u{7}---",
+            "  - x",
+            "   1. x",
+            "  > x",
+            "    code",
+            "\tcode",
+            "\u{1b}[31m- x\r\n\u{7}   2) y",
+            "Middlemarch\n# A heading\r\n- a list",
+        ];
+        for probe in probes {
+            let book = Book {
+                id: Some(1),
+                title: Some(probe.into()),
+                authors: vec![probe.into(), format!("George Eliot\n{probe}")],
+                publish_year: Some(1871),
+                ..Default::default()
+            };
+            let mut from_app = passage(1, probe, Some("3"), None);
+            from_app.origin_note = Some(probe.into());
+            let q = quotes(&book, &held(1, "eliot1871"), &[], &[from_app]);
+            let mut lines = q.markdown.lines();
+            let heading = lines.next().unwrap_or_default();
+            let title = heading.strip_prefix("# ").unwrap_or("# missing");
+            assert!(!begins_a_block(title), "{probe:?}: {heading:?}");
+            for line in lines {
+                let text = match line.strip_prefix('>') {
+                    Some(quoted) => quoted.strip_prefix(' ').unwrap_or(quoted),
+                    None => line,
+                };
+                assert!(!begins_a_block(text), "{probe:?}: {line:?}\n{}", q.markdown);
+            }
+            assert_eq!(q.markdown.lines().filter(|l| l.starts_with('#')).count(), 1);
+        }
+
+        // Nothing left once the controls are out is no passage.
+        let book = Book {
+            id: Some(1),
+            title: Some("Middlemarch".into()),
+            ..Default::default()
+        };
+        let mut bell = passage(1, "\u{7}", Some("3"), None);
+        bell.origin_note = Some("\u{7}\r\n\u{7}".into());
+        let q = quotes(&book, &held(1, "eliot1871"), &[], &[bell]);
+        assert_eq!(q.without_words, [1]);
+        assert!(!q.markdown.contains('>'), "{}", q.markdown);
+    }
+
+    /// Two held keys alike in their first 126 bytes are cut to one before `-2`; the second is
+    /// numbered past it, in an export of its group alone too.
+    #[test]
+    fn keys_cut_alike_before_their_number_are_still_two() {
+        let stem = "a".repeat(crate::citekey::MAX_LEN - 2);
+        let (one, two) = (format!("{stem}bc"), format!("{stem}de"));
+        let seeds = [
+            seed(1, Some(&one), "Eliot", 1871, "Middlemarch"),
+            seed(2, Some(&one), "Eliot", 1872, "Middlemarch"),
+            seed(3, Some(&two), "Eliot", 1873, "Middlemarch"),
+            seed(4, Some(&two), "Eliot", 1874, "Middlemarch"),
+        ];
+        let keys = assign_keys(&seeds, None);
+        let mut given: Vec<String> = keys.values().map(|k| k.key.to_lowercase()).collect();
+        given.sort();
+        given.dedup();
+        assert_eq!(given.len(), 4, "{given:?}");
+        for key in keys.values() {
+            assert_eq!(
+                crate::citekey::normalise(&key.key).as_deref(),
+                Some(key.key.as_str())
+            );
+        }
+        assert_eq!(keys[&2].key, format!("{stem}-2"));
+        assert_eq!(keys[&4].key, format!("{stem}-3"));
+        let alone = assign_keys(&seeds, Some(&[4]));
+        assert_eq!(alone.len(), 2);
+        assert_eq!(alone[&4].key, format!("{stem}-3"));
     }
 
     /// A key Pandoc would read only in part is written in braces; a year alone at the start of a
