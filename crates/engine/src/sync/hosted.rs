@@ -963,8 +963,11 @@ impl Engine {
     /// and the library stays paid for by the subscription they chose, until they undo it on the
     /// account page ([`HostedLinkAbandoned::was_confirmed`]). While sync is on, a link that
     /// holds no grant, or one the site revoked, is forgotten and the library kept; a link that
-    /// works is kept. [`SyncError::KeychainUnavailable`] when the keychain holding the stored
-    /// secrets cannot be asked to remove them: nothing was changed.
+    /// works is kept, and a remake under way ([`Engine::start_hosted_remake`]) comes to nothing:
+    /// its new library's credentials go while the site has not confirmed it, and once it has, a
+    /// create may have been sent, so they stay, for the same library the next time, and its grant
+    /// goes. [`SyncError::KeychainUnavailable`] when the keychain holding the stored secrets
+    /// cannot be asked to remove them: nothing was changed.
     pub async fn abandon_hosted_link(&self) -> Result<HostedLinkAbandoned> {
         let mut link = self.sync.link.lock().await;
         let _finishing = self.sync.finishing.lock().await;
@@ -974,6 +977,11 @@ impl Engine {
         let mut kept = None;
         let installed = self.sync_installed().await?;
         let mut revoked = false;
+        let remade = if installed {
+            self.abandon_remake().await?
+        } else {
+            None
+        };
         match self.identities().peek()? {
             Stored::Newer if !installed => return Err(SyncError::SchemaMismatch.into()),
             Stored::Found(header)
@@ -1015,16 +1023,43 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let was_confirmed = pending.as_ref().is_some_and(|l| l.granted.is_some())
-            || stored.as_ref().is_some_and(|(_, grant)| *grant);
+            || stored.as_ref().is_some_and(|(_, grant)| *grant)
+            || remade.is_some();
         let site = pending
             .map(|l| l.site)
             .or(stored.map(|(site, _)| site))
+            .or(remade)
             .or(kept);
         Ok(HostedLinkAbandoned {
             was_confirmed,
             account_page: site.as_ref().map(account_page),
             revoked,
         })
+    }
+
+    /// Drops what a hosted remake ([`Engine::start_hosted_remake`]) stored, so that nothing more
+    /// comes of it: credentials stored before the site confirmed the link go with their keychain
+    /// item, since a create needs a token only the confirmed link gives; once it was confirmed a
+    /// create may have been sent, so the credentials stay, for the same library id the next time,
+    /// and the grant goes. Answers the site of a remake that was confirmed.
+    async fn abandon_remake(&self) -> Result<Option<Origin>> {
+        let next = self.next_identities();
+        let mut stored = match next.read().await? {
+            Stored::Found(stored) if stored.purpose == Purpose::Create => stored,
+            _ => return Ok(None),
+        };
+        let Some(hosted) = stored.hosted.take() else {
+            return Ok(None);
+        };
+        if hosted.grant.is_some() {
+            next.write(&stored).await?;
+            Ok(Some(hosted.site))
+        } else {
+            if stored.registration == Registration::Pending {
+                next.remove().await?;
+            }
+            Ok(None)
+        }
     }
 
     fn revoked_mark(&self) -> Result<Option<RevokedMark>> {

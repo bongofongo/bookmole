@@ -277,7 +277,7 @@ impl Engine {
             credentials,
             purpose,
             registration: Registration::Pending,
-            hosted: granted.or(carried),
+            hosted: granted.clone(),
             format: 0,
         };
         if !stored_already {
@@ -295,6 +295,9 @@ impl Engine {
                 &identity.credentials,
             )
             .await?;
+        // Carried only once registered: unregistered credentials holding a site without a grant
+        // are a site remake's, which no create was sent for.
+        identity.hosted = granted.or(carried);
         next.write(&identity).await?;
         #[cfg(test)]
         if held.stop_move == Some(MoveStop::Registered) {
