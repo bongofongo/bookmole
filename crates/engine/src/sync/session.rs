@@ -220,6 +220,14 @@ pub enum SyncError {
          by another app or process; nothing was done"
     )]
     LibraryChanged,
+    /// A library this device made anew may exist, its create sent and its answer lost or its
+    /// move not made, and another move would drop the only credentials that reach it. Making it
+    /// anew again ([`crate::Engine::remake_sync_library`]) finishes it; leaving drops it.
+    #[error(
+        "a library this device made anew may exist on the server; make it anew again to finish \
+         it, or leave to drop it"
+    )]
+    RemakeUnfinished,
 }
 
 /// What a sync server may not offer, carried by [`SyncError::NotOffered`].
@@ -865,7 +873,7 @@ impl Engine {
         if !finishing_link {
             Box::pin(self.refuse_link_under_way()).await?;
         }
-        self.next_identities().remove().await?;
+        self.drop_next().await?;
         let (credentials, hosted) = match self.unfinished(&origin, Purpose::Create).await? {
             Some(stored) => stored,
             None => (Credentials::for_new_library().map_err(engine_error)?, None),
@@ -943,7 +951,7 @@ impl Engine {
             return Err(SyncError::AlreadyOn.into());
         }
         Box::pin(self.refuse_link_under_way()).await?;
-        self.next_identities().remove().await?;
+        self.drop_next().await?;
         let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
         let credentials = match self.unfinished(&origin, Purpose::Join).await? {
             Some((stored, _)) if stored.recovery_code() == fresh.recovery_code() => stored,
@@ -1119,7 +1127,7 @@ impl Engine {
         // The credentials a stopped move stored first, then the identity: a stop between the
         // identity and the uninstall leaves `NeedsCredentials`, which syncs nothing and which
         // leaving again finishes, never a secret on disk under a status of off.
-        self.next_identities().remove().await?;
+        self.drop_next().await?;
         self.identities().remove().await?;
         #[cfg(test)]
         if held.fail_uninstall {

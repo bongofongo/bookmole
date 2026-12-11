@@ -435,6 +435,10 @@ fn explain(e: EngineError) -> anyhow::Error {
         SyncError::LibraryChanged => {
             "`bookmole sync status` shows the library it syncs with now; nothing was changed"
         }
+        SyncError::RemakeUnfinished => {
+            "`bookmole sync remake <server>` finishes making it, and the other devices then follow \
+             it; `bookmole sync leave` drops it. nothing was changed"
+        }
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")

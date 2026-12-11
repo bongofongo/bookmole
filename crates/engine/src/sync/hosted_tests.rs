@@ -1333,10 +1333,9 @@ async fn a_hosted_library_is_made_anew_through_its_site_and_followed_by_linking_
     assert!(renew(&d, &h).await.unwrap().entitled);
 }
 
-/// Abandoning a hosted remake under way comes to nothing. Before the site confirmed it, its new
-/// library's credentials go with their keychain item; after, when a create may have been sent,
-/// they stay, so the next remake links the same library, and the grant goes, so no later poll
-/// makes it.
+/// Abandoning a hosted remake under way comes to nothing: its new library's credentials go with
+/// their keychain item, before the site confirmed it and after, while no create went out with
+/// them, and no later poll makes it.
 #[tokio::test]
 async fn an_abandoned_hosted_remake_comes_to_nothing() {
     use super::identity::NEXT_FILE_NAME;
@@ -1372,7 +1371,8 @@ async fn an_abandoned_hosted_remake_comes_to_nothing() {
         .unwrap();
     let remade = h.site.started().last().unwrap().0.clone();
     h.site.approve();
-    // The site confirms and the grant is stored; the server cannot be reached, so no create.
+    // The site confirms and the grant is stored; the server cannot be reached, so no create
+    // goes out.
     let got = loop {
         let unreachable = |_| Err::<TestServer, EngineError>(SyncError::Interrupted.into());
         match d.engine.poll_hosted_link_with(unreachable).await {
@@ -1384,7 +1384,8 @@ async fn an_abandoned_hosted_remake_comes_to_nothing() {
     let abandoned = d.engine.abandon_hosted_link().await.unwrap();
     assert!(abandoned.was_confirmed);
     assert!(abandoned.account_page.is_some());
-    assert!(next.exists());
+    assert!(!next.exists());
+    assert_eq!(keychain.names().len(), 1);
     assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
     assert_eq!(d.engine.library_here().unwrap(), old);
     assert_eq!(h.server.libraries().len(), 1);
@@ -1393,12 +1394,73 @@ async fn an_abandoned_hosted_remake_comes_to_nothing() {
         .start_hosted_remake("Study", None, &old)
         .await
         .unwrap();
-    assert_eq!(h.site.started().last().unwrap().0, remade);
+    let anew = h.site.started().last().unwrap().0.clone();
+    assert_ne!(anew, remade);
     h.site.approve();
     assert!(matches!(
         settle(&d, &h).await.unwrap(),
         HostedLink::Linked(_)
     ));
-    assert_eq!(d.engine.library_here().unwrap(), remade);
+    assert_eq!(d.engine.library_here().unwrap(), anew);
     assert_eq!(h.server.libraries().len(), 2);
+}
+
+/// Credentials a create went out with stay when a remake through the site is abandoned, since
+/// the library may exist: here a remake with a token from the service made it and lost its
+/// answer. The next remake through the site finds it.
+#[tokio::test]
+async fn an_abandoned_hosted_remake_keeps_credentials_a_create_went_out_with() {
+    use super::identity::NEXT_FILE_NAME;
+    use super::test_server::RefusalCode;
+    use fongo_sync_client::protocol::LibraryId;
+
+    let h = Hosting::new();
+    let server = super::http::Origin::parse(SERVER).unwrap();
+    let (d, keychain) = keyed().await;
+    add_book(&d, "Middlemarch").await;
+    linked(&d, &h).await;
+    let old = d.engine.library_here().unwrap();
+    h.server.refuse_library(Some((
+        LibraryId::from_hex(&old).unwrap(),
+        RefusalCode::LibraryDeleted,
+    )));
+    // The server's limits, then the create's own two requests: the create is made, its answer
+    // lost.
+    h.server.lose_answer_at(3);
+    let token = h.site.token();
+    super::move_tests::until_made(
+        d.engine
+            .remake_sync_library_via(server, "Study", &old, Some(&token), &h.server),
+        &h.server,
+        2,
+    )
+    .await;
+    let made = match d.engine.next_identities().peek().unwrap() {
+        super::identity::Stored::Found(header) => header.library.to_hex(),
+        _ => panic!("no credentials stored for the library made"),
+    };
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    assert_eq!(h.site.started().last().unwrap().0, made);
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!abandoned.was_confirmed);
+    assert!(d.root.join(NEXT_FILE_NAME).exists());
+    assert_eq!(keychain.names().len(), 2);
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    assert_eq!(h.site.started().last().unwrap().0, made);
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    assert_eq!(d.engine.library_here().unwrap(), made);
+    assert_eq!(h.server.libraries().len(), 2);
+    assert_eq!(keychain.names().len(), 1);
 }
