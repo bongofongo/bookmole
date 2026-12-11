@@ -399,6 +399,7 @@ fn a_helper_starts_with_none_of_the_programs_environment_in_the_temporary_folder
 #[cfg(target_os = "linux")]
 #[test]
 fn a_helper_reads_files_and_can_do_nothing_else() {
+    use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("probe");
     std::fs::create_dir(&dir).unwrap();
@@ -406,7 +407,16 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     std::fs::write(dir.join("port"), port.to_string()).unwrap();
-    let helper = helper(root.path(), Limits::default());
+    let keep = dir.join("keep");
+    std::fs::write(&keep, "Middlemarch").unwrap();
+    let kept = std::fs::metadata(&keep).unwrap();
+    let held = root.path().join("held");
+    std::fs::write(&held, "held open by the program").unwrap();
+    let r = root.path().to_path_buf();
+    let helper = TestHelper::new(
+        move || sandbox::command_holding(&r, &held),
+        Limits::default(),
+    );
     let (attempts, route) = helper.probe(&dir);
     assert_eq!(route, Route::Helper);
     let attempts = attempts.unwrap();
@@ -415,30 +425,34 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
         a.refused.clone()
     };
     let missing = helper.unsandboxed().unwrap_or_default();
-    let landlock = !missing.contains("landlock");
+    let landlock = !missing.split(", ").any(|m| m == "landlock");
     let seccomp = !missing.contains("seccomp");
     if !missing.is_empty() {
         eprintln!("SKIPPED: what this kernel's sandbox lacks: {missing}");
     }
-    // Read files, which the probe did to find the port, and start threads.
-    assert_eq!(refused("thread"), None, "{attempts:?}");
-    if landlock {
-        assert!(refused("write").is_some(), "{attempts:?}");
-        assert!(!dir.join("written").exists());
-    }
+    // It read the port's file; it holds nothing the program held open.
+    assert!(refused("inherit").is_some(), "{attempts:?}");
     if seccomp {
-        for act in ["socket", "connect", "exec"] {
-            let why = refused(act).unwrap_or_default();
-            assert!(
-                why.contains("Operation not permitted"),
-                "{act}: {attempts:?}"
-            );
+        for a in attempts.iter().filter(|a| a.act != "inherit") {
+            let why = a.refused.clone().unwrap_or_default();
+            assert!(why.contains("Operation not permitted"), "{attempts:?}");
         }
     }
     if landlock || seccomp {
-        assert!(refused("exec").is_some(), "{attempts:?}");
-        assert!(refused("connect").is_some(), "{attempts:?}");
+        for act in ["write", "remove", "rename", "exec", "connect"] {
+            assert!(refused(act).is_some(), "{act}: {attempts:?}");
+        }
     }
+    let root_user = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    if seccomp || !root_user {
+        assert!(refused("thread").is_some(), "{attempts:?}");
+    }
+    assert!(!dir.join("written").exists());
+    assert!(!dir.join("moved").exists());
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "Middlemarch");
+    let now = std::fs::metadata(&keep).unwrap();
+    assert_eq!(now.mode(), kept.mode());
+    assert_eq!(now.mtime(), kept.mtime());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

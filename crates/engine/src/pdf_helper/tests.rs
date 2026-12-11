@@ -786,7 +786,7 @@ fn a_helper_without_part_of_its_sandbox_reads_all_the_same_and_is_logged_once() 
         .collect();
     assert_eq!(
         said,
-        ["INFO message=the PDF helper reads without part of its sandbox missing=landlock, seccomp"],
+        ["WARN message=the PDF helper reads without part of its sandbox missing=landlock, seccomp"],
         "{lines:?}"
     );
     assert_eq!(helper.unsandboxed().as_deref(), Some("landlock, seccomp"));

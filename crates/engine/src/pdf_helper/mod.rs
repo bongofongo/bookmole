@@ -30,12 +30,14 @@
 //! A helper starts with none of the program's environment (on Windows, only `SystemRoot`), in the
 //! system's temporary folder, and is sent every path made absolute.
 //!
-//! On Linux a helper then gives up, before its first request, what it never needs: landlock
-//! leaves it reading files and nothing more, and a seccomp filter refuses it sockets, programs,
-//! new processes and tracing (`sandbox`). It says what of that the kernel could not hold it to,
-//! which the program logs once, and reads all the same. Elsewhere a helper is held only by its
-//! limits, and may do whatever its user may: macOS's `sandbox_init` and a Windows Job Object are
-//! still to come.
+//! A helper then gives up, before its first request, what it never needs (`sandbox`). On Linux
+//! Landlock leaves it reading files and nothing more, a seccomp filter refuses it sockets,
+//! programs, changes to files and their metadata, signals to other processes and changes to its
+//! own limits, and its process limit refuses it any process or thread more; on Linux the program
+//! sets its CPU limit before each file. It says what of that the kernel could not hold it to,
+//! which the program logs once (as a warning when a whole layer is missing), and reads all the
+//! same. Elsewhere a helper is held by its limits and no process more, and may otherwise do
+//! whatever its user may: macOS's `sandbox_init` and a Windows Job Object are still to come.
 //!
 //! A program has two helpers. Each [`Operation`] (an import of one file, a file identified) reads
 //! through one: the import helper for imports, folder imports and identifying in the background;
@@ -952,10 +954,17 @@ impl Helper {
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }
-        // Out of the terminal's process group, so an interrupt meant for the program does not
-        // end a reading and refuse its file.
+        // In a session of its own: out of the terminal's process group, so an interrupt meant for
+        // the program does not end a reading and refuse its file, and with no terminal to open.
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        // SAFETY: `setsid` is safe to call between fork and exec, and touches no memory.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::from)
+            });
+        }
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         let mut process = command.spawn().map_err(|_| "it could not be started")?;
@@ -1014,7 +1023,13 @@ impl Helper {
             && !shared.said_unsandboxed
         {
             shared.said_unsandboxed = true;
-            tracing::info!(missing = %m, "the PDF helper reads without part of its sandbox");
+            if m.split(", ")
+                .any(|part| part == "landlock" || part == "seccomp")
+            {
+                tracing::warn!(missing = %m, "the PDF helper reads without part of its sandbox");
+            } else {
+                tracing::info!(missing = %m, "the PDF helper reads without part of its sandbox");
+            }
         }
         shared.unsandboxed = missing;
         Ok(running)
@@ -1123,6 +1138,10 @@ impl Running {
         let Ok(line) = serde_json::to_vec(&request) else {
             return Asked::NotTaken;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(seconds) = limits.cpu_seconds {
+            give_cpu(self.process.id(), seconds);
+        }
         if self.send(line).is_err() {
             return Asked::NotTaken;
         }
@@ -1165,6 +1184,51 @@ impl Running {
         let _ = self.process.kill();
         let _ = self.process.wait();
         None
+    }
+}
+
+/// Linux: lets the helper's next file take `seconds` of CPU time more than its files before it
+/// took. Set here, since the helper's filter refuses it any change to its own limits. `pid` is a
+/// child not yet waited for, so it is the helper's still, ended or not.
+#[cfg(target_os = "linux")]
+fn give_cpu(pid: u32, seconds: u64) {
+    use nix::libc;
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    let mut clock: libc::clockid_t = 0;
+    let mut used = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // As `struct rlimit64`: the soft limit, then the hard.
+    let mut limit = [0u64; 2];
+    // SAFETY: each call writes only to what it is handed, which outlives it.
+    let read = unsafe {
+        libc::clock_getcpuclockid(pid, &raw mut clock) == 0
+            && libc::clock_gettime(clock, &raw mut used) == 0
+            && libc::syscall(
+                libc::SYS_prlimit64,
+                pid,
+                libc::RLIMIT_CPU,
+                std::ptr::null::<u64>(),
+                limit.as_mut_ptr(),
+            ) == 0
+    };
+    if !read {
+        return;
+    }
+    let used = u64::try_from(used.tv_sec).unwrap_or(0) + 1;
+    let given = [used.saturating_add(seconds).min(limit[1]), limit[1]];
+    // SAFETY: reads only `given`, which outlives the call.
+    unsafe {
+        libc::syscall(
+            libc::SYS_prlimit64,
+            pid,
+            libc::RLIMIT_CPU,
+            given.as_ptr(),
+            std::ptr::null_mut::<u64>(),
+        );
     }
 }
 

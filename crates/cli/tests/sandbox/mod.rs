@@ -42,6 +42,18 @@ pub fn command_of_script(root: &Path, script: &str) -> Command {
     sandboxed(root, cmd)
 }
 
+/// `bookmole` under `root` as [`command`] has it, started holding `file` open as its descriptor
+/// 7, not to be closed on exec, as a launcher may leave a program holding one.
+#[allow(dead_code)]
+pub fn command_holding(root: &Path, file: &Path) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("exec 7<\"$1\"; shift; exec \"$0\" \"$@\"")
+        .arg(BIN)
+        .arg(file);
+    sandboxed(root, cmd)
+}
+
 fn sandboxed(root: &Path, mut cmd: Command) -> Command {
     let home = root.join("home");
     for dir in [&home, &root.join("config"), &root.join("data")] {
