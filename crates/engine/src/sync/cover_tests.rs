@@ -783,14 +783,14 @@ async fn adding_a_book_again_by_isbn_keeps_its_cover_and_only_fetch_cover_replac
     let chosen = png(1);
     set_cover(&d, &chosen).await;
 
-    // What adding by ISBN and adding a search result do: download the cover, then save.
-    let mut found = book.clone();
-    let downloaded = d.engine.download_cover(&mut found).await.unwrap();
-    assert_eq!(downloaded, None, "the reader's cover is kept");
-    d.engine
-        .save_search_result_unrecorded(&found, &[])
+    // What adding by ISBN and adding a search result do: save, then download the cover.
+    let mut saved = d
+        .engine
+        .save_search_result_unrecorded(&book, &[])
         .await
         .unwrap();
+    let downloaded = d.engine.download_cover(&mut saved).await.unwrap();
+    assert_eq!(downloaded, None, "the reader's cover is kept");
     assert_eq!(shown(&d).await, Some(chosen));
     assert!(shown_cover(&d).await.is_some());
 

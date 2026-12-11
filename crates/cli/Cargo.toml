@@ -32,6 +32,8 @@ tempfile = "3"
 # two processes of the binary to sync through. A dev-dependency, so nothing that ships has it.
 bookmole = { path = "../engine", features = ["internals"] }
 serde_json.workspace = true
+# A provider the tests script, as the engine's `MetadataProvider` is an `async_trait`.
+async-trait.workspace = true
 
 [lints]
 workspace = true

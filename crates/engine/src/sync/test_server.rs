@@ -443,6 +443,45 @@ impl HttpServer {
     }
 }
 
+/// A small PNG answered to every request on a loopback port, and a URL for it that names a host
+/// of its own: an engine reaches it once [`crate::Engine::fetch_covers_from_loopback`] is called.
+/// For tests of a frontend saving a book with its cover. Dropping the server stops it.
+pub fn serve_cover() -> std::io::Result<(HttpServer, String)> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_fn(6, 9, |x, y| {
+        image::Rgb([
+            90,
+            u8::try_from(x * 40).unwrap_or(0),
+            u8::try_from(y * 25).unwrap_or(0),
+        ])
+    })
+    .write_to(&mut png, image::ImageFormat::Png)
+    .map_err(std::io::Error::other)?;
+    let png = Arc::new(png.into_inner());
+    let server = serve_with(Arc::new(move |mut stream: TcpStream| {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n",
+            png.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&png);
+    }))?;
+    let url = format!(
+        "http://covers.example.test:{}/cover.png",
+        server.addr.port()
+    );
+    Ok((server, url))
+}
+
 impl Drop for HttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);

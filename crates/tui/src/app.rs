@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bookmole::{
     Book, BookQuery, BookSort, CalibreRowState, DeviceBook, DeviceState, Diagnostic, Engine,
-    EngineError, FlashcardRow, Highlight, MatchCandidate, MountEvent, MountWatcher, NewNoteInput,
-    NoteKind, NoteRecord, NoteScope, RankedResult, ReadNumbering, Reading, SearchRequest,
-    VaultEvent, VaultWatcher,
+    EngineError, FieldClaim, FlashcardRow, Highlight, MatchCandidate, MountEvent, MountWatcher,
+    NewNoteInput, NoteKind, NoteRecord, NoteScope, RankedResult, ReadNumbering, Reading,
+    SearchRequest, VaultEvent, VaultWatcher,
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
 use futures::StreamExt;
@@ -3215,7 +3215,7 @@ impl App {
     }
 
     async fn add_search_result(&mut self) -> Result<()> {
-        let Some((mut book, claims)) = self
+        let Some((book, claims)) = self
             .search_state
             .selected()
             .and_then(|i| self.search_results.get(i))
@@ -3223,14 +3223,8 @@ impl App {
         else {
             return Ok(());
         };
-        if book.cover_url.is_some() {
-            self.engine.download_cover(&mut book).await.ok();
-        }
-        let saved = self
-            .engine
-            .save_search_result_unrecorded(&book, &claims)
-            .await?;
-        self.status = Some(format!("saved {}", saved.display_title()));
+        let (saved, cover) = self.save_with_cover(&book, &claims).await?;
+        self.status = Some(added_status("saved", &saved, cover));
         self.refresh_library().await?;
         Ok(())
     }
@@ -3243,21 +3237,34 @@ impl App {
             .map(|o| o.results.into_iter().next());
         match found {
             Ok(Some(found)) => {
-                let mut book = found.book;
-                if book.cover_url.is_some() {
-                    self.engine.download_cover(&mut book).await.ok();
-                }
-                let saved = self
-                    .engine
-                    .save_search_result_unrecorded(&book, &found.claims)
-                    .await?;
-                self.status = Some(format!("added {}", saved.display_title()));
+                let (saved, cover) = self.save_with_cover(&found.book, &found.claims).await?;
+                self.status = Some(added_status("added", &saved, cover));
                 self.refresh_library().await?;
             }
             Ok(None) => self.status = Some(format!("no edition found for ISBN {isbn}")),
             Err(e) => self.status = Some(format!("lookup failed: {e}")),
         }
         Ok(())
+    }
+
+    /// Saves a found book, then downloads its cover, answering why the cover failed if it did.
+    /// Not the other way round: a download for a book with no id adds it by its ISBN, and the save
+    /// would then find it there and record no copy.
+    async fn save_with_cover(
+        &self,
+        book: &Book,
+        claims: &[FieldClaim],
+    ) -> Result<(Book, Option<EngineError>)> {
+        let saved = self
+            .engine
+            .save_search_result_unrecorded(book, claims)
+            .await?;
+        let cover = if book.cover_url.is_some() {
+            self.engine.download_cover(&mut saved.clone()).await.err()
+        } else {
+            None
+        };
+        Ok((saved, cover))
     }
 
     async fn import_ko(&mut self, path: String) -> Result<()> {
@@ -3313,6 +3320,14 @@ fn note_input(
         kind: NoteKind::Note,
         title: None,
         body,
+    }
+}
+
+fn added_status(verb: &str, saved: &Book, cover: Option<EngineError>) -> String {
+    let title = saved.display_title();
+    match cover {
+        None => format!("{verb} {title}"),
+        Some(e) => format!("{verb} {title}, but its cover didn't download: {e}"),
     }
 }
 
@@ -7316,5 +7331,68 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_search_result_added_with_its_cover_is_in_the_library() {
+        let (_covers, cover_url) = bookmole::test_server::serve_cover().unwrap();
+        let app = add_middlemarch_with_cover(cover_url).await;
+
+        let storage = app.engine.storage();
+        let book = storage
+            .find_book_by_isbn("9780141439549")
+            .await
+            .unwrap()
+            .expect("saved");
+        assert!(book.cover_path.is_some(), "the cover came: {book:?}");
+        assert!(storage.in_library(book.id.unwrap()).await.unwrap());
+        assert_eq!(app.status.as_deref(), Some("saved Middlemarch"));
+    }
+
+    #[tokio::test]
+    async fn a_search_result_whose_cover_fails_is_saved_and_says_so() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let app =
+            add_middlemarch_with_cover(format!("http://covers.example.test:{closed}/cover.png"))
+                .await;
+
+        let storage = app.engine.storage();
+        let book = storage
+            .find_book_by_isbn("9780141439549")
+            .await
+            .unwrap()
+            .expect("saved");
+        assert!(book.cover_path.is_none(), "no cover came: {book:?}");
+        assert!(storage.in_library(book.id.unwrap()).await.unwrap());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(
+            status.starts_with("saved Middlemarch, but its cover didn't download: "),
+            "{status}"
+        );
+    }
+
+    async fn add_middlemarch_with_cover(cover_url: String) -> TestApp {
+        let mut app = test_app().await;
+        app.engine.fetch_covers_from_loopback();
+        app.search_results = vec![RankedResult {
+            book: Book {
+                title: Some("Middlemarch".into()),
+                authors: vec!["George Eliot".into()],
+                isbn_13: Some("9780141439549".into()),
+                cover_url: Some(cover_url),
+                ..Book::default()
+            },
+            sources: Vec::new(),
+            score: 1.0,
+            shelf_id: None,
+            claims: Vec::new(),
+        }];
+        app.search_state.select(Some(0));
+        app.add_search_result().await.unwrap();
+        app
     }
 }
