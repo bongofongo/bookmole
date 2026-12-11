@@ -706,10 +706,10 @@ impl Engine {
 
     /// How many keychain items holding sync secrets this device no longer uses are left over,
     /// because the keychain refused to remove them when the device left a library or moved from
-    /// one. Each sync, move, create, join and leave tries again, as does opening the library.
-    /// Reads no secret.
+    /// one, or took them too late to be used. Each sync, move, create, join and leave tries
+    /// again, as does opening the library. Reads no secret.
     pub fn sync_keychain_items_left(&self) -> Result<usize> {
-        Ok(self.identities().left()?.len())
+        self.identities().left_to_remove()
     }
 
     fn in_memory(&self) -> bool {
@@ -1160,6 +1160,7 @@ impl Engine {
         // leaving again finishes, never a secret on disk under a status of off.
         self.drop_next().await?;
         self.identities().remove().await?;
+        self.remove_keychain_left().await;
         #[cfg(test)]
         if held.fail_uninstall {
             return Err(SyncError::Interrupted.into());

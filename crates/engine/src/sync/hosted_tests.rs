@@ -844,6 +844,14 @@ async fn stage(d: &Device) -> Option<HostedLinkStage> {
     hosted_stage(d.engine.hosted_link_status().await.unwrap())
 }
 
+async fn remake_waiting(d: &Device) -> bool {
+    d.engine
+        .hosted_link_status()
+        .await
+        .unwrap()
+        .is_some_and(|l| l.remake_waiting)
+}
+
 /// The reader confirms on the site and the app stops before its next poll. The polling secret
 /// was in memory only, so after a restart the grant cannot be collected: the status says the
 /// link is unfinished, at which site, and polling says there is nothing to carry on. Starting
@@ -1510,6 +1518,7 @@ async fn a_hosted_remake_is_finished_only_by_its_own_link() {
             assert_eq!(h.server.libraries().len(), 1, "{later}");
             assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed), "{later}");
             assert!(!d.engine.hosted_grant_waiting().await, "{later}");
+            assert!(!remake_waiting(&d).await, "{later}: its link carries it on");
         }
         if later == "a retry" {
             assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
@@ -1521,6 +1530,8 @@ async fn a_hosted_remake_is_finished_only_by_its_own_link() {
         let d = if later == "a restart" {
             let d = super::engine_tests::reopen(d).await;
             *d.engine.sync.keychain.write().unwrap() = Some(keychain.clone());
+            assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+            assert!(remake_waiting(&d).await, "the restart forgot the link");
             assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
             assert_eq!(d.engine.library_here().unwrap(), old);
             assert_eq!(h.server.libraries().len(), 1);
@@ -1536,6 +1547,7 @@ async fn a_hosted_remake_is_finished_only_by_its_own_link() {
             "{later}"
         );
         assert!(!d.root.join(NEXT_FILE_NAME).exists(), "{later}");
+        assert!(!remake_waiting(&d).await, "{later}");
         assert_eq!(keychain.names().len(), 1, "{later}");
         if later == "a plain link" || later == "unconfirmed, then a plain link" {
             start(&d, &h).await.unwrap();

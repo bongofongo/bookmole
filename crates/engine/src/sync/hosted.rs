@@ -90,6 +90,11 @@ pub struct HostedLinkStatus {
     /// Where the link stands; `None` when the system keychain holding the grant could not be
     /// read just now, so whether the reader confirmed it is not known: ask again.
     pub stage: Option<HostedLinkStage>,
+    /// A remake through the site ([`Engine::start_hosted_remake`]) was started here and nothing
+    /// carries it on: its link expired, or a restart forgot it, confirmed or not. Starting it
+    /// again asks the reader to confirm it again, and makes the same library;
+    /// [`Engine::abandon_hosted_link`] drops it.
+    pub remake_waiting: bool,
 }
 
 /// Where this device's link to a hosted site stands.
@@ -916,12 +921,13 @@ impl Engine {
             Stored::Found(header) => header,
             _ => return Ok(None),
         };
-        let status = |site: &Origin, server: &Origin, stage| {
+        let status = |site: &Origin, server: &Origin, stage, remake_waiting| {
             Some(HostedLinkStatus {
                 site: site.as_str().to_owned(),
                 server: server.as_str().to_owned(),
                 account_page: account_page(site),
                 stage,
+                remake_waiting,
             })
         };
         let waiting = |shown: &LinkShown| HostedLinkStage::Waiting {
@@ -950,14 +956,14 @@ impl Engine {
                 .map(|shown| (shown.clone(), waiting(shown))),
         };
         // A link for a library this one moves to shows as this library's.
-        let moving_to = match self.next_identities().peek() {
-            Ok(Stored::Found(next)) => Some(next.library),
-            _ => None,
+        let (moving_to, remaking) = match self.next_identities().peek() {
+            Ok(Stored::Found(next)) => (Some(next.library), next.hosted.is_some()),
+            _ => (None, false),
         };
         if let Some((shown, stage)) = pending.filter(|(shown, _)| {
             shown.library == header.library || Some(shown.library) == moving_to
         }) {
-            return Ok(status(&shown.site, &shown.server, Some(stage)));
+            return Ok(status(&shown.site, &shown.server, Some(stage), false));
         }
         let Some((site, server)) = header.hosted.as_ref().filter(|(_, s)| *s == header.origin)
         else {
@@ -976,7 +982,7 @@ impl Engine {
                 (false, _) => HostedLinkStage::Unfinished,
             })
         };
-        Ok(status(site, server, stage))
+        Ok(status(site, server, stage, remaking))
     }
 
     /// The name this device gave the site when its link was started, for a status shown while

@@ -404,6 +404,85 @@ fn remake_and_follow_move_both_devices_from_a_deleted_library_doubling_nothing()
     }
 }
 
+/// Two remakes at once, `sync remake` or `sync link --remake`, the first held at its question to
+/// the server while the second makes the library anew: the first finds the library changed and
+/// makes none.
+#[test]
+fn two_remakes_at_once_make_one_library() {
+    for hosted in [false, true] {
+        let site = TestSite::default();
+        site.pace(1, 600);
+        site.approve_after(1);
+        let site_served = site.serve().unwrap();
+        let server = TestServer::default();
+        if hosted {
+            server.require_entitlement(&site.token());
+        }
+        let http = server.serve().unwrap();
+        let url = http.url();
+        let a = Device::new();
+        a.add("Middlemarch", "9780141439549");
+        let site_url = site_served.url();
+        let remake: &[&str] = if hosted {
+            &["sync", "link", "--remake"]
+        } else {
+            &["sync", "remake", &url, "--label", "Study"]
+        };
+        if hosted {
+            the_code(&a.run(&[
+                "sync", "link", "--label", "Study", "--site", &site_url, "--server", &url,
+            ]));
+        } else {
+            the_code(&a.run(&["sync", "create", &url, "--label", "Study"]));
+        }
+        server.refuse_library(Some((server.libraries()[0], RefusalCode::LibraryDeleted)));
+        let arrived = server.arrived();
+        server.hold_on("devices");
+        let first = a
+            .command(remake)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        while server.arrived() == arrived {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let second = a.try_run(remake);
+        assert!(second.ok, "hosted={hosted}: {}", second.text());
+        server.release();
+        let first = out(first.wait_with_output().unwrap());
+        assert!(!first.ok, "hosted={hosted}: {}", first.text());
+        assert!(
+            first
+                .stderr
+                .contains("another library than the one asked about"),
+            "hosted={hosted}: {}",
+            first.text()
+        );
+        assert_eq!(server.libraries().len(), 2, "hosted={hosted}");
+    }
+}
+
+/// On a lapsed library, `sync remake` says to renew it, not that the server could not be asked.
+#[test]
+fn a_remake_of_a_lapsed_library_says_to_renew_it() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let a = Device::new();
+    the_code(&a.run(&["sync", "create", &url, "--label", "Study"]));
+    server.refuse_library(Some((server.libraries()[0], RefusalCode::LibraryLapsed)));
+    let refused = a.try_run(&["sync", "remake", &url, "--label", "Study"]);
+    assert!(!refused.ok);
+    assert!(refused.stderr.contains("sync renew"), "{}", refused.text());
+    assert!(
+        !refused.stderr.contains("could not ask"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(server.libraries().len(), 1);
+}
+
 /// A book's file goes up with `sync now` and comes down on another computer only when asked for.
 #[test]
 fn a_book_file_goes_up_with_a_sync_and_comes_down_only_when_asked() {
