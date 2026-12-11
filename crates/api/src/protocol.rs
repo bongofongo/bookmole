@@ -1296,9 +1296,9 @@ pub enum Request {
     /// the credentials the link stored (the next link is for a new library id). Tells the site
     /// nothing: a link the reader confirmed is undone on the account page the answer names.
     /// While sync is on, the library and its earlier link are kept, and a `StartHostedRemake`
-    /// under way comes to nothing: its new library is forgotten until the site confirmed it, and
-    /// after that, when a create may have been sent, its id is kept for the next remake and its
-    /// grant forgotten. Answered with `HostedLinkAbandoned`.
+    /// under way comes to nothing: its new library is forgotten unless a create went out for it,
+    /// which keeps its id for the next remake and forgets its grant. Answered with
+    /// `HostedLinkAbandoned`.
     AbandonHostedLink,
     /// The name this device gave when its hosted link was started, to show beside the link while
     /// sync is off (once it is on, the sync status has the device's label). `null` when this

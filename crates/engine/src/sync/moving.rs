@@ -44,6 +44,13 @@ pub(crate) enum MoveStop {
     Moved,
 }
 
+/// Beside the next identity: the library and device of the credentials a create went out with.
+const CREATE_SENT_FILE_NAME: &str = "sync-identity-next-created";
+
+fn sent_mark(library: LibraryId, device: fongo_sync_client::protocol::DeviceId) -> String {
+    format!("{} {}", library.to_hex(), device.to_hex())
+}
+
 /// What a move joins: a library it makes, with the entitlement token a server that requires one
 /// takes, or one another device made.
 pub(super) enum Joining<'a> {
@@ -182,6 +189,52 @@ impl Engine {
         next
     }
 
+    /// Whether a create went out with the stored next credentials, as the mark written before it
+    /// says: the library may exist, so they are not dropped for another move. Reads no secret.
+    pub(super) fn next_create_sent(&self) -> Result<bool> {
+        let Stored::Found(header) = self.next_identities().peek()? else {
+            return Ok(false);
+        };
+        match std::fs::read_to_string(self.data_dir().join(CREATE_SENT_FILE_NAME)) {
+            Ok(mark) => Ok(mark.trim_end() == sent_mark(header.library, header.device)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Marks, durably and before the create, that one goes out with `identity`'s credentials.
+    fn mark_create_sent(&self, identity: &Identity) -> Result<()> {
+        use std::io::Write;
+        let dir = self.data_dir();
+        let mark = sent_mark(
+            identity.credentials.library_id(),
+            identity.credentials.device_id(),
+        );
+        let mut file = tempfile::Builder::new()
+            .prefix(".sync-identity-next-created.")
+            .tempfile_in(dir)?;
+        writeln!(file, "{mark}")?;
+        file.as_file().sync_all()?;
+        file.persist(dir.join(CREATE_SENT_FILE_NAME))
+            .map_err(|e| e.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn forget_create_sent(&self) -> Result<()> {
+        match std::fs::remove_file(self.data_dir().join(CREATE_SENT_FILE_NAME)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Drops the stored next credentials with their keychain item, then the mark of a create.
+    pub(super) async fn drop_next(&self) -> Result<()> {
+        self.next_identities().remove().await?;
+        self.forget_create_sent()
+    }
+
     /// The move itself, under the held and files locks and the sync lock; the caller holds the
     /// link's lock.
     pub(super) async fn move_via<T: Transport>(
@@ -277,27 +330,24 @@ impl Engine {
             credentials,
             purpose,
             registration: Registration::Pending,
-            hosted: granted.clone(),
+            hosted: granted.or(carried),
             format: 0,
         };
         if !stored_already {
-            // Credentials stored for another move go, with their keychain item.
-            next.remove().await?;
+            // Credentials a create went out with stay while the library it made may exist.
+            if self.next_create_sent()? {
+                return Err(SyncError::RemakeUnfinished.into());
+            }
+            self.drop_next().await?;
         }
         next.write(&identity).await?;
+        if purpose == Purpose::Create {
+            self.mark_create_sent(&identity)?;
+        }
         let registered = register(transport, &identity, entitlement).await;
         identity.registration = self
-            .registration_in(
-                &next,
-                registered,
-                entitlement,
-                transport,
-                &identity.credentials,
-            )
+            .registration_in(registered, entitlement, transport, &identity.credentials)
             .await?;
-        // Carried only once registered: unregistered credentials holding a site without a grant
-        // are a site remake's, which no create was sent for.
-        identity.hosted = granted.or(carried);
         next.write(&identity).await?;
         #[cfg(test)]
         if held.stop_move == Some(MoveStop::Registered) {
@@ -366,6 +416,7 @@ impl Engine {
     /// committed, and starts its schedule afresh.
     async fn switch_to_next(&self, identity: &Identity) -> Result<()> {
         self.identities().switch_to(&self.next_identities()).await?;
+        self.forget_create_sent()?;
         self.schedule_anew();
         self.clear_problem(|_| true);
         self.name_this_device(identity).await;
@@ -391,14 +442,13 @@ impl Engine {
     }
 
     /// What a registration's answer says of the device, as [`Engine::registration`] does. The
-    /// credentials kept in `store` go where the server will never take them: the device was
+    /// stored next credentials go where the server will never take them: the device was
     /// removed, the library is gone or deleted, or its devices do not list this one. The next
     /// move then makes new ones. A lapsed library keeps them, since it may be the one a create
     /// whose answer was lost made, and renewing restores it. A refusal for want of an
     /// entitlement reads as create reads it.
     async fn registration_in<T: Transport>(
         &self,
-        store: &Identities,
         answer: std::result::Result<Registered, ClientError>,
         entitlement: Option<&str>,
         transport: &T,
@@ -438,15 +488,15 @@ impl Engine {
         if let Err(ClientError::Server { code, .. }) = &answer {
             match code {
                 ErrorCode::DeviceRemoved => {
-                    store.remove().await?;
+                    self.drop_next().await?;
                     return Err(SyncError::RemovedBeforeRegistering.into());
                 }
                 ErrorCode::LibraryNotFound
                 | ErrorCode::LibraryDeleted
                 | ErrorCode::UnknownDevice => {
-                    store.remove().await?;
+                    self.drop_next().await?;
                 }
-                _ if unlisted => store.remove().await?,
+                _ if unlisted => self.drop_next().await?,
                 _ => {}
             }
         }

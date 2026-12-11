@@ -67,6 +67,24 @@ async fn follow(d: &Device, server: &TestServer, code: &RecoveryCode) {
     followed(d, server, code.as_str()).await.unwrap();
 }
 
+/// Drives `asked` until the server holds `libraries` libraries, then drops it: the create was
+/// carried out, and its answer, lost, never comes.
+pub(super) async fn until_made<T: std::fmt::Debug>(
+    asked: impl std::future::Future<Output = T>,
+    server: &TestServer,
+    libraries: usize,
+) {
+    let made = async {
+        while server.libraries().len() < libraries {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        got = asked => panic!("ended before the create was carried out: {got:?}"),
+        () = made => {}
+    }
+}
+
 async fn stopped_at(d: &Device, server: &TestServer, stop: MoveStop) {
     d.engine.sync.held.lock().await.stop_move = Some(stop);
     let stopped = remade(d, server).await;
@@ -570,17 +588,23 @@ async fn a_stored_library_found_lapsed_keeps_its_credentials() {
     assert_eq!(rows(&b, TITLES).await, ["Middlemarch"]);
 }
 
-/// Credentials a stopped move stored, and that a later move does not take up, go with their
-/// keychain item; so do those leaving drops.
+/// Credentials a stopped move stored that no create went out with go, with their keychain
+/// item, when a later move does not take them up; another move is refused while a create went
+/// out with them, since the library it made may exist; leaving drops them all.
 #[tokio::test]
 async fn credentials_no_move_takes_up_leave_no_keychain_item() {
     let server = TestServer::default();
     let (a, b, keychain) = keyed_pair(&server).await;
     delete_library(&server, &a);
-    stopped_at(&a, &server, MoveStop::Registered).await;
-    assert_eq!(keychain.names().len(), 2);
     let code = remake(&b, &server).await;
-    follow(&a, &server, &code).await;
+    a.engine.sync.held.lock().await.stop_move = Some(MoveStop::Registered);
+    refused_with(
+        &followed(&a, &server, code.as_str()).await,
+        &SyncError::Interrupted,
+    );
+    a.engine.sync.held.lock().await.stop_move = None;
+    assert_eq!(keychain.names().len(), 2);
+    remake(&a, &server).await;
     let names = keychain.names();
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].starts_with(&library(&a).to_hex()), "{names:?}");
@@ -588,12 +612,45 @@ async fn credentials_no_move_takes_up_leave_no_keychain_item() {
     delete_library(&server, &a);
     stopped_at(&a, &server, MoveStop::Registered).await;
     assert_eq!(keychain.names().len(), 2);
+    refused_with(
+        &followed(&a, &server, code.as_str()).await,
+        &SyncError::RemakeUnfinished,
+    );
+    assert_eq!(keychain.names().len(), 2);
     a.engine.leave_sync_library().await.unwrap();
     assert_eq!(keychain.names(), Vec::<String>::new());
 }
 
-/// A keychain that cannot be asked while a move is finished reads as one that cannot be asked,
-/// which passes, and the next sync finishes the move.
+/// A library this device made anew whose answer was lost stays reachable: another move is
+/// refused until making it anew again finds it, and the device then moves on to the library
+/// the others moved to, keeping one copy of each row.
+#[tokio::test]
+async fn a_remake_whose_answer_was_lost_is_found_by_the_next_remake() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    delete_library(&server, &a);
+    let code = remake(&b, &server).await;
+    // The server's limits, then the create's own two requests: the create is made, its answer
+    // lost.
+    server.lose_answer_at(3);
+    until_made(remade(&a, &server), &server, 3).await;
+    let made = next_library(&a).await;
+    refused_with(
+        &followed(&a, &server, code.as_str()).await,
+        &SyncError::RemakeUnfinished,
+    );
+
+    remake(&a, &server).await;
+    assert_eq!(library(&a), made);
+    assert_eq!(server.libraries().len(), 3);
+    follow(&a, &server, &code).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(rows(d, TITLES).await, ["Middlemarch"]);
+        assert_eq!(rows(d, PASSAGES).await, ["Middlemarch"]);
+    }
+}
+
 #[tokio::test]
 async fn a_move_finished_while_the_keychain_cannot_be_asked_is_finished_later() {
     let server = TestServer::default();

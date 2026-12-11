@@ -201,6 +201,11 @@ pub enum ErrorCode {
     /// another app or process moved, joined or left it meanwhile. Nothing was done; show
     /// `SyncStatus` again before offering the move.
     SyncLibraryChanged,
+    /// `RemakeSyncLibrary`, `FollowSyncLibrary` or `StartHostedRemake` would drop the only
+    /// credentials of a library this device made anew, whose create went out and whose answer was
+    /// lost or whose move was not made. `RemakeSyncLibrary` (or `StartHostedRemake`) again
+    /// finishes it; `LeaveSyncLibrary` drops it.
+    SyncRemakeUnfinished,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -384,6 +389,7 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::SiteNeeded => ErrorCode::HostedSiteNeeded,
         SyncError::MoveUnfinished => ErrorCode::SyncMoveUnfinished,
         SyncError::LibraryChanged => ErrorCode::SyncLibraryChanged,
+        SyncError::RemakeUnfinished => ErrorCode::SyncRemakeUnfinished,
         _ => ErrorCode::Internal,
     }
 }
@@ -664,6 +670,7 @@ mod tests {
             (SyncError::DeviceLimit, "sync_device_limit"),
             (SyncError::MoveUnfinished, "sync_move_unfinished"),
             (SyncError::LibraryChanged, "sync_library_changed"),
+            (SyncError::RemakeUnfinished, "sync_remake_unfinished"),
             (
                 SyncError::NotOffered(bookmole::SyncFeature::DeviceRemoval),
                 "sync_not_offered",
