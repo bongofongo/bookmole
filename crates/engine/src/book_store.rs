@@ -64,7 +64,9 @@ pub(crate) const FETCH_SUFFIX: &str = ".fetch";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreState {
     Ready,
-    /// The default folder, not made or not set up yet; the first file added does both.
+    /// The default folder, not made or not set up yet; the first file added does both. Once the
+    /// library has a store, its default folder gone is [`StoreState::Missing`], made again only
+    /// when the reader takes it back.
     NotCreated,
     /// Nothing is at the path: moved, deleted, or on a drive that is not mounted.
     Missing,
@@ -355,7 +357,7 @@ pub(crate) fn state_of(root: &Path, is_default: bool, store_id: Option<&str>) ->
     let meta = match std::fs::metadata(root) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return if is_default && root.parent().is_some_and(Path::is_dir) {
+            return if is_default && store_id.is_none() && root.parent().is_some_and(Path::is_dir) {
                 StoreState::NotCreated
             } else {
                 StoreState::Missing
@@ -1860,6 +1862,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let books = tmp.path().join("books");
         assert_eq!(state_of(&books, true, None), StoreState::NotCreated);
+        assert_eq!(
+            state_of(&books, true, Some(ID)),
+            StoreState::Missing,
+            "a default folder the library made and lost is away, not to be made again"
+        );
         assert_eq!(state_of(&books, false, Some(ID)), StoreState::Missing);
         assert_eq!(
             state_of(&tmp.path().join("no/such/drive"), true, None),
