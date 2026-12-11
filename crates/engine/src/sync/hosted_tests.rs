@@ -1332,3 +1332,73 @@ async fn a_hosted_library_is_made_anew_through_its_site_and_followed_by_linking_
     assert!(renew(&e, &h).await.unwrap().entitled);
     assert!(renew(&d, &h).await.unwrap().entitled);
 }
+
+/// Abandoning a hosted remake under way comes to nothing. Before the site confirmed it, its new
+/// library's credentials go with their keychain item; after, when a create may have been sent,
+/// they stay, so the next remake links the same library, and the grant goes, so no later poll
+/// makes it.
+#[tokio::test]
+async fn an_abandoned_hosted_remake_comes_to_nothing() {
+    use super::identity::NEXT_FILE_NAME;
+    use super::test_server::RefusalCode;
+    use fongo_sync_client::protocol::LibraryId;
+
+    let h = Hosting::new();
+    let (d, keychain) = keyed().await;
+    add_book(&d, "Middlemarch").await;
+    linked(&d, &h).await;
+    let old = d.engine.library_here().unwrap();
+    h.server.refuse_library(Some((
+        LibraryId::from_hex(&old).unwrap(),
+        RefusalCode::LibraryDeleted,
+    )));
+    let next = d.root.join(NEXT_FILE_NAME);
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    assert!(next.exists());
+    assert_eq!(keychain.names().len(), 2);
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(!abandoned.was_confirmed);
+    assert!(!next.exists());
+    assert_eq!(keychain.names().len(), 1);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    let remade = h.site.started().last().unwrap().0.clone();
+    h.site.approve();
+    // The site confirms and the grant is stored; the server cannot be reached, so no create.
+    let got = loop {
+        let unreachable = |_| Err::<TestServer, EngineError>(SyncError::Interrupted.into());
+        match d.engine.poll_hosted_link_with(unreachable).await {
+            Ok(HostedLink::Pending) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(sync_error(got), SyncError::Interrupted);
+    let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+    assert!(abandoned.was_confirmed);
+    assert!(abandoned.account_page.is_some());
+    assert!(next.exists());
+    assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+    assert_eq!(d.engine.library_here().unwrap(), old);
+    assert_eq!(h.server.libraries().len(), 1);
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    assert_eq!(h.site.started().last().unwrap().0, remade);
+    h.site.approve();
+    assert!(matches!(
+        settle(&d, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    assert_eq!(d.engine.library_here().unwrap(), remade);
+    assert_eq!(h.server.libraries().len(), 2);
+}
