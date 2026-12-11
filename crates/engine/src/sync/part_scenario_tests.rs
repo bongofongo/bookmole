@@ -949,6 +949,8 @@ async fn a_tie_arriving_before_its_whole_or_twice_or_reversed_settles_as_sent() 
     let (a, b, c) = (dev().await, dev().await, dev().await);
     item(&a.1, "Chapter").await;
     mesh(&[&a, &b, &c]).await;
+    // An item `c` makes before the whole arrives, so the whole's local id there is not `a`'s.
+    item(&c.1, "Prelude").await;
     item(&a.1, "Volume").await;
     tie(
         &a,
@@ -1121,7 +1123,8 @@ async fn a_removal_and_an_edit_made_apart_agree_and_a_tie_said_again_starts_afre
         give(&c, &ca).await;
         give(&c, &cb).await;
         mesh(&[&a, &b, &c]).await;
-        same(&[&a, &b, &c]).await;
+        let rows = same(&[&a, &b, &c]).await;
+        assert!(rows.is_empty(), "remove last {remove_last}: {rows:?}");
         tie(&c, "Chapter", "Volume", Some(7), None, Source::User).await;
         mesh(&[&a, &b, &c]).await;
         let rows = same(&[&a, &b, &c]).await;
@@ -1865,5 +1868,117 @@ async fn a_tie_between_two_items_each_folded_many_times_arrives_and_takes_edits(
         let rows = same(&[&a, &b]).await;
         assert_eq!(rows.len(), 1, "{parts}x{wholes}");
         assert_eq!(rows[0].3, Some(9));
+    }
+}
+
+/// Two items each tied to a third by one source and folded together keep the row of the item
+/// that stays, as a part and as a whole: on the folding device, then everywhere. Which book row
+/// stays is the fold's to choose; it takes the details of the one folded into.
+#[tokio::test]
+async fn a_fold_keeps_the_row_of_the_item_that_stays_where_both_held_one() {
+    for (from, into) in [("Chapter", "Chapter again"), ("Chapter again", "Chapter")] {
+        let (a, b, c) = (dev().await, dev().await, dev().await);
+        for t in ["Chapter", "Chapter again", "Volume", "Verse"] {
+            item(&a.1, t).await;
+        }
+        tie(&a, "Chapter", "Volume", Some(1), Some("1-5"), Source::User).await;
+        tie(
+            &a,
+            "Chapter again",
+            "Volume",
+            Some(2),
+            Some("9"),
+            Source::User,
+        )
+        .await;
+        tie(&a, "Verse", "Chapter", Some(3), Some("x"), Source::User).await;
+        tie(
+            &a,
+            "Verse",
+            "Chapter again",
+            Some(4),
+            Some("z"),
+            Source::User,
+        )
+        .await;
+        mesh(&[&a, &b, &c]).await;
+        let chapter = id_of(&b.1, "Chapter").await;
+        let (f, i) = (id_of(&b.1, from).await, id_of(&b.1, into).await);
+        let remains = b.1.merge_books(f, i).await.unwrap().remains;
+        let stays = title_of(&b.1, remains).await;
+        assert_eq!(stays, into);
+        let ((place, locator), (verse, line)) = if remains == chapter {
+            ((1, "1-5"), (3, "x"))
+        } else {
+            ((2, "9"), (4, "z"))
+        };
+        let row = |part: &str, whole: &str, position: i64, locator: &str| -> Tie {
+            (
+                part.into(),
+                "part-of".into(),
+                whole.into(),
+                Some(position),
+                Some(locator.into()),
+                "user".into(),
+            )
+        };
+        let kept = vec![
+            row(&stays, "Volume", place, locator),
+            row("Verse", &stays, verse, line),
+        ];
+        assert_eq!(raw(&b.1).await, kept, "folded {from} into {into}");
+        mesh(&[&a, &b, &c]).await;
+        assert_eq!(same(&[&a, &b, &c]).await, kept, "folded {from} into {into}");
+    }
+}
+
+/// A tie said again with only its locator changed changes, on every device.
+#[tokio::test]
+async fn a_ties_locator_changed_alone_changes_everywhere() {
+    let (a, b, c) = (dev().await, dev().await, dev().await);
+    for t in ["Chapter", "Volume"] {
+        item(&a.1, t).await;
+    }
+    tie(&a, "Chapter", "Volume", Some(1), Some("1-5"), Source::User).await;
+    mesh(&[&a, &b, &c]).await;
+    assert!(tie(&b, "Chapter", "Volume", Some(1), Some("6-9"), Source::User).await);
+    mesh(&[&a, &b, &c]).await;
+    let rows = same(&[&a, &b, &c]).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].3, rows[0].4.as_deref()), (Some(1), Some("6-9")));
+}
+
+/// A tie's place and its locator go together: the place edited on one device and the locator
+/// later on another, the later edit's pair is the tie everywhere, whichever arrives first.
+#[tokio::test]
+async fn a_place_and_a_locator_edited_apart_go_together() {
+    for later_first in [false, true] {
+        let (a, b, c) = (dev().await, dev().await, dev().await);
+        for t in ["Chapter", "Volume"] {
+            item(&a.1, t).await;
+        }
+        tie(&a, "Chapter", "Volume", Some(1), Some("1-5"), Source::User).await;
+        mesh(&[&a, &b, &c]).await;
+        tie(&a, "Chapter", "Volume", Some(2), Some("1-5"), Source::User).await;
+        tick();
+        tie(&b, "Chapter", "Volume", Some(1), Some("6-9"), Source::User).await;
+        let (ca, cb) = (take(&a).await, take(&b).await);
+        give(&b, &ca).await;
+        give(&a, &cb).await;
+        if later_first {
+            give(&c, &cb).await;
+            give(&c, &ca).await;
+        } else {
+            give(&c, &ca).await;
+            give(&c, &cb).await;
+        }
+        mesh(&[&a, &b, &c]).await;
+        let rows = same(&[&a, &b, &c]).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].3, rows[0].4.as_deref()),
+            (Some(1), Some("6-9")),
+            "later first {later_first}"
+        );
     }
 }
