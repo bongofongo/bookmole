@@ -395,6 +395,61 @@ fn a_helper_starts_with_none_of_the_programs_environment_in_the_temporary_folder
     assert_eq!(Path::new(cwd), temp.canonicalize().unwrap(), "{seen}");
 }
 
+/// Where the kernel lacks a part of the sandbox, what that part holds is not asked of it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_reads_files_and_can_do_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("probe");
+    std::fs::create_dir(&dir).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(dir.join("port"), port.to_string()).unwrap();
+    let helper = helper(root.path(), Limits::default());
+    let (attempts, route) = helper.probe(&dir);
+    assert_eq!(route, Route::Helper);
+    let attempts = attempts.unwrap();
+    let refused = |act: &str| {
+        let a = attempts.iter().find(|a| a.act == act).unwrap();
+        a.refused.clone()
+    };
+    let missing = helper.unsandboxed().unwrap_or_default();
+    let landlock = !missing.contains("landlock");
+    let seccomp = !missing.contains("seccomp");
+    if !missing.is_empty() {
+        eprintln!("SKIPPED: what this kernel's sandbox lacks: {missing}");
+    }
+    // Read files, which the probe did to find the port, and start threads.
+    assert_eq!(refused("thread"), None, "{attempts:?}");
+    if landlock {
+        assert!(refused("write").is_some(), "{attempts:?}");
+        assert!(!dir.join("written").exists());
+    }
+    if seccomp {
+        for act in ["socket", "connect", "exec"] {
+            let why = refused(act).unwrap_or_default();
+            assert!(
+                why.contains("Operation not permitted"),
+                "{act}: {attempts:?}"
+            );
+        }
+    }
+    if landlock || seccomp {
+        assert!(refused("exec").is_some(), "{attempts:?}");
+        assert!(refused("connect").is_some(), "{attempts:?}");
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    // And it still reads.
+    let p = plain(root.path());
+    let (read, route) = helper.evidence(&p, &Operation::batch());
+    assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap().titles, ["Middlemarch"]);
+}
+
 #[test]
 fn a_pdf_named_relative_to_the_program_is_read_by_its_helper() {
     // Relative to this package's folder, where tests run; from the helper's folder it is nothing.

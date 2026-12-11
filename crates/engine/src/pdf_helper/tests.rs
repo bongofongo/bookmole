@@ -413,6 +413,14 @@ fn a_helper_that_does_not_start_leaves_the_file_unread_and_the_next_read_tries_a
                 handshake()
             ))),
         ),
+        // Takes its limits, then says what no helper says.
+        (
+            "unready",
+            Box::new(sh(format!(
+                "printf '%s\\n' '{}'; read setup; printf 'ready, or nearly\\n'; read request",
+                handshake()
+            ))),
+        ),
     ];
     for (name, command) in cases {
         let (command, starts) = counted(command);
@@ -750,6 +758,38 @@ fn a_question_a_reader_waits_on_is_not_held_up_by_an_import() {
         assert!(!import.is_finished());
         assert_eq!(import.join().unwrap().1, Route::Helper);
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_without_part_of_its_sandbox_reads_all_the_same_and_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // Answers one request and ends, so every read starts another.
+    let (command, starts) = counted(sh(format!(
+        "printf '%s\\n' '{}'; read setup; printf 'ready without landlock, seccomp\\n'; \
+         read request; id=$(printf '%s' \"$request\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/'); \
+         printf 'ack %s\\n' \"$id\"; {EVIDENCE}",
+        handshake()
+    )));
+    let helper = TestHelper::new(command, quick());
+    let (reads, lines) = logged(|| {
+        ["one.pdf", "two.pdf"].map(|name| helper.evidence(&pdf_named(dir.path(), name), &batch()))
+    });
+    for (read, route) in reads {
+        assert_eq!(route, Route::Helper);
+        assert_eq!(read.unwrap().titles, ["Middlemarch"]);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    let said: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("without part of its sandbox"))
+        .collect();
+    assert_eq!(
+        said,
+        ["INFO message=the PDF helper reads without part of its sandbox missing=landlock, seccomp"],
+        "{lines:?}"
+    );
+    assert_eq!(helper.unsandboxed().as_deref(), Some("landlock, seccomp"));
 }
 
 #[test]

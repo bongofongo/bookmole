@@ -21,6 +21,9 @@ pub(crate) enum Read {
     Identity,
     /// [`crate::preview::scan_pdf_annotations`].
     Marks,
+    /// What the helper must not be able to do, tried in the folder named.
+    #[cfg(feature = "internals")]
+    Probe,
 }
 
 impl Read {
@@ -30,6 +33,8 @@ impl Read {
             Read::Info => 0,
             Read::Identity => 1,
             Read::Marks => 2,
+            #[cfg(feature = "internals")]
+            Read::Probe => 2,
         }
     }
 }
@@ -62,6 +67,16 @@ pub(crate) enum Body {
     Info(Result<Info, Refusal>),
     Identity(Result<Identity, Refusal>),
     Marks(Result<Scan, Refusal>),
+    #[cfg(feature = "internals")]
+    Probe(Vec<Attempt>),
+}
+
+/// One thing a helper tried, and the system's words if it was refused.
+#[cfg(feature = "internals")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub act: String,
+    pub refused: Option<String>,
 }
 
 impl Body {
@@ -70,6 +85,8 @@ impl Body {
             Body::Info(_) => Read::Info,
             Body::Identity(_) => Read::Identity,
             Body::Marks(_) => Read::Marks,
+            #[cfg(feature = "internals")]
+            Body::Probe(_) => Read::Probe,
         }
     }
 }

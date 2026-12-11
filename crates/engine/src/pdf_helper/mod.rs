@@ -28,8 +28,14 @@
 //! - Windows has the heap count and both clocks; no system memory limit (Job Object) yet.
 //!
 //! A helper starts with none of the program's environment (on Windows, only `SystemRoot`), in the
-//! system's temporary folder, and is sent every path made absolute. These are limits, not a
-//! sandbox: a helper may still do whatever its user may.
+//! system's temporary folder, and is sent every path made absolute.
+//!
+//! On Linux a helper then gives up, before its first request, what it never needs: landlock
+//! leaves it reading files and nothing more, and a seccomp filter refuses it sockets, programs,
+//! new processes and tracing (`sandbox`). It says what of that the kernel could not hold it to,
+//! which the program logs once, and reads all the same. Elsewhere a helper is held only by its
+//! limits, and may do whatever its user may: macOS's `sandbox_init` and a Windows Job Object are
+//! still to come.
 //!
 //! A program has two helpers. Each [`Operation`] (an import of one file, a file identified) reads
 //! through one: the import helper for imports, folder imports and identifying in the background;
@@ -71,6 +77,7 @@
 
 mod alloc;
 mod child;
+mod sandbox;
 mod wire;
 
 use std::io::{BufRead, BufReader, Write};
@@ -84,6 +91,8 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::pdf::{PdfEvidence, PdfInfo};
 use crate::preview::PdfScan;
+#[cfg(feature = "internals")]
+pub use wire::Attempt;
 use wire::{Answer, Body, Read, Request, Setup, WirePath};
 
 /// Whether this build starts helpers.
@@ -535,6 +544,9 @@ struct Shared {
     flights: Vec<Arc<Flight>>,
     said_unarmed: bool,
     said_not_started: bool,
+    /// What of its sandbox the last helper started was not held to, if any.
+    unsandboxed: Option<String>,
+    said_unsandboxed: bool,
 }
 
 /// A helper's stop on a file.
@@ -979,12 +991,32 @@ impl Helper {
             }
         }
         let setup = serde_json::to_vec(&self.limits.setup()).map_err(|_| "its limits")?;
-        if running.send(setup).is_err()
-            || !matches!(running.next(self.limits.start_timeout), Some(Line::Text(l)) if l == b"ready")
+        let ready = match running.send(setup) {
+            Ok(()) => running.next(self.limits.start_timeout),
+            Err(_) => None,
+        };
+        let missing = match &ready {
+            Some(Line::Text(l)) if l == b"ready" => None,
+            Some(Line::Text(l)) => match l.strip_prefix(b"ready without ") {
+                Some(m) => Some(String::from_utf8_lossy(m).into_owned()),
+                None => {
+                    self.end(running, false);
+                    return Err("it did not take its limits");
+                }
+            },
+            _ => {
+                self.end(running, false);
+                return Err("it did not take its limits");
+            }
+        };
+        let mut shared = lock(&self.shared);
+        if let Some(m) = &missing
+            && !shared.said_unsandboxed
         {
-            self.end(running, false);
-            return Err("it did not take its limits");
+            shared.said_unsandboxed = true;
+            tracing::info!(missing = %m, "the PDF helper reads without part of its sandbox");
         }
+        shared.unsandboxed = missing;
         Ok(running)
     }
 
@@ -1206,6 +1238,23 @@ impl TestHelper {
         reads: &Operation,
     ) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
         self.0.of(reads).marks(path, reads)
+    }
+
+    /// What a helper tried in the folder `dir` that it must not be able to do, and how each went.
+    #[cfg(feature = "internals")]
+    pub fn probe(&self, dir: &Path) -> (Option<Vec<Attempt>>, Route) {
+        self.0
+            .batch
+            .read(dir, &Operation::batch(), Read::Probe, |b| match b {
+                Body::Probe(attempts) => Some(attempts),
+                _ => None,
+            })
+    }
+
+    /// What of its sandbox the last helper started said it was not held to; `None` where it was
+    /// held to all of it, or none has started.
+    pub fn unsandboxed(&self) -> Option<String> {
+        lock(&self.0.batch.shared).unsandboxed.clone()
     }
 
     /// The process of the import helper running now, if one is.
