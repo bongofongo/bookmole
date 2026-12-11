@@ -61,7 +61,8 @@ fn now_millis() -> i64 {
 /// back to the providers. Written whatever this device holds, so it orders against an act made
 /// elsewhere that has not arrived. Dated later than every act on `field` held here, of any item,
 /// whatever the clock: a fold weighs two items' acts on a field by their dates, and an act from a
-/// device whose clock runs ahead must not outweigh a correction made after it arrived.
+/// device whose clock runs ahead must not outweigh a correction made after it arrived. At
+/// `i64::MAX` the date stays there: past it SQLite would store a REAL.
 pub(super) async fn say(
     conn: &mut SqliteConnection,
     book_id: i64,
@@ -78,8 +79,8 @@ pub(super) async fn say(
     sqlx::query(
         "INSERT INTO item_reader_values (book_id, field, value, set_at)
          VALUES (?1, ?2, ?3,
-                 max(?4, COALESCE((SELECT max(set_at) + 1 FROM item_reader_values
-                                    WHERE field = ?2), ?4)))
+                 max(?4, COALESCE((SELECT min(max(set_at), 9223372036854775806) + 1
+                                     FROM item_reader_values WHERE field = ?2), ?4)))
          ON CONFLICT (book_id, field) DO UPDATE
             SET value = excluded.value, set_at = excluded.set_at",
     )
@@ -197,6 +198,37 @@ mod tests {
             .unwrap();
         let (_, at, _) = row(&s, id, "page").await.unwrap();
         assert!(at >= before && at <= now_millis(), "{at}");
+    }
+
+    /// An act after one dated `i64::MAX` is dated `i64::MAX` too, still an integer.
+    #[tokio::test]
+    async fn an_act_after_the_last_date_stays_at_it_as_an_integer() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let (held, here) = (
+            book(&s, "Middlemarch").await,
+            book(&s, "Daniel Deronda").await,
+        );
+        sqlx::query(
+            "INSERT INTO item_reader_values (book_id, field, value, set_at)
+             VALUES (?, 'volume', '2', ?)",
+        )
+        .bind(held)
+        .bind(i64::MAX)
+        .execute(s.pool())
+        .await
+        .unwrap();
+        s.set_item_field(here, "volume", "3", Source::User)
+            .await
+            .unwrap();
+        let (kind, at): (String, String) = sqlx::query_as(
+            "SELECT typeof(set_at), CAST(set_at AS TEXT) FROM item_reader_values
+              WHERE book_id = ? AND field = 'volume'",
+        )
+        .bind(here)
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!((kind.as_str(), at), ("integer", i64::MAX.to_string()));
     }
 
     /// A say dated by a clock an hour ahead, held on one book, does not outlive a correction made

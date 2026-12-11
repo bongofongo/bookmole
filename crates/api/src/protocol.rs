@@ -57,8 +57,9 @@ pub enum Request {
     /// the book it became; any other record of an id that went is saved as a new book, and so is
     /// a record whose `created_at` two books that held its id had (books made in one second, or,
     /// since a Goodreads import dates books by the day they were added, on one day there). Send
-    /// no `id` for a new book. A `kind` other than the one the book shows is the reader's, as one
-    /// `SetBookFields` sets is; the kind it shows, or none, changes nothing.
+    /// no `id` for a new book. A `kind` other than the one the book shows is the reader's act, as
+    /// `SetItemKind` is, so a copy read before the kind changed (here or on another device) says
+    /// its old kind again as the reader's. The kind the book shows, or none, changes nothing.
     SaveBook {
         book: BookDto,
     },
