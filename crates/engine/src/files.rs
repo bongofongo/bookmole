@@ -324,7 +324,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     let mut candidates = Vec::new();
     if matched.is_none() {
         let authors = info.as_ref().map(|i| i.authors.clone()).unwrap_or_default();
-        let scored = scored_by_title(storage, title.as_deref(), &authors).await?;
+        let scored = scored_by_title(storage, title.as_deref(), &authors, &identifiers).await?;
         match scored.first() {
             Some(s) if s.can_auto => {
                 if let Some(id) = s.book.id {
@@ -350,8 +350,6 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     })
 }
 
-/// The library's books scored against a file's title, a reply or an erratum not counting as a
-/// near miss of the work it answers.
 type PdfRead = std::result::Result<
     std::result::Result<(crate::pdf::PdfInfo, crate::pdf::PdfEvidence), Diagnostic>,
     tokio::task::JoinError,
@@ -375,13 +373,19 @@ fn pdf_read(read: PdfRead) -> (crate::pdf::PdfInfo, crate::pdf::PdfEvidence) {
     }
 }
 
+/// The library's books scored against a file's title, a reply or an erratum not counting as a
+/// near miss of the work it answers, nor a book holding or waiting on another DOI or arXiv id
+/// than the file names as one of it ([`crate::identify::works_differ`]): that is another work
+/// however alike the titles. Books scored too low to be matched or offered are left out.
 async fn scored_by_title(
     storage: &Storage,
     title: Option<&str>,
     authors: &[String],
+    identifiers: &[crate::identify::FoundIdentifier],
 ) -> Result<Vec<crate::koreader::Scored>> {
     let mut scored =
         crate::koreader::scores_for(storage, &crate::matching::Query::new(title, authors)).await?;
+    scored.retain(|s| s.score >= crate::matching::CANDIDATE_MIN);
     if let Some(title) = title {
         scored.retain(|s| {
             s.book
@@ -389,6 +393,21 @@ async fn scored_by_title(
                 .as_deref()
                 .is_none_or(|t| !crate::identify::answers_differ(title, t))
         });
+    }
+    let works =
+        crate::identify::work_identifiers(identifiers.iter().map(|f| (f.scheme, f.value.as_str())));
+    if !works.is_empty() {
+        let mut kept = Vec::with_capacity(scored.len());
+        for s in scored {
+            let theirs = match s.book.id {
+                Some(id) => storage.work_identifiers(id).await?,
+                None => Default::default(),
+            };
+            if !crate::identify::works_differ(&works, &theirs) {
+                kept.push(s);
+            }
+        }
+        scored = kept;
     }
     Ok(scored)
 }

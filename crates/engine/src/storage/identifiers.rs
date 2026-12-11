@@ -244,6 +244,26 @@ impl Storage {
         .await?)
     }
 
+    /// The DOIs and arXiv ids book `book_id` holds, by any row (a relation's names another form of
+    /// the work), or waits to ask about, each with those it implies
+    /// ([`crate::identify::work_identifiers`]).
+    pub(crate) async fn work_identifiers(
+        &self,
+        book_id: i64,
+    ) -> Result<std::collections::BTreeSet<(String, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT scheme, value FROM item_identifiers WHERE book_id = ?1
+             UNION
+             SELECT scheme, value FROM item_candidates WHERE book_id = ?1",
+        )
+        .bind(book_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(crate::identify::work_identifiers(
+            rows.iter().map(|(s, v)| (s.as_str(), v.as_str())),
+        ))
+    }
+
     /// The books in the library, not in Recently deleted, that hold the identifier, ascending.
     pub async fn books_for_identifier(&self, scheme: &str, value: &str) -> Result<Vec<i64>> {
         let Some(value) = identifiers::normalise(scheme, value) else {

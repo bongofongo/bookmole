@@ -7,6 +7,8 @@
 //! identifier taken for the item would make it one with any other item holding it. Adding a file
 //! never waits on, or fails because of, a provider.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::book::{Book, normalize_isbn};
@@ -81,6 +83,37 @@ impl FoundIn {
             FoundIn::Xmp | FoundIn::Info | FoundIn::ArxivStamp | FoundIn::Epub
         )
     }
+}
+
+/// The schemes of identifiers that each name one work: two items holding different ones of a
+/// scheme, and none in common, are two works whatever their titles.
+const WORK_SCHEMES: &[&str] = &["doi", "arxiv"];
+
+/// The identifiers of [`WORK_SCHEMES`] among `ids`, each with those it implies (an arXiv DOI its
+/// arXiv id).
+pub(crate) fn work_identifiers<'a>(
+    ids: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (scheme, value) in ids {
+        if WORK_SCHEMES.contains(&scheme) {
+            out.insert((scheme.to_string(), value.to_string()));
+            out.extend(
+                identifiers::implied(scheme, value)
+                    .into_iter()
+                    .map(|(s, v)| (s.to_string(), v)),
+            );
+        }
+    }
+    out
+}
+
+/// Whether two items are two works by their [`work_identifiers`]: they hold none in common, and
+/// of some scheme each holds one.
+pub(crate) fn works_differ(a: &BTreeSet<(String, String)>, b: &BTreeSet<(String, String)>) -> bool {
+    let holds =
+        |ids: &BTreeSet<(String, String)>, scheme: &str| ids.iter().any(|(s, _)| s == scheme);
+    a.is_disjoint(b) && WORK_SCHEMES.iter().any(|s| holds(a, s) && holds(b, s))
 }
 
 /// An identifier a file names, and where.
@@ -444,8 +477,32 @@ fn parts_differ(normalized_a: &str, normalized_b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && a != b
 }
 
+/// The numbers a normalised title names: each written in digits ("3", "2nd", "1871"), and each a
+/// part, volume, edition or number word names however it is written ("vol ii", "part two"). A
+/// roman numeral or a number word standing alone is not read as one: "I" and "one" are words.
+pub(crate) fn numbers_named(normalized: &str) -> BTreeSet<u32> {
+    let digits = normalized
+        .split_whitespace()
+        .filter(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .filter_map(number_of);
+    part_markers(normalized)
+        .into_iter()
+        .map(|(_, n)| n)
+        .chain(digits)
+        .collect()
+}
+
+/// Whether two titles differ in a number, given the numbers each names ([`numbers_named`]): each
+/// names one the other does not ("Number 3", "Number 4"). One number written two ways is one
+/// ("Volume II", "Volume 2"), and a number one title adds to all of the other's (an edition, a
+/// place in a series) is no difference here.
+pub(crate) fn numbers_differ(a: &BTreeSet<u32>, b: &BTreeSet<u32>) -> bool {
+    !a.is_subset(b) && !b.is_subset(a)
+}
+
 /// Whether two titles name one work. Titles answering differently ([`answers_differ`]) never
-/// do, nor two naming different parts of a work ([`parts_differ`]); two naming the same parts
+/// do, nor two naming different parts of a work ([`parts_differ`]) or differing in a number
+/// ([`numbers_differ`]); two naming the same parts
 /// agree if the rest of them is the same. A title that is the other with words after it (`X, Part II`, `X Revisited`) is another
 /// work, unless those words are a subtitle after a colon, `drop_subtitle` is set, and they name
 /// more than a part, volume or edition. Where exactly one has a subtitle and the words are not
@@ -459,6 +516,7 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
         || whole_b.is_empty()
         || answers_differ(a, b)
         || parts_differ(&whole_a, &whole_b)
+        || numbers_differ(&numbers_named(&whole_a), &numbers_named(&whole_b))
     {
         return false;
     }
@@ -1858,6 +1916,95 @@ mod tests {
         ] {
             assert!(titles_agree(a, b), "{a} / {b}");
         }
+    }
+
+    /// Titles differing in a number name two works, whatever word stands before it; the same
+    /// number written two ways is one, and a number one title adds is left to the rest of the
+    /// comparison.
+    #[test]
+    fn titles_differing_in_a_number_name_two_works() {
+        for (a, b) in [
+            (
+                "Provincial Life in Middlemarch, Number 0",
+                "Provincial Life in Middlemarch, Number 1",
+            ),
+            (
+                "Provincial Life in Middlemarch, Lecture 3",
+                "Provincial Life in Middlemarch, Lecture 4",
+            ),
+            (
+                "Middlemarch Field Report 2019",
+                "Middlemarch Field Report 2020",
+            ),
+            ("Middlemarch, Vol. II", "Middlemarch, Vol. III"),
+            ("Middlemarch 3", "Middlemarch 4"),
+        ] {
+            assert!(
+                numbers_differ(
+                    &numbers_named(&search::normalize(a)),
+                    &numbers_named(&search::normalize(b))
+                ),
+                "{a} / {b}"
+            );
+            for drop_subtitle in [false, true] {
+                assert!(!titles_agree_as(a, b, drop_subtitle), "{a} / {b}");
+                assert!(!titles_agree_as(b, a, drop_subtitle), "{b} / {a}");
+            }
+        }
+        for (a, b) in [
+            (
+                "Provincial Life in Middlemarch, Volume II",
+                "Provincial Life in Middlemarch, Volume 2",
+            ),
+            (
+                "Provincial Life in Middlemarch, Number Three",
+                "Provincial Life in Middlemarch, No. 3",
+            ),
+            (
+                "Provincial Life in Middlemarch, Lecture 3",
+                "Provincial life in Middlemarch: lecture 3",
+            ),
+        ] {
+            assert!(titles_agree(a, b), "{a} / {b}");
+        }
+        for (a, b) in [
+            ("I, Middlemarch", "Middlemarch 2"),
+            ("Middlemarch 1871", "Middlemarch 1871, 2nd edition"),
+            ("One Middlemarch", "Middlemarch 1"),
+        ] {
+            assert!(
+                !numbers_differ(
+                    &numbers_named(&search::normalize(a)),
+                    &numbers_named(&search::normalize(b))
+                ),
+                "{a} / {b}"
+            );
+        }
+    }
+
+    /// Two items holding different DOIs, or different arXiv ids, are two works; one held in
+    /// common, an arXiv DOI and its arXiv id among them, makes them one, and an item naming none
+    /// of a scheme is no evidence either way.
+    #[test]
+    fn different_dois_or_arxiv_ids_are_different_works() {
+        let ids = |list: &[(&'static str, &'static str)]| work_identifiers(list.iter().copied());
+        let one = ids(&[("doi", "10.5555/many.1")]);
+        assert!(works_differ(&one, &ids(&[("doi", "10.5555/many.2")])));
+        assert!(works_differ(
+            &ids(&[("arxiv", "2401.00041")]),
+            &ids(&[("arxiv", "2401.00042")])
+        ));
+        assert!(!works_differ(&one, &one));
+        assert!(!works_differ(&one, &ids(&[("arxiv", "2401.00041")])));
+        assert!(!works_differ(&one, &ids(&[])));
+        assert!(!works_differ(
+            &ids(&[("doi", "10.48550/arxiv.2401.00041")]),
+            &ids(&[("arxiv", "2401.00041"), ("doi", "10.5555/published.41")])
+        ));
+        assert!(!works_differ(
+            &ids(&[("isbn", "9780316769488")]),
+            &ids(&[("isbn", "9780141439549")])
+        ));
     }
 
     /// Titles differing only in Unicode form, in diacritics or in compatibility characters
