@@ -121,18 +121,25 @@ async fn removed_and_folded(n: usize, gone: usize, into_gone: bool) -> (Net, Dat
     (net, dates)
 }
 
-/// The date each device shows for each of the bytes it holds as a file of no book.
+/// The bytes and the date each device shows for each of its records of no book.
 #[derive(Default)]
-struct Dates(HashMap<(usize, String), i64>);
+struct Dates(HashMap<(usize, i64), (String, i64)>);
 
 impl Dates {
-    /// No file of a book on device `d` is dated, every file of no book is, and no file of no
+    /// No file of a book on device `d` is dated, every file of no book is, and no record of no
     /// book is dated again while it stays one: neither when an apply touches it nor when one
-    /// makes it one record with another of the same bytes.
+    /// makes it one record with another of the same bytes, where the record that stays a file of
+    /// no book, or becomes one, takes the earliest date of those of its bytes that went.
     async fn check(&mut self, net: &Net, d: usize, when: &str) {
         let all = rows(net.s(d)).await;
-        self.0.retain(|(on, sha), _| {
-            *on != d || all.iter().any(|(_, book, s, _)| book.is_none() && s == sha)
+        let mut went: HashMap<String, i64> = HashMap::new();
+        self.0.retain(|&(on, id), (sha, at)| {
+            let stays = on != d || all.iter().any(|(i, book, ..)| *i == id && book.is_none());
+            if !stays {
+                let earliest = went.entry(sha.clone()).or_insert(*at);
+                *earliest = (*earliest).min(*at);
+            }
+            stays
         });
         for (id, book, sha, since) in &all {
             match (book, since) {
@@ -141,9 +148,10 @@ impl Dates {
                 }
                 (None, None) => panic!("{when}: device {d} leaves file {id} undated: {all:?}"),
                 (None, Some(at)) => {
-                    let first = *self.0.entry((d, sha.clone())).or_insert(*at);
+                    let carried = went.get(sha).copied().unwrap_or(*at);
+                    let (_, first) = self.0.entry((d, *id)).or_insert((sha.clone(), carried));
                     assert_eq!(
-                        *at, first,
+                        at, first,
                         "{when}: device {d} dated file {id} again: {all:?}"
                     );
                 }
