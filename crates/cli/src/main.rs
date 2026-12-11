@@ -691,7 +691,10 @@ enum CardsCmd {
 fn main() -> std::process::ExitCode {
     // Before the runtime starts: a helper serves from here and never returns.
     bookmole::run_helper_if_asked();
-    exit_code()
+    let code = exit_code();
+    // A helper that ignores the end of its input would otherwise outlive the program.
+    bookmole::end_helpers();
+    code
 }
 
 #[tokio::main]

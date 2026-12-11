@@ -168,7 +168,7 @@ fn sh(script: String) -> impl Fn() -> Command + Send + Sync + 'static {
 
 /// A helper written in `sh`: it says it is one and takes its limits, then for each request
 /// acknowledges it and runs `then` with the request's id in `$id`.
-fn fake(then: &str) -> impl Fn() -> Command + Send + Sync + 'static {
+fn fake(then: &str) -> impl Fn() -> Command + Send + Sync + 'static + use<> {
     sh(format!(
         "printf '%s\\n' '{}'; read setup; printf 'ready\\n'; \
          while read request; do \
@@ -1086,4 +1086,96 @@ fn a_helper_is_handed_the_file_on_its_channel() {
     assert!(read.is_ok());
     let channel = std::fs::read_to_string(&channel).unwrap();
     assert!(channel.starts_with("socket:"), "{channel}");
+}
+
+/// Ended, and not yet waited for by whoever now holds it.
+#[cfg(target_os = "linux")]
+fn zombie(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit(") ")
+            .next()
+            .is_some_and(|rest| rest.starts_with('Z'))
+    })
+}
+
+/// A helper that answers once, then ignores the end of its input.
+#[cfg(unix)]
+fn deaf() -> impl Fn() -> Command + Send + Sync + 'static {
+    fake(&format!("{EVIDENCE}; exec sleep 600"))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_that_ignores_the_end_of_its_input_is_ended_by_its_program_unless_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let helper = TestHelper::new(deaf(), quick());
+    let (_, route) = helper.evidence(&p, &batch());
+    assert_eq!(route, Route::Helper);
+    let pid = helper.pid().unwrap();
+    helper.end_idle();
+    assert!(gone(pid), "{pid}");
+    assert_eq!(helper.pid(), None);
+
+    // A reading helper is left to its read.
+    let unhurried = Limits {
+        file_timeout: Duration::from_secs(10),
+        ..quick()
+    };
+    let slow = TestHelper::new(fake(&format!("sleep 2; {EVIDENCE}")), unhurried);
+    std::thread::scope(|s| {
+        let reading = s.spawn(|| slow.evidence(&p, &batch()));
+        while slow.pid().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        slow.end_idle();
+        assert!(slow.pid().is_some());
+        assert_eq!(reading.join().unwrap().1, Route::Helper);
+    });
+}
+
+/// Run by `a_helper_that_ignores_the_end_of_its_input_ends_with_its_program` as that program, in
+/// a process of its own, which ends with its helper running and without ending it.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by another test"]
+fn a_program_that_ends_with_its_helper_running() {
+    let Some(written) = std::env::var_os("BOOKMOLE_TEST_HELPER_PID") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let helper = TestHelper::new(deaf(), quick());
+    let (_, route) = helper.evidence(&p, &batch());
+    assert_eq!(route, Route::Helper);
+    std::fs::write(written, helper.pid().unwrap().to_string()).unwrap();
+    std::process::exit(0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_ignores_the_end_of_its_input_ends_with_its_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let written = dir.path().join("pid");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pdf_helper::tests::a_program_that_ends_with_its_helper_running",
+            "--ignored",
+        ])
+        .env("BOOKMOLE_TEST_HELPER_PID", &written)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pid: u32 = std::fs::read_to_string(&written).unwrap().parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(gone(pid) || zombie(pid)) {
+        assert!(
+            Instant::now() < until,
+            "the helper {pid} outlived its program"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
