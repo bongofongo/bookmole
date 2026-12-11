@@ -2291,3 +2291,68 @@ async fn a_turn_further_off_than_the_budget_is_not_a_failure() {
         report.warnings
     );
 }
+
+/// Crossref answering `record` after `delay`, at the rate `manners` keeps.
+struct Slow {
+    delay: std::time::Duration,
+    manners: Arc<Manners>,
+    asked: Arc<AtomicUsize>,
+    record: ItemRecord,
+}
+
+#[async_trait::async_trait]
+impl MetadataProvider for Slow {
+    fn id(&self) -> ProviderId {
+        ProviderId::Crossref
+    }
+    async fn search(&self, _: &SearchRequest) -> bookmole::Result<Vec<ProviderBook>> {
+        panic!("a provider of identifiers was searched")
+    }
+    async fn by_isbn(&self, _: &str) -> bookmole::Result<Option<ProviderBook>> {
+        panic!("a provider of identifiers was asked an ISBN")
+    }
+    async fn by_doi(&self, doi: &str) -> bookmole::Result<Option<ItemRecord>> {
+        self.manners.turn(ProviderId::Crossref).await?;
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        Ok((self.record.key == format!("doi:{doi}")).then(|| self.record.clone()))
+    }
+    async fn by_arxiv(&self, _: &str) -> bookmole::Result<Option<ItemRecord>> {
+        Ok(None)
+    }
+    fn manners(&self) -> Option<&Manners> {
+        Some(&self.manners)
+    }
+}
+
+/// A turn some seconds off but within the provider's budget is waited for before the budget
+/// starts: an answer that then takes two and a half seconds is taken, not timed out.
+#[tokio::test]
+async fn a_turn_waited_for_leaves_the_answer_its_whole_budget() {
+    let (tmp, engine) = engine().await;
+    // One turn in four and a half seconds, taken now: the import does not wait for the next.
+    let manners = Arc::new(Manners::new(1.0 / 4.5, 1));
+    let asked = Arc::new(AtomicUsize::new(0));
+    engine.replace_providers(vec![Box::new(Slow {
+        delay: std::time::Duration::from_millis(2500),
+        manners: manners.clone(),
+        asked: asked.clone(),
+        record: crossref("10.5555/own.92", TITLE),
+    })]);
+    manners.wait_turn().await;
+    let book = import(
+        &engine,
+        &paper(tmp.path(), "turn.pdf", "10.5555/own.92", Some(TITLE)),
+    )
+    .await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.pending_identifiers(book).await.unwrap().len(), 1);
+
+    // Waited for inside the budget, the turn would leave the answer too little of it.
+    let off = manners.wait_before_turn();
+    assert!(off > std::time::Duration::from_secs(3), "{off:?}");
+    let report = engine.identify_pending().await.unwrap();
+    assert_eq!(report.identified, [book], "{:?}", report.warnings);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(engine.pending_identifiers(book).await.unwrap().is_empty());
+}
