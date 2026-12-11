@@ -2770,3 +2770,236 @@ async fn an_offer_whose_record_the_item_holds_is_offered_no_longer() {
         assert_eq!(offered.len(), usize::from(shown), "{source:?}");
     }
 }
+
+/// An e-print whose first page carries arXiv's stamp for `id`, with `title` in its `/Info`.
+fn e_print(dir: &Path, name: &str, id: &str, title: &str) -> PathBuf {
+    let bytes = SyntheticPdf {
+        pages: 2,
+        info: vec![("Title".into(), title.as_bytes().to_vec())],
+        text: vec![vec![SyntheticText::at(
+            20.0,
+            400.0,
+            10.0,
+            &format!("arXiv:{id}v1  [cs.CL]  1 Jan 2024"),
+        )]],
+        ..Default::default()
+    }
+    .build();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// A PDF naming no identifier, with `title` in its `/Info`.
+fn titled(dir: &Path, name: &str, title: &str) -> PathBuf {
+    let bytes = SyntheticPdf {
+        pages: 4,
+        info: vec![("Title".into(), title.as_bytes().to_vec())],
+        text: vec![vec![SyntheticText::at(72.0, 700.0, 10.0, name)]],
+        ..Default::default()
+    }
+    .build();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// Two papers of one title naming different DOIs, or different arXiv ids, are two works: the
+/// second is its own item, joined to nothing and offered nothing, whether the first's
+/// identifier is kept as its file's word or waits for a provider. A third naming the first's
+/// identifier is the first's.
+#[tokio::test]
+async fn papers_of_one_title_with_different_identifiers_are_two_items() {
+    for down in [false, true] {
+        for scheme in ["doi", "arxiv"] {
+            let (tmp, engine) = engine().await;
+            install(&engine, Vec::new())
+                .down
+                .store(down, Ordering::SeqCst);
+            let file = |name: &str, n: u32| match scheme {
+                "doi" => paper(tmp.path(), name, &format!("10.5555/alike.{n}"), Some(TITLE)),
+                _ => e_print(tmp.path(), name, &format!("2401.{:05}", 40 + n), TITLE),
+            };
+            let case = format!("{scheme}, providers down: {down}");
+            let first = import(&engine, &file("one.pdf", 1)).await;
+            let second = engine
+                .import_file(&file("two.pdf", 2), FileImportOptions::default())
+                .await
+                .unwrap();
+            assert!(second.created_book, "{case}: {second:?}");
+            assert_ne!(second.book_id, Some(first), "{case}");
+            assert_eq!(second.matched_by, None, "{case}");
+            assert!(second.candidates.is_empty(), "{case}");
+            assert_eq!(live_books(&engine).await, 2, "{case}");
+            let third = import(&engine, &file("three.pdf", 1)).await;
+            assert_eq!(third, first, "{case}");
+            assert_eq!(live_books(&engine).await, 2, "{case}");
+        }
+    }
+}
+
+/// Files naming no identifier whose titles differ in a number are two items, whatever word
+/// stands before it; one number written two ways is one item.
+#[tokio::test]
+async fn files_whose_titles_differ_in_a_number_are_two_items() {
+    let (tmp, engine) = engine().await;
+    install(&engine, Vec::new());
+    let first = import(
+        &engine,
+        &titled(tmp.path(), "l3.pdf", &format!("{TITLE}, Lecture 3")),
+    )
+    .await;
+    let other = engine
+        .import_file(
+            &titled(tmp.path(), "l4.pdf", &format!("{TITLE}, Lecture 4")),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(other.created_book, "{other:?}");
+    assert_ne!(other.book_id, Some(first));
+    assert!(other.candidates.is_empty());
+
+    let volume = import(
+        &engine,
+        &titled(tmp.path(), "v2.pdf", &format!("{TITLE}, Volume II")),
+    )
+    .await;
+    let same = engine
+        .import_file(
+            &titled(tmp.path(), "v2b.pdf", &format!("{TITLE}, Volume 2")),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same.book_id, Some(volume));
+    assert_eq!(same.matched_by, Some(FileMatch::Title));
+    assert_eq!(live_books(&engine).await, 3);
+}
+
+/// A short title sharing one word of two with a book's is another work: the file is its own
+/// item, with no candidate to choose from first. A title that is the book's spelt otherwise is
+/// still offered.
+#[tokio::test]
+async fn a_file_sharing_one_word_of_two_with_a_book_s_title_is_not_offered_it() {
+    let (tmp, engine) = engine().await;
+    install(&engine, Vec::new());
+    let first = import(&engine, &titled(tmp.path(), "a.pdf", "Lydgate Ledger")).await;
+    let other = engine
+        .import_file(
+            &titled(tmp.path(), "b.pdf", "Bulstrode Ledger"),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(other.created_book, "{other:?}");
+    assert_ne!(other.book_id, Some(first));
+    assert!(other.candidates.is_empty());
+
+    let near = engine
+        .import_file(
+            &titled(tmp.path(), "c.pdf", "Lydgate Ledgers"),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(near.book_id, None, "{near:?}");
+    assert_eq!(
+        near.candidates
+            .iter()
+            .map(|c| c.book_id)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert_eq!(live_books(&engine).await, 2);
+}
+
+/// Twenty papers of one series, "Number 0" to "Number 19", each naming its own DOI, are twenty
+/// items, whether their DOIs wait for a provider or a provider answers for each later.
+#[tokio::test]
+async fn twenty_numbered_papers_of_one_series_are_twenty_items() {
+    let (tmp, engine) = engine().await;
+    let titles: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("10.5555/many.{i}"), format!("{TITLE}, Number {i}")))
+        .collect();
+    let owners = install(
+        &engine,
+        titles.iter().map(|(doi, t)| crossref(doi, t)).collect(),
+    );
+    owners.down.store(true, Ordering::SeqCst);
+    let mut books = Vec::new();
+    for (i, (doi, title)) in titles.iter().enumerate() {
+        let path = paper(tmp.path(), &format!("m{i}.pdf"), doi, Some(title));
+        books.push(import(&engine, &path).await);
+    }
+    assert_eq!(live_books(&engine).await, 20);
+    for book in &books {
+        assert_eq!(
+            engine.storage().item_candidates(*book).await.unwrap().len(),
+            1
+        );
+    }
+
+    owners.down.store(false, Ordering::SeqCst);
+    engine.identify_pending().await.unwrap();
+    engine.identify_pending().await.unwrap();
+    assert_eq!(live_books(&engine).await, 20);
+    for (book, (doi, title)) in books.iter().zip(&titles) {
+        assert_eq!(
+            engine
+                .get_book(*book)
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some(title.as_str())
+        );
+        assert_eq!(
+            ids(&engine, *book).await,
+            [("doi".into(), doi.clone(), "crossref".into())]
+        );
+    }
+}
+
+/// A DOI a book holds by a relation names another form of its work: a paper of its title naming
+/// that DOI is the book's, and one naming another DOI is another work.
+#[tokio::test]
+async fn a_paper_naming_another_doi_than_its_book_s_published_one_is_its_own_item() {
+    let (tmp, engine) = engine().await;
+    install(
+        &engine,
+        vec![arxiv("2401.00051", TITLE, Some("10.5555/published.51"))],
+    );
+    let found = engine.lookup_identifier("arXiv:2401.00051").await.unwrap();
+    let preprint = engine
+        .save_item_record(&found.results[0].record)
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let other = engine
+        .import_file(
+            &paper(tmp.path(), "other.pdf", "10.5555/other.52", Some(TITLE)),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(other.created_book, "{other:?}");
+    assert_ne!(other.book_id, Some(preprint));
+    assert!(other.candidates.is_empty());
+    let published = engine
+        .import_file(
+            &paper(
+                tmp.path(),
+                "published.pdf",
+                "10.5555/published.51",
+                Some(TITLE),
+            ),
+            FileImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(published.book_id, Some(preprint), "{published:?}");
+    assert_eq!(live_books(&engine).await, 2);
+}
