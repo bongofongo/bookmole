@@ -387,9 +387,7 @@ async fn count_changes(storage: &Storage, book_id: i64, sc: &KoSidecar) -> Resul
     for h in &sc.highlights {
         if storage.highlight_exists(book_id, h).await? {
             let mark = sc.marks.get(&h.identity_hash()).copied();
-            if storage.device_fields_differ(book_id, h).await?
-                || storage.device_mark_differs(book_id, h, mark).await?
-            {
+            if storage.device_copy_changes(book_id, h, mark).await? {
                 refreshed += 1;
             }
             continue;

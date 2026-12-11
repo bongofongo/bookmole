@@ -341,14 +341,50 @@ const MOVED_ON_DEVICE: &str = "book_id = ?1 AND origin = 'koreader' AND ko_datet
            WHERE book_id = ?1 AND origin = 'koreader' AND ko_datetime = ?3) = 1
      AND NOT EXISTS (SELECT 1 FROM highlights WHERE book_id = ?1 AND identity_hash = ?2)";
 
-/// The version of a highlight's words and place, compared as text as KOReader compares them.
-const HELD_VERSION: &str = "COALESCE(ko_datetime_updated, ko_datetime)";
+/// The version of a highlight held, compared as text as KOReader compares them: when the device
+/// last changed it, else when it was made, each only where it is a time as KOReader writes one
+/// ([`is_ko_time`]); a highlight with neither has the earliest version there is.
+const HELD_VERSION: &str = "COALESCE(
+    CASE WHEN ko_datetime_updated GLOB
+         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+         THEN ko_datetime_updated END,
+    CASE WHEN ko_datetime GLOB
+         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+         THEN ko_datetime END,
+    '')";
 
-/// The version of a sidecar's highlight: when the device last changed it, else when it was made.
+/// Whether `s` is a time as KOReader writes one, `YYYY-MM-DD HH:MM:SS`. Only such a time is a
+/// version: anything else ("~", or a number Lua gives as text) compares later than every date.
+pub(crate) fn is_ko_time(s: &str) -> bool {
+    s.len() == 19
+        && s.bytes().enumerate().all(|(i, c)| match i {
+            4 | 7 => c == b'-',
+            10 => c == b' ',
+            13 | 16 => c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// The version of a sidecar's highlight: when the device last changed it, else when it was made,
+/// as [`HELD_VERSION`] reads one; none where neither is a time.
 fn device_version(h: &NewHighlight) -> Option<&str> {
     h.ko_datetime_updated
         .as_deref()
-        .or(h.ko_datetime.as_deref())
+        .filter(|v| is_ko_time(v))
+        .or(h.ko_datetime.as_deref().filter(|v| is_ko_time(v)))
+}
+
+/// Of the highlight held under a sidecar's highlight's identity, where the sidecar's version
+/// (?7, [`device_version`]) is none or not earlier than the held one: a copy from before a later
+/// change of it, on another e-reader or kept from before, says what is out of date.
+const NOT_EARLIER: &str = "(?7 IS NULL OR ?7 >= {HELD})";
+
+/// Where the sidecar's version (?7) is later than the held one.
+const LATER: &str = "?7 > {HELD}";
+
+/// `sql` with [`HELD_VERSION`] in place of each `{HELD}`.
+fn with_held(sql: &str) -> String {
+    sql.replace("{HELD}", HELD_VERSION)
 }
 
 /// How a KOReader highlight not stored under its identity stands to the one KOReader highlight
@@ -441,19 +477,24 @@ impl Storage {
         Ok(())
     }
 
-    /// Refreshes a highlight's device-owned payload; true if a column changed. Straight assignment,
-    /// not COALESCE: a sidecar is complete state, so a missing note means deleted. Updates in place,
-    /// since delete-and-reinsert would null note anchors and cascade flashcards away.
+    /// Refreshes a highlight's device-owned payload, and its version where the sidecar's is later;
+    /// true if a column changed. Straight assignment, not COALESCE: a sidecar is complete state,
+    /// so a missing note means deleted. Updates in place, since delete-and-reinsert would null
+    /// note anchors and cascade flashcards away. A sidecar whose version is earlier than the one
+    /// held changes nothing ([`NOT_EARLIER`]): KOReader stamps a change of note, colour or style
+    /// as it stamps a move, and keeps the later of two copies whole.
     pub async fn refresh_device_fields(&self, book_id: i64, h: &NewHighlight) -> Result<bool> {
-        let sql = format!(
+        let sql = with_held(&format!(
             r#"UPDATE highlights SET
                    origin_note           = ?3,
                    color             = ?4,
                    chapter           = ?5,
                    page              = ?6,
-                   last_seen_origin_note = ?3
-               WHERE book_id = ?1 AND identity_hash = ?2 AND {DEVICE_FIELDS_DIFFER}"#
-        );
+                   last_seen_origin_note = ?3,
+                   ko_datetime_updated   = CASE WHEN {LATER} THEN ?7 ELSE ko_datetime_updated END
+               WHERE book_id = ?1 AND identity_hash = ?2 AND {NOT_EARLIER}
+                 AND ({DEVICE_FIELDS_DIFFER} OR {LATER})"#
+        ));
         let done = sqlx::query(&sql)
             .bind(book_id)
             .bind(h.identity_hash())
@@ -461,6 +502,7 @@ impl Storage {
             .bind(h.color.as_ref())
             .bind(h.chapter.as_ref())
             .bind(h.page)
+            .bind(device_version(h))
             .execute(self.pool())
             .await?;
         Ok(done.rows_affected() > 0)
@@ -550,45 +592,38 @@ impl Storage {
         h: &NewHighlight,
         mark: Option<HighlightMark>,
     ) -> Result<bool> {
-        let done = sqlx::query(
+        let sql = with_held(&format!(
             "UPDATE highlights SET mark = ?3
-             WHERE book_id = ?1 AND identity_hash = ?2 AND mark IS NOT ?3",
-        )
-        .bind(book_id)
-        .bind(h.identity_hash())
-        .bind(mark.map(|m| m.as_str()))
-        .execute(self.pool())
-        .await?;
+             WHERE book_id = ?1 AND identity_hash = ?2 AND mark IS NOT ?3 AND {NOT_EARLIER}"
+        ));
+        let done = sqlx::query(&sql)
+            .bind(book_id)
+            .bind(h.identity_hash())
+            .bind(mark.map(|m| m.as_str()))
+            .bind(Option::<&str>::None)
+            .bind(Option::<&str>::None)
+            .bind(Option::<&str>::None)
+            .bind(device_version(h))
+            .execute(self.pool())
+            .await?;
         Ok(done.rows_affected() > 0)
     }
 
-    pub(crate) async fn device_mark_differs(
+    /// Whether importing `h`, held under its identity, would change the highlight held: its
+    /// note, colour, chapter, page or mark differ, or its version is later, and its version is
+    /// not earlier ([`NOT_EARLIER`]). As [`Storage::refresh_device_fields`] and
+    /// [`Storage::set_device_mark`] decide it, for a count that agrees with the import.
+    pub(crate) async fn device_copy_changes(
         &self,
         book_id: i64,
         h: &NewHighlight,
         mark: Option<HighlightMark>,
     ) -> Result<bool> {
-        let differ: i64 = sqlx::query_scalar(
+        let sql = with_held(&format!(
             "SELECT count(*) FROM highlights
-             WHERE book_id = ?1 AND identity_hash = ?2 AND mark IS NOT ?3",
-        )
-        .bind(book_id)
-        .bind(h.identity_hash())
-        .bind(mark.map(|m| m.as_str()))
-        .fetch_one(self.pool())
-        .await?;
-        Ok(differ > 0)
-    }
-
-    pub(crate) async fn device_fields_differ(
-        &self,
-        book_id: i64,
-        h: &NewHighlight,
-    ) -> Result<bool> {
-        let sql = format!(
-            "SELECT count(*) FROM highlights
-             WHERE book_id = ?1 AND identity_hash = ?2 AND {DEVICE_FIELDS_DIFFER}"
-        );
+             WHERE book_id = ?1 AND identity_hash = ?2 AND {NOT_EARLIER}
+               AND ({DEVICE_FIELDS_DIFFER} OR mark IS NOT ?8 OR {LATER})"
+        ));
         let n: i64 = sqlx::query_scalar(&sql)
             .bind(book_id)
             .bind(h.identity_hash())
@@ -596,6 +631,8 @@ impl Storage {
             .bind(h.color.as_ref())
             .bind(h.chapter.as_ref())
             .bind(h.page)
+            .bind(device_version(h))
+            .bind(mark.map(|m| m.as_str()))
             .fetch_one(self.pool())
             .await?;
         Ok(n > 0)
@@ -1472,13 +1509,13 @@ mod tests {
             !s.refresh_device_fields(book_id, &h).await.unwrap(),
             "identical payload is not an update"
         );
-        assert!(!s.device_fields_differ(book_id, &h).await.unwrap());
+        assert!(!s.device_copy_changes(book_id, &h, None).await.unwrap());
 
         let edited = NewHighlight {
             note: Some("typed later on the device".into()),
             ..h.clone()
         };
-        assert!(s.device_fields_differ(book_id, &edited).await.unwrap());
+        assert!(s.device_copy_changes(book_id, &edited, None).await.unwrap());
         assert!(s.refresh_device_fields(book_id, &edited).await.unwrap());
         assert!(
             !s.refresh_device_fields(book_id, &edited).await.unwrap(),
@@ -1599,6 +1636,66 @@ mod tests {
         let id = s.move_device_highlight(book_id, &later).await.unwrap();
         assert!(id.is_some());
         assert_eq!(text(s.clone()).await, ["born in moral stupidity"]);
+    }
+
+    /// A version that is not a time as KOReader writes one is no version, held or offered: "~"
+    /// compares later than every date, and would hold a highlight still for good.
+    #[tokio::test]
+    async fn a_version_that_is_not_a_time_is_no_version_held_or_offered() {
+        let (s, book_id) = seeded().await;
+        let held = NewHighlight {
+            ko_datetime_updated: Some("~".into()),
+            ..hl("We are all of us born in moral stupidity")
+        };
+        s.insert_highlight(book_id, &held).await.unwrap();
+        let later = NewHighlight {
+            pos0: Some("/body/DocFragment[8]/p[3]/text().7".into()),
+            ko_datetime_updated: Some("2026-03-09 08:00:00".into()),
+            ..hl("all of us born in moral stupidity")
+        };
+        assert!(matches!(
+            s.device_revision(book_id, &later).await.unwrap(),
+            Revision::Later(_)
+        ));
+        assert!(
+            s.move_device_highlight(book_id, &later)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let odd = NewHighlight {
+            pos0: Some("/body/DocFragment[8]/p[3]/text().14".into()),
+            ko_datetime_updated: Some("~".into()),
+            ..hl("born in moral stupidity")
+        };
+        assert_eq!(
+            s.device_revision(book_id, &odd).await.unwrap(),
+            Revision::Earlier
+        );
+        assert_eq!(s.move_device_highlight(book_id, &odd).await.unwrap(), None);
+        let noted = NewHighlight {
+            note: Some("a note from the odd copy".into()),
+            ..later.clone()
+        };
+        let noted = NewHighlight {
+            ko_datetime_updated: Some("~".into()),
+            ..noted
+        };
+        assert!(!s.device_copy_changes(book_id, &noted, None).await.unwrap());
+        assert!(!s.refresh_device_fields(book_id, &noted).await.unwrap());
+        let held: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT text, ko_datetime_updated FROM highlights")
+                .fetch_all(s.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            held,
+            [(
+                "all of us born in moral stupidity".to_string(),
+                Some("2026-03-09 08:00:00".to_string())
+            )]
+        );
     }
 
     #[tokio::test]
