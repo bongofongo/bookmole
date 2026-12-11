@@ -1175,6 +1175,8 @@ mod removal_tests;
 mod remove_now_tests;
 #[cfg(test)]
 mod removed_for_good_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(any(test, feature = "internals"))]
 pub mod test_server;
 #[cfg(any(test, feature = "internals"))]
