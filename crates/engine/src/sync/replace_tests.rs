@@ -155,7 +155,7 @@ fn the_scan_sees_each_form_and_only_synced_tables() {
         r#"    REPLACE INTO Books VALUES (1)";"#,
         r#"let d = "UPDATE OR REPLACE books SET title = ?";"#,
         r#"let e = format!("REPLACE INTO {table} VALUES (1)");"#,
-        r#"let f = "INSERT OR REPLACE INTO books_search VALUES (1)";"#,
+        r#"let f = "INSERT OR REPLACE INTO books_seen VALUES (1)";"#,
         r#"    // INSERT OR REPLACE INTO books"#,
         r#"let g = "INSERT INTO books (id) VALUES (?) ON CONFLICT (id) DO UPDATE SET id = id";"#,
         r#"let h = "\"main\".\"books\""; let i = "REPLACE INTO \"main\".\"books\" VALUES (1)";"#,
