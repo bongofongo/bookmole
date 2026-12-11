@@ -1133,8 +1133,16 @@ impl Engine {
     /// the book only with that book's `created_at`, so a record of the book that went never
     /// writes into the one that took its id.
     /// Writes no field provenance: the merged `Book` no longer says which provider supplied what.
+    /// Its kind is the reader's, never the providers': one other than the kind the book shows is
+    /// the reader's say, as with [`Engine::set_book_fields`], and the kind it shows writes nothing.
     pub async fn save_book(&self, book: &Book) -> Result<Book> {
-        self.save_book_claimed(book, &[]).await
+        let mut book = book.clone();
+        kinds::normalise_in(&mut book)?;
+        let id = self.storage.save_book_shown(&book).await?;
+        self.storage
+            .get_book(id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {id}")))
     }
 
     /// [`Engine::save_book`] for a search result: each field the result's `claims` name is stamped
@@ -5221,6 +5229,86 @@ mod tests {
         async fn by_isbn(&self, _: &str) -> Result<Option<providers::ProviderBook>> {
             panic!("the Library's search asked a provider")
         }
+    }
+
+    /// A saved book's kind is the reader's and never the providers': the kind it shows writes
+    /// nothing, and another, as from a copy held since the reader gave the kind back, is the
+    /// reader's say, which giving back once more takes away.
+    #[tokio::test]
+    async fn a_saved_books_kind_never_reaches_the_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_at(tmp.path()).await;
+        let said = async |id: i64| -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM item_reader_values WHERE book_id = ?")
+                .bind(id)
+                .fetch_one(engine.storage.pool())
+                .await
+                .unwrap()
+        };
+        let id = engine
+            .save_book(&Book {
+                title: Some("Middlemarch".into()),
+                ..Book::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        engine
+            .storage
+            .enrich_book(
+                id,
+                &Book {
+                    kind: Some("book".into()),
+                    ..Book::default()
+                },
+                Some(Source::OpenLibrary),
+            )
+            .await
+            .unwrap();
+        let shown = engine.get_book(id).await.unwrap().unwrap();
+        let saved = engine.save_book(&shown).await.unwrap();
+        assert_eq!(
+            (saved.kind.as_deref(), saved.shown_kind(), said(id).await),
+            (Some("book"), Some("book"), 0)
+        );
+
+        let set = engine
+            .set_book_fields(
+                id,
+                &Book {
+                    kind: Some("essay".into()),
+                    ..Book::default()
+                },
+            )
+            .await
+            .unwrap();
+        let stale = Book {
+            reader_kind: None,
+            kind: set.shown_kind().map(str::to_string),
+            ..set
+        };
+        engine.reset_item_kind(id).await.unwrap();
+        let saved = engine.save_book(&stale).await.unwrap();
+        assert_eq!(
+            (saved.kind.as_deref(), saved.shown_kind()),
+            (Some("book"), Some("essay"))
+        );
+        let back = engine.reset_item_kind(id).await.unwrap();
+        assert_eq!(back.shown_kind(), Some("book"));
+
+        let new = engine
+            .save_book(&Book {
+                title: Some("Romola".into()),
+                kind: Some("Paper".into()),
+                ..Book::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (new.kind.as_deref(), new.shown_kind()),
+            (None, Some("paper"))
+        );
     }
 
     #[tokio::test]

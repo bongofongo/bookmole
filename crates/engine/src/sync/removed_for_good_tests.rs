@@ -1687,9 +1687,9 @@ async fn rescued_work_reads_as_newer_work_wherever_it_arrives_however_it_is_date
     }
 }
 
-/// Work rescued from a paper removed for good keeps what the paper was, but not its identifiers:
-/// they named the paper removed, and a book in the library holding them again would otherwise
-/// be made one with the rescued book.
+/// Work rescued from a paper removed for good keeps what the paper was, the providers' kind and
+/// the reader's, but not its identifiers: they named the paper removed, and a book in the
+/// library holding them again would otherwise be made one with the rescued book.
 #[tokio::test]
 async fn work_rescued_from_a_paper_keeps_its_kind_and_not_its_identifiers() {
     let (server, devices) = library(2).await;
@@ -1708,6 +1708,18 @@ async fn work_rescued_from_a_paper_keeps_its_kind_and_not_its_identifiers() {
         .unwrap();
     a.engine
         .link_item_identifier(on_a, "doi", "10.5555/middlemarch")
+        .await
+        .unwrap();
+    a.engine
+        .storage()
+        .enrich_book(
+            on_a,
+            &Book {
+                kind: Some("article-journal".into()),
+                ..Default::default()
+            },
+            Some(crate::storage::Source::Crossref),
+        )
         .await
         .unwrap();
     sync(a, &server).await;
@@ -1740,7 +1752,10 @@ async fn work_rescued_from_a_paper_keeps_its_kind_and_not_its_identifiers() {
 
     let moved = moved_from_middlemarch(&sync(c, &server).await);
     let rescued = c.engine.storage().get_book(moved).await.unwrap().unwrap();
-    assert_eq!(rescued.kind.as_deref(), Some("paper"));
+    assert_eq!(
+        (rescued.kind.as_deref(), rescued.shown_kind()),
+        (Some("article-journal"), Some("paper"))
+    );
     assert!(
         c.engine
             .storage()
@@ -1757,5 +1772,5 @@ async fn work_rescued_from_a_paper_keeps_its_kind_and_not_its_identifiers() {
     sync(a, &server).await;
     let listed = a.engine.removed_books().await.unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!(listed[0].book.kind.as_deref(), Some("paper"));
+    assert_eq!(listed[0].book.shown_kind(), Some("paper"));
 }
