@@ -125,7 +125,10 @@ fn on_the_way_sql() -> String {
            below(id) AS (
              SELECT ?2
              UNION
-             SELECT r.book_id FROM item_relations r JOIN below ON r.other_id = below.id
+             -- Named, or SQLite may build an index of its own at every step of the walk down:
+             -- seconds on a long chain.
+             SELECT r.book_id FROM item_relations r INDEXED BY idx_item_relations_other
+               JOIN below ON r.other_id = below.id
               WHERE {STANDS}
              LIMIT ?3)
          SELECT r.book_id, r.other_id, r.source FROM item_relations r
@@ -1383,25 +1386,41 @@ mod tests {
     }
 
     /// The ties on the way to a refused tie are read item by item from those above, not by
-    /// probing the key for every pair of an item above and one below, which on a chain of 4096
-    /// items took seconds inside the write's transaction.
+    /// probing the key for every pair of an item above and one below, and no step of either walk
+    /// builds an index or a bloom filter of its own: each took seconds on a chain of 4096 items,
+    /// inside the write's transaction. (The one bloom filter made of the items below, once, is
+    /// no step.)
     #[tokio::test]
     async fn the_ties_in_the_way_are_not_looked_up_pair_by_pair() {
         let s = library().await;
-        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {}", on_the_way_sql()))
-            .bind(1_i64)
-            .bind(2_i64)
-            .bind(MAX_WALK as i64 + 1)
-            .fetch_all(s.pool())
-            .await
-            .unwrap()
+        let plan: Vec<(i64, String)> =
+            sqlx::query(&format!("EXPLAIN QUERY PLAN {}", on_the_way_sql()))
+                .bind(1_i64)
+                .bind(2_i64)
+                .bind(MAX_WALK as i64 + 1)
+                .fetch_all(s.pool())
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        r.try_get::<i64, _>("parent").unwrap_or(-1),
+                        r.try_get::<String, _>("detail").unwrap_or_default(),
+                    )
+                })
+                .collect();
+        let read: Vec<&String> = plan
             .iter()
-            .filter(|r| r.try_get::<i64, _>("parent").unwrap_or(-1) == 0)
-            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
+            .filter(|(parent, d)| *parent == 0 && d.starts_with("SEARCH r "))
+            .map(|(_, d)| d)
             .collect();
-        let read: Vec<&String> = plan.iter().filter(|d| d.starts_with("SEARCH r ")).collect();
         assert!(!read.is_empty(), "{plan:#?}");
         assert!(read.iter().all(|d| !d.contains("other_id")), "{plan:#?}");
+        assert!(
+            plan.iter()
+                .all(|(_, d)| !d.contains("AUTOMATIC") && !d.contains("BLOOM FILTER ON")),
+            "{plan:#?}"
+        );
     }
 
     /// The reader's tie that would close a ring only through a provider's hidden tie is refused
