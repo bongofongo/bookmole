@@ -97,6 +97,9 @@ struct State {
     allowance: Option<u64>,
     /// The `n`-th request to this endpoint, counted from 1, is lost before it arrives.
     drop_at: Option<(&'static str, usize)>,
+    /// The `n`-th request to this endpoint, counted from 1, is answered with a body that is not
+    /// JSON.
+    garble_at: Option<(&'static str, usize)>,
     /// Every chunk served has one byte changed.
     tamper_chunks: bool,
     /// Every request to a file's route is refused with this status and code.
@@ -223,6 +226,15 @@ impl TestServer {
         self.with(|s| {
             let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
             s.drop_at = Some((endpoint, seen + n));
+        });
+    }
+
+    /// The `n`-th request from now on to `endpoint`, counted from 1, is answered `200` with a
+    /// body that is not JSON.
+    pub fn garble_at(&self, endpoint: &'static str, n: usize) {
+        self.with(|s| {
+            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            s.garble_at = Some((endpoint, seen + n));
         });
     }
 
@@ -635,6 +647,13 @@ impl Transport for TestServer {
             let nth = s.endpoints.iter().filter(|e| **e == name).count();
             if s.drop_at == Some((name, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
+            }
+            if s.garble_at == Some((name, nth)) {
+                return Some(Ok(Response {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: b"not the documented JSON".to_vec(),
+                }));
             }
             let answer = s.handle_unless_hung(&request);
             if s.lose_answer_at == Some(s.requests) {

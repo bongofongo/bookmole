@@ -1464,3 +1464,131 @@ async fn an_abandoned_hosted_remake_keeps_credentials_a_create_went_out_with() {
     assert_eq!(h.server.libraries().len(), 2);
     assert_eq!(keychain.names().len(), 1);
 }
+
+/// A hosted remake whose finish failed once the reader confirmed is finished only by its own
+/// link: a poll while it is under way tries again and moves. Abandoned, it comes to nothing: the
+/// abandon says it was confirmed, with the account page, and the new library's credentials and
+/// grant go; then neither a poll nor a link started for this library makes the new library or
+/// moves this one, nor does a poll after a restart. One abandoned before the reader confirmed
+/// comes to nothing too.
+#[tokio::test]
+async fn a_hosted_remake_is_finished_only_by_its_own_link() {
+    use super::identity::NEXT_FILE_NAME;
+    use super::test_server::RefusalCode;
+    use fongo_sync_client::protocol::LibraryId;
+
+    for later in [
+        "a poll",
+        "a plain link",
+        "unconfirmed, then a plain link",
+        "a restart",
+        "a retry",
+    ] {
+        let h = Hosting::new();
+        let (d, keychain) = keyed().await;
+        add_book(&d, "Middlemarch").await;
+        linked(&d, &h).await;
+        let old = d.engine.library_here().unwrap();
+        h.server.refuse_library(Some((
+            LibraryId::from_hex(&old).unwrap(),
+            RefusalCode::LibraryDeleted,
+        )));
+        d.engine
+            .start_hosted_remake("Study", None, &old)
+            .await
+            .unwrap();
+        let confirmed = later != "unconfirmed, then a plain link";
+        if confirmed {
+            h.site.approve();
+            h.site
+                .refuse(SiteEndpoint::Entitlement, 503, "unavailable", None);
+            assert_eq!(
+                sync_error(settle(&d, &h).await),
+                SyncError::SiteUnavailable,
+                "{later}"
+            );
+            assert_eq!(h.server.libraries().len(), 1, "{later}");
+            assert_eq!(stage(&d).await, Some(HostedLinkStage::Confirmed), "{later}");
+            assert!(!d.engine.hosted_grant_waiting().await, "{later}");
+        }
+        if later == "a retry" {
+            assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+            assert_ne!(d.engine.library_here().unwrap(), old);
+            assert_eq!(h.server.libraries().len(), 2);
+            assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+            continue;
+        }
+        let d = if later == "a restart" {
+            let d = super::engine_tests::reopen(d).await;
+            *d.engine.sync.keychain.write().unwrap() = Some(keychain.clone());
+            assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+            assert_eq!(d.engine.library_here().unwrap(), old);
+            assert_eq!(h.server.libraries().len(), 1);
+            d
+        } else {
+            d
+        };
+        let abandoned = d.engine.abandon_hosted_link().await.unwrap();
+        assert_eq!(abandoned.was_confirmed, confirmed, "{later}");
+        assert_eq!(
+            abandoned.account_page,
+            Some(format!("{}/account", h.url())),
+            "{later}"
+        );
+        assert!(!d.root.join(NEXT_FILE_NAME).exists(), "{later}");
+        assert_eq!(keychain.names().len(), 1, "{later}");
+        if later == "a plain link" || later == "unconfirmed, then a plain link" {
+            start(&d, &h).await.unwrap();
+            h.site.approve();
+            assert!(matches!(
+                settle(&d, &h).await.unwrap(),
+                HostedLink::Linked(_)
+            ));
+        } else {
+            assert!(matches!(poll(&d, &h).await.unwrap(), HostedLink::Linked(_)));
+        }
+        assert_eq!(d.engine.library_here().unwrap(), old, "{later}");
+        assert_eq!(h.server.libraries().len(), 1, "{later}");
+        assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked), "{later}");
+    }
+}
+
+/// A hosted remake is finished only from the library it was started from: one this library left
+/// meanwhile, as when another process moved it, makes nothing.
+#[tokio::test]
+async fn a_hosted_remake_finishes_only_from_the_library_it_was_started_from() {
+    use super::identity::{Identity, Purpose, Registration};
+    use super::test_server::RefusalCode;
+    use fongo_sync_client::protocol::LibraryId;
+
+    let h = Hosting::new();
+    let (d, _) = keyed().await;
+    add_book(&d, "Middlemarch").await;
+    linked(&d, &h).await;
+    let old = d.engine.library_here().unwrap();
+    h.server.refuse_library(Some((
+        LibraryId::from_hex(&old).unwrap(),
+        RefusalCode::LibraryDeleted,
+    )));
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    let elsewhere = Identity {
+        origin: super::http::Origin::parse(SERVER).unwrap(),
+        device_label: "Study".into(),
+        credentials: fongo_sync_client::Credentials::for_new_library().unwrap(),
+        purpose: Purpose::Join,
+        registration: Registration::Member,
+        hosted: None,
+        format: 0,
+    };
+    d.engine.identities().write(&elsewhere).await.unwrap();
+    h.site.approve();
+    assert_eq!(sync_error(settle(&d, &h).await), SyncError::LibraryChanged);
+    assert_eq!(h.server.libraries().len(), 1);
+    assert_eq!(
+        d.engine.library_here().unwrap(),
+        elsewhere.credentials.library_id().to_hex()
+    );
+}

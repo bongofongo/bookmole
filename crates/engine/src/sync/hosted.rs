@@ -193,9 +193,10 @@ pub(crate) struct PendingLink {
     site: Origin,
     server: Origin,
     library: LibraryId,
-    /// The link is for a library this one moves to ([`Engine::start_hosted_remake`]), whose
-    /// credentials are kept apart from the identity until the move.
-    moving: bool,
+    /// For a link to a library this one moves to ([`Engine::start_hosted_remake`]), whose
+    /// credentials are kept apart from the identity until the move: the library the caller saw
+    /// this one sync with. Only such a link finishes a remake, and only from that library.
+    moving_from: Option<LibraryId>,
     device_code: Zeroizing<String>,
     user_code: String,
     verification_uri: String,
@@ -206,6 +207,8 @@ pub(crate) struct PendingLink {
     /// A grant the site gave that could not be stored yet; the next poll stores it rather than
     /// ask the site, which gives it only once.
     granted: Option<Grant>,
+    /// The grant is stored, and the link kept until the remake it is `moving_from` is made.
+    grant_stored: bool,
 }
 
 #[cfg(test)]
@@ -629,7 +632,7 @@ impl Engine {
                 (site, identity.credentials.library_id())
             }
         };
-        self.begin_link(&mut link, site, server, library, &device_label, false)
+        self.begin_link(&mut link, site, server, library, &device_label, None)
             .await
     }
 
@@ -641,7 +644,7 @@ impl Engine {
         server: Origin,
         library: LibraryId,
         device_label: &str,
-        moving: bool,
+        moving_from: Option<LibraryId>,
     ) -> Result<HostedLinkStarted> {
         let started = site.start(library, device_label).await?;
         self.forget_revoked_site()?;
@@ -650,7 +653,7 @@ impl Engine {
             site: site.origin,
             server,
             library,
-            moving,
+            moving_from,
             device_code: started.device_code,
             user_code: started.shown.user_code.clone(),
             verification_uri: started.shown.verification_uri.clone(),
@@ -659,6 +662,7 @@ impl Engine {
             next: now + seconds(started.interval),
             expires: now + seconds(started.shown.expires_in),
             granted: None,
+            grant_stored: false,
         };
         *self
             .sync
@@ -681,8 +685,12 @@ impl Engine {
     /// `library` is the library the caller saw this one sync with, as there. The new library's
     /// credentials are stored first, so starting again, after an expired code or a failure,
     /// links and makes the same library. With no `site` named, the link goes to the site this
-    /// library is linked at. [`SyncError::NotLinked`] when this library has no link to a site
-    /// for the server it syncs with: remake it with a token instead.
+    /// library is linked at. Once confirmed, the link stays under way until the library is made
+    /// or the link abandoned, and only a poll of it makes the library: not a poll with no link
+    /// under way, nor a link started later for this library. It moves this library only while
+    /// it syncs with `library`, else [`SyncError::LibraryChanged`]. [`SyncError::NotLinked`]
+    /// when this library has no link to a site for the server it syncs with: remake it with a
+    /// token instead.
     pub async fn start_hosted_remake(
         &self,
         device_label: &str,
@@ -778,7 +786,7 @@ impl Engine {
             };
             (site, server, library)
         };
-        self.begin_link(&mut link, site, server, library, &device_label, true)
+        self.begin_link(&mut link, site, server, library, &device_label, Some(seen))
             .await
     }
 
@@ -789,7 +797,9 @@ impl Engine {
     ///
     /// Safe to repeat after any failure: a failure while polling keeps the link, and one after
     /// the grant is stored (creating, say) is finished by calling this again, also after a
-    /// restart. [`SyncError::NotLinked`] when no link was started and no grant is stored;
+    /// restart. A remake ([`Engine::start_hosted_remake`]) is finished only by its own link under
+    /// way in this engine, which is kept until the library is made: after a restart, start it
+    /// again. [`SyncError::NotLinked`] when no link was started and no grant is stored;
     /// [`SyncError::LinkLost`] when the site no longer knows the link.
     pub async fn poll_hosted_link(&self) -> Result<HostedLink> {
         self.poll_hosted_link_with(HttpTransport::new).await
@@ -843,20 +853,39 @@ impl Engine {
                 Polled::Granted(grant) => pending.granted = Some(grant),
             }
         }
-        let (site, server, library, moving) = (
+        let (site, server, library, moving_from) = (
             pending.site.clone(),
             pending.server.clone(),
             pending.library,
-            pending.moving,
+            pending.moving_from,
         );
-        if let Some(grant) = pending.granted.clone() {
-            match self.store_grant(site, server, library, grant, moving).await {
+        if let Some(grant) = pending.granted.clone().filter(|_| !pending.grant_stored) {
+            match self
+                .store_grant(site, server, library, grant, moving_from.is_some())
+                .await
+            {
                 Err(EngineError::Sync(SyncError::LinkLost)) => {
                     *link = None;
                     return Err(SyncError::LinkLost.into());
                 }
                 stored => stored?,
             }
+            pending.grant_stored = true;
+        }
+        if let Some(seen) = moving_from {
+            // Kept, with its grant, until the library is made: a poll after a failure tries
+            // again, and nothing else finishes a remake.
+            let finished = self.finish_hosted_remake(library, seen, transport).await;
+            if matches!(
+                finished,
+                Ok(_)
+                    | Err(EngineError::Sync(
+                        SyncError::LinkLost | SyncError::LibraryChanged
+                    ))
+            ) {
+                *link = None;
+            }
+            return finished;
         }
         *link = None;
         drop(link);
@@ -864,16 +893,17 @@ impl Engine {
     }
 
     /// Whether the site gave this engine a grant that could not be stored yet, as when the
-    /// keychain was locked or the data directory refused a write. It lives in memory only and the
-    /// site never gives it again, so a frontend keeps calling [`Engine::poll_hosted_link`],
-    /// which stores it, rather than give up or exit.
+    /// keychain was locked or the data directory refused a write; not a remake's grant stored and
+    /// waiting for its library to be made. It lives in memory only and the site never gives it
+    /// again, so a frontend keeps calling [`Engine::poll_hosted_link`], which stores it, rather
+    /// than give up or exit.
     pub async fn hosted_grant_waiting(&self) -> bool {
         self.sync
             .link
             .lock()
             .await
             .as_ref()
-            .is_some_and(|l| l.granted.is_some())
+            .is_some_and(|l| l.granted.is_some() && !l.grant_stored)
     }
 
     /// This device's link to a hosted site, if it has one or one is under way: the site, its
@@ -1262,11 +1292,6 @@ impl Engine {
     ) -> Result<HostedLink> {
         // One finish at a time, so a second poll waits and then finds the library created.
         let _finishing = self.sync.finishing.lock().await;
-        if let Some((next, site, grant)) = self.remake_granted().await? {
-            return self
-                .finish_hosted_remake(&next, site, &grant, transport)
-                .await;
-        }
         let identity = match self.identities().read().await? {
             Stored::Found(identity) => identity,
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
@@ -1309,47 +1334,39 @@ impl Engine {
         Ok(HostedLink::Linked(code))
     }
 
-    /// The stored identity of a library being made anew through a site, with its site and grant,
-    /// once the reader confirmed the link and the grant is stored with it.
-    async fn remake_granted(&self) -> Result<Option<(Box<Identity>, Origin, Grant)>> {
-        let next = match self.next_identities().read().await? {
-            Stored::Found(next) => next,
-            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
-            Stored::Missing | Stored::Unreadable => return Ok(None),
-        };
-        match linked(&next) {
-            Some(Hosted {
-                site,
-                grant: Some(grant),
-                ..
-            }) if next.purpose == Purpose::Create && self.sync_installed().await? => {
-                Ok(Some((next, site, grant)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// Creates the library a remake's grant linked, with a token fetched now, and moves this
-    /// library to it.
+    /// Creates `library`, which the remake under way linked, with a token fetched now with the
+    /// grant stored with its credentials, and moves this library to it from `seen`, the library
+    /// the caller saw when it started the remake. The caller holds the link under way.
     async fn finish_hosted_remake<T: Transport>(
         &self,
-        next: &Identity,
-        site: Origin,
-        grant: &Grant,
+        library: LibraryId,
+        seen: LibraryId,
         transport: impl FnOnce(Origin) -> Result<T>,
     ) -> Result<HostedLink> {
-        let from = match self.identities().peek()? {
-            Stored::Found(header) => header.library,
-            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
-            Stored::Missing | Stored::Unreadable => {
-                return Err(SyncError::NeedsCredentials.into());
+        let _finishing = self.sync.finishing.lock().await;
+        if self.library_here() == Some(library.to_hex()) {
+            return Ok(HostedLink::Linked(self.sync_recovery_code().await?));
+        }
+        let next = match self.next_identities().read().await? {
+            Stored::Found(next)
+                if next.credentials.library_id() == library && next.purpose == Purpose::Create =>
+            {
+                next
             }
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+            _ => return Err(SyncError::LinkLost.into()),
         };
-        let token = Site::new(site)?
-            .token(grant, next.credentials.library_id())
-            .await?;
+        let Some(Hosted {
+            site,
+            grant: Some(grant),
+            ..
+        }) = linked(&next)
+        else {
+            return Err(SyncError::LinkLost.into());
+        };
+        let token = Site::new(site)?.token(&grant, library).await?;
         let transport = transport(next.origin.clone())?;
-        let seen = from.to_hex();
+        let seen = seen.to_hex();
         let asked = MoveAsked {
             origin: next.origin.clone(),
             device_label: &next.device_label,
@@ -1358,7 +1375,6 @@ impl Engine {
                 entitlement: Some(&token),
             },
         };
-        let _link = self.sync.link.lock().await;
         let code = Box::pin(self.move_via(asked, &transport)).await?;
         Ok(HostedLink::Linked(code))
     }

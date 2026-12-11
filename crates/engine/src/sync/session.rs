@@ -273,6 +273,7 @@ impl SyncError {
                 | SyncError::OverAllowance
                 | SyncError::DeviceLimit
                 | SyncError::MoveUnfinished
+                | SyncError::KeychainUnavailable
         )
     }
 }
@@ -679,6 +680,36 @@ impl Engine {
                 "could not move this device's sync secret into the system keychain"
             ),
         }
+    }
+
+    /// Tries again to remove the keychain items left over ([`Engine::sync_keychain_items_left`]),
+    /// as a library opens, while no other engine holds the sync lock.
+    pub(crate) async fn remove_keychain_left_at_open(&self) {
+        if !self.identities().left().is_ok_and(|left| !left.is_empty()) {
+            return;
+        }
+        let Ok(_held) = self.sync.held.try_lock() else {
+            return;
+        };
+        let Ok(_lock) = self.sync_lock() else {
+            return;
+        };
+        self.remove_keychain_left().await;
+    }
+
+    /// Tries again to remove the keychain items left over, under the sync lock. Best effort.
+    pub(super) async fn remove_keychain_left(&self) {
+        if let Err(error) = self.identities().remove_left().await {
+            tracing::warn!(%error, "could not try again to remove keychain items left over");
+        }
+    }
+
+    /// How many keychain items holding sync secrets this device no longer uses are left over,
+    /// because the keychain refused to remove them when the device left a library or moved from
+    /// one. Each sync, move, create, join and leave tries again, as does opening the library.
+    /// Reads no secret.
+    pub fn sync_keychain_items_left(&self) -> Result<usize> {
+        Ok(self.identities().left()?.len())
     }
 
     fn in_memory(&self) -> bool {
@@ -1224,6 +1255,13 @@ impl Engine {
         receiver.clock_ahead = self.removal_now() - crate::storage::now_unix();
         let attempt = self.sync_starting().await;
         let rows = self.sync_rows(&mut held, transport, receiver).await;
+        // What stopped the sync before its rounds began, as a keychain that cannot be asked for
+        // the identity: the rounds record the rest.
+        if let Err(EngineError::Sync(problem)) = &rows
+            && problem.is_a_problem_to_report()
+        {
+            self.set_problem(problem.clone());
+        }
         self.sync_ended(
             attempt,
             match &rows {
@@ -1265,6 +1303,7 @@ impl Engine {
         }
         let mut identity = identity;
         self.forget_grant_revoked(&mut identity).await?;
+        self.remove_keychain_left().await;
         let transport = transport(identity.origin.clone())?;
         self.name_this_device(&identity).await;
         receiver.held = held.carried(&receiver.pace());
