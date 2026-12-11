@@ -46,7 +46,9 @@ pub enum RemovedNow {
     /// good only right after a sync that read the whole log, which could not be had now. It goes
     /// after the next one. Where the server deleted the library (the schedule is stopped by
     /// [`crate::SyncError::LibraryDeleted`]), which it may yet serve again, it waits until this
-    /// device leaves the library, and goes then.
+    /// device moves to a library made anew ([`crate::Engine::remake_sync_library`],
+    /// [`crate::Engine::follow_sync_library`]) and goes after the first sync there, or until it
+    /// leaves the library, and goes then.
     AfterSync,
     /// Another device brought the book back before this one could remove it, and the sync that
     /// had to come first showed it: it is in the library.

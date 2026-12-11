@@ -87,6 +87,8 @@ struct State {
     refuse_appends: Option<ErrorCode>,
     /// Every device added is refused with this code.
     refuse_adds: Option<ErrorCode>,
+    /// Every request naming this library is refused with this code.
+    refuse_library: Option<(LibraryId, ErrorCode)>,
     /// The largest envelope the server says it accepts, in place of a mebibyte.
     max_batch_bytes: Option<u64>,
     /// The server takes files.
@@ -133,6 +135,11 @@ impl TestServer {
     /// Requests the server has answered.
     pub fn requests(&self) -> usize {
         self.with(|s| s.requests)
+    }
+
+    /// Every library the server holds.
+    pub fn libraries(&self) -> Vec<LibraryId> {
+        self.with(|s| s.libraries.keys().copied().collect())
     }
 
     /// Envelopes in every library's log.
@@ -222,6 +229,12 @@ impl TestServer {
     /// Serves every chunk with one byte changed from now on, or no longer.
     pub fn tamper_chunks(&self, on: bool) {
         self.with(|s| s.tamper_chunks = on);
+    }
+
+    /// Refuses every request naming `library` with `code` from now on, or no longer, as a server
+    /// that deleted the library would.
+    pub fn refuse_library(&self, refusal: Option<(LibraryId, ErrorCode)>) {
+        self.with(|s| s.refuse_library = refusal);
     }
 
     /// Refuses every request to a file's route with `status` and `code` from now on, or no longer.
@@ -681,6 +694,28 @@ fn record(
     }
 }
 
+/// The library a request's route names, if any.
+fn library_of(route: &Route) -> Option<LibraryId> {
+    match *route {
+        Route::Devices(id)
+        | Route::Batches(id)
+        | Route::BatchesClaiming(id)
+        | Route::Notifications(id)
+        | Route::Blob(id, _)
+        | Route::BlobChunk(id, _, _)
+        | Route::BlobComplete(id, _)
+        | Route::BlobWhole(id, _)
+        | Route::BlobsQuery(id)
+        | Route::BlobsClaim(id)
+        | Route::BlobsRetire(id)
+        | Route::Settled(id)
+        | Route::Status(id)
+        | Route::Entitlement(id)
+        | Route::RemoveDevice(id) => Some(id),
+        Route::Capabilities | Route::Libraries => None,
+    }
+}
+
 fn refusal(code: ErrorCode) -> Response {
     json(code.status(), &ErrorBody::new(code))
 }
@@ -755,6 +790,11 @@ impl State {
     fn handle_unless_hung(&mut self, request: &Request) -> Option<Response> {
         if self.hang_at == Some(self.requests) {
             return None;
+        }
+        if let Some((library, code)) = self.refuse_library
+            && Route::parse(&request.target).and_then(|(r, _)| library_of(&r)) == Some(library)
+        {
+            return Some(refusal(code));
         }
         if let Some((status, code)) = self.refuse_files
             && self.blobs

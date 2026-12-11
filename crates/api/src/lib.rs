@@ -1406,6 +1406,38 @@ impl Api {
             .await?)
     }
 
+    pub async fn remake_sync_library(
+        &self,
+        server: &str,
+        device_label: &str,
+        library_id: &str,
+        entitlement: Option<&EntitlementDto>,
+    ) -> ApiResult<RecoveryCodeDto> {
+        Ok(self
+            .engine
+            .remake_sync_library(
+                server,
+                device_label,
+                library_id,
+                entitlement.map(EntitlementDto::expose),
+            )
+            .await?
+            .into())
+    }
+
+    pub async fn follow_sync_library(
+        &self,
+        server: &str,
+        recovery_code: &RecoveryCodeDto,
+        device_label: &str,
+        library_id: &str,
+    ) -> ApiResult<()> {
+        Ok(self
+            .engine
+            .follow_sync_library(server, recovery_code.expose(), device_label, library_id)
+            .await?)
+    }
+
     pub async fn sync_now(&self) -> ApiResult<SyncOutcomeDto> {
         // Boxed: a sync's future is large, and inline it would size every dispatch.
         Ok(Box::pin(self.engine.sync_now()).await?.into())
@@ -1456,6 +1488,19 @@ impl Api {
         Ok(self
             .engine
             .start_hosted_link(device_label, site, server)
+            .await?
+            .into())
+    }
+
+    pub async fn start_hosted_remake(
+        &self,
+        device_label: &str,
+        site: Option<&str>,
+        library_id: &str,
+    ) -> ApiResult<HostedLinkStartedDto> {
+        Ok(self
+            .engine
+            .start_hosted_remake(device_label, site, library_id)
             .await?
             .into())
     }
@@ -2698,6 +2743,33 @@ impl Api {
                     .await?,
             ),
             R::ExportQuotes { book_id } => Response::Quotes(self.export_quotes(book_id).await?),
+            R::RemakeSyncLibrary {
+                server,
+                device_label,
+                library_id,
+                entitlement,
+            } => Response::RecoveryCode(
+                self.remake_sync_library(&server, &device_label, &library_id, entitlement.as_ref())
+                    .await?,
+            ),
+            R::FollowSyncLibrary {
+                server,
+                recovery_code,
+                device_label,
+                library_id,
+            } => {
+                self.follow_sync_library(&server, &recovery_code, &device_label, &library_id)
+                    .await?;
+                Response::Unit
+            }
+            R::StartHostedRemake {
+                device_label,
+                site,
+                library_id,
+            } => Response::HostedLinkStarted(
+                self.start_hosted_remake(&device_label, site.as_deref(), &library_id)
+                    .await?,
+            ),
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -3659,7 +3731,10 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::ResetItemField { .. }
         | R::ResetItemKind { .. }
         | R::ExportBibliography { .. }
-        | R::ExportQuotes { .. } => 8,
+        | R::ExportQuotes { .. }
+        | R::RemakeSyncLibrary { .. }
+        | R::FollowSyncLibrary { .. }
+        | R::StartHostedRemake { .. } => 8,
     }
 }
 

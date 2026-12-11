@@ -1247,3 +1247,88 @@ async fn an_abandon_the_keychain_refuses_changes_nothing() {
     assert!(d.engine.abandon_hosted_link().await.unwrap().was_confirmed);
     assert!(keychain.names().is_empty());
 }
+
+/// A hosted library the server deleted is made anew through its site, which links the new
+/// library to a subscription before it is created; a linked device that follows it holds no
+/// grant for it, which its status says, until it links again, and then renews.
+#[tokio::test]
+async fn a_hosted_library_is_made_anew_through_its_site_and_followed_by_linking_again() {
+    use super::engine_tests::{converge, rows};
+    use super::identity::NEXT_FILE_NAME;
+    use super::test_server::RefusalCode;
+    use fongo_sync_client::protocol::LibraryId;
+
+    let h = Hosting::new();
+    let server = super::http::Origin::parse(SERVER).unwrap();
+    let (d, _) = keyed().await;
+    add_book(&d, "Middlemarch").await;
+    linked(&d, &h).await;
+    let (e, _) = keyed().await;
+    add_book(&e, "Romola").await;
+    let code = d.engine.sync_recovery_code().await.unwrap();
+    e.engine
+        .join_sync_library_via(server.clone(), code.as_str(), "Reading chair", &h.server)
+        .await
+        .unwrap();
+    linked(&e, &h).await;
+    converge(&[&d, &e], &h.server).await;
+    let old = d.engine.library_here().unwrap();
+    h.server.refuse_library(Some((
+        LibraryId::from_hex(&old).unwrap(),
+        RefusalCode::LibraryDeleted,
+    )));
+
+    let got = d
+        .engine
+        .remake_sync_library_via(server.clone(), "Study", &old, None, &h.server)
+        .await;
+    assert_eq!(sync_error(got), SyncError::EntitlementNeeded);
+    assert_eq!(h.server.libraries().len(), 1);
+    assert!(!d.root.join(NEXT_FILE_NAME).exists());
+
+    d.engine
+        .start_hosted_remake("Study", None, &old)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stage(&d).await,
+        Some(HostedLinkStage::Waiting { .. })
+    ));
+    h.site.approve();
+    let HostedLink::Linked(code) = settle(&d, &h).await.unwrap() else {
+        panic!("not made anew");
+    };
+    let new = d.engine.library_here().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(h.server.libraries().len(), 2);
+    assert_eq!(stage(&d).await, Some(HostedLinkStage::Linked));
+    assert_eq!(h.site.started().last().unwrap().0, new);
+
+    e.engine
+        .follow_sync_library_via(server, code.as_str(), "Reading chair", &old, &h.server)
+        .await
+        .unwrap();
+    assert_eq!(e.engine.library_here().unwrap(), new);
+    assert_eq!(stage(&e).await, Some(HostedLinkStage::Unfinished));
+    assert_eq!(sync_error(renew(&e, &h).await), SyncError::NotLinked);
+    e.engine
+        .start_hosted_link("Reading chair", Some(&h.url()), Some(SERVER))
+        .await
+        .unwrap();
+    h.site.approve();
+    assert!(matches!(
+        settle(&e, &h).await.unwrap(),
+        HostedLink::Linked(_)
+    ));
+    assert_eq!(stage(&e).await, Some(HostedLinkStage::Linked));
+    converge(&[&d, &e], &h.server).await;
+    for device in [&d, &e] {
+        assert_eq!(
+            rows(device, "SELECT title FROM books ORDER BY title").await,
+            ["Middlemarch", "Romola"]
+        );
+    }
+    h.server.lapse();
+    assert!(renew(&e, &h).await.unwrap().entitled);
+    assert!(renew(&d, &h).await.unwrap().entitled);
+}

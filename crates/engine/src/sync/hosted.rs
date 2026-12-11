@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use super::devices::SyncStanding;
 use super::http::{HttpTransport, Origin, builder, read_body};
 use super::identity::{Grant, Hosted, Identity, Purpose, Registration, Stored};
+use super::moving::{Joining, MoveAsked};
 use super::session::{RecoveryCode, SyncError, engine_error, label};
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -110,9 +111,10 @@ pub enum HostedLinkStage {
     Linked,
     /// This device holds no grant for the link it has: one was started here and not confirmed
     /// while this engine waited (the code expired, was refused, or was forgotten by a restart,
-    /// since the polling secret lives in memory only). [`Engine::start_hosted_link`] starts
-    /// again for the same library; a reader who confirmed the earlier code on the site chooses
-    /// the subscription already paying for this library.
+    /// since the polling secret lives in memory only), or the library moved to one made anew
+    /// ([`Engine::follow_sync_library`]), which a link made for the old library does not cover.
+    /// [`Engine::start_hosted_link`] links this device again, for the same library; a reader who
+    /// confirmed an earlier code on the site chooses the subscription already paying for it.
     Unfinished,
     /// The site answered that it no longer accepts this device's grant
     /// ([`SyncError::LinkRevoked`]): the link was undone there. The grant is forgotten, also
@@ -191,6 +193,9 @@ pub(crate) struct PendingLink {
     site: Origin,
     server: Origin,
     library: LibraryId,
+    /// The link is for a library this one moves to ([`Engine::start_hosted_remake`]), whose
+    /// credentials are kept apart from the identity until the move.
+    moving: bool,
     device_code: Zeroizing<String>,
     user_code: String,
     verification_uri: String,
@@ -624,13 +629,28 @@ impl Engine {
                 (site, identity.credentials.library_id())
             }
         };
-        let started = site.start(library, &device_label).await?;
+        self.begin_link(&mut link, site, server, library, &device_label, false)
+            .await
+    }
+
+    /// Asks the site for a code for `library` and keeps the link under way.
+    async fn begin_link(
+        &self,
+        link: &mut Option<PendingLink>,
+        site: Site,
+        server: Origin,
+        library: LibraryId,
+        device_label: &str,
+        moving: bool,
+    ) -> Result<HostedLinkStarted> {
+        let started = site.start(library, device_label).await?;
         self.forget_revoked_site()?;
         let now = Instant::now();
         let pending = PendingLink {
             site: site.origin,
             server,
             library,
+            moving,
             device_code: started.device_code,
             user_code: started.shown.user_code.clone(),
             verification_uri: started.shown.verification_uri.clone(),
@@ -647,6 +667,116 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pending.shown());
         *link = Some(pending);
         Ok(started.shown)
+    }
+
+    /// Starts making this hosted library anew through its site, for a library its server deleted
+    /// or that its devices leave for another: a new library is linked to a subscription the reader
+    /// confirms on the site, as [`Engine::start_hosted_link`] links one, and once the reader
+    /// confirms, [`Engine::poll_hosted_link`] creates it on the hosted server with a token for it
+    /// and moves this library to it, as [`Engine::remake_sync_library`] does, answering
+    /// [`HostedLink::Linked`] with the new library's recovery code. The other devices follow it
+    /// with [`Engine::follow_sync_library`]. A link's tokens are for the library it was made for,
+    /// so the old link cannot make the new library.
+    ///
+    /// `library` is the library the caller saw this one sync with, as there. The new library's
+    /// credentials are stored first, so starting again, after an expired code or a failure,
+    /// links and makes the same library. With no `site` named, the link goes to the site this
+    /// library is linked at. [`SyncError::NotLinked`] when this library has no link to a site
+    /// for the server it syncs with: remake it with a token instead.
+    pub async fn start_hosted_remake(
+        &self,
+        device_label: &str,
+        site: Option<&str>,
+        library: &str,
+    ) -> Result<HostedLinkStarted> {
+        self.refuse_in_memory()?;
+        let device_label = site_label(device_label)?;
+        let named = site.map(Origin::parse_site).transpose()?;
+        if let Some(named) = &named {
+            named.require_secure()?;
+        }
+        let seen = LibraryId::from_hex(library).ok_or_else(|| {
+            EngineError::InvalidInput("a library id is 32 hexadecimal digits".into())
+        })?;
+        let mut link = self.sync.link.lock().await;
+        if link.as_ref().is_some_and(PendingLink::under_way) {
+            return Err(SyncError::LinkUnderWay.into());
+        }
+        *self
+            .sync
+            .link_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let (site, server, library) = {
+            let _held = self.sync.held.lock().await;
+            let _lock = self.sync_lock()?;
+            if !self.sync_installed().await? {
+                return Err(SyncError::Off.into());
+            }
+            let current = match self.identities().read().await? {
+                Stored::Found(identity) => identity,
+                Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+                Stored::Missing | Stored::Unreadable => {
+                    return Err(SyncError::NeedsCredentials.into());
+                }
+            };
+            if current.credentials.library_id() != seen {
+                return Err(SyncError::LibraryChanged.into());
+            }
+            let Some(hosted) = linked(&current) else {
+                return Err(SyncError::NotLinked.into());
+            };
+            let server = current.origin.clone();
+            let site = Site::new(site_for(named, Some(hosted.site), &server)?)?;
+            let next = self.next_identities();
+            let stored = match next.read().await? {
+                Stored::Found(stored)
+                    if stored.origin == server && stored.purpose == Purpose::Create =>
+                {
+                    Some(stored)
+                }
+                Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+                _ => None,
+            };
+            let hosted = Some(Hosted {
+                site: site.origin.clone(),
+                server: server.clone(),
+                grant: None,
+            });
+            let library = match stored {
+                Some(stored)
+                    if stored
+                        .hosted
+                        .as_ref()
+                        .is_some_and(|h| h.site == site.origin) =>
+                {
+                    stored.credentials.library_id()
+                }
+                Some(mut stored) => {
+                    stored.hosted = hosted;
+                    next.write(&stored).await?;
+                    stored.credentials.library_id()
+                }
+                None => {
+                    next.remove().await?;
+                    let identity = Identity {
+                        hosted,
+                        origin: server.clone(),
+                        device_label: device_label.clone(),
+                        credentials: fongo_sync_client::Credentials::for_new_library()
+                            .map_err(engine_error)?,
+                        purpose: Purpose::Create,
+                        registration: Registration::Pending,
+                        format: 0,
+                    };
+                    next.write(&identity).await?;
+                    identity.credentials.library_id()
+                }
+            };
+            (site, server, library)
+        };
+        self.begin_link(&mut link, site, server, library, &device_label, true)
+            .await
     }
 
     /// Asks the site once whether the reader confirmed the link [`Engine::start_hosted_link`]
@@ -710,13 +840,14 @@ impl Engine {
                 Polled::Granted(grant) => pending.granted = Some(grant),
             }
         }
-        let (site, server, library) = (
+        let (site, server, library, moving) = (
             pending.site.clone(),
             pending.server.clone(),
             pending.library,
+            pending.moving,
         );
         if let Some(grant) = pending.granted.clone() {
-            match self.store_grant(site, server, library, grant).await {
+            match self.store_grant(site, server, library, grant, moving).await {
                 Err(EngineError::Sync(SyncError::LinkLost)) => {
                     *link = None;
                     return Err(SyncError::LinkLost.into());
@@ -785,7 +916,14 @@ impl Engine {
                 .filter(|shown| unix_after(Duration::ZERO) < shown.expires_at)
                 .map(|shown| (shown.clone(), waiting(shown))),
         };
-        if let Some((shown, stage)) = pending.filter(|(shown, _)| shown.library == header.library) {
+        // A link for a library this one moves to shows as this library's.
+        let moving_to = match self.next_identities().peek() {
+            Ok(Stored::Found(next)) => Some(next.library),
+            _ => None,
+        };
+        if let Some((shown, stage)) = pending.filter(|(shown, _)| {
+            shown.library == header.library || Some(shown.library) == moving_to
+        }) {
             return Ok(status(&shown.site, &shown.server, Some(stage)));
         }
         let Some((site, server)) = header.hosted.as_ref().filter(|(_, s)| *s == header.origin)
@@ -1043,19 +1181,26 @@ impl Engine {
         Ok(())
     }
 
-    /// Stores the grant with the identity it was given for, under the sync lock.
+    /// Stores the grant with the identity it was given for, under the sync lock: the stored
+    /// identity of the library moved to, for a link `moving` there.
     async fn store_grant(
         &self,
         site: Origin,
         server: Origin,
         library: LibraryId,
         grant: Grant,
+        moving: bool,
     ) -> Result<()> {
         let _held = self.sync.held.lock().await;
         let _lock = self.sync_lock()?;
-        // Before the grant: a stop between the two leaves no mark naming a grant that works.
-        self.forget_revoked_site()?;
-        let mut identity = match self.identities().read().await? {
+        let store = if moving {
+            self.next_identities()
+        } else {
+            // Before the grant: a stop between the two leaves no mark naming a grant that works.
+            self.forget_revoked_site()?;
+            self.identities()
+        };
+        let mut identity = match store.read().await? {
             Stored::Found(identity)
                 if identity.credentials.library_id() == library && identity.origin == server =>
             {
@@ -1069,7 +1214,7 @@ impl Engine {
             server,
             grant: Some(grant),
         });
-        self.identities().write(&identity).await
+        store.write(&identity).await
     }
 
     /// Creates the library a stored grant linked, with a token fetched now; or answers its
@@ -1080,6 +1225,11 @@ impl Engine {
     ) -> Result<HostedLink> {
         // One finish at a time, so a second poll waits and then finds the library created.
         let _finishing = self.sync.finishing.lock().await;
+        if let Some((next, site, grant)) = self.remake_granted().await? {
+            return self
+                .finish_hosted_remake(&next, site, &grant, transport)
+                .await;
+        }
         let identity = match self.identities().read().await? {
             Stored::Found(identity) => identity,
             Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
@@ -1119,6 +1269,60 @@ impl Engine {
                 true,
             )
             .await?;
+        Ok(HostedLink::Linked(code))
+    }
+
+    /// The stored identity of a library being made anew through a site, with its site and grant,
+    /// once the reader confirmed the link and the grant is stored with it.
+    async fn remake_granted(&self) -> Result<Option<(Box<Identity>, Origin, Grant)>> {
+        let next = match self.next_identities().read().await? {
+            Stored::Found(next) => next,
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+            Stored::Missing | Stored::Unreadable => return Ok(None),
+        };
+        match linked(&next) {
+            Some(Hosted {
+                site,
+                grant: Some(grant),
+                ..
+            }) if next.purpose == Purpose::Create && self.sync_installed().await? => {
+                Ok(Some((next, site, grant)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Creates the library a remake's grant linked, with a token fetched now, and moves this
+    /// library to it.
+    async fn finish_hosted_remake<T: Transport>(
+        &self,
+        next: &Identity,
+        site: Origin,
+        grant: &Grant,
+        transport: impl FnOnce(Origin) -> Result<T>,
+    ) -> Result<HostedLink> {
+        let from = match self.identities().peek()? {
+            Stored::Found(header) => header.library,
+            Stored::Newer => return Err(SyncError::SchemaMismatch.into()),
+            Stored::Missing | Stored::Unreadable => {
+                return Err(SyncError::NeedsCredentials.into());
+            }
+        };
+        let token = Site::new(site)?
+            .token(grant, next.credentials.library_id())
+            .await?;
+        let transport = transport(next.origin.clone())?;
+        let seen = from.to_hex();
+        let asked = MoveAsked {
+            origin: next.origin.clone(),
+            device_label: &next.device_label,
+            seen: &seen,
+            joining: Joining::Made {
+                entitlement: Some(&token),
+            },
+        };
+        let _link = self.sync.link.lock().await;
+        let code = Box::pin(self.move_via(asked, &transport)).await?;
         Ok(HostedLink::Linked(code))
     }
 
@@ -1184,7 +1388,7 @@ fn site_for(named: Option<Origin>, stored: Option<Origin>, server: &Origin) -> R
 
 /// The identity's link, if it was made for the server the library syncs with: a token goes to
 /// no other.
-fn linked(identity: &Identity) -> Option<Hosted> {
+pub(super) fn linked(identity: &Identity) -> Option<Hosted> {
     identity
         .hosted
         .clone()

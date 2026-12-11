@@ -425,7 +425,7 @@ impl Engine {
     }
 
     /// The library this device syncs with, as a deletion's stop names it.
-    fn library_here(&self) -> Option<String> {
+    pub(super) fn library_here(&self) -> Option<String> {
         match self.identities().peek() {
             Ok(Stored::Found(header)) => Some(header.library.to_hex()),
             _ => None,
