@@ -271,6 +271,18 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
 }
 
 /// The engine's refusal, with the command that gets past it.
+/// How to sync again once the server deleted the library: joining the new one with what a device
+/// holds doubles what has no natural identity.
+macro_rules! made_anew {
+    () => {
+        "Make the library anew on one device only: `bookmole sync leave`, then `bookmole sync \
+         create`. On the others, joining it with what they hold doubles every book without an \
+         ISBN, with its highlights, and every copy, reading and list; joining from an empty data \
+         directory (`bookmole --data-dir <new folder> sync join <server>`) doubles nothing but \
+         leaves behind what only that device held"
+    };
+}
+
 fn explain(e: EngineError) -> anyhow::Error {
     let EngineError::Sync(sync) = &e else {
         return e.into();
@@ -302,12 +314,13 @@ fn explain(e: EngineError) -> anyhow::Error {
              code"
         }
         SyncError::NoSuchLibrary => {
-            "check the address; if the service deleted the library, everything here is kept, and \
-             `bookmole sync leave` then `bookmole sync create` makes it anew"
+            concat!(
+                "check the address; if the service deleted the library, everything here is kept. ",
+                made_anew!()
+            )
         }
         SyncError::LibraryDeleted => {
-            "everything here is kept; `bookmole sync leave` then `bookmole sync create` makes the \
-             library anew on a server"
+            concat!("everything here is kept. ", made_anew!())
         }
         SyncError::Lapsed => {
             "renew the subscription, then `bookmole sync renew` with the new token; changes from \
