@@ -97,7 +97,7 @@ pub enum ErrorCode {
     /// library under this id is another. `RejoinSyncLibrary` with the recovery code adds it again.
     SyncNotAMember,
     /// The sync server holds no such library: the address is wrong, or the server deleted its
-    /// copy, as a hosted service may long after a subscription lapsed. Nothing here is lost.
+    /// copy without saying so (`sync_library_deleted` where it does). Nothing here is lost.
     SyncNoSuchLibrary,
     /// The library's subscription lapsed: the server is read-only for it. What other devices sent
     /// still arrives; edits here wait and are sent once it is renewed (`PresentSyncEntitlement`).
@@ -177,6 +177,15 @@ pub enum ErrorCode {
     /// sync. Nothing was written; `detail` holds what is stored now, to show beside what was
     /// typed. Saving again from it succeeds.
     ChangedSinceRead,
+    /// The sync server deleted its copy of the library, as a hosted service may after a
+    /// subscription lapsed. Everything on this device is kept; automatic sync stops. Older builds
+    /// answered `sync_no_such_library`.
+    SyncLibraryDeleted,
+    /// The library's subscription lapsed past the read-only stage of `sync_lapsed`: the sync
+    /// server serves nothing of it until it is renewed (`PresentSyncEntitlement`), and keeps its
+    /// copy meanwhile. Nothing here is lost; edits here wait and are sent once it is renewed.
+    /// Older builds answered `sync_lapsed`.
+    SyncLibraryLapsed,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -315,7 +324,9 @@ fn sync_code(e: &SyncError) -> ErrorCode {
             "device_removed" => ErrorCode::SyncDeviceRemoved,
             "unknown_device" => ErrorCode::SyncNotAMember,
             "library_not_found" => ErrorCode::SyncNoSuchLibrary,
+            "library_deleted" => ErrorCode::SyncLibraryDeleted,
             "not_entitled" => ErrorCode::SyncLapsed,
+            "library_lapsed" => ErrorCode::SyncLibraryLapsed,
             "library_full" => ErrorCode::SyncLibraryFull,
             "quota_exceeded" => ErrorCode::SyncOverAllowance,
             "device_limit" => ErrorCode::SyncDeviceLimit,
@@ -336,7 +347,9 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::DeviceRemoved => ErrorCode::SyncDeviceRemoved,
         SyncError::NotAMember => ErrorCode::SyncNotAMember,
         SyncError::NoSuchLibrary => ErrorCode::SyncNoSuchLibrary,
+        SyncError::LibraryDeleted => ErrorCode::SyncLibraryDeleted,
         SyncError::Lapsed => ErrorCode::SyncLapsed,
+        SyncError::LibraryLapsed => ErrorCode::SyncLibraryLapsed,
         SyncError::EntitlementRefused => ErrorCode::SyncEntitlementRefused,
         SyncError::LibraryFull => ErrorCode::SyncLibraryFull,
         SyncError::OverAllowance => ErrorCode::SyncOverAllowance,
@@ -445,6 +458,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn each_sync_failure_a_reader_can_act_on_has_its_own_code() {
         let refused = |code: &str| SyncError::Refused {
             status: 400,
@@ -501,6 +515,16 @@ mod tests {
                 refused("not_entitled"),
                 ErrorCode::SyncLapsed,
                 "sync_lapsed",
+            ),
+            (
+                refused("library_lapsed"),
+                ErrorCode::SyncLibraryLapsed,
+                "sync_library_lapsed",
+            ),
+            (
+                refused("library_deleted"),
+                ErrorCode::SyncLibraryDeleted,
+                "sync_library_deleted",
             ),
             (
                 refused("stale_request"),
@@ -609,7 +633,9 @@ mod tests {
             (SyncError::DeviceRemoved, "sync_device_removed"),
             (SyncError::NotAMember, "sync_not_a_member"),
             (SyncError::NoSuchLibrary, "sync_no_such_library"),
+            (SyncError::LibraryDeleted, "sync_library_deleted"),
             (SyncError::Lapsed, "sync_lapsed"),
+            (SyncError::LibraryLapsed, "sync_library_lapsed"),
             (SyncError::EntitlementRefused, "sync_entitlement_refused"),
             (SyncError::EntitlementNeeded, "sync_entitlement_needed"),
             (
@@ -648,7 +674,9 @@ mod tests {
                 R::DeviceRemoved => ErrorCode::SyncDeviceRemoved,
                 R::UnknownDevice => ErrorCode::SyncNotAMember,
                 R::LibraryNotFound => ErrorCode::SyncNoSuchLibrary,
+                R::LibraryDeleted => ErrorCode::SyncLibraryDeleted,
                 R::NotEntitled => ErrorCode::SyncLapsed,
+                R::LibraryLapsed => ErrorCode::SyncLibraryLapsed,
                 R::LibraryFull => ErrorCode::SyncLibraryFull,
                 R::QuotaExceeded => ErrorCode::SyncOverAllowance,
                 R::DeviceLimit => ErrorCode::SyncDeviceLimit,

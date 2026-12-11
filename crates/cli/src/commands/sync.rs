@@ -305,9 +305,17 @@ fn explain(e: EngineError) -> anyhow::Error {
             "check the address; if the service deleted the library, everything here is kept, and \
              `bookmole sync leave` then `bookmole sync create` makes it anew"
         }
+        SyncError::LibraryDeleted => {
+            "everything here is kept; `bookmole sync leave` then `bookmole sync create` makes the \
+             library anew on a server"
+        }
         SyncError::Lapsed => {
             "renew the subscription, then `bookmole sync renew` with the new token; changes from \
              other devices still come in meanwhile"
+        }
+        SyncError::LibraryLapsed => {
+            "renew the subscription, then `bookmole sync renew` with the new token; everything here \
+             is kept, and nothing syncs until then"
         }
         SyncError::EntitlementRefused => {
             "the token may have expired or be for another library: get a new one from the sync \

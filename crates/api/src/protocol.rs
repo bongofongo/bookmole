@@ -1096,7 +1096,8 @@ pub enum Request {
     },
     /// The library's standing on its server: whether it takes new changes, and its file storage.
     /// `not_offered` where the server does not tell it; a lapse then shows only as a sync refused
-    /// with `sync_lapsed`. Changes nothing. Answered with `SyncLibraryStatus`.
+    /// with `sync_lapsed` or `sync_library_lapsed`. Changes nothing. Answered with
+    /// `SyncLibraryStatus`.
     SyncLibraryStatus,
     /// Presents a renewed entitlement token for this library, as after the reader pays again.
     /// Never stored or logged. `sync_entitlement_refused` when the server could not confirm it,

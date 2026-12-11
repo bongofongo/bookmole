@@ -1134,6 +1134,7 @@ impl State {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
+            protocol_versions: Vec::new(),
             blobs: self.blobs,
             notifications: false,
             skew_secs: SKEW,

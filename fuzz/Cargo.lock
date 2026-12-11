@@ -940,7 +940,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "fongo-sync-client"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=258c1b7fd0f4a5677e3ff78c3f6f844687b81091#258c1b7fd0f4a5677e3ff78c3f6f844687b81091"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=ad4fd0255e15212e63386238216cb39e9c6defbc#ad4fd0255e15212e63386238216cb39e9c6defbc"
 dependencies = [
  "fongo-sync-protocol",
  "fongo-sync-sqlite",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "fongo-sync-core"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=258c1b7fd0f4a5677e3ff78c3f6f844687b81091#258c1b7fd0f4a5677e3ff78c3f6f844687b81091"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=ad4fd0255e15212e63386238216cb39e9c6defbc#ad4fd0255e15212e63386238216cb39e9c6defbc"
 dependencies = [
  "sha2 0.10.9",
 ]
@@ -963,7 +963,7 @@ dependencies = [
 [[package]]
 name = "fongo-sync-protocol"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=258c1b7fd0f4a5677e3ff78c3f6f844687b81091#258c1b7fd0f4a5677e3ff78c3f6f844687b81091"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=ad4fd0255e15212e63386238216cb39e9c6defbc#ad4fd0255e15212e63386238216cb39e9c6defbc"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -981,7 +981,7 @@ dependencies = [
 [[package]]
 name = "fongo-sync-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/bongofongo/fongo-sync?rev=258c1b7fd0f4a5677e3ff78c3f6f844687b81091#258c1b7fd0f4a5677e3ff78c3f6f844687b81091"
+source = "git+https://github.com/bongofongo/fongo-sync?rev=ad4fd0255e15212e63386238216cb39e9c6defbc#ad4fd0255e15212e63386238216cb39e9c6defbc"
 dependencies = [
  "fongo-sync-core",
  "fongo-sync-protocol",

@@ -100,10 +100,16 @@ pub enum SyncError {
     /// under this id is another one.
     #[error("the sync server does not list this device in the library")]
     NotAMember,
-    /// The server holds no such library: the address is wrong, or the server deleted its copy,
-    /// as a hosted service may after a subscription lapsed.
+    /// The server holds no such library: the address is wrong, or the server deleted its copy
+    /// without saying so.
     #[error("the sync server holds no such library")]
     NoSuchLibrary,
+    /// The server deleted its copy of the library, as a hosted service may after a subscription
+    /// lapsed. Everything on this device stays.
+    #[error(
+        "the sync server deleted its copy of the synced library; everything on this device is kept"
+    )]
+    LibraryDeleted,
     /// The library's subscription lapsed: the server still serves what it holds and takes
     /// nothing new. What is written here waits and is sent once it is renewed.
     #[error(
@@ -111,6 +117,14 @@ pub enum SyncError {
          until it is renewed; what is written here waits and is sent then"
     )]
     Lapsed,
+    /// The library's subscription lapsed past that: the server serves nothing of the library
+    /// until it is renewed, and keeps its copy meanwhile. Nothing here is lost; what is written
+    /// here waits and is sent once it is renewed.
+    #[error(
+        "the synced library's subscription has lapsed, so the sync server serves nothing of it \
+         until it is renewed; nothing here is lost"
+    )]
+    LibraryLapsed,
     /// The server could not confirm the entitlement given to create the library or presented to
     /// renew it: expired, for another library, or not one it can verify.
     #[error("the sync server did not accept that entitlement for this library")]
@@ -227,7 +241,9 @@ impl SyncError {
                 | SyncError::DeviceRemoved
                 | SyncError::NotAMember
                 | SyncError::NoSuchLibrary
+                | SyncError::LibraryDeleted
                 | SyncError::Lapsed
+                | SyncError::LibraryLapsed
                 | SyncError::LibraryFull
                 | SyncError::OverAllowance
                 | SyncError::DeviceLimit
@@ -2079,7 +2095,9 @@ fn standing_error(standing: Standing) -> Option<SyncError> {
         Standing::DeviceRemoved => SyncError::DeviceRemoved,
         Standing::NotAMember => SyncError::NotAMember,
         Standing::NoSuchLibrary => SyncError::NoSuchLibrary,
+        Standing::LibraryDeleted => SyncError::LibraryDeleted,
         Standing::NotEntitled => SyncError::Lapsed,
+        Standing::LibraryLapsed => SyncError::LibraryLapsed,
         Standing::LibraryFull => SyncError::LibraryFull,
         Standing::OverAllowance => SyncError::OverAllowance,
         Standing::DeviceLimit => SyncError::DeviceLimit,
@@ -2113,7 +2131,9 @@ mod tests {
             (ErrorCode::DeviceRemoved, SyncError::DeviceRemoved),
             (ErrorCode::UnknownDevice, SyncError::NotAMember),
             (ErrorCode::LibraryNotFound, SyncError::NoSuchLibrary),
+            (ErrorCode::LibraryDeleted, SyncError::LibraryDeleted),
             (ErrorCode::NotEntitled, SyncError::Lapsed),
+            (ErrorCode::LibraryLapsed, SyncError::LibraryLapsed),
             (ErrorCode::LibraryFull, SyncError::LibraryFull),
             (ErrorCode::QuotaExceeded, SyncError::OverAllowance),
             (ErrorCode::DeviceLimit, SyncError::DeviceLimit),
