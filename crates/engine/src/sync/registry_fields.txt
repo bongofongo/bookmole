@@ -187,3 +187,7 @@ item_relations.locator
 item_relations.source
 item_relations.created_at
 highlights.ko_datetime_updated
+item_reader_values.book_id
+item_reader_values.field
+item_reader_values.value
+item_reader_values.set_at

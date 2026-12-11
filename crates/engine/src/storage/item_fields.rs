@@ -6,6 +6,7 @@ use sqlx::{Row, SqliteConnection};
 
 use super::begin;
 use super::field_provenance::USER;
+use super::reader_values::{self, KIND, SHOWN_DETAILS};
 use super::{Source, Storage, now_unix};
 use crate::error::{EngineError, Result};
 
@@ -58,6 +59,30 @@ fn field_name(field: &str) -> Result<&str> {
     Ok(field)
 }
 
+/// A detail's name, which is never the reader's kind's row.
+fn detail_name(field: &str) -> Result<&str> {
+    let field = field_name(field)?;
+    if field == KIND {
+        return Err(EngineError::InvalidInput(
+            "an item's kind is not one of its details: set it as its kind".into(),
+        ));
+    }
+    Ok(field)
+}
+
+/// SQL: the value item `book` (a `books` alias) shows for the detail `field` (a compile-time
+/// name), or NULL.
+pub(super) fn detail_sql(book: &str, field: &str) -> String {
+    reader_values::shown(
+        book,
+        field,
+        &format!(
+            "(SELECT NULLIF(f.value, '') FROM item_fields f
+               WHERE f.book_id = {book}.id AND f.field = '{field}' AND f.source != '{USER}')"
+        ),
+    )
+}
+
 fn row_to_field(r: &sqlx::sqlite::SqliteRow) -> Result<ItemField> {
     Ok(ItemField {
         field: r.try_get("field")?,
@@ -68,9 +93,9 @@ fn row_to_field(r: &sqlx::sqlite::SqliteRow) -> Result<ItemField> {
 }
 
 impl Storage {
-    /// Sets one detail of an item. A value the user gave, or a clearing, is never replaced by
-    /// another source's, and an empty value writes nothing: returns whether the value was
-    /// written.
+    /// Sets one detail of an item: the user's is the reader's say, which the item shows over any
+    /// provider's, and any other source's is that provider's. An empty value writes nothing:
+    /// returns whether the value was written.
     pub async fn set_item_field(
         &self,
         book_id: i64,
@@ -82,36 +107,38 @@ impl Storage {
         set_field_in(&mut conn, book_id, field, value, source).await
     }
 
-    /// Clears one detail of an item, whoever gave it, as the user's: no provider's value replaces
-    /// the clearing, and the user may give a value again. Returns whether it had one; one it
-    /// lacks is left alone.
+    /// Clears one detail of an item as the reader's say: it shows none, whatever a provider
+    /// gives, until the reader gives a value or gives the detail back. Written even where the
+    /// item shows none here, so it orders against an edit made elsewhere that has not arrived.
+    /// Returns whether the item showed the detail.
     pub async fn clear_item_field(&self, book_id: i64, field: &str) -> Result<bool> {
-        let field = field_name(field)?;
-        // Kept as a row, not deleted: sync orders a clearing against a later edit elsewhere only
-        // as a write to the same fields.
-        let done = sqlx::query(
-            "UPDATE item_fields SET value = '', source = ?1, fetched_at = ?2
-              WHERE book_id = ?3 AND field = ?4 AND value != ''",
-        )
-        .bind(USER)
-        .bind(now_unix())
-        .bind(book_id)
-        .bind(field)
-        .execute(self.pool())
-        .await?;
-        Ok(done.rows_affected() > 0)
+        let field = detail_name(field)?;
+        let mut tx = begin::write(self.pool()).await?;
+        let had = shown_in(&mut tx, book_id, field).await?.is_some();
+        reader_values::say(&mut tx, book_id, field, Some("")).await?;
+        tx.commit().await?;
+        Ok(had)
     }
 
+    /// Gives one detail of an item back to the providers: it shows what they give, if anything,
+    /// until the reader gives a value or clears it again. Written even where the reader said
+    /// nothing of it here, so it orders against an act made elsewhere that has not arrived.
+    /// Returns whether the reader had a value or a clearing for it here.
+    pub async fn reset_item_field(&self, book_id: i64, field: &str) -> Result<bool> {
+        let field = detail_name(field)?;
+        let mut tx = begin::write(self.pool()).await?;
+        let had = reader_values::said(&mut tx, book_id, field)
+            .await?
+            .is_some();
+        reader_values::say(&mut tx, book_id, field, None).await?;
+        tx.commit().await?;
+        Ok(had)
+    }
+
+    /// The detail an item shows under `field`, if any.
     pub async fn item_field(&self, book_id: i64, field: &str) -> Result<Option<ItemField>> {
-        let row = sqlx::query(
-            "SELECT field, value, source, fetched_at FROM item_fields
-              WHERE book_id = ? AND field = ? AND value != ''",
-        )
-        .bind(book_id)
-        .bind(field.trim())
-        .fetch_optional(self.pool())
-        .await?;
-        row.as_ref().map(row_to_field).transpose()
+        let mut conn = self.pool().acquire().await?;
+        shown_in(&mut conn, book_id, field.trim()).await
     }
 
     /// An item's citation key, where it has one.
@@ -129,10 +156,10 @@ impl Storage {
             return Ok(Vec::new());
         };
         Ok(sqlx::query_scalar(&format!(
-            "SELECT f.book_id FROM item_fields f
-              WHERE f.field = 'citation-key' AND f.value = ? COLLATE NOCASE AND {}
-              ORDER BY f.book_id",
-            super::present_sql("f.book_id")
+            "SELECT d.book_id FROM ({SHOWN_DETAILS}) d
+              WHERE d.field = 'citation-key' AND d.value = ? COLLATE NOCASE AND {}
+              ORDER BY d.book_id",
+            super::present_sql("d.book_id")
         ))
         .bind(key)
         .fetch_all(self.pool())
@@ -143,14 +170,12 @@ impl Storage {
     /// is made from where it holds none. Books in Recently deleted are among them, marked, since
     /// they keep their place among the items wanting their key.
     pub async fn cite_key_seeds(&self) -> Result<Vec<crate::cite::KeySeed>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT b.id, b.title, b.authors, b.publish_year, b.created_at,
-                    b.removed_at IS NOT NULL AS removed,
-                    (SELECT f.value FROM item_fields f
-                      WHERE f.book_id = b.id AND f.field = 'citation-key' AND f.value != '')
-                    AS stored
+                    b.removed_at IS NOT NULL AS removed, {} AS stored
                FROM books b ORDER BY b.id",
-        )
+            detail_sql("b", crate::citekey::FIELD)
+        ))
         .fetch_all(self.pool())
         .await?;
         rows.iter()
@@ -178,11 +203,11 @@ impl Storage {
         let mut out: std::collections::HashMap<i64, Vec<ItemField>> =
             std::collections::HashMap::new();
         for chunk in ids.chunks(super::IDS_PER_QUERY) {
-            let rows = sqlx::query(
-                "SELECT book_id, field, value, source, fetched_at FROM item_fields
-                  WHERE book_id IN (SELECT value FROM json_each(?)) AND value != ''
-                  ORDER BY book_id, field",
-            )
+            let rows = sqlx::query(&format!(
+                "SELECT book_id, field, value, source, fetched_at FROM ({SHOWN_DETAILS})
+                  WHERE book_id IN (SELECT value FROM json_each(?))
+                  ORDER BY book_id, field"
+            ))
             .bind(serde_json::to_string(chunk)?)
             .fetch_all(self.pool())
             .await?;
@@ -195,12 +220,12 @@ impl Storage {
         Ok(out)
     }
 
-    /// Every detail of an item, by field name.
+    /// Every detail an item shows, by field name.
     pub async fn item_fields(&self, book_id: i64) -> Result<Vec<ItemField>> {
-        let rows = sqlx::query(
-            "SELECT field, value, source, fetched_at FROM item_fields
-              WHERE book_id = ? AND value != '' ORDER BY field",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT field, value, source, fetched_at FROM ({SHOWN_DETAILS})
+              WHERE book_id = ? ORDER BY field"
+        ))
         .bind(book_id)
         .fetch_all(self.pool())
         .await?;
@@ -314,6 +339,23 @@ impl Storage {
     }
 }
 
+/// The detail `book_id` shows under `field`, if any.
+async fn shown_in(
+    conn: &mut SqliteConnection,
+    book_id: i64,
+    field: &str,
+) -> Result<Option<ItemField>> {
+    let row = sqlx::query(&format!(
+        "SELECT field, value, source, fetched_at FROM ({SHOWN_DETAILS})
+          WHERE book_id = ? AND field = ?"
+    ))
+    .bind(book_id)
+    .bind(field)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.as_ref().map(row_to_field).transpose()
+}
+
 /// [`Storage::set_item_field`] on the caller's connection, so a transaction can hold it.
 pub(super) async fn set_field_in(
     conn: &mut SqliteConnection,
@@ -322,7 +364,7 @@ pub(super) async fn set_field_in(
     value: &str,
     source: Source,
 ) -> Result<bool> {
-    let field = field_name(field)?;
+    let field = detail_name(field)?;
     if value.len() > MAX_FIELD_VALUE_LEN {
         return Err(EngineError::InvalidInput(format!(
             "a field value is at most {MAX_FIELD_VALUE_LEN} bytes"
@@ -356,20 +398,22 @@ pub(super) async fn set_field_in(
     if value.is_empty() {
         return Ok(false);
     }
+    if source == Source::User {
+        reader_values::say(&mut *conn, book_id, field, Some(value)).await?;
+        return Ok(true);
+    }
     let done = sqlx::query(
         "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (book_id, field) DO UPDATE
             SET value = excluded.value, source = excluded.source,
-                fetched_at = excluded.fetched_at
-          WHERE item_fields.source != ?6 OR excluded.source = ?6",
+                fetched_at = excluded.fetched_at",
     )
     .bind(book_id)
     .bind(field)
     .bind(value)
     .bind(source.as_str())
     .bind(now_unix())
-    .bind(USER)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() > 0)
@@ -386,14 +430,15 @@ pub(super) async fn repoint_items(
     super::identifiers::repoint(&mut *conn, goes, stays).await?;
     super::removals::repoint_folds(&mut *conn, goes, stays).await?;
     repoint_fields(&mut *conn, goes, stays, keep).await?;
+    reader_values::repoint(&mut *conn, goes, stays, keep).await?;
     repoint_suggestions(&mut *conn, goes, stays).await?;
     super::item_relations::repoint(&mut *conn, goes, stays).await?;
     super::identifiers::repoint_candidates(conn, goes, stays).await
 }
 
-/// A fold of `goes` into `stays`, keeping the details of `keep` (one of the two): each field
-/// either holds goes to `stays`, the user's value over any other source's, and otherwise
-/// `keep`'s.
+/// A fold of `goes` into `stays`, keeping the providers' details of `keep` (one of the two):
+/// each field either holds goes to `stays`, `keep`'s where both do. A row whose source is `user`
+/// was the reader's before the reader's layer and counts as none.
 async fn repoint_fields(
     conn: &mut SqliteConnection,
     goes: i64,
@@ -405,8 +450,8 @@ async fn repoint_fields(
           WHERE s.book_id = ?1
             AND EXISTS (SELECT 1 FROM item_fields g
                          WHERE g.book_id = ?2 AND g.field = s.field
-                           AND ((g.source = ?4 AND s.source != ?4)
-                                OR (?2 = ?3 AND (g.source = ?4 OR s.source != ?4))))",
+                           AND ((g.source != ?4 AND s.source = ?4)
+                                OR (?2 = ?3 AND (g.source != ?4 OR s.source = ?4))))",
     )
     .bind(stays)
     .bind(goes)
@@ -509,8 +554,10 @@ mod tests {
         assert!(s.books_cited_as("eliot1871").await.unwrap().is_empty());
     }
 
+    /// A provider's value is the providers' layer and the reader's is shown over it, until the
+    /// reader gives the field back.
     #[tokio::test]
-    async fn a_provider_fills_a_field_but_never_replaces_the_users() {
+    async fn a_provider_writes_its_own_value_and_the_readers_is_shown() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
         let id = book(&s).await;
         assert!(
@@ -529,12 +576,23 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            !s.set_item_field(id, "volume", "4", Source::OpenLibrary)
+            s.set_item_field(id, "volume", "4", Source::OpenLibrary)
                 .await
                 .unwrap()
         );
         let got = s.item_field(id, "volume").await.unwrap().unwrap();
         assert_eq!((got.value.as_str(), got.source.as_str()), ("3", "user"));
+        assert!(s.reset_item_field(id, "volume").await.unwrap());
+        let got = s.item_field(id, "volume").await.unwrap().unwrap();
+        assert_eq!(
+            (got.value.as_str(), got.source.as_str()),
+            ("4", "openlibrary")
+        );
+        assert!(
+            s.set_item_field(id, "volume", "3", Source::User)
+                .await
+                .unwrap()
+        );
         assert!(
             s.set_item_field(id, "volume", "5", Source::User)
                 .await
@@ -553,10 +611,10 @@ mod tests {
         assert_eq!(all, ["container-title=Blackwood's", "volume=5"]);
     }
 
-    /// A detail or a kind cleared is gone whoever gave it, and stays gone as the user's: no
-    /// provider gives it again, and the user does.
+    /// A detail or a kind cleared is gone whoever gave it, and stays gone as the user's: what a
+    /// provider gives is kept but not shown, and the user gives one again or gives it back.
     #[tokio::test]
-    async fn a_cleared_detail_or_kind_is_gone_and_only_the_user_gives_it_again() {
+    async fn a_cleared_detail_or_kind_is_gone_until_the_user_gives_it_again_or_back() {
         let s = Storage::connect("sqlite::memory:").await.unwrap();
         let id = book(&s).await;
         s.set_item_field(id, "volume", "2", Source::User)
@@ -576,7 +634,7 @@ mod tests {
             Err(EngineError::InvalidInput(_))
         ));
         for provider in [Source::Crossref, Source::OpenLibrary] {
-            assert!(!s.set_item_field(id, "page", "1-2", provider).await.unwrap());
+            assert!(s.set_item_field(id, "page", "1-2", provider).await.unwrap());
         }
         assert!(
             !s.set_item_field(id, "page", "", Source::User)
@@ -596,7 +654,14 @@ mod tests {
             kind: Some(k.into()),
             ..Default::default()
         };
-        let kind_of = async || s.get_book(id).await.unwrap().unwrap().kind;
+        let kind_of = async || {
+            s.get_book(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .shown_kind()
+                .map(str::to_string)
+        };
         s.enrich_book(id, &kind("book"), Some(Source::OpenLibrary))
             .await
             .unwrap();
@@ -618,6 +683,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kind_of().await.as_deref(), Some("essay"));
+
+        assert!(s.reset_item_kind(id).await.unwrap());
+        assert_eq!(kind_of().await.as_deref(), Some("article"));
+        assert_eq!(
+            s.field_source(id, "kind").await.unwrap().as_deref(),
+            Some("crossref")
+        );
+        assert!(s.reset_item_field(id, "page").await.unwrap());
+        let got = s.item_field(id, "page").await.unwrap().unwrap();
+        assert_eq!(
+            (got.value.as_str(), got.source.as_str()),
+            ("1-2", "openlibrary")
+        );
+    }
+
+    /// A detail or a kind the reader gave before the reader's layer, written over the providers'
+    /// values as it was then and back-filled into the layer: given back, it shows no value of
+    /// the reader's, and the next value a provider gives, however it is written.
+    #[tokio::test]
+    async fn a_value_given_before_the_readers_layer_shows_the_providers_once_given_back() {
+        for fill in [false, true] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let id = book(&s).await;
+            for sql in [
+                "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+                 VALUES (?1, 'volume', '2', 'user', 100)",
+                "UPDATE books SET kind = 'essay' WHERE id = ?1",
+                "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+                 VALUES (?1, 'kind', 'user', 100)",
+                "INSERT INTO item_reader_values (book_id, field, value, set_at)
+                 VALUES (?1, 'volume', '2', 100000), (?1, 'kind', 'essay', 100000)",
+            ] {
+                sqlx::query(sql).bind(id).execute(s.pool()).await.unwrap();
+            }
+            let shown = async || {
+                let book = s.get_book(id).await.unwrap().unwrap();
+                let volume = s.item_field(id, "volume").await.unwrap();
+                (
+                    book.shown_kind().map(str::to_string),
+                    volume.map(|f| (f.value, f.source)),
+                )
+            };
+            assert_eq!(
+                shown().await,
+                (Some("essay".into()), Some(("2".into(), "user".into())))
+            );
+            assert!(s.reset_item_kind(id).await.unwrap());
+            assert!(s.reset_item_field(id, "volume").await.unwrap());
+            assert_eq!(shown().await, (None, None), "fill: {fill}");
+            assert_eq!(s.field_source(id, "kind").await.unwrap(), None);
+
+            let paper = Book {
+                kind: Some("paper".into()),
+                ..Default::default()
+            };
+            if fill {
+                s.fill_book(id, &paper, Some(Source::Crossref))
+                    .await
+                    .unwrap();
+            } else {
+                s.enrich_book(id, &paper, Some(Source::Crossref))
+                    .await
+                    .unwrap();
+            }
+            s.set_item_field(id, "volume", "3", Source::Crossref)
+                .await
+                .unwrap();
+            assert_eq!(
+                shown().await,
+                (Some("paper".into()), Some(("3".into(), "crossref".into()))),
+                "fill: {fill}"
+            );
+            assert_eq!(
+                s.field_source(id, "kind").await.unwrap().as_deref(),
+                Some("crossref")
+            );
+        }
     }
 
     /// What an export reads holds no detail the reader cleared, so a cleared key is no key held.
@@ -687,15 +829,83 @@ mod tests {
                 .remains;
             drop(conn);
             let case = format!("{how:?}, cleared on dst: {cleared_dst}");
+            let kept = s.get_book(stays).await.unwrap().unwrap();
+            assert_eq!(kept.shown_kind(), None, "{case}");
             assert_eq!(
-                s.get_book(stays).await.unwrap().unwrap().kind,
-                None,
-                "{case}"
+                kept.kind.as_deref(),
+                Some("book"),
+                "{case}: the providers' kept"
             );
             assert_eq!(
                 s.field_source(stays, "kind").await.unwrap().as_deref(),
                 Some("user"),
                 "{case}"
+            );
+        }
+    }
+
+    /// Two books made one keep a detail's providers' value over a row the reader wrote before
+    /// the reader's layer, which nothing reading the providers' values sees; between two
+    /// providers' values, the kept book's.
+    #[tokio::test]
+    async fn a_fold_keeps_a_providers_detail_over_a_readers_from_before_the_layer() {
+        for keep_goes in [false, true] {
+            let s = Storage::connect("sqlite::memory:").await.unwrap();
+            let stays = book(&s).await;
+            let goes = s
+                .upsert_book(
+                    &Book {
+                        title: Some("Middlemarch (2)".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            for (id, field, value, source) in [
+                (stays, "volume", "2", "user"),
+                (goes, "volume", "3", "crossref"),
+                (stays, "page", "9", "crossref"),
+                (goes, "page", "8", "user"),
+                (stays, "issue", "4", "crossref"),
+                (goes, "issue", "5", "openlibrary"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+                     VALUES (?, ?, ?, ?, 100)",
+                )
+                .bind(id)
+                .bind(field)
+                .bind(value)
+                .bind(source)
+                .execute(s.pool())
+                .await
+                .unwrap();
+            }
+            let keep = if keep_goes { goes } else { stays };
+            let mut conn = s.pool().acquire().await.unwrap();
+            repoint_fields(&mut conn, goes, stays, keep).await.unwrap();
+            drop(conn);
+            let issue = if keep_goes {
+                "5 openlibrary"
+            } else {
+                "4 crossref"
+            };
+            let got: Vec<String> = s
+                .item_fields(stays)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|f| format!("{}={} {}", f.field, f.value, f.source))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    format!("issue={issue}"),
+                    "page=9 crossref".into(),
+                    "volume=3 crossref".into()
+                ],
+                "keep goes: {keep_goes}"
             );
         }
     }

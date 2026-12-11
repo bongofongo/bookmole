@@ -145,10 +145,15 @@ impl BookFilter {
         }
         match &self.kind {
             Some(KindFilter::Is(kind)) => {
-                parts.push("books.kind = ?".into());
+                parts.push(format!("{} = ?", super::reader_values::kind_sql("books")));
                 binds.push(Bind::Text(kind.trim().to_lowercase()));
             }
-            Some(KindFilter::NotKnown) => parts.push("books.kind IS NULL".into()),
+            Some(KindFilter::NotKnown) => {
+                parts.push(format!(
+                    "{} IS NULL",
+                    super::reader_values::kind_sql("books")
+                ));
+            }
             None => {}
         }
         if let Some(clause) = self.library.clause("books.id") {
@@ -392,7 +397,7 @@ mod tests {
             "books.language",
             "book_tags",
             "books.cover_path IS NOT NULL",
-            "books.kind = ?",
+            "ELSE books.kind END END = ?",
         ] {
             assert!(p.sql.contains(named), "{named} missing from {}", p.sql);
         }

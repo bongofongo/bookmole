@@ -28,6 +28,7 @@ mod paired_devices;
 mod provenance;
 mod query;
 mod ratings;
+mod reader_values;
 mod reading_events;
 mod readings;
 mod removals;

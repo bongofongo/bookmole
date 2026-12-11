@@ -2687,6 +2687,12 @@ impl Api {
             R::ClearItemKind { book_id } => {
                 Response::Book(Some(self.clear_item_kind(book_id).await?))
             }
+            R::ResetItemField { book_id, field } => {
+                Response::Bool(self.reset_item_field(book_id, &field).await?)
+            }
+            R::ResetItemKind { book_id } => {
+                Response::Book(Some(self.reset_item_kind(book_id).await?))
+            }
             R::ExportBibliography { format, book_ids } => Response::Bibliography(
                 self.export_bibliography(format, book_ids.as_deref())
                     .await?,
@@ -2742,6 +2748,15 @@ impl Api {
 
     pub async fn clear_item_kind(&self, book_id: i64) -> ApiResult<BookDto> {
         Ok(self.engine.clear_item_kind(book_id).await?.into())
+    }
+
+    /// Whether the reader had a value or a clearing for the detail on this device.
+    pub async fn reset_item_field(&self, book_id: i64, field: &str) -> ApiResult<bool> {
+        Ok(self.engine.reset_item_field(book_id, field).await?)
+    }
+
+    pub async fn reset_item_kind(&self, book_id: i64) -> ApiResult<BookDto> {
+        Ok(self.engine.reset_item_kind(book_id).await?.into())
     }
 
     pub async fn list_books_of_kind(
@@ -3641,6 +3656,8 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::RemoveItemPartOf { .. }
         | R::ClearItemField { .. }
         | R::ClearItemKind { .. }
+        | R::ResetItemField { .. }
+        | R::ResetItemKind { .. }
         | R::ExportBibliography { .. }
         | R::ExportQuotes { .. } => 8,
     }

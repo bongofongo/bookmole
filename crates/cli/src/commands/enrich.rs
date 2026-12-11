@@ -206,16 +206,23 @@ pub struct SetArgs {
     pub series: Option<String>,
     /// What kind of item it is: book, paper, chapter, article, essay, poem, thesis, report, or
     /// a word of your own
-    #[arg(long, conflicts_with = "clear_kind")]
+    #[arg(long, conflicts_with_all = ["clear_kind", "reset_kind"])]
     pub kind: Option<String>,
     /// Clear its kind, whoever said it: it is of no known kind until you say one, whatever a
     /// provider says
-    #[arg(long = "clear-kind")]
+    #[arg(long = "clear-kind", conflicts_with = "reset_kind")]
     pub clear_kind: bool,
+    /// Give its kind back to the providers: it shows what they or its file say, if anything
+    #[arg(long = "reset-kind")]
+    pub reset_kind: bool,
     /// Clear one of its details by name (volume, page, container-title, ...), whoever gave
     /// it, so no provider fills it again; repeatable
     #[arg(long = "clear-detail", value_name = "NAME")]
     pub clear_details: Vec<String>,
+    /// Give one of its details back to the providers by name: it shows what they give, if
+    /// anything; repeatable
+    #[arg(long = "reset-detail", value_name = "NAME")]
+    pub reset_details: Vec<String>,
     /// Fractional is fine. Refused when the book is in no series and `--series` is not given.
     #[arg(long = "series-index")]
     pub series_index: Option<f64>,
@@ -261,7 +268,10 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
         }
     }
 
-    let clears = args.clear_kind || !args.clear_details.is_empty();
+    let clears = args.clear_kind
+        || args.reset_kind
+        || !args.clear_details.is_empty()
+        || !args.reset_details.is_empty();
     if is_empty(&fields) && args.cover.is_none() && !args.clear_cover && !clears {
         bail!("nothing to set — name at least one field (--help lists them)");
     }
@@ -318,17 +328,25 @@ pub async fn set(engine: &Engine, args: &SetArgs) -> Result<()> {
     Ok(())
 }
 
-/// `--clear-kind` and `--clear-detail`, each said as done or as not there to clear.
+/// `--clear-kind`, `--reset-kind`, `--clear-detail` and `--reset-detail`, each said as done or
+/// as not there. Written either way, so each orders against a change made on another device.
 async fn clear(engine: &Engine, book: &Book, args: &SetArgs) -> Result<()> {
     let id = book.id.expect("a stored book has an id");
     let title = book.display_title();
     if args.clear_kind {
-        match &book.kind {
+        engine.clear_item_kind(id).await?;
+        match book.shown_kind() {
             Some(kind) => {
-                engine.clear_item_kind(id).await?;
                 println!("{title} — no longer said to be {kind}: its kind is not known now.");
             }
-            None => println!("{title} — its kind was not known; nothing to clear."),
+            None => println!("{title} — its kind was not known; it stays so."),
+        }
+    }
+    if args.reset_kind {
+        let after = engine.reset_item_kind(id).await?;
+        match after.shown_kind() {
+            Some(kind) => println!("{title} — its kind is the providers' again: {kind}."),
+            None => println!("{title} — its kind is the providers' again; none has said one."),
         }
     }
     for name in &args.clear_details {
@@ -340,6 +358,10 @@ async fn clear(engine: &Engine, book: &Book, args: &SetArgs) -> Result<()> {
                 name.trim()
             );
         }
+    }
+    for name in &args.reset_details {
+        engine.reset_item_field(id, name).await?;
+        println!("{title} — {} is the providers' again.", name.trim());
     }
     Ok(())
 }

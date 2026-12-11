@@ -1367,7 +1367,8 @@ mod tests {
         assert_eq!(pass(&s).await.joined, 1);
         let book = s.get_book(older).await.unwrap().unwrap();
         assert_eq!(book.title.as_deref(), Some("Middlemarch"));
-        assert_eq!(book.kind.as_deref(), Some("book"));
+        assert_eq!(book.shown_kind(), Some("book"));
+        assert_eq!(book.kind.as_deref(), Some("paper"), "the providers' kept");
         assert_eq!(
             book.page_count,
             Some(12),

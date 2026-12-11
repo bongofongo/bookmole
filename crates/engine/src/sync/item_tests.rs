@@ -5,6 +5,7 @@ use fongo_sync_sqlite::Replica;
 use sqlx::Connection;
 
 use super::Receiver;
+use super::book_fold_tests::{everywhere, third};
 use super::tests::{Side, exchange, installed_pair, outbox, settle};
 use crate::book::Book;
 use crate::storage::{Source, Storage};
@@ -74,10 +75,11 @@ async fn volume(s: &Storage) -> Option<(String, String)> {
     Some((f.value, f.source))
 }
 
-/// The book's kind and who said it, or cleared it.
+/// The kind the book shows and who said it, or cleared it.
 async fn kind(s: &Storage) -> (Option<String>, Option<String>) {
     let id = the_book(s).await;
-    let kind = s.get_book(id).await.unwrap().unwrap().kind;
+    let book = s.get_book(id).await.unwrap().unwrap();
+    let kind = book.shown_kind().map(str::to_string);
     (kind, s.field_source(id, "kind").await.unwrap())
 }
 
@@ -138,7 +140,7 @@ async fn both<T: PartialEq + std::fmt::Debug>(
 }
 
 /// A detail and a kind the reader clears on one device are cleared on the other too, as the
-/// reader's: no provider's value replaces them there.
+/// reader's: no provider's value is shown there.
 #[tokio::test]
 async fn a_cleared_detail_and_kind_are_cleared_on_the_other_device() {
     let ((ra, a), (rb, b)) = pair_with_details().await;
@@ -148,7 +150,7 @@ async fn a_cleared_detail_and_kind_are_cleared_on_the_other_device() {
     assert!(b.item_fields(the_book(&b).await).await.unwrap().is_empty());
     assert_eq!(kind(&b).await, (None, Some("user".into())));
 
-    assert!(!set_volume(&b, "3", Source::Crossref).await);
+    assert!(set_volume(&b, "3", Source::Crossref).await);
     say_kind(&b, "book", Source::OpenLibrary).await;
     assert_eq!(volume(&b).await, None);
     assert_eq!(kind(&b).await, (None, Some("user".into())));
@@ -169,7 +171,7 @@ async fn a_detail_cleared_then_given_later_elsewhere_is_the_later_value() {
 }
 
 /// A detail the reader gives on one device and clears later on the other is cleared on both,
-/// and no provider gives it again.
+/// and no provider's value is shown again.
 #[tokio::test]
 async fn a_detail_given_then_cleared_later_elsewhere_is_cleared() {
     let ((ra, a), (rb, b)) = pair_with_details().await;
@@ -177,29 +179,30 @@ async fn a_detail_given_then_cleared_later_elsewhere_is_cleared() {
     later().await;
     clear_volume(&a).await;
     assert_eq!(both((&ra, &a), (&rb, &b), volume).await, None);
-    assert!(!set_volume(&a, "3", Source::Crossref).await);
-    assert!(!set_volume(&b, "3", Source::Crossref).await);
+    assert!(set_volume(&a, "3", Source::Crossref).await);
+    assert!(set_volume(&b, "3", Source::Crossref).await);
     assert_eq!(both((&ra, &a), (&rb, &b), volume).await, None);
 }
 
-/// A provider's value written on a device that has not yet heard of a clearing made earlier
-/// elsewhere is a later write, and is the value on both, as it is over a reader's value given
-/// earlier elsewhere: sync orders the two writes by time, and a clearing outranks a provider
-/// exactly as a reader's value does, no more.
+/// A provider's value written on a device that has not yet heard of a clearing, or of a
+/// reader's value, made earlier elsewhere is the providers' and never the reader's: the
+/// reader's say is shown on both.
 #[tokio::test]
-async fn a_detail_cleared_then_given_by_a_provider_later_elsewhere_fares_as_a_readers_value() {
-    let crossref = Some(("3".into(), "crossref".into()));
+async fn a_readers_say_holds_against_a_providers_value_given_later_elsewhere() {
     let ((ra, a), (rb, b)) = pair_with_details().await;
     clear_volume(&a).await;
     later().await;
     assert!(set_volume(&b, "3", Source::Crossref).await);
-    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, crossref);
+    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, None);
 
     let ((ra, a), (rb, b)) = pair_with_details().await;
     assert!(set_volume(&a, "2", Source::User).await);
     later().await;
     assert!(set_volume(&b, "3", Source::Crossref).await);
-    assert_eq!(both((&ra, &a), (&rb, &b), volume).await, crossref);
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), volume).await,
+        Some(("2".into(), "user".into()))
+    );
 }
 
 /// A kind cleared on one device and said by the reader later on the other is the reader's
@@ -232,7 +235,7 @@ async fn a_kind_said_then_cleared_later_elsewhere_is_cleared() {
 }
 
 /// A kind cleared on one device stays cleared when a provider later says one on the other,
-/// which held the reader's kind and so refused it.
+/// which held the reader's kind and so did not show it.
 #[tokio::test]
 async fn a_kind_cleared_then_given_by_a_provider_elsewhere_stays_cleared() {
     let ((ra, a), (rb, b)) = pair_with_details().await;
@@ -243,6 +246,486 @@ async fn a_kind_cleared_then_given_by_a_provider_elsewhere_stays_cleared() {
         both((&ra, &a), (&rb, &b), kind).await,
         (None, Some("user".into()))
     );
+}
+
+async fn reset_volume(s: &Storage) {
+    s.reset_item_field(the_book(s).await, "volume")
+        .await
+        .unwrap();
+}
+
+async fn reset_kind(s: &Storage) {
+    s.reset_item_kind(the_book(s).await).await.unwrap();
+}
+
+/// The volume as this device holds the reader's say on it: `None` where there is no row,
+/// `Some(None)` where the reader gave it back.
+async fn said_volume(s: &Storage) -> Option<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT value FROM item_reader_values WHERE book_id = ? AND field = 'volume'",
+    )
+    .bind(the_book(s).await)
+    .fetch_optional(s.pool())
+    .await
+    .unwrap()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Act {
+    Reader(&'static str),
+    Clear,
+    Reset,
+    Provider(&'static str, Source),
+}
+
+async fn act(s: &Storage, act: Act) {
+    match act {
+        Act::Reader(v) => assert!(set_volume(s, v, Source::User).await),
+        Act::Clear => {
+            s.clear_item_field(the_book(s).await, "volume")
+                .await
+                .unwrap();
+        }
+        Act::Reset => reset_volume(s).await,
+        Act::Provider(v, source) => assert!(set_volume(s, v, source).await),
+    }
+}
+
+/// What devices sent, in the order a server received it, and how much of it each has read.
+struct Log<'a> {
+    sides: [Side<'a>; 3],
+    sent: Vec<(usize, Vec<fongo_sync_sqlite::core::Change>)>,
+    read: [usize; 3],
+}
+
+impl<'a> Log<'a> {
+    fn new(sides: [Side<'a>; 3]) -> Self {
+        Log {
+            sides,
+            sent: Vec::new(),
+            read: [0; 3],
+        }
+    }
+
+    /// Device `i` syncs: it sends what it wrote, then reads what the others sent since it last
+    /// read. Returns whether it sent anything.
+    async fn sync(&mut self, i: usize) -> bool {
+        let side = self.sides[i];
+        let out = outbox(side).await;
+        let sent = !out.changes.is_empty();
+        if sent {
+            self.sent.push((i, out.changes));
+        }
+        let mut conn = side.1.pool().acquire().await.unwrap();
+        side.0.acknowledge(&mut conn, out.through).await.unwrap();
+        drop(conn);
+        for (from, changes) in &self.sent[self.read[i]..] {
+            if *from != i {
+                let got = super::receive(side.1, side.0, changes).await.unwrap();
+                assert!(got.applied.held.is_empty(), "{:?}", got.applied.held);
+            }
+        }
+        self.read[i] = self.sent.len();
+        sent
+    }
+
+    /// Every device syncs in turn until none has anything to send.
+    async fn settle(&mut self) {
+        for _ in 0..6 {
+            let mut sent = false;
+            for i in 0..3 {
+                sent |= self.sync(i).await;
+            }
+            if !sent {
+                return;
+            }
+        }
+        panic!("the libraries kept sending changes");
+    }
+}
+
+/// Three devices holding Crossref's volume `1` make `acts` in turn, each act on any of them and
+/// later than the one before, and their changes reach a server in several orders: every device
+/// ends with `expect`, the reader's last say, or the providers' value where the reader gave it
+/// back or said nothing.
+async fn three_devices_end_with(acts: [Act; 3], expect: Option<(&str, &str)>) {
+    let expect = expect.map(|(v, s)| (v.to_string(), s.to_string()));
+    // Each device makes each act once.
+    for on in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        for first in [None, Some([0, 1]), Some([1, 2]), Some([2, 0])] {
+            let ((ra, a), (rb, b)) = installed_pair().await;
+            let (rc, c) = third().await;
+            let sides: [Side<'_>; 3] = [(&ra, &a), (&rb, &b), (&rc, &c)];
+            book(&a, "Middlemarch", None).await;
+            set_volume(&a, "1", Source::Crossref).await;
+            everywhere(&sides).await;
+            for (i, step) in acts.iter().enumerate() {
+                act(sides[on[i]].1, *step).await;
+                later().await;
+            }
+            let mut log = Log::new(sides);
+            if let Some([x, y]) = first {
+                // The devices that made two of the acts sync with each other first.
+                log.sync(on[x]).await;
+                log.sync(on[y]).await;
+                log.sync(on[x]).await;
+            }
+            log.settle().await;
+            let case = format!("acts on {on:?}, acts {first:?} first");
+            for side in sides {
+                assert_eq!(volume(side.1).await, expect, "{case}");
+                assert!(outbox(side).await.changes.is_empty(), "{case}: quiet");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn three_devices_end_with_a_later_correction_made_elsewhere() {
+    use Act::*;
+    let acts = [Reader("2"), Provider("3", Source::Crossref), Reader("5")];
+    three_devices_end_with(acts, Some(("5", "user"))).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_the_readers_value_over_providers_after_it() {
+    use Act::*;
+    let acts = [
+        Reader("2"),
+        Provider("3", Source::Crossref),
+        Provider("4", Source::OpenLibrary),
+    ];
+    three_devices_end_with(acts, Some(("2", "user"))).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_the_readers_value_over_providers_around_it() {
+    use Act::*;
+    let acts = [
+        Provider("3", Source::Crossref),
+        Reader("2"),
+        Provider("4", Source::OpenLibrary),
+    ];
+    three_devices_end_with(acts, Some(("2", "user"))).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_a_clearing_over_providers_after_it() {
+    use Act::*;
+    let acts = [
+        Clear,
+        Provider("3", Source::Crossref),
+        Provider("4", Source::OpenLibrary),
+    ];
+    three_devices_end_with(acts, None).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_a_clearing_made_elsewhere() {
+    use Act::*;
+    let acts = [Reader("2"), Clear, Provider("3", Source::Crossref)];
+    three_devices_end_with(acts, None).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_the_providers_value_given_back_after_a_clearing() {
+    use Act::*;
+    let acts = [Clear, Provider("3", Source::Crossref), Reset];
+    three_devices_end_with(acts, Some(("3", "crossref"))).await;
+}
+
+#[tokio::test]
+async fn three_devices_end_with_an_edit_made_after_a_giving_back() {
+    use Act::*;
+    let acts = [Reader("2"), Reset, Reader("5")];
+    three_devices_end_with(acts, Some(("5", "user"))).await;
+}
+
+/// A detail the reader gives where the book had none, and a provider's given later or earlier
+/// on the other device, whichever device's changes travel first: the reader's on both.
+#[tokio::test]
+async fn a_readers_first_value_holds_against_a_providers_in_every_order() {
+    for readers_first in [true, false] {
+        for readers_device_sends_first in [true, false] {
+            let ((ra, a), (rb, b)) = installed_pair().await;
+            book(&a, "Middlemarch", None).await;
+            assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+            if readers_first {
+                assert!(set_volume(&a, "2", Source::User).await);
+                later().await;
+                assert!(set_volume(&b, "3", Source::Crossref).await);
+            } else {
+                assert!(set_volume(&b, "3", Source::Crossref).await);
+                later().await;
+                assert!(set_volume(&a, "2", Source::User).await);
+            }
+            let (first, second) = if readers_device_sends_first {
+                ((&ra, &a), (&rb, &b))
+            } else {
+                ((&rb, &b), (&ra, &a))
+            };
+            assert_eq!(
+                both(first, second, volume).await,
+                Some(("2".into(), "user".into())),
+                "reader first {readers_first}, reader's device sends first \
+                 {readers_device_sends_first}"
+            );
+        }
+    }
+}
+
+/// A giving back and an edit elsewhere: the later is the reader's say on both, and a giving
+/// back arrives as one, not as a clearing.
+#[tokio::test]
+async fn a_giving_back_and_an_edit_elsewhere_end_with_the_later() {
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    assert!(set_volume(&a, "2", Source::User).await);
+    assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+    reset_volume(&a).await;
+    later().await;
+    assert!(set_volume(&b, "5", Source::User).await);
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), volume).await,
+        Some(("5".into(), "user".into()))
+    );
+
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    assert!(set_volume(&b, "5", Source::User).await);
+    later().await;
+    reset_volume(&a).await;
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), volume).await,
+        Some(("1".into(), "crossref".into()))
+    );
+    assert_eq!(both((&ra, &a), (&rb, &b), said_volume).await, Some(None));
+
+    let ((ra, a), (rb, b)) = pair_with_details().await;
+    reset_kind(&a).await;
+    later().await;
+    say_kind(&b, "article", Source::User).await;
+    assert_eq!(
+        both((&ra, &a), (&rb, &b), kind).await,
+        (Some("article".into()), Some("user".into()))
+    );
+    later().await;
+    reset_kind(&b).await;
+    assert_eq!(both((&ra, &a), (&rb, &b), kind).await, (None, None));
+}
+
+/// A clearing or a giving back made on a device that holds no say on the detail is still the
+/// reader's later act, and outranks an edit made earlier elsewhere that had not arrived.
+#[tokio::test]
+async fn a_clearing_or_giving_back_where_nothing_was_said_outranks_an_earlier_edit() {
+    for clear in [true, false] {
+        let ((ra, a), (rb, b)) = installed_pair().await;
+        book(&a, "Middlemarch", None).await;
+        assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+        assert!(set_volume(&a, "2", Source::User).await);
+        later().await;
+        if clear {
+            assert!(
+                !b.clear_item_field(the_book(&b).await, "volume")
+                    .await
+                    .unwrap()
+            );
+        } else {
+            reset_volume(&b).await;
+        }
+        assert_eq!(
+            both((&ra, &a), (&rb, &b), volume).await,
+            None,
+            "clear: {clear}"
+        );
+    }
+}
+
+/// Two libraries installed before the reader's layer, holding the reader's volume and kind as
+/// they were kept then, upgrade: each back-fills the reader's layer from its own rows, and the
+/// two agree with nothing held. What a provider gives later is the providers' and is shown
+/// once the reader gives the field back, before or after it arrives.
+#[tokio::test]
+async fn an_upgrade_back_fills_the_readers_layer_and_a_giving_back_shows_the_providers() {
+    for reset_first in [true, false] {
+        let (a, b) = (
+            Storage::open("sqlite::memory:").await.unwrap(),
+            Storage::open("sqlite::memory:").await.unwrap(),
+        );
+        let (oa, ob) = (before_reader_values(), before_reader_values());
+        for (s, r) in [(&a, &oa), (&b, &ob)] {
+            r.install(&mut s.pool().acquire().await.unwrap())
+                .await
+                .unwrap();
+        }
+        book(&a, "Middlemarch", None).await;
+        let id = the_book(&a).await;
+        for sql in [
+            "INSERT INTO item_fields (book_id, field, value, source, fetched_at)
+             VALUES (?1, 'volume', '2', 'user', 100)",
+            "UPDATE books SET kind = 'essay' WHERE id = ?1",
+            "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+             VALUES (?1, 'kind', 'user', 100)",
+        ] {
+            sqlx::query(sql).bind(id).execute(a.pool()).await.unwrap();
+        }
+        assert!(settle((&oa, &a), (&ob, &b)).await.is_empty());
+        for s in [&a, &b] {
+            back_fill(s).await;
+        }
+        let (na, nb) = (super::replica().unwrap(), super::replica().unwrap());
+        for (s, r) in [(&a, &na), (&b, &nb)] {
+            r.install(&mut s.pool().acquire().await.unwrap())
+                .await
+                .unwrap();
+        }
+        let case = format!("reset first: {reset_first}");
+        assert_eq!(
+            both((&na, &a), (&nb, &b), volume).await,
+            Some(("2".into(), "user".into())),
+            "{case}"
+        );
+        assert_eq!(
+            both((&na, &a), (&nb, &b), kind).await,
+            (Some("essay".into()), Some("user".into())),
+            "{case}"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM item_reader_values")
+            .fetch_one(b.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 2, "{case}");
+
+        if reset_first {
+            reset_volume(&a).await;
+            reset_kind(&a).await;
+            assert_eq!(both((&na, &a), (&nb, &b), volume).await, None, "{case}");
+            assert_eq!(
+                both((&na, &a), (&nb, &b), kind).await,
+                (None, None),
+                "{case}"
+            );
+            later().await;
+        }
+        assert!(set_volume(&b, "3", Source::Crossref).await);
+        say_kind(&b, "article", Source::Crossref).await;
+        if !reset_first {
+            assert_eq!(
+                both((&na, &a), (&nb, &b), volume).await,
+                Some(("2".into(), "user".into())),
+                "{case}"
+            );
+            later().await;
+            reset_volume(&a).await;
+            reset_kind(&a).await;
+        }
+        assert_eq!(
+            both((&na, &a), (&nb, &b), volume).await,
+            Some(("3".into(), "crossref".into())),
+            "{case}"
+        );
+        assert_eq!(
+            both((&na, &a), (&nb, &b), kind).await,
+            (Some("article".into()), Some("crossref".into())),
+            "{case}"
+        );
+    }
+}
+
+/// The registry before the reader's layer.
+fn before_reader_values() -> Replica {
+    let collections: Vec<_> = super::registry()
+        .unwrap()
+        .collections()
+        .iter()
+        .filter(|c| c.name != "item_reader_values")
+        .cloned()
+        .collect();
+    Replica::new(fongo_sync_sqlite::Registry::new(collections).unwrap())
+}
+
+/// The back-fill of the migration that added the reader's layer, run again on `s`.
+async fn back_fill(s: &Storage) {
+    let migration = include_str!("../../migrations/0055_item_reader_values.sql");
+    for statement in migration
+        .split(';')
+        .filter(|s| s.contains("INSERT INTO item_reader_values"))
+    {
+        sqlx::query(statement).execute(s.pool()).await.unwrap();
+    }
+}
+
+/// The reader's value on one device and a provider's later on the other, on one of two books
+/// the other device then gives one DOI, so they are joined in the sync that brings the
+/// values: the reader's is shown on both devices, whichever sends first.
+#[tokio::test]
+async fn a_readers_value_holds_through_a_join_made_in_the_sync() {
+    for on_second in [false, true] {
+        for readers_first in [true, false] {
+            let ((ra, a), (rb, b)) = installed_pair().await;
+            let first = book(&a, "Middlemarch", None).await;
+            let second = book(&a, "Middlemarch", Some("9780141439549")).await;
+            let target = if on_second { second } else { first };
+            a.set_item_field(target, "volume", "1", Source::Crossref)
+                .await
+                .unwrap();
+            assert!(settle((&ra, &a), (&rb, &b)).await.is_empty());
+            let on_b: Vec<i64> = sqlx::query_scalar("SELECT id FROM books ORDER BY id")
+                .fetch_all(b.pool())
+                .await
+                .unwrap();
+            assert!(
+                a.set_item_field(target, "volume", "2", Source::User)
+                    .await
+                    .unwrap()
+            );
+            later().await;
+            assert!(
+                b.set_item_field(
+                    on_b[usize::from(on_second)],
+                    "volume",
+                    "3",
+                    Source::Crossref
+                )
+                .await
+                .unwrap()
+            );
+            for id in &on_b {
+                b.link_item_identifier(*id, "doi", "10.5555/same", Source::Crossref)
+                    .await
+                    .unwrap();
+            }
+            let (one, other) = if readers_first {
+                ((&ra, &a), (&rb, &b))
+            } else {
+                ((&rb, &b), (&ra, &a))
+            };
+            for _ in 0..6 {
+                let mut moved = false;
+                for (from, to) in [(one, other), (other, one)] {
+                    moved |= arrive(from, to).await || !outbox(from).await.changes.is_empty();
+                }
+                if !moved {
+                    break;
+                }
+            }
+            let case = format!("on the second: {on_second}, reader's first: {readers_first}");
+            let mut seen = Vec::new();
+            for s in [&a, &b] {
+                let mut shown = Vec::new();
+                let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM books ORDER BY id")
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap();
+                for id in ids {
+                    if let Some(f) = s.item_field(id, "volume").await.unwrap() {
+                        shown.push((f.value, f.source));
+                    }
+                }
+                seen.push(shown);
+            }
+            assert_eq!(seen[0], seen[1], "{case}");
+            assert_eq!(seen[0], [("2".to_string(), "user".to_string())], "{case}");
+        }
+    }
 }
 
 /// Applies what `from` wrote on `to` as a sync does, its pull read whole, and says whether it

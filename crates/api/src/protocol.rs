@@ -1536,17 +1536,18 @@ pub enum Request {
     ItemFields {
         book_id: i64,
     },
-    /// The reader sets one detail of a book, by CSL variable name; no provider's value replaces
-    /// it. An empty value is `invalid_input`; `ClearItemField` clears a detail. Answered with
-    /// `Unit`.
+    /// The reader sets one detail of a book, by CSL variable name; the book shows it whatever a
+    /// provider gives. An empty value is `invalid_input`, and so is `kind`, which is not a
+    /// detail; `ClearItemField` clears a detail and `ResetItemField` gives it back. Answered
+    /// with `Unit`.
     SetItemField {
         book_id: i64,
         field: String,
         value: String,
     },
     /// The reader says what kind of item a book is (`book`, `paper`, `chapter`, or any word up
-    /// to 64 bytes, kept trimmed and lowercased); no provider's kind replaces it.
-    /// `ClearItemKind` clears it. Answered with `Book`.
+    /// to 64 bytes, kept trimmed and lowercased); the book shows it whatever a provider says.
+    /// `ClearItemKind` clears it and `ResetItemKind` gives it back. Answered with `Book`.
     SetItemKind {
         book_id: i64,
         kind: String,
@@ -1634,17 +1635,31 @@ pub enum Request {
         whole_id: i64,
     },
     /// The reader clears one detail of a book, by CSL variable name, whoever gave it, on every
-    /// device: no provider's value replaces the clearing, and `SetItemField` gives one again.
-    /// Answered with `Bool`: whether the book had it.
+    /// device: the book shows none whatever a provider gives, until `SetItemField` gives one
+    /// again or `ResetItemField` gives it back. Answered with `Bool`: whether the book had it.
     ClearItemField {
         book_id: i64,
         field: String,
     },
     /// The reader returns a book to no known kind, whoever said the one it had, on every device:
-    /// it is listed with the books of no known kind (`ListBooksOfKind` with `kind` `null`), no
-    /// provider's kind replaces the clearing, and `SetItemKind` says one again. Answered with
-    /// `Book`.
+    /// it is listed with the books of no known kind (`ListBooksOfKind` with `kind` `null`)
+    /// whatever a provider says, until `SetItemKind` says one again or `ResetItemKind` gives it
+    /// back. Answered with `Book`.
     ClearItemKind {
+        book_id: i64,
+    },
+    /// The reader gives one detail of a book back to the providers, by CSL variable name, on
+    /// every device: where the reader had given a value or cleared it, the book shows what the
+    /// providers give, if anything. Answered with `Bool`: whether the reader had a value or a
+    /// clearing for it on this device.
+    ResetItemField {
+        book_id: i64,
+        field: String,
+    },
+    /// The reader gives a book's kind back to the providers, on every device: where the reader
+    /// had said a kind or cleared it, the book shows what the providers or its file say, if
+    /// anything. Answered with `Book`.
+    ResetItemKind {
         book_id: i64,
     },
     /// A bibliography, as text in `format`, of the books named, or of the whole library where

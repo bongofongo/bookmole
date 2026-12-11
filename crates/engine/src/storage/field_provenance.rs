@@ -115,7 +115,8 @@ pub(super) async fn stamp(
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (book_id, field) DO UPDATE SET
                  source = excluded.source, fetched_at = excluded.fetched_at
-             WHERE field_provenance.source <> ?5 OR excluded.source = ?5",
+             WHERE field_provenance.source <> ?5 OR excluded.source = ?5
+                OR excluded.field = 'kind'",
         )
         .bind(book_id)
         .bind(field)
@@ -168,13 +169,28 @@ pub(super) async fn move_claims(
     Ok(())
 }
 
+/// SQL: `(book_id, field, source, fetched_at)` for each field of a book someone gave. The kind is
+/// the reader's where the reader has a say on it, and a `user` claim on it that predates the
+/// reader's layer attributes nothing.
+const ATTRIBUTED: &str = "
+    SELECT book_id, field, source, fetched_at FROM field_provenance p
+     WHERE p.field != 'kind'
+        OR (p.source != 'user'
+            AND NOT EXISTS (SELECT 1 FROM item_reader_values r
+                             WHERE r.book_id = p.book_id AND r.field = 'kind'
+                               AND r.value IS NOT NULL))
+    UNION ALL
+    SELECT book_id, field, 'user', set_at / 1000 FROM item_reader_values
+     WHERE field = 'kind' AND value IS NOT NULL";
+
 impl Storage {
     /// Every attributed field, stable order. An empty list means nobody has claimed it: render unknown.
+    /// The kind is the reader's where the reader has a say on it.
     pub async fn field_provenance(&self, book_id: i64) -> Result<Vec<FieldSource>> {
-        let rows = sqlx::query(
-            "SELECT field, source, fetched_at FROM field_provenance
-             WHERE book_id = ? ORDER BY field ASC",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT field, source, fetched_at FROM ({ATTRIBUTED})
+             WHERE book_id = ? ORDER BY field ASC"
+        ))
         .bind(book_id)
         .fetch_all(self.pool())
         .await?;
@@ -190,9 +206,9 @@ impl Storage {
     }
 
     pub async fn field_source(&self, book_id: i64, field: &str) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT source FROM field_provenance WHERE book_id = ? AND field = ?",
-        )
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT source FROM ({ATTRIBUTED}) WHERE book_id = ? AND field = ?"
+        ))
         .bind(book_id)
         .bind(field)
         .fetch_optional(self.pool())

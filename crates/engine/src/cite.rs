@@ -536,8 +536,7 @@ fn entry(item: &CiteItem) -> Entry {
 
     let csl_type = own("type")
         .or_else(|| {
-            book.kind
-                .as_deref()
+            book.shown_kind()
                 .and_then(crate::kinds::profile)
                 .map(|p| p.csl_type.to_string())
         })
@@ -1603,6 +1602,26 @@ mod tests {
         );
         assert_eq!(bib.keys.len(), 1);
         assert!(bib.keys[0].generated);
+    }
+
+    /// An item is cited as the kind it shows: the reader's over the providers', and by its other
+    /// details where the reader cleared it.
+    #[test]
+    fn an_item_is_cited_as_the_kind_it_shows() {
+        let item = |reader: Option<&str>| CiteItem {
+            book: Book {
+                title: Some("Middlemarch".into()),
+                kind: Some("book".into()),
+                reader_kind: reader.map(Into::into),
+                ..Default::default()
+            },
+            fields: Vec::new(),
+            identifiers: Vec::new(),
+            whole: None,
+        };
+        assert_eq!(entry(&item(None)).csl_type, "book");
+        assert_eq!(entry(&item(Some("paper"))).csl_type, "article-journal");
+        assert_eq!(entry(&item(Some(""))).csl_type, "document");
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub async fn import(engine: &Engine, path: &Path, new: bool) -> Result<()> {
     match &report.identified_by {
         Some(by) => println!(
             "  identified as {} by {} {}, read from {}",
-            book.kind.as_deref().unwrap_or("an item"),
+            book.shown_kind().unwrap_or("an item"),
             by.scheme,
             by.value,
             found_in(by.found_in)

@@ -291,6 +291,17 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("source")
             .field("fetched_at")
             .together(&["value", "source", "fetched_at"]),
+        // The reader's say orders against the reader's acts elsewhere, never against a provider's.
+        Collection::natural(
+            "item_reader_values",
+            "item_reader_values",
+            &["book_id", "field"],
+        )
+        .owner("book_id", "books")
+        .field("field")
+        .field("value")
+        .field("set_at")
+        .together(&["value", "set_at"]),
         // Owned by both items: either one removed for good takes the tie with it.
         Collection::natural(
             "item_relations",

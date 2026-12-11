@@ -5450,6 +5450,82 @@ async fn the_reader_clears_a_kind_and_a_detail_across_the_seam() {
     );
 }
 
+/// A kind and a detail the reader gave, or cleared, are given back: the book shows what the
+/// providers say, here nothing, and giving back what the reader did not say says so. A book not
+/// in the library, or in Recently deleted, is refused.
+#[tokio::test]
+async fn the_reader_gives_a_kind_and_a_detail_back_across_the_seam() {
+    let (api, _tmp) = api().await;
+    let book = seed(&api).await;
+    have(&api, book).await;
+    api.set_item_kind(book, "essay").await.unwrap();
+    api.set_item_field(book, "volume", "12").await.unwrap();
+
+    let given_back = match ok(api.dispatch(Request::ResetItemKind { book_id: book }).await) {
+        Response::Book(Some(b)) => b,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(given_back.kind, None);
+    assert!(
+        !api.field_provenance(book)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "kind"),
+        "nobody says a kind now"
+    );
+    let reset_volume = Request::ResetItemField {
+        book_id: book,
+        field: "volume".into(),
+    };
+    assert_eq!(
+        ok(api.dispatch(reset_volume.clone()).await),
+        Response::Bool(true)
+    );
+    assert_eq!(
+        ok(api.dispatch(reset_volume.clone()).await),
+        Response::Bool(false)
+    );
+    assert!(api.item_fields(book).await.unwrap().is_empty());
+    api.clear_item_kind(book).await.unwrap();
+    assert_eq!(
+        api.reset_item_kind(book).await.unwrap().kind,
+        None,
+        "a clearing given back"
+    );
+    let err = api
+        .dispatch(Request::ResetItemField {
+            book_id: book,
+            field: "kind".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+
+    for request in [
+        Request::ResetItemKind {
+            book_id: book + 100,
+        },
+        Request::ResetItemField {
+            book_id: book + 100,
+            field: "volume".into(),
+        },
+    ] {
+        let err = api.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+    }
+    api.set_item_kind(book, "essay").await.unwrap();
+    api.remove_book(book).await.unwrap();
+    for request in [Request::ResetItemKind { book_id: book }, reset_volume] {
+        let err = api.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::InRecentlyDeleted, "{err:?}");
+    }
+    assert_eq!(
+        api.get_book(book).await.unwrap().unwrap().kind.as_deref(),
+        Some("essay")
+    );
+}
+
 /// The reader's kind, details and links: each is the reader's, kept against providers, and a
 /// kind filters the library's books.
 #[tokio::test]

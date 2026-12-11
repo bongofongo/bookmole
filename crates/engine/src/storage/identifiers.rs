@@ -441,7 +441,7 @@ impl Storage {
         .flatten())
     }
 
-    /// At most `limit` books in the library with no kind, the user not having cleared it, that
+    /// At most `limit` books in the library that no provider or file has given a kind, that
     /// have an EPUB file ([`crate::files::EPUB_FORMATS`]) on this device: in the file store, or
     /// at a path last seen present.
     pub async fn epub_books_without_kind(&self, limit: usize) -> Result<Vec<i64>> {
@@ -453,7 +453,7 @@ impl Storage {
             .collect::<Vec<_>>();
         Ok(sqlx::query_scalar(&format!(
             "SELECT b.id FROM books b
-              WHERE b.kind IS NULL AND b.removed_at IS NULL AND NOT {}
+              WHERE b.kind IS NULL AND b.removed_at IS NULL
                 AND (EXISTS (SELECT 1 FROM book_files f
                               WHERE f.book_id = b.id AND f.format IN ({}))
                      OR EXISTS (SELECT 1 FROM copies c JOIN copy_places p ON p.copy_id = c.id
@@ -461,7 +461,6 @@ impl Storage {
                                    AND p.missing_since IS NULL
                                    AND ({})))
               ORDER BY b.id LIMIT ?",
-            super::field_provenance::user_owns("b.id", "kind"),
             formats.join(", "),
             paths.join(" OR ")
         ))
@@ -683,6 +682,62 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A book with an EPUB whose kind the reader cleared before the reader's layer, when the
+    /// clearing emptied the kind itself, is given the file's kind once, behind the clearing,
+    /// and selected no more: it never keeps another book from its turn.
+    #[tokio::test]
+    async fn a_kind_cleared_before_the_readers_layer_is_filled_once_behind_the_clearing() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let cleared = book(&s, "Middlemarch", None).await;
+        let other = book(&s, "Romola", None).await;
+        for (id, sha) in [(cleared, "a"), (other, "b")] {
+            s.add_book_file(&crate::storage::BookFile {
+                sha256: sha.repeat(64),
+                book_id: id,
+                format: "epub".into(),
+                original_name: None,
+                size: 1,
+                added_at: 0,
+            })
+            .await
+            .unwrap();
+        }
+        for sql in [
+            "INSERT INTO field_provenance (book_id, field, source, fetched_at)
+             VALUES (?1, 'kind', 'user', 100)",
+            "INSERT INTO item_reader_values (book_id, field, value, set_at)
+             VALUES (?1, 'kind', '', 100000)",
+        ] {
+            sqlx::query(sql)
+                .bind(cleared)
+                .execute(s.pool())
+                .await
+                .unwrap();
+        }
+        let epub = Book {
+            kind: Some("book".into()),
+            ..Default::default()
+        };
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            let due = s.epub_books_without_kind(1).await.unwrap();
+            for &id in &due {
+                s.fill_book(id, &epub, Some(Source::Epub)).await.unwrap();
+            }
+            turns.push(due);
+        }
+        assert_eq!(turns, [vec![cleared], vec![other], vec![]]);
+        let got = s.get_book(cleared).await.unwrap().unwrap();
+        assert_eq!(
+            (got.shown_kind(), got.kind.as_deref()),
+            (None, Some("book"))
+        );
+        assert_eq!(
+            s.field_source(cleared, "kind").await.unwrap().as_deref(),
+            Some("user")
+        );
     }
 
     #[tokio::test]
