@@ -3,7 +3,6 @@
 
 use sqlx::SqliteConnection;
 
-use super::begin;
 use super::same_items::{Joined, OnError, join};
 use super::{Source, Storage, books, copies, identifiers, item_fields};
 use crate::book::Book;
@@ -107,7 +106,7 @@ impl Storage {
         onto: Option<i64>,
         first_copy: Option<fn(i64) -> NewCopy>,
     ) -> Result<RecordWritten> {
-        let mut tx = begin::write(self.pool()).await?;
+        let mut tx = self.begin_write().await?;
         let target = match onto {
             Some(id) => Some(id),
             None => holder_of(&mut tx, record.identifiers).await?,

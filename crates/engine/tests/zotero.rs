@@ -7,7 +7,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bookmole::zotero::{ZoteroChange, ZoteroMatch, ZoteroOptions, ZoteroOutcome, ZoteroReport};
 use bookmole::{Book, Engine, EngineConfig, HighlightMark, HighlightOrigin, PosKind};
@@ -1680,6 +1680,161 @@ async fn a_read_that_stops_part_way_loses_nothing() {
             assert_eq!(live_books(&engine).await, 2);
         }
     }
+}
+
+/// `n` works, each with a PDF holding two highlights.
+fn works(n: usize) -> Vec<Value> {
+    (0..n)
+        .flat_map(|i| {
+            let (work, pdf) = (format!("W{i:07}"), format!("P{i:07}"));
+            [
+                paper(
+                    &work,
+                    &format!("Provincial Study {i}"),
+                    &format!("Brooke{i}"),
+                ),
+                attachment(&pdf, &work),
+                highlight(&format!("A{i:07}"), &pdf, &format!("first passage {i}")),
+                highlight(&format!("B{i:07}"), &pdf, &format!("second passage {i}")),
+            ]
+        })
+        .collect()
+}
+
+/// How many highlights each book holds, by book.
+async fn highlights_by_book(engine: &Engine) -> BTreeMap<i64, i64> {
+    let pool = sqlx::SqlitePool::connect(engine.db_url()).await.unwrap();
+    let all: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT b.id, count(h.id) FROM books b LEFT JOIN highlights h ON h.book_id = b.id
+          GROUP BY b.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    all.into_iter().collect()
+}
+
+/// Drives `read` until the library holds `books` books, then drops it.
+async fn drop_once_it_wrote(
+    engine: &Engine,
+    read: impl std::future::Future<Output = bookmole::Result<ZoteroReport>>,
+    books: usize,
+) {
+    let mut read = std::pin::pin!(read);
+    loop {
+        tokio::select! {
+            r = &mut read => panic!("the read ended before it was dropped: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+        if highlights_by_book(engine).await.len() >= books {
+            return;
+        }
+    }
+}
+
+/// A first read keeps a work whole or not at all: where writing stops part way through a work's
+/// highlights, its book is not kept without them, and the next read places it.
+#[tokio::test]
+async fn a_work_whose_highlights_cannot_be_written_is_not_kept_without_them() {
+    const WORKS: usize = 12;
+    let (_tmp, engine) = engine_on_disk().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.sign_in(42);
+    zotero.put(works(WORKS));
+    // The sixth work's second highlight cannot be written.
+    sql(
+        &engine,
+        "CREATE TRIGGER busy BEFORE INSERT ON highlights
+          WHEN (SELECT count(*) FROM highlights) >= 11
+         BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+    )
+    .await;
+    let stopped = engine.read_zotero(&options(&server)).await.unwrap();
+    assert!(
+        stopped.stopped.is_some() && !stopped.complete,
+        "{stopped:?}"
+    );
+    let kept = highlights_by_book(&engine).await;
+    assert_eq!(kept.len(), 5, "{kept:?}");
+    assert!(kept.values().all(|&n| n == 2), "{kept:?}");
+    sql(&engine, "DROP TRIGGER busy").await;
+
+    let next = read(&engine, &server).await;
+    assert!(next.complete, "{next:?}");
+    let all = highlights_by_book(&engine).await;
+    assert_eq!(all.len(), WORKS, "{all:?}");
+    assert!(all.values().all(|&n| n == 2), "{all:?}");
+}
+
+/// A first read dropped part way, as when the app quits, keeps whole the works it wrote, and the
+/// next read goes on from them: each work one book with its highlights, none twice.
+#[tokio::test]
+async fn a_first_read_dropped_part_way_keeps_whole_works_and_the_next_goes_on() {
+    const WORKS: usize = 300;
+    let (_tmp, engine) = engine_on_disk().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.sign_in(42);
+    zotero.put(works(WORKS));
+    let opts = options(&server);
+    drop_once_it_wrote(&engine, engine.read_zotero(&opts), 20).await;
+    let kept = highlights_by_book(&engine).await;
+    assert!(kept.len() < WORKS, "{}", kept.len());
+    assert!(kept.values().all(|&n| n == 2), "{kept:?}");
+
+    let next = read(&engine, &server).await;
+    assert!(next.complete, "{next:?}");
+    let all = highlights_by_book(&engine).await;
+    assert_eq!(all.len(), WORKS);
+    assert!(all.values().all(|&n| n == 2), "{all:?}");
+    let again = read(&engine, &server).await;
+    assert_eq!((again.read, again.highlights.inserted), (0, 0));
+}
+
+/// Another write waits no more than a moment for a first read of a large library, which lets the
+/// lock go between the chunks it writes in.
+#[tokio::test]
+async fn a_write_meanwhile_waits_a_moment_for_a_first_read() {
+    let (_tmp, engine) = engine_on_disk().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.sign_in(42);
+    zotero.put(works(400));
+    let opts = options(&server);
+    let mut read = std::pin::pin!(engine.read_zotero(&opts));
+    while highlights_by_book(&engine).await.is_empty() {
+        tokio::select! {
+            r = &mut read => panic!("the read ended before anything was written: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    let read = async {
+        let report = read.await.unwrap();
+        (report, Instant::now())
+    };
+    let writes = async {
+        let mut waits = Vec::new();
+        for i in 0..5 {
+            let begun = Instant::now();
+            engine
+                .create_list(&format!("List {i}"), None)
+                .await
+                .unwrap();
+            waits.push(begun.elapsed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        (waits, Instant::now())
+    };
+    let ((report, read_ended), (waits, writes_ended)) = tokio::join!(read, writes);
+    assert!(report.complete, "{report:?}");
+    assert!(
+        writes_ended < read_ended,
+        "the writes waited for the whole read: {waits:?}"
+    );
+    // Within the second a writer waits at most, and well short of the time it gives up at.
+    assert!(
+        waits.iter().all(|w| *w < Duration::from_secs(4)),
+        "{waits:?}"
+    );
 }
 
 /// A change larger than one read takes is taken over several reads, each going on from what

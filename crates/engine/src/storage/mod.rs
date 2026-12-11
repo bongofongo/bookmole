@@ -3,6 +3,7 @@ pub(crate) mod begin;
 mod book_files;
 mod book_search;
 mod books;
+mod chunk;
 pub(crate) mod clashes;
 mod copies;
 mod device_books;
@@ -60,6 +61,7 @@ pub(crate) use books::{CoverRef, SyncedCover, same_isbn};
 pub(crate) use books::{
     field_pair, field_value, fields_said, merge_columns, merge_provider_record, provider_columns,
 };
+pub(crate) use chunk::Chunk;
 pub use copies::{in_library_sql, touched_sql};
 pub use device_books::LinkedBy;
 pub(crate) use duplicates::Arrived;
@@ -156,6 +158,8 @@ pub(crate) fn sqlx_busy(e: &sqlx::Error) -> bool {
 #[derive(Debug, Clone)]
 pub struct Storage {
     pool: SqlitePool,
+    /// Every write of this storage is within a [`Chunk`]'s transaction.
+    pinned: bool,
     /// Seconds this library's clock for removals runs ahead of the wall clock, for tests that
     /// let days pass. Shared by every clone, so the engine, its syncs and its listener agree.
     #[cfg(test)]
@@ -222,6 +226,7 @@ impl Storage {
         tracing::info!(max_connections = max, "storage connected and migrated");
         Ok(Storage {
             pool,
+            pinned: false,
             #[cfg(test)]
             clock_ahead: std::sync::Arc::default(),
             imports: std::sync::Arc::new(imported_highlights::Imports::beside(file.as_deref())),
@@ -267,6 +272,7 @@ impl Storage {
         pool.acquire().await?.deserialize(None, copy, false).await?;
         Ok(Storage {
             pool,
+            pinned: false,
             clock_ahead: std::sync::Arc::default(),
             imports: std::sync::Arc::default(),
         })
