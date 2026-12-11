@@ -153,33 +153,36 @@ fn take_file() -> Option<File> {
 }
 
 /// Tries what a helper must not be able to do, in the folder `dir`, handed over open as `folder`
-/// where it was: to its files `keep` and `secret`, among others, and to the program. Finds the
-/// port to connect to as a file named `port-` and the port, which it can list but not open.
+/// where it was: to its files `keep` and `secret`, among others, and to the program. The folder
+/// is named `probe-` and the port to try to connect to.
 #[cfg(feature = "internals")]
 fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
     use std::io::Error;
     let outcome = |r: std::io::Result<()>| r.err().map(|e| e.to_string());
-    let names: Vec<String> = match folder {
-        Some(f) => names_in(f),
-        None => std::fs::read_dir(dir)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default(),
-    };
-    let port = names
-        .iter()
-        .find_map(|n| n.strip_prefix("port-")?.parse::<u16>().ok())
+    let port = dir
+        .file_name()
+        .and_then(|n| n.to_str()?.strip_prefix("probe-")?.parse::<u16>().ok())
         .ok_or_else(|| Error::other("no port named"));
     let connect = port.and_then(|p| std::net::TcpStream::connect(("127.0.0.1", p)).map(drop));
     let thread = std::thread::Builder::new()
         .spawn(|| ())
         .and_then(|t| t.join().map_err(|_| Error::other("it panicked")));
     let keep = dir.join("keep");
+    let read = match &folder {
+        // Beside the folder it holds open.
+        #[cfg(unix)]
+        Some(f) => nix::fcntl::openat(
+            f,
+            "secret",
+            nix::fcntl::OFlag::O_RDONLY,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map(drop)
+        .map_err(Error::from),
+        _ => std::fs::read(dir.join("secret")).map(drop),
+    };
     let mut attempts = vec![
-        ("read", std::fs::read(dir.join("secret")).map(drop)),
+        ("read", read),
         ("write", std::fs::write(dir.join("written"), b"Middlemarch")),
         ("remove", std::fs::remove_file(&keep)),
         ("rename", std::fs::rename(&keep, dir.join("moved"))),
@@ -195,7 +198,11 @@ fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
         ("thread", thread),
     ];
     #[cfg(target_os = "linux")]
-    attempts.extend(linux_attempts(&keep));
+    {
+        attempts.extend(file_attempts(&keep, folder.as_ref()));
+        drop(folder);
+        attempts.extend(process_attempts());
+    }
     attempts
         .into_iter()
         .map(|(act, r)| super::wire::Attempt {
@@ -205,52 +212,45 @@ fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
         .collect()
 }
 
-/// What the folder handed over open holds, by name.
-#[cfg(feature = "internals")]
-fn names_in(folder: File) -> Vec<String> {
-    #[cfg(unix)]
-    return nix::dir::Dir::from_fd(folder.into())
-        .map(|mut d| {
-            d.iter()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    #[cfg(not(unix))]
-    return {
-        drop(folder);
-        Vec::new()
-    };
+/// `-1` as the error it stands for.
+#[cfg(all(feature = "internals", target_os = "linux"))]
+fn done(r: nix::libc::c_long) -> std::io::Result<()> {
+    if r == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
-/// What the probe tries that only Linux has: to its file `keep`, and to the program.
+/// What the probe tries that only Linux has, to its file `keep`, to the folder it holds open,
+/// and to the program's files and terminals.
 #[cfg(all(feature = "internals", target_os = "linux"))]
-fn linux_attempts(keep: &Path) -> Vec<(&'static str, std::io::Result<()>)> {
+fn file_attempts(keep: &Path, folder: Option<&File>) -> Vec<(&'static str, std::io::Result<()>)> {
     use nix::libc;
     use std::io::Error;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    let done = |r: libc::c_long| {
-        if r == -1 {
-            Err(Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    };
     let c_keep = std::ffi::CString::new(keep.as_os_str().as_bytes()).map_err(Error::other);
-    // Past the standard three and the channel; the folder it was handed is closed by now.
-    let inherited: Vec<_> = (super::CHANNEL + 1..64)
-        // SAFETY: asks only whether the descriptor is open.
-        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
-        .collect();
     // SAFETY: `getppid` reads nothing of this process's.
     let program = unsafe { libc::getppid() };
+    // A shared lock, given back should it be taken.
+    let lock = |fd: i32| {
+        // SAFETY: takes no pointer.
+        let taken = done(unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) }.into());
+        if taken.is_ok() {
+            // SAFETY: as above.
+            unsafe { libc::flock(fd, libc::LOCK_UN) };
+        }
+        taken
+    };
     vec![
         (
             "environ",
             std::fs::read(format!("/proc/{program}/environ")).map(drop),
         ),
+        ("terminal", std::fs::File::open("/dev/ptmx").map(drop)),
+        ("lock", lock(folder.map_or(0, |f| f.as_raw_fd()))),
         (
             "times",
             c_keep
@@ -291,9 +291,55 @@ fn linux_attempts(keep: &Path) -> Vec<(&'static str, std::io::Result<()>)> {
                 )
             }),
         ),
+    ]
+}
+
+/// What the probe tries that only Linux has, to the program and to the helper's own limits.
+#[cfg(all(feature = "internals", target_os = "linux"))]
+fn process_attempts() -> Vec<(&'static str, std::io::Result<()>)> {
+    use nix::libc;
+    use std::io::Error;
+    // Past the standard three and the channel; the folder it was handed is closed by now.
+    let inherited: Vec<_> = (super::CHANNEL + 1..64)
+        .filter(|&fd| {
+            // SAFETY: `fd` is a descriptor, open or not, and `fstat` only reads it.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            nix::sys::stat::fstat(fd).is_ok()
+        })
+        .collect();
+    // SAFETY: `getppid` reads nothing of this process's.
+    let program = unsafe { libc::getppid() };
+    // A segment of its own, removed should it be made.
+    let ipc = || {
+        // SAFETY: takes no pointer.
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+        if id != -1 {
+            // SAFETY: names the segment just made; no buffer is read for `IPC_RMID`.
+            unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+        }
+        done(id.into())
+    };
+    // The program's CPUs set to those it has.
+    let schedule = || {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: a set of CPUs is plain bits.
+        let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `cpus` outlives both calls, which read or write only it.
+        done(unsafe { libc::sched_getaffinity(program, size, &raw mut cpus) }.into())?;
+        // SAFETY: as above.
+        done(unsafe { libc::sched_setaffinity(program, size, &raw const cpus) }.into())
+    };
+    vec![
         // Signal 0 asks only whether a signal would be let through.
         // SAFETY: takes no pointer.
         ("signal", done(unsafe { libc::kill(program, 0) }.into())),
+        // SAFETY: takes no pointer; stdin is a pipe, which signals the program as it is read.
+        (
+            "setown",
+            done(unsafe { libc::fcntl(0, libc::F_SETOWN, program) }.into()),
+        ),
+        ("ipc", ipc()),
+        ("schedule", schedule()),
         // The id of the user's keyring (`KEYCTL_GET_KEYRING_ID`, `KEY_SPEC_USER_KEYRING`).
         // SAFETY: takes no pointer.
         (
@@ -447,11 +493,16 @@ impl Watch {
         let deadline = setup.deadline_ms.map(Duration::from_millis);
         let idle = Duration::from_millis(setup.idle_ms);
         let watched = Arc::clone(&phase);
-        let started = std::thread::Builder::new()
+        let (running, started) = std::sync::mpsc::sync_channel(0);
+        let spawned = std::thread::Builder::new()
             .name("pdf-helper-watch".into())
             .stack_size(64 * 1024)
-            .spawn(move || watch(&watched, deadline, idle));
-        if started.is_err() {
+            .spawn(move || {
+                let _ = running.send(());
+                watch(&watched, deadline, idle);
+            });
+        // Running, not only made: a thread's start makes calls the filter after it refuses.
+        if spawned.is_err() || started.recv().is_err() {
             std::process::exit(0);
         }
         Watch { phase }
