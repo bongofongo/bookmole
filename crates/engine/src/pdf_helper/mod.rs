@@ -35,8 +35,10 @@
 //! through one: the import helper for imports, folder imports and identifying in the background;
 //! the interactive helper for what a reader waits on (a file identified, a PDF's annotations
 //! imported or previewed from its book), so an import cannot hold a reader up. The interactive
-//! helper has half the import helper's memory, so the two together hold at most three eighths of
-//! the machine's.
+//! helper's caps are half the import helper's. Together the two heap caps come to three eighths
+//! of the machine's memory from 4 GiB to 16 GiB of it, and to 6 GiB above that. Below 4 GiB, and
+//! where the machine's memory is not known (Windows), the floor sets them at 1 GiB and 512 MiB:
+//! 1.5 GiB together, three quarters of a 2 GiB machine's memory.
 //!
 //! A helper's stop refuses the file for the rest of its operation, to that reading and to any
 //! that reads more of the file: a stop in the scan of every page's annotations leaves the
@@ -561,6 +563,13 @@ impl Shared {
         on_it.next_back().map(|s| s.stop)
     }
 
+    /// A read of `file` under way that reads no more of it than `read` does.
+    fn flight(&self, file: &FileKey, read: Read) -> Option<&Arc<Flight>> {
+        self.flights
+            .iter()
+            .find(|f| f.file == *file && f.read.depth() <= read.depth())
+    }
+
     /// A stop on `read` of `file` that landed at `since` or after.
     fn stopped_since(&self, file: &FileKey, read: Read, since: Instant) -> Option<&Stopped> {
         self.stops
@@ -600,6 +609,15 @@ impl Flight {
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
+
+/// What a read found once its helper was free.
+enum Departure<'a> {
+    Off(Departed<'a>),
+    /// A read of the file that reads no more of it is under way in the other helper: the read
+    /// waits for it, with its own helper let go.
+    Behind,
+    Refused(Stop),
 }
 
 /// This read's [`Flight`], landed when it is dropped: with [`Departed::stop`], which also
@@ -739,19 +757,22 @@ impl Helper {
         let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let file = FileKey::of(&full);
         let asked = Instant::now();
-        if let Some(stop) = file
-            .as_ref()
-            .and_then(|f| self.wait_for_others(f, reads, read))
-        {
-            return (None, Route::Refused(stop));
-        }
-        let mut state = lock(&self.state);
-        let mut departed = match &file {
-            Some(file) => match self.depart(file, reads, read, asked) {
-                Ok(departed) => Some(departed),
-                Err(stop) => return (None, Route::Refused(stop)),
-            },
-            None => None,
+        let (mut state, mut departed) = loop {
+            if let Some(stop) = file
+                .as_ref()
+                .and_then(|f| self.wait_for_others(f, reads, read))
+            {
+                return (None, Route::Refused(stop));
+            }
+            let state = lock(&self.state);
+            let Some(file) = &file else {
+                break (state, None);
+            };
+            match self.depart(file, reads, read, asked) {
+                Departure::Off(departed) => break (state, Some(departed)),
+                Departure::Behind => {}
+                Departure::Refused(stop) => return (None, Route::Refused(stop)),
+            }
         };
         // Twice: a helper kept from an earlier file may have ended while idle.
         for _ in 0..2 {
@@ -827,11 +848,7 @@ impl Helper {
                 {
                     return Some(stop);
                 }
-                shared
-                    .flights
-                    .iter()
-                    .find(|f| f.file == *file && f.read.depth() <= read.depth())
-                    .cloned()?
+                shared.flight(file, read).cloned()?
             };
             if let Some(stop) = flight.wait() {
                 reads.note(file, flight.read, stop);
@@ -840,19 +857,23 @@ impl Helper {
         }
     }
 
-    /// This read under way, for others to wait on; `Err` is a stop on the file that landed while
-    /// it waited for its helper, since `asked`.
+    /// This read under way, for others to wait on, once its helper is free. While it waited for
+    /// its helper, a read of the file may have landed with a stop, since `asked`, or begun in the
+    /// other helper.
     fn depart<'a>(
         &'a self,
         file: &FileKey,
         reads: &'a Operation,
         read: Read,
         asked: Instant,
-    ) -> std::result::Result<Departed<'a>, Stop> {
+    ) -> Departure<'a> {
         let mut shared = lock(&self.shared);
         if let Some(s) = shared.stopped_since(file, read, asked) {
             reads.note(file, s.read, s.stop);
-            return Err(s.stop);
+            return Departure::Refused(s.stop);
+        }
+        if shared.flight(file, read).is_some() {
+            return Departure::Behind;
         }
         let flight = Arc::new(Flight {
             file: file.clone(),
@@ -861,7 +882,7 @@ impl Helper {
             done: Condvar::new(),
         });
         shared.flights.push(Arc::clone(&flight));
-        Ok(Departed {
+        Departure::Off(Departed {
             flight,
             shared: &self.shared,
             reads,
