@@ -1236,6 +1236,7 @@ async fn a_run_without_the_book_store_asks_once_of_each_book_file_and_leaves_it_
                 a.engine.config.images_dir.clone(),
             ),
             book_files: files.iter().copied().collect(),
+            answered_away: std::sync::Arc::default(),
         },
         asked: std::sync::Mutex::default(),
     };
@@ -1268,6 +1269,50 @@ async fn a_run_without_the_book_store_asks_once_of_each_book_file_and_leaves_it_
             FileTransfer::ToSend { refused: None }
         );
     }
+}
+
+/// Without the book store, one sync asks of each book file once, however many other files queue
+/// behind them: a run asks of every book file that waits before it reaches the rest, and so a
+/// sync makes one run then, of as many files as its runs would take.
+#[tokio::test]
+async fn a_sync_without_the_book_store_asks_of_each_book_file_once() {
+    let (server, a, _b) = pair().await;
+    sync(&a, &server).await;
+    for n in 0..3 {
+        let book = add_book(&a).await;
+        let src = a.root.join(format!("Middlemarch-{n}.epub"));
+        std::fs::write(&src, bytes_of(300 + n)).unwrap();
+        a.engine.add_stored_file(book, &src).await.unwrap();
+    }
+    std::fs::rename(a.root.join("books"), a.root.join("books-away")).unwrap();
+    let asked = || {
+        a.engine
+            .sync
+            .answered_away
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let cover = async |n: u8| {
+        let book = add_book(&a).await;
+        let src = a.root.join(format!("cover-{n}.png"));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(4, 6, |x, y| image::Rgb([n, (x * 50) as u8, (y * 30) as u8]))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&src, out.into_inner()).unwrap();
+        a.engine.set_book_cover(book, &src).await.unwrap();
+    };
+    // The first file pass also walks every file into the queues, which asks of each once more.
+    cover(0).await;
+    sync(&a, &server).await;
+    let before = asked();
+    assert!(before > 0);
+    for n in 1..=40 {
+        cover(n).await;
+    }
+
+    let out = sync(&a, &server).await;
+    assert!(out.covers.unwrap().sent);
+    assert_eq!(asked() - before, 3);
 }
 
 /// The store a run is given, noting each file the run asks it to read or write.
