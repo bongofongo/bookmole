@@ -199,6 +199,7 @@ fn the_programs_own_reads_go_to_its_helper() {
         Arc::new(move || Ok(helper())),
         quick(),
         || true,
+        false,
     )));
     GLOBAL.with(|g| g.set(Some(helpers)));
     let dir = tempfile::tempdir().unwrap();
@@ -1048,6 +1049,55 @@ fn a_file_that_grows_or_shrinks_after_it_is_opened_is_refused() {
     }
 }
 
+#[test]
+fn a_file_rewritten_to_its_own_length_after_it_is_opened_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let pdf = Pdf::open(&p).unwrap();
+    let (len, modified) = pdf.stamp();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    file.write_all(&vec![b' '; usize::try_from(len).unwrap()])
+        .unwrap();
+    file.set_modified(modified.unwrap() + Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), len);
+    assert_eq!(pdf.bytes().unwrap_err().detail, "changed while it was read");
+}
+
+#[test]
+fn a_file_past_the_cap_is_refused_by_what_its_descriptor_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let past = crate::preview::MAX_FILE_BYTES + 1;
+    // Handed over past the cap.
+    let large = dir.path().join("large.pdf");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&large)
+        .unwrap();
+    file.set_len(past).unwrap();
+    let Err(refused) = Pdf::of(file, &large) else {
+        panic!("a file past the cap was taken");
+    };
+    assert_eq!(refused.detail, "too large to read");
+    // Within it when the program opened it, past it by the time it is handed over.
+    let p = pdf(dir.path());
+    let opened = Pdf::open(&p).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(past)
+        .unwrap();
+    let handed = opened.file().try_clone().unwrap();
+    let Err(refused) = Pdf::of(handed, &p) else {
+        panic!("a file grown past the cap was taken");
+    };
+    assert_eq!(refused.detail, "too large to read");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_helper_that_cannot_be_handed_the_file_leaves_it_unread_without_waiting() {
@@ -1178,4 +1228,128 @@ fn a_helper_that_ignores_the_end_of_its_input_ends_with_its_program() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn the_programs_own_file_reads_as_a_helper_must_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("trial.pdf");
+    std::fs::write(&p, trial_pdf().unwrap()).unwrap();
+    let (_, evidence) = crate::pdf::identity_here(&opened(&p), None).unwrap();
+    assert!(trial_read(&evidence), "{evidence:?}");
+    // Its text alone is past where the C library's allocator maps memory of its own.
+    assert!(std::fs::metadata(&p).unwrap().len() < 64 << 10);
+}
+
+/// An answer of evidence to the request whose id is in `$id`: what the program's own file says.
+const TRIAL: &str = r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":1,"title":"Middlemarch"},"evidence":{"identifiers":[],"titles":["Middlemarch","A Study of Provincial Life"]}}}}}\n' "$id""#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_cannot_read_the_programs_own_file_reads_no_other_and_refuses_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let (program, starts) = counted(fake(EVIDENCE));
+    let helper = TestHelper::tried(program, quick());
+    let (reads, logs) = logged(|| [0, 1].map(|_| helper.evidence(&p, &batch())));
+    for (read, route) in reads {
+        assert_eq!(route, Route::Unread);
+        assert_eq!(read.unwrap_err().detail, NOT_STARTED);
+    }
+    // Each read starts a helper and asks it; the file was not what stopped either.
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    let warned: Vec<_> = logs.iter().filter(|l| l.starts_with("WARN")).collect();
+    assert_eq!(warned.len(), 1, "{logs:?}");
+    assert!(warned[0].contains(REFUSES), "{logs:?}");
+
+    let (program, starts) = counted(fake(TRIAL));
+    let helper = TestHelper::tried(program, quick());
+    for _ in 0..2 {
+        assert_eq!(helper.evidence(&p, &batch()).1, Route::Helper);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_refused_a_read_of_its_file_leaves_it_unread_and_unrefused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let helper = TestHelper::new(fake(&format!("exit {EXIT_REFUSED}")), quick());
+    let reads = batch();
+    let ((first, second), logs) =
+        logged(|| (helper.evidence(&p, &reads), helper.evidence(&p, &reads)));
+    for (read, route) in [first, second] {
+        assert_eq!(route, Route::Unread);
+        assert_eq!(read.unwrap_err().detail, NOT_STARTED);
+    }
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("WARN") && l.contains(REFUSES)),
+        "{logs:?}"
+    );
+    let helper = TestHelper::new(fake(EVIDENCE), quick());
+    assert_eq!(helper.evidence(&p, &reads).1, Route::Helper);
+}
+
+#[test]
+fn a_helpers_cpu_limit_ends_it_a_second_after_its_time_and_is_never_raised() {
+    let infinity = u64::MAX;
+    assert_eq!(cpu_limits(1, 35, infinity, true), Some([36, 37]));
+    assert_eq!(cpu_limits(1, 35, infinity, false), Some([36, 37]));
+    // Within the second it had: its limits stand.
+    assert_eq!(cpu_limits(1, 35, 37, false), Some([36, 37]));
+    // A second more used: they would rise.
+    assert_eq!(cpu_limits(2, 35, 37, false), None);
+    // Under a hard limit lower than it asks, one that has read nothing takes what it leaves.
+    assert_eq!(cpu_limits(1, 35, 10, true), Some([10, 10]));
+    assert_eq!(cpu_limits(1, 35, 10, false), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_ignores_its_cpu_limit_is_killed_a_second_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let limits = Limits {
+        cpu_seconds: Some(1),
+        file_timeout: Duration::from_secs(60),
+        ..quick()
+    };
+    let helper = TestHelper::new(fake("trap '' XCPU; while :; do :; done"), limits);
+    let started = Instant::now();
+    let (_, route) = helper.evidence(&p, &batch());
+    assert_eq!(
+        route,
+        Route::Refused(Stop::Signal(SIGKILL)),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_whose_cpu_limit_would_have_to_be_raised_for_the_next_file_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    // The first request takes a second and a half of CPU time, counted as `/proc` counts it.
+    let burn = r#"if [ "$id" = 1 ]; then
+        while read -r a b c d e f g h i j k l m u s rest < /proc/$$/stat; [ $((u + s)) -lt 150 ]; do :; done;
+      fi"#;
+    let (program, starts) = counted(fake(&format!("{burn}; {EVIDENCE}")));
+    let limits = Limits {
+        cpu_seconds: Some(5),
+        file_timeout: Duration::from_secs(60),
+        ..quick()
+    };
+    let helper = TestHelper::new(program, limits);
+    for _ in 0..2 {
+        assert_eq!(helper.evidence(&p, &batch()).1, Route::Helper);
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
 }

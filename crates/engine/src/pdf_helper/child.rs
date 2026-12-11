@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use super::CHANNEL;
 use super::wire::{Answer, Body, Read, Request, Setup};
-use super::{EXIT_DEADLINE, EXIT_GARBLED};
+use super::{EXIT_DEADLINE, EXIT_GARBLED, EXIT_REFUSED};
 use crate::preview::Pdf;
 
 /// Serves the program on stdin and stdout; the exit code.
@@ -35,6 +35,12 @@ pub(crate) fn serve() -> i32 {
         None => return 0,
     };
     bound_memory(&setup);
+    #[cfg(all(feature = "internals", target_os = "linux"))]
+    {
+        // SAFETY: `getppid` reads nothing of this process's.
+        let program = unsafe { nix::libc::getppid() };
+        PROGRAM.store(program, std::sync::atomic::Ordering::Relaxed);
+    }
     let entered = super::sandbox::enter();
     // The helper's last thread.
     let watch = Watch::start(&setup);
@@ -74,9 +80,12 @@ pub(crate) fn serve() -> i32 {
         let file = Some(file);
         #[cfg(not(target_os = "linux"))]
         let file = None;
+        let Some(body) = body(request.read, &request.path.path(), file) else {
+            return EXIT_REFUSED;
+        };
         let answer = Answer {
             id: request.id,
-            body: body(request.read, &request.path.path(), file),
+            body,
         };
         if serde_json::to_writer(&mut output, &answer).is_err()
             || output.write_all(b"\n").is_err()
@@ -88,35 +97,64 @@ pub(crate) fn serve() -> i32 {
 }
 
 /// What `read` makes of the file at `path`, or of `file` where it was handed over open; `path`
-/// then only names it.
-fn body(read: Read, path: &Path, file: Option<File>) -> Body {
-    let opened = |file: Option<File>| match file {
-        Some(f) => Pdf::of(f, path),
-        None => Pdf::open(path),
-    };
+/// then only names it. `None` where the system refused a read of the file as no property of it.
+fn body(read: Read, path: &Path, file: Option<File>) -> Option<Body> {
     // The helper's heap cap bounds what a document holds.
-    match read {
+    Some(match read {
         Read::Info => Body::Info(
-            opened(file)
-                .and_then(|pdf| crate::pdf::info_here(&pdf, None))
-                .map(Into::into)
-                .map_err(Into::into),
+            of_file(path, file, Clone::clone, |pdf| {
+                crate::pdf::info_here(pdf, None)
+            })?
+            .map(Into::into)
+            .map_err(Into::into),
         ),
         Read::Identity => Body::Identity(
-            opened(file)
-                .and_then(|pdf| crate::pdf::identity_here(&pdf, None))
-                .map(Into::into)
-                .map_err(Into::into),
+            of_file(path, file, Clone::clone, |pdf| {
+                crate::pdf::identity_here(pdf, None)
+            })?
+            .map(Into::into)
+            .map_err(Into::into),
         ),
         Read::Marks => Body::Marks(
-            opened(file)
-                .and_then(|pdf| crate::preview::marks_here(&pdf, None))
-                .map(Into::into)
-                .map_err(Into::into),
+            of_file(path, file, Clone::clone, |pdf| {
+                crate::preview::marks_here(pdf, None)
+            })?
+            .map(Into::into)
+            .map_err(Into::into),
         ),
         #[cfg(feature = "internals")]
         Read::Probe => Body::Probe(probe(path, file)),
+        #[cfg(feature = "internals")]
+        Read::Fault => fault(),
+    })
+}
+
+/// `read` of the file, opened (`unopened` says what of it where it could not be); `None` where
+/// the system refused a read of it as no property of the file.
+fn of_file<T, E>(
+    path: &Path,
+    file: Option<File>,
+    unopened: impl FnOnce(&crate::diagnostic::Diagnostic) -> E,
+    read: impl FnOnce(&Pdf<'_>) -> Result<T, E>,
+) -> Option<Result<T, E>> {
+    let pdf = match file {
+        Some(f) => Pdf::of(f, path),
+        None => Pdf::open(path),
+    };
+    let read = pdf.as_ref().map_err(unopened).and_then(read);
+    if pdf.is_ok_and(|pdf| pdf.refused()) {
+        return None;
     }
+    Some(read)
+}
+
+/// Faults off any stack's guard: the helper is to end at once.
+#[cfg(feature = "internals")]
+fn fault() -> ! {
+    // SAFETY: not safe, and meant not to be: the read faults at an address in the first page,
+    // which nothing maps.
+    unsafe { std::ptr::read_volatile(std::ptr::without_provenance::<u8>(8)) };
+    std::process::abort()
 }
 
 /// The file the request just read names, handed over open on [`CHANNEL`]; `None` where none
@@ -212,6 +250,10 @@ fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
         .collect()
 }
 
+/// The program, for the probe: asked before the sandbox, which refuses asking.
+#[cfg(all(feature = "internals", target_os = "linux"))]
+static PROGRAM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// `-1` as the error it stands for.
 #[cfg(all(feature = "internals", target_os = "linux"))]
 fn done(r: nix::libc::c_long) -> std::io::Result<()> {
@@ -232,8 +274,7 @@ fn file_attempts(keep: &Path, folder: Option<&File>) -> Vec<(&'static str, std::
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     let c_keep = std::ffi::CString::new(keep.as_os_str().as_bytes()).map_err(Error::other);
-    // SAFETY: `getppid` reads nothing of this process's.
-    let program = unsafe { libc::getppid() };
+    let program = PROGRAM.load(std::sync::atomic::Ordering::Relaxed);
     // A shared lock, given back should it be taken.
     let lock = |fd: i32| {
         // SAFETY: takes no pointer.
@@ -272,6 +313,7 @@ fn file_attempts(keep: &Path, folder: Option<&File>) -> Vec<(&'static str, std::
             "chmod",
             std::fs::set_permissions(keep, std::fs::Permissions::from_mode(0o777)),
         ),
+        ("stat", std::fs::metadata(keep).map(drop)),
         (
             "xattr",
             c_keep.and_then(|p| {
@@ -299,16 +341,26 @@ fn file_attempts(keep: &Path, folder: Option<&File>) -> Vec<(&'static str, std::
 fn process_attempts() -> Vec<(&'static str, std::io::Result<()>)> {
     use nix::libc;
     use std::io::Error;
-    // Past the standard three and the channel; the folder it was handed is closed by now.
+    // Past the standard three and the channel; the folder it was handed is closed by now. By
+    // `fstat` itself, as the filter lets through no other call that tells of a descriptor.
     let inherited: Vec<_> = (super::CHANNEL + 1..64)
         .filter(|&fd| {
-            // SAFETY: `fd` is a descriptor, open or not, and `fstat` only reads it.
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-            nix::sys::stat::fstat(fd).is_ok()
+            let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+            // SAFETY: `fd` is a descriptor, open or not; the kernel writes only to `st`, which
+            // outlives the call.
+            unsafe { libc::syscall(libc::SYS_fstat, fd, st.as_mut_ptr()) == 0 }
         })
         .collect();
-    // SAFETY: `getppid` reads nothing of this process's.
-    let program = unsafe { libc::getppid() };
+    let program = PROGRAM.load(std::sync::atomic::Ordering::Relaxed);
+    // The program's CPU clock, named as the C library names it.
+    let clock = || {
+        let mut at = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `at` outlives the call, which writes only to it.
+        done(unsafe { libc::clock_gettime(((!program) << 3) | 2, &raw mut at) }.into())
+    };
     // A segment of its own, removed should it be made.
     let ipc = || {
         // SAFETY: takes no pointer.
@@ -340,6 +392,7 @@ fn process_attempts() -> Vec<(&'static str, std::io::Result<()>)> {
         ),
         ("ipc", ipc()),
         ("schedule", schedule()),
+        ("clock", clock()),
         // The id of the user's keyring (`KEYCTL_GET_KEYRING_ID`, `KEY_SPEC_USER_KEYRING`).
         // SAFETY: takes no pointer.
         (

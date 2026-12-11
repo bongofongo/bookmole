@@ -24,6 +24,9 @@ pub(crate) enum Read {
     /// What the helper must not be able to do, tried in the folder named.
     #[cfg(feature = "internals")]
     Probe,
+    /// A fault off any stack's guard, as a reading gone wrong in a way no limit catches.
+    #[cfg(feature = "internals")]
+    Fault,
 }
 
 impl Read {
@@ -34,7 +37,7 @@ impl Read {
             Read::Identity => 1,
             Read::Marks => 2,
             #[cfg(feature = "internals")]
-            Read::Probe => 2,
+            Read::Probe | Read::Fault => 2,
         }
     }
 }
