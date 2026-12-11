@@ -96,6 +96,8 @@ tempfile = "3"
 # over the connection sqlx already holds. MIT OR Apache-2.0. It links the same
 # `libsqlite3-sys` 0.30.1 that sqlx does, so the workspace patch below vendors
 # one SQLite for both. Pinned by commit: the kernel is not on crates.io.
+# Moving this pin: check `src/storage/zotero.rs` again. It reads `gid` and `local` of the kernel's
+# `fongo_ids` as a minted row's id in sync and its local id.
 fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "713bb682ffe62c5dc838511f0b4b028136b76656" }
 # The kernel's client: creating and joining a library, and a sync round with the server over a
 # transport the engine supplies. Same repository and commit as the adapter above; MIT OR

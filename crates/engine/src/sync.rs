@@ -951,11 +951,6 @@ pub(crate) async fn step_and_repair(
     let repaired = synced::repair(conn, &collected.touched, vault)
         .await
         .map_err(application)?;
-    if !collected.more {
-        crate::storage::zotero::fill_record_syncs(conn)
-            .await
-            .map_err(application)?;
-    }
     crate::storage::settle_removals_in(conn, now)
         .await
         .map_err(application)?;

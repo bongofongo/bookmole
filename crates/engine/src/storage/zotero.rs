@@ -13,7 +13,8 @@
 //! - `zotero_libraries.name`: as JSON, the Zotero the kept versions are of: its
 //!   `Zotero-Server-ID` (Zotero 10 and later) and the zotero.org library it is signed in to; and
 //!   the name this device gave that Zotero's library, for one that names itself by neither;
-//!   `unsynced` while a work's record waits for its book's id in sync ([`fill_record_syncs`]).
+//!   `unsynced` while a work's record waits for its book's id in sync
+//!   ([`Storage::fill_record_syncs`]).
 //!   `version`: the library's version at the last read that took in every change. `read_at`:
 //!   Zotero's time of its newest edit as a read began; every edit before it was taken in once a
 //!   read completes.
@@ -256,62 +257,30 @@ thread_local! {
     pub(crate) static FILL_SYNCS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// Writes into each work's record the id its book has in sync, where the record was written
-/// before the book had one, so that the fold trail ([`Storage::zotero_folded_into`]) leads from
-/// it once the book is folded away. Reads the records only while one is marked as waiting.
-pub(crate) async fn fill_record_syncs(conn: &mut SqliteConnection) -> Result<()> {
-    #[cfg(test)]
-    if !FILL_SYNCS.with(std::cell::Cell::get) {
-        return Ok(());
-    }
-    let waiting: Vec<String> = sqlx::query_scalar(
-        "SELECT library FROM zotero_libraries WHERE json_extract(name, '$.unsynced') = 1",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    if waiting.is_empty() {
-        return Ok(());
-    }
-    let records: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT z.library, z.key, b.id FROM zotero_items z
-           JOIN books b ON b.id = json_extract(z.data, '$.bookmole.book')
-          WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
-            AND json_extract(z.data, '$.bookmole.sync') IS NULL",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    let books: Vec<i64> = records.iter().map(|(_, _, b)| *b).collect();
-    let gids = crate::sync::book_gids(&mut *conn, &books).await?;
-    let mut still: Vec<&str> = Vec::new();
-    for (library, key, book) in &records {
-        match gids.get(book) {
-            Some(gid) => {
-                sqlx::query(
-                    "UPDATE zotero_items SET data = json_set(data, '$.bookmole.sync', ?3)
-                      WHERE library = ?1 AND key = ?2",
-                )
-                .bind(library)
-                .bind(key)
-                .bind(gid)
-                .execute(&mut *conn)
-                .await?;
-            }
-            None => still.push(library),
-        }
-    }
-    for library in waiting {
-        if !still.contains(&library.as_str()) {
-            sqlx::query(
-                "UPDATE zotero_libraries SET name = json_remove(name, '$.unsynced')
-                  WHERE library = ?",
-            )
-            .bind(&library)
-            .execute(&mut *conn)
-            .await?;
-        }
-    }
-    Ok(())
-}
+/// Records given their book's id in sync in one transaction of [`Storage::fill_record_syncs`].
+pub(crate) const FILL_CHUNK: usize = 2_000;
+/// Between two of those transactions, so that another writer waiting on the lock takes it.
+const FILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Works' records written before their books had an id in sync, whose books have one now.
+/// Reads the sync kernel's own `fongo_ids` (`local` is a book's id), as no call of the kernel
+/// gives the ids of many rows at once.
+const FILLABLE_SQL: &str = "SELECT z.rowid FROM zotero_items z
+      WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
+        AND json_extract(z.data, '$.bookmole.sync') IS NULL
+        AND EXISTS (SELECT 1 FROM fongo_ids i
+                     WHERE i.collection = 'books'
+                       AND i.local = json_extract(z.data, '$.bookmole.book'))
+      ORDER BY z.rowid";
+
+/// `?1`: the rows of [`FILLABLE_SQL`] to fill.
+const FILL_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmole.sync',
+          (SELECT lower(hex(i.gid)) FROM fongo_ids i
+            WHERE i.collection = 'books' AND i.local = json_extract(data, '$.bookmole.book')))
+  WHERE rowid IN (SELECT value FROM json_each(?1))
+    AND json_extract(data, '$.bookmole.sync') IS NULL
+    AND EXISTS (SELECT 1 FROM fongo_ids i
+                 WHERE i.collection = 'books' AND i.local = json_extract(data, '$.bookmole.book'))";
 
 /// `?1`: the folds as `[[goes, stays], ...]`. The records are read once, however many folds.
 const FOLLOW_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book',
@@ -799,6 +768,138 @@ impl Storage {
         .await?)
     }
 
+    /// Whether the book `book` holds the Zotero highlight known by `name`.
+    pub(crate) async fn zotero_highlight_on(&self, book: i64, name: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM highlights
+                             WHERE book_id = ? AND origin = 'zotero' AND origin_id = ?)",
+        )
+        .bind(book)
+        .bind(name)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
+    /// Where another device took the highlight this device wrote of the annotation `key` under
+    /// `name`, as `(book, name)`: the highlight known by `name` on any book; else, where `renamed`,
+    /// one of the annotation that another device named in a zotero.org library.
+    pub(crate) async fn zotero_highlight_went(
+        &self,
+        key: &str,
+        name: &str,
+        renamed: bool,
+    ) -> Result<Option<(i64, String)>> {
+        let found: Option<(i64, String)> = sqlx::query_as(
+            "SELECT book_id, origin_id FROM highlights
+              WHERE origin = 'zotero' AND origin_id = ? ORDER BY id LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(self.pool())
+        .await?;
+        if found.is_some() || !renamed {
+            return Ok(found);
+        }
+        Ok(sqlx::query_as(
+            "SELECT book_id, origin_id FROM highlights
+              WHERE origin = 'zotero' AND origin_id LIKE '%/items/' || ?1
+                AND (origin_id LIKE 'users/%' OR origin_id LIKE 'groups/%')
+              ORDER BY id LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    /// Moves this device's record of the kept work `key` to the book `book`, leaving whether the
+    /// work is done with as it is.
+    pub(crate) async fn move_zotero_placed(
+        &self,
+        library: &str,
+        key: &str,
+        book: i64,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        let sync = crate::sync::book_gid(&mut tx, book).await?;
+        let moved = sqlx::query(
+            "UPDATE zotero_items SET data = CASE WHEN ?4 IS NULL
+                     THEN json_remove(json_set(data, '$.bookmole.book', ?3), '$.bookmole.sync')
+                     ELSE json_set(data, '$.bookmole.book', ?3, '$.bookmole.sync', ?4) END
+              WHERE library = ?1 AND key = ?2 AND json_extract(data, '$.bookmole.book') IS NOT NULL",
+        )
+        .bind(library)
+        .bind(key)
+        .bind(book)
+        .bind(sync.as_deref())
+        .execute(&mut *tx)
+        .await?;
+        if sync.is_none() && moved.rows_affected() > 0 {
+            await_book_ids(&mut tx, library).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Writes into each work's record the id its book has in sync, where the record was written
+    /// before the book had one, so that the fold trail ([`Storage::zotero_folded_into`]) leads
+    /// from it once the book is folded away. Runs after a sync, outside its transactions, in
+    /// transactions of [`FILL_CHUNK`] records; reads the records only while a library is marked
+    /// as waiting. Gives the records filled in each transaction, and how long it took.
+    pub(crate) async fn fill_record_syncs(&self) -> Result<Vec<(usize, std::time::Duration)>> {
+        #[cfg(test)]
+        if !FILL_SYNCS.with(std::cell::Cell::get) {
+            return Ok(Vec::new());
+        }
+        let waiting: Vec<String> = sqlx::query_scalar(
+            "SELECT library FROM zotero_libraries WHERE json_extract(name, '$.unsynced') = 1",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        if waiting.is_empty() || !crate::sync::installed(&mut *self.pool().acquire().await?).await?
+        {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<i64> = sqlx::query_scalar(FILLABLE_SQL)
+            .fetch_all(self.pool())
+            .await?;
+        let mut filled = Vec::new();
+        for (n, chunk) in rows.chunks(FILL_CHUNK).enumerate() {
+            if n > 0 {
+                tokio::time::sleep(FILL_PAUSE).await;
+            }
+            let began = std::time::Instant::now();
+            let mut tx = self.begin_write().await?;
+            let done = sqlx::query(FILL_SQL)
+                .bind(serde_json::to_string(chunk)?)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            let records = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX);
+            filled.push((records, began.elapsed()));
+        }
+        // In one transaction with the look, so that no record written meanwhile loses its mark.
+        let mut tx = self.begin_write().await?;
+        let still: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT z.library FROM zotero_items z
+              WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
+                AND json_extract(z.data, '$.bookmole.sync') IS NULL
+                AND EXISTS (SELECT 1 FROM books b
+                             WHERE b.id = json_extract(z.data, '$.bookmole.book'))",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for library in waiting.iter().filter(|l| !still.contains(l)) {
+            sqlx::query(
+                "UPDATE zotero_libraries SET name = json_remove(name, '$.unsynced')
+                  WHERE library = ?",
+            )
+            .bind(library)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(filled)
+    }
+
     /// The book a book known in sync as `sync`, gone from here, was folded into, where the library
     /// syncs: the fold's trail.
     pub(crate) async fn zotero_folded_into(&self, sync: &str) -> Result<Option<i64>> {
@@ -1112,6 +1213,139 @@ mod tests {
             ("WORKDDD4", 1),
         ];
         assert_eq!(books, expected.map(|(k, b)| (k.to_string(), b)).to_vec());
+    }
+
+    /// A library of `works` works, each with a PDF and two annotations, whose books have ids in
+    /// sync and whose records have none, as after the first sync of a library read whole (the
+    /// kernel's rows for the books written directly: collecting that many books takes minutes).
+    /// One more work is on a book sync has not collected yet. Gives the time to fill them all.
+    async fn fill_cost(works: usize) -> std::time::Duration {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::connect(&format!("sqlite://{}", dir.path().join("app.db").display()))
+            .await
+            .unwrap();
+        let setup = std::time::Instant::now();
+        crate::sync::replica()
+            .unwrap()
+            .install(&mut s.pool().acquire().await.unwrap())
+            .await
+            .unwrap();
+        let late = s
+            .upsert_book(
+                &Book {
+                    title: Some("Middlemarch".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let first = late + 1;
+        for sql in [
+            "INSERT INTO zotero_libraries (library, name, version, read_at)
+             VALUES ('library', '{\"unsynced\":1}', 1, 0)",
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 + ?2 - 1)
+             INSERT INTO zotero_items (library, key, version, item_type, parent_key, data, read_at)
+             SELECT 'library', printf('W%07d', i), 1, 'book', NULL,
+                    json_object('title', 'Middlemarch', 'bookmole', json_object('book', i)), 0
+               FROM n
+             UNION ALL
+             SELECT 'library', printf('P%07d', i), 1, 'attachment', printf('W%07d', i),
+                    json_object('title', 'Full Text PDF'), 0
+               FROM n
+             UNION ALL
+             SELECT 'library', printf('%s%07d', a.k, i), 1, 'annotation', printf('P%07d', i),
+                    json_object('annotationText', 'Miss Brooke', 'bookmole',
+                                json_object('book', i, 'highlight', 'users/42/items/A' || i)), 0
+               FROM n, (SELECT 'A' AS k UNION ALL SELECT 'B') AS a",
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 + ?2 - 1)
+             INSERT INTO fongo_ids (collection, key, gid, local, image)
+             SELECT 'books', '[' || i || ']', randomblob(16), i, x'' FROM n",
+        ] {
+            sqlx::query(sql)
+                .bind(first)
+                .bind(i64::try_from(works).unwrap())
+                .execute(s.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO zotero_items (library, key, version, item_type, data, read_at)
+             VALUES ('library', 'LATEWORK', 1, 'book', ?, 0)",
+        )
+        .bind(json!({"title": "Middlemarch", "bookmole": {"book": late}}).to_string())
+        .execute(s.pool())
+        .await
+        .unwrap();
+        let marked = || async {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT json_extract(name, '$.unsynced') FROM zotero_libraries",
+            )
+            .fetch_one(s.pool())
+            .await
+            .unwrap()
+        };
+
+        println!("{works} works: made in {:?}", setup.elapsed());
+        let began = std::time::Instant::now();
+        let filled = s.fill_record_syncs().await.unwrap();
+        let took = began.elapsed();
+        assert_eq!(filled.iter().map(|f| f.0).sum::<usize>(), works);
+        assert!(filled.iter().all(|f| f.0 <= FILL_CHUNK), "{filled:?}");
+        let longest = filled.iter().map(|f| f.1).max().unwrap_or_default();
+        println!(
+            "{works} works: filled in {} transactions, the longest {longest:?}; {took:?} in all",
+            filled.len()
+        );
+        let wrong: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM zotero_items z
+              WHERE z.item_type <> 'annotation' AND z.key <> 'LATEWORK'
+                AND json_extract(z.data, '$.bookmole.sync') IS NOT
+                    (SELECT lower(hex(i.gid)) FROM fongo_ids i
+                      WHERE i.collection = 'books'
+                        AND i.local = json_extract(z.data, '$.bookmole.book'))",
+        )
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(wrong, 0);
+        // The records are read once, each book's id found by its index.
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {FILLABLE_SQL}"))
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap())
+            .collect();
+        assert_eq!(
+            plan.iter()
+                .filter(|d| d.starts_with("SCAN"))
+                .collect::<Vec<_>>(),
+            ["SCAN z"],
+            "{plan:?}"
+        );
+        // The work on a book sync has not collected keeps its library marked, until it is gone.
+        assert_eq!(marked().await, Some(1));
+        sqlx::query("DELETE FROM zotero_items WHERE key = 'LATEWORK'")
+            .execute(s.pool())
+            .await
+            .unwrap();
+        assert!(s.fill_record_syncs().await.unwrap().is_empty());
+        assert_eq!(marked().await, None);
+        took
+    }
+
+    /// The first sync of a library of 10,000 works read whole gives their records their books'
+    /// ids in sync a few thousand at a time, each transaction short.
+    #[tokio::test]
+    async fn records_are_given_their_books_ids_a_chunk_at_a_time() {
+        fill_cost(10_000).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "a measurement; run in a release build"]
+    async fn the_records_of_a_hundred_thousand_works_are_given_their_books_ids() {
+        fill_cost(100_000).await;
     }
 
     #[tokio::test]
