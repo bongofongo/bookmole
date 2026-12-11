@@ -480,6 +480,18 @@ impl Storage {
         Ok(removed)
     }
 
+    /// [`Storage::remove_imported_highlight_row`] in a write of its own or, within a chunk, of
+    /// the chunk's ([`Storage::begin_write`]), outside an import's turn and pace.
+    pub(crate) async fn remove_imported_highlight_row_now(
+        &self,
+        highlight_id: i64,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let removed = remove_imported_row_in(&mut tx, highlight_id).await?;
+        tx.commit().await?;
+        Ok(removed)
+    }
+
     pub async fn imported_highlight_kept(&self, highlight_id: i64) -> Result<bool> {
         let mut conn = self.pool().acquire().await?;
         let sql = format!("SELECT {ATTACHED_SQL} FROM highlights h WHERE h.id = ?");

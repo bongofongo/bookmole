@@ -534,37 +534,82 @@ async fn a_work_joined_by_its_doi_with_another_device_s_stays_on_that_book() {
     }
 }
 
-/// The reader merges, on one device, the books two devices' Zoteros made of one work (one not
-/// signed in to zotero.org): the merge reaches the other device by sync, and its Zotero's work
-/// goes along, so its later annotations are written on the book that remains.
+/// The book this device's Zotero placed the work `key` on.
+async fn placed_on(d: &Device, key: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT json_extract(data, '$.bookmole.book') FROM zotero_items WHERE key = ?",
+    )
+    .bind(key)
+    .fetch_one(d.engine.storage().pool())
+    .await
+    .unwrap()
+}
+
+/// The other book this device holds than `id`.
+async fn other_book(d: &Device, id: i64) -> i64 {
+    sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NULL AND id <> ?")
+        .bind(id)
+        .fetch_one(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// The reader merges, on one device, the books two devices' Zoteros made of one work, neither
+/// signed in to zotero.org, so no book holds a name of the work: the merge reaches the other
+/// device by sync and removes the book its Zotero placed the work on, and the work goes along,
+/// so its later annotations are written on the book that remains. The row a merge keeps is the
+/// same whichever way round the books are named, so the merge is made on the device whose book
+/// it keeps.
 #[tokio::test]
 async fn a_merge_made_on_another_device_takes_the_work_along() {
     for keep_first in [true, false] {
         let server = TestServer::default();
         let (a, b) = pair(&server).await;
-        let (signed_in, _) = Zotero::start(42).await;
-        let (not_yet, b_zotero) = Zotero::start(0).await;
-        read(&a, &signed_in).await;
-        read(&b, &not_yet).await;
+        let (on_a, a_zotero) = Zotero::start(0).await;
+        let (on_b, b_zotero) = Zotero::start(0).await;
+        read(&a, &on_a).await;
+        read(&b, &on_b).await;
         converge(&[&a, &b], &server).await;
-        let books: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM books WHERE removed_at IS NULL ORDER BY id")
-                .fetch_all(a.engine.storage().pool())
+        let (a_book, b_book) = (
+            placed_on(&a, "ARTICLE2").await,
+            placed_on(&b, "ARTICLE2").await,
+        );
+        let (stays, _) = {
+            let other = other_book(&a, a_book).await;
+            let mut conn = a.engine.storage().pool().acquire().await.unwrap();
+            crate::storage::survivor(&mut conn, "books", a_book, other)
                 .await
-                .unwrap();
-        assert_eq!(books.len(), 2);
-        let (src, dst) = match keep_first {
-            true => (books[1], books[0]),
-            false => (books[0], books[1]),
+                .unwrap()
         };
-        a.engine.merge_books(src, dst).await.unwrap();
+        let (merging, receiving, zotero, own) = if stays == a_book {
+            (&a, &b, (&on_b, &b_zotero), a_book)
+        } else {
+            (&b, &a, (&on_a, &a_zotero), b_book)
+        };
+        let other = other_book(merging, own).await;
+        let (src, dst) = if keep_first {
+            (other, own)
+        } else {
+            (own, other)
+        };
+        let removed_there = placed_on(receiving, "ARTICLE2").await;
+        merging.engine.merge_books(src, dst).await.unwrap();
         converge(&[&a, &b], &server).await;
+        assert!(
+            !receiving
+                .engine
+                .storage()
+                .book_present(removed_there)
+                .await
+                .unwrap(),
+            "{keep_first}: the merge kept book {removed_there} of the device receiving it"
+        );
 
-        b_zotero.put(edited(
+        zotero.1.put(edited(
             annotation("ANNOTAT2", "had that kind of beauty"),
             false,
         ));
-        let r = read(&b, &not_yet).await;
+        let r = read(receiving, zotero.0).await;
         assert!(r.works.is_empty(), "{keep_first}: {r:?}");
         assert_eq!(
             (r.highlights.inserted, r.annotations_waiting),

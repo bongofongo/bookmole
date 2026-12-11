@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::TryLockError;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
@@ -60,7 +60,7 @@ use crate::matching::{Prepared, Query, TitleIndex};
 use crate::providers::{RELATION_SUFFIX, bounded, normalize_language};
 use crate::storage::item_records::RecordWrite;
 use crate::storage::zotero::{UNFINISHED, ZoteroKept, ZoteroSource, ZoteroWritten, new_here};
-use crate::storage::{CHILD_TYPES, Source, ZoteroRow};
+use crate::storage::{CHILD_TYPES, Chunk, Source, Storage, ZoteroRow};
 
 /// Where Zotero serves its local API.
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:23119/api";
@@ -1224,6 +1224,32 @@ struct Reading {
     /// The books a work may be found on by its title, once one was looked for: those holding no
     /// Zotero item.
     titles: Option<TitleIndex>,
+    /// What the writes of the chunk now open left for after its commit.
+    after: AfterCommit,
+}
+
+/// What a read's writes leave for after their commit, when they are files: the books whose stored
+/// files follow their titles, and the covers no book holds any longer.
+#[derive(Default)]
+struct AfterCommit {
+    books: BTreeSet<i64>,
+    covers: Vec<String>,
+}
+
+/// The chunk a read's writes are in ([`Chunk`]), with the units done in it and the items they
+/// did.
+struct Chunked {
+    chunk: Chunk,
+    units: usize,
+    done: Vec<(String, i64)>,
+    /// When the lock was last left free for [`LONG_PAUSE`].
+    paused: Instant,
+}
+
+impl Chunked {
+    fn st(&self) -> &Storage {
+        self.chunk.storage()
+    }
 }
 
 /// An item taken and not yet done with.
@@ -1244,6 +1270,7 @@ impl Reading {
             touched: BTreeMap::new(),
             cut: false,
             titles: None,
+            after: AfterCommit::default(),
         }
     }
 }
@@ -1263,6 +1290,17 @@ enum Landing {
 
 /// Items done with, kept so in batches.
 const DONE_BATCH: usize = 500;
+/// At most this many units of a read are committed in one chunk ([`Engine::done_with`]).
+const CHUNK_UNITS: usize = 100;
+/// A chunk commits once it has held the write lock this long, so other writers wait no longer.
+const CHUNK_TIME: Duration = Duration::from_millis(200);
+/// Between two chunks, the write lock is left free this long, which a writer that began to wait
+/// for it lately takes: it tries again soon.
+const CHUNK_PAUSE: Duration = Duration::from_millis(20);
+/// At least once a second the lock is left free longer than a writer that has waited a while
+/// sleeps between its tries (100 ms), so it waits no longer.
+const LONG_PAUSE: Duration = Duration::from_millis(120);
+const LONG_PAUSE_EVERY: Duration = Duration::from_secs(1);
 
 impl Engine {
     /// Reads the reader's own Zotero library (the module's documentation says what a read takes
@@ -1575,11 +1613,31 @@ impl Engine {
 
     /// Does with what this read took: an annotation Zotero put in its trash loses its highlight;
     /// each work is placed with its annotations, then each an earlier read could not place; then
-    /// the annotations of works placed before are written. Each item is kept done with once it
-    /// is.
+    /// the annotations of works placed before are written. What is done is committed a chunk at a
+    /// time, each item kept done with in the chunk that did it.
     async fn settle_zotero(&self, r: &mut Reading) -> Result<()> {
+        let mut c = Chunked {
+            chunk: self.storage.chunk().await?,
+            units: 0,
+            done: Vec::new(),
+            paused: Instant::now(),
+        };
+        let settled = self.settle_in(&mut c, r).await;
+        let kept = async {
+            // What was done before a failure is kept, as a read cut short keeps it, but not the
+            // unit it stopped in.
+            if settled.is_err() {
+                c.chunk.undo_unit().await?;
+            }
+            self.end_chunk(&mut c, r).await
+        }
+        .await;
+        c.chunk.close().await;
+        settled.and(kept)
+    }
+
+    async fn settle_in(&self, c: &mut Chunked, r: &mut Reading) -> Result<()> {
         let todo = std::mem::take(&mut r.todo);
-        let mut done: Vec<(String, i64)> = Vec::new();
         let mut brought: BTreeSet<String> = BTreeSet::new();
         let (mut annotations, mut works, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for (key, t) in todo {
@@ -1597,7 +1655,7 @@ impl Engine {
         let mut kept_annotations = Vec::new();
         let mut in_trash = Vec::new();
         for (key, version) in annotations {
-            let trashed = match self.storage.zotero_item(LIBRARY, &key).await? {
+            let trashed = match c.st().zotero_item(LIBRARY, &key).await? {
                 Some(a) => trashed(&serde_json::from_str(&a.data)?),
                 None => false,
             };
@@ -1608,80 +1666,131 @@ impl Engine {
             }
         }
         for batch in in_trash.chunks(DONE_BATCH) {
-            self.highlights_gone(r, batch).await?;
-            done.extend(batch.iter().cloned());
-            self.finish_zotero(&mut done, false).await?;
+            self.highlights_gone(c.st(), r, batch).await?;
+            self.done_with(c, r, batch.iter().cloned()).await?;
         }
 
         let mut tried: BTreeSet<String> = BTreeSet::new();
         for (key, version) in works {
             tried.insert(key.clone());
-            if self.place_zotero_kept(r, &key, None).await?.is_some() {
-                self.bring_zotero_work(r, &key, &mut brought).await?;
+            let st = c.st();
+            if self.place_zotero_kept(st, r, &key, None).await?.is_some() {
+                self.bring_zotero_work(st, r, &key, &mut brought).await?;
             }
-            done.push((key, version));
-            self.finish_zotero(&mut done, false).await?;
+            self.done_with(c, r, [(key, version)]).await?;
         }
-        for key in self
-            .storage
+        let unplaced = c
+            .st()
             .zotero_unplaced(LIBRARY, r.scope.as_deref(), MAX_ITEMS)
-            .await?
-        {
+            .await?;
+        for key in unplaced {
             if !tried.insert(key.clone()) {
                 continue;
             }
-            let Some(row) = self.storage.zotero_item(LIBRARY, &key).await? else {
+            let st = c.st();
+            let Some(row) = st.zotero_item(LIBRARY, &key).await? else {
                 continue;
             };
             // Placed, the work is kept unfinished until its annotations are written.
-            if self.place_zotero_kept(r, &key, None).await?.is_some() {
-                self.bring_zotero_work(r, &key, &mut brought).await?;
-                done.push((key, row.version));
-                self.finish_zotero(&mut done, false).await?;
+            let mut finished = Vec::new();
+            if self.place_zotero_kept(st, r, &key, None).await?.is_some() {
+                self.bring_zotero_work(st, r, &key, &mut brought).await?;
+                finished.push((key, row.version));
             }
+            self.done_with(c, r, finished).await?;
         }
 
         for (key, item_type, version) in others {
             if item_type == "attachment" {
-                let under = self.annotations_of(&key).await?;
-                self.bring_annotations(r, under, &mut brought).await?;
+                let st = c.st();
+                let under = self.annotations_of(st, &key).await?;
+                self.bring_annotations(st, r, under, &mut brought).await?;
             }
-            done.push((key, version));
-            self.finish_zotero(&mut done, false).await?;
+            self.done_with(c, r, [(key, version)]).await?;
         }
         for batch in kept_annotations.chunks(DONE_BATCH) {
             let keys = batch.iter().map(|(k, _)| k.clone()).collect();
-            self.bring_annotations(r, keys, &mut brought).await?;
-            done.extend(batch.iter().cloned());
-            self.finish_zotero(&mut done, false).await?;
-        }
-        self.finish_zotero(&mut done, true).await
-    }
-
-    /// Keeps the items `done` as done with, once there are a batch of them, or with `all`.
-    async fn finish_zotero(&self, done: &mut Vec<(String, i64)>, all: bool) -> Result<()> {
-        if !done.is_empty() && (all || done.len() >= DONE_BATCH) {
-            self.storage.finish_zotero_items(LIBRARY, done).await?;
-            done.clear();
+            self.bring_annotations(c.st(), r, keys, &mut brought)
+                .await?;
+            self.done_with(c, r, batch.iter().cloned()).await?;
         }
         Ok(())
+    }
+
+    /// Counts a unit of the read done, its `items` to be kept as done with in its chunk, and
+    /// commits the chunk after [`CHUNK_UNITS`] units or [`CHUNK_TIME`], whichever is first. A
+    /// unit is a work with its annotations, or a batch of annotations: never split.
+    async fn done_with(
+        &self,
+        c: &mut Chunked,
+        r: &mut Reading,
+        items: impl IntoIterator<Item = (String, i64)>,
+    ) -> Result<()> {
+        c.done.extend(items);
+        c.units += 1;
+        if c.units < CHUNK_UNITS && c.chunk.age() < CHUNK_TIME {
+            return c.chunk.unit_done().await;
+        }
+        self.end_chunk(c, r).await?;
+        if c.chunk.holds_lock() {
+            let pause = if c.paused.elapsed() >= LONG_PAUSE_EVERY {
+                c.paused = Instant::now();
+                LONG_PAUSE
+            } else {
+                CHUNK_PAUSE
+            };
+            tokio::time::sleep(pause).await;
+            c.chunk.lock_next().await?;
+        }
+        Ok(())
+    }
+
+    /// Commits the chunk with its items kept as done with, then does what its writes left for
+    /// after the commit.
+    async fn end_chunk(&self, c: &mut Chunked, r: &mut Reading) -> Result<()> {
+        if !c.done.is_empty() {
+            c.chunk
+                .storage()
+                .finish_zotero_items(LIBRARY, &c.done)
+                .await?;
+            c.done.clear();
+        }
+        c.chunk.commit().await?;
+        c.units = 0;
+        self.after_commit(&mut r.after).await;
+        Ok(())
+    }
+
+    /// Does what writes left for after their commit: the stored files of books written to follow
+    /// their titles, and covers no book holds any longer are removed.
+    async fn after_commit(&self, after: &mut AfterCommit) {
+        for b in std::mem::take(&mut after.books) {
+            self.follow_book_in_store(b).await;
+        }
+        self.remove_cover_files(&std::mem::take(&mut after.covers))
+            .await;
     }
 
     /// Removes the highlights of the `annotations`, which Zotero put in its trash, unless they
     /// carry the reader's work: each known by its name in this library, or by the name this
     /// device wrote it under. A highlight of another library is never one of them.
-    async fn highlights_gone(&self, r: &mut Reading, annotations: &[(String, i64)]) -> Result<()> {
+    async fn highlights_gone(
+        &self,
+        st: &Storage,
+        r: &mut Reading,
+        annotations: &[(String, i64)],
+    ) -> Result<()> {
         let mut names = Vec::with_capacity(annotations.len());
         for (key, _) in annotations {
             names.push(format!("{}/items/{key}", r.highlights));
-            if let Some(w) = self.storage.zotero_written(LIBRARY, key).await? {
+            if let Some(w) = st.zotero_written(LIBRARY, key).await? {
                 names.push(w.highlight);
             }
         }
-        for id in self.storage.zotero_highlights(&names).await? {
-            if self.storage.imported_highlight_kept(id).await? {
+        for id in st.zotero_highlights(&names).await? {
+            if st.imported_highlight_kept(id).await? {
                 r.report.kept += 1;
-            } else if self.storage.remove_imported_highlight_row(id).await? {
+            } else if st.remove_imported_highlight_row_now(id).await? {
                 r.report.removed += 1;
             }
         }
@@ -1689,9 +1798,8 @@ impl Engine {
     }
 
     /// The keys of the annotations kept under the attachment `attachment`.
-    async fn annotations_of(&self, attachment: &str) -> Result<Vec<String>> {
-        self.storage
-            .zotero_children(LIBRARY, attachment, "annotation", MAX_CHILDREN)
+    async fn annotations_of(&self, st: &Storage, attachment: &str) -> Result<Vec<String>> {
+        st.zotero_children(LIBRARY, attachment, "annotation", MAX_CHILDREN)
             .await
     }
 
@@ -1734,14 +1842,15 @@ impl Engine {
             )));
         }
         let _turn = self.zotero_turn.take().await?;
+        let st = &self.storage;
         let mut r = Reading::new(scope, highlights, false);
         r.report.complete = true;
         if self
-            .place_zotero_kept(&mut r, &key, Some(book_id))
+            .place_zotero_kept(st, &mut r, &key, Some(book_id))
             .await?
             .is_some()
         {
-            self.bring_zotero_work(&mut r, &key, &mut BTreeSet::new())
+            self.bring_zotero_work(st, &mut r, &key, &mut BTreeSet::new())
                 .await?;
             if row.version != UNFINISHED {
                 self.storage
@@ -1749,6 +1858,7 @@ impl Engine {
                     .await?;
             }
         }
+        self.after_commit(&mut r.after).await;
         r.report.annotations_waiting = self
             .storage
             .zotero_waiting(LIBRARY, r.scope.as_deref())
@@ -1761,11 +1871,12 @@ impl Engine {
     /// book was removed for good.
     async fn place_zotero_kept(
         &self,
+        st: &Storage,
         r: &mut Reading,
         key: &str,
         chosen: Option<i64>,
     ) -> Result<Option<i64>> {
-        let Some(row) = self.storage.zotero_item(LIBRARY, key).await? else {
+        let Some(row) = st.zotero_item(LIBRARY, key).await? else {
             return Ok(None);
         };
         let lone = row.item_type == "attachment" && row.parent_key.is_none();
@@ -1774,7 +1885,7 @@ impl Engine {
         }
         let data: Value = serde_json::from_str(&row.data)?;
         if chosen.is_none()
-            && (trashed(&data) || (lone && self.annotations_of(key).await?.is_empty()))
+            && (trashed(&data) || (lone && self.annotations_of(st, key).await?.is_empty()))
         {
             return Ok(None);
         }
@@ -1790,7 +1901,14 @@ impl Engine {
             chosen,
         };
         let Some(outcome) = self
-            .place_work(&place, &work, &mut r.titles, &mut r.report)
+            .place_work(
+                st,
+                &place,
+                &work,
+                &mut r.titles,
+                &mut r.report,
+                &mut r.after,
+            )
             .await?
         else {
             return Ok(None);
@@ -1814,25 +1932,26 @@ impl Engine {
     /// under itself where it is an attachment.
     async fn bring_zotero_work(
         &self,
+        st: &Storage,
         r: &mut Reading,
         key: &str,
         brought: &mut BTreeSet<String>,
     ) -> Result<()> {
-        let mut annotations = self.annotations_of(key).await?;
-        for attachment in self
-            .storage
+        let mut annotations = self.annotations_of(st, key).await?;
+        for attachment in st
             .zotero_children(LIBRARY, key, "attachment", MAX_CHILDREN)
             .await?
         {
-            annotations.extend(self.annotations_of(&attachment).await?);
+            annotations.extend(self.annotations_of(st, &attachment).await?);
         }
-        self.bring_annotations(r, annotations, brought).await
+        self.bring_annotations(st, r, annotations, brought).await
     }
 
     /// Writes as highlights the kept `annotations` not yet `brought`, each on the book of its
     /// work; one whose work has no book waits for it.
     async fn bring_annotations(
         &self,
+        st: &Storage,
         r: &mut Reading,
         annotations: Vec<String>,
         brought: &mut BTreeSet<String>,
@@ -1842,7 +1961,7 @@ impl Engine {
             if !brought.insert(key.clone()) {
                 continue;
             }
-            let Some(a) = self.storage.zotero_item(LIBRARY, &key).await? else {
+            let Some(a) = st.zotero_item(LIBRARY, &key).await? else {
                 continue;
             };
             let data: Value = serde_json::from_str(&a.data)?;
@@ -1853,7 +1972,7 @@ impl Engine {
                 r.report.annotations_left += 1;
                 continue;
             };
-            let Some(book_id) = self.book_of_annotation(&a, r.scope.as_deref()).await? else {
+            let Some(book_id) = self.book_of_annotation(st, &a, r.scope.as_deref()).await? else {
                 continue;
             };
             let was: Option<ZoteroWritten> = data
@@ -1871,8 +1990,7 @@ impl Engine {
             };
             carried.push(match was {
                 Some(was) if was != here => {
-                    self.storage
-                        .carry_zotero_highlight(LIBRARY, &key, &was, book_id, &h)
+                    st.carry_zotero_highlight(LIBRARY, &key, &was, book_id, &h)
                         .await?
                 }
                 Some(_) => false,
@@ -1883,10 +2001,7 @@ impl Engine {
             });
             batch.push((book_id, h));
         }
-        let outcomes = self
-            .storage
-            .write_zotero_highlights(LIBRARY, &first, &batch)
-            .await?;
+        let outcomes = st.write_zotero_highlights(LIBRARY, &first, &batch).await?;
         for (((book_id, _), outcome), moved) in batch.iter().zip(outcomes).zip(carried) {
             let added = match outcome {
                 Ok(ImportedOutcome::Inserted(_)) => {
@@ -1920,31 +2035,36 @@ impl Engine {
     /// itself where it stands alone.
     async fn book_of_annotation(
         &self,
+        st: &Storage,
         annotation: &ZoteroRow,
         scope: Option<&str>,
     ) -> Result<Option<i64>> {
         let Some(attachment) = &annotation.parent_key else {
             return Ok(None);
         };
-        let Some(attachment) = self.storage.zotero_item(LIBRARY, attachment).await? else {
+        let Some(attachment) = st.zotero_item(LIBRARY, attachment).await? else {
             return Ok(None);
         };
         let work = attachment.parent_key.as_deref().unwrap_or(&attachment.key);
-        self.zotero_book_of(work, scope).await
+        self.zotero_book_of(st, work, scope).await
     }
 
     /// The book of the kept work `key`: the one this device placed it on, else one holding its
     /// name in the zotero.org library `scope`; in the library or in Recently deleted. A name of a
     /// library no number names is never looked up: another device's Zotero gives the same.
-    async fn zotero_book_of(&self, key: &str, scope: Option<&str>) -> Result<Option<i64>> {
-        if let Some(placed) = self.storage.zotero_placed(LIBRARY, key).await?
-            && self.storage.book_present(placed.book).await?
+    async fn zotero_book_of(
+        &self,
+        st: &Storage,
+        key: &str,
+        scope: Option<&str>,
+    ) -> Result<Option<i64>> {
+        if let Some(placed) = st.zotero_placed(LIBRARY, key).await?
+            && st.book_present(placed.book).await?
         {
             return Ok(Some(placed.book));
         }
         match scope {
-            Some(scope) => Ok(self
-                .storage
+            Some(scope) => Ok(st
                 .books_holding_zotero(&work_id(scope, key), 1)
                 .await?
                 .first()
@@ -1955,9 +2075,14 @@ impl Engine {
 
     /// Whether the book `id` may take a work of the zotero.org library `scope`: it holds no item
     /// of another.
-    async fn fits_zotero_library(&self, id: i64, scope: Option<&str>) -> Result<bool> {
+    async fn fits_zotero_library(
+        &self,
+        st: &Storage,
+        id: i64,
+        scope: Option<&str>,
+    ) -> Result<bool> {
         match scope {
-            Some(scope) => Ok(!self.storage.holds_other_zotero_library(id, scope).await?),
+            Some(scope) => Ok(!st.holds_other_zotero_library(id, scope).await?),
             None => Ok(true),
         }
     }
@@ -1972,6 +2097,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn zotero_landing(
         &self,
+        st: &Storage,
         place: &Place<'_>,
         work: &Work,
         names: &[String],
@@ -1983,17 +2109,17 @@ impl Engine {
         let (key, scope) = (place.key, place.scope);
         // Its book is gone, and nothing says where it went.
         let mut lost = false;
-        if let Some(placed) = self.storage.zotero_placed(LIBRARY, key).await? {
-            if self.storage.book_present(placed.book).await? {
-                if self.fits_zotero_library(placed.book, scope).await? {
+        if let Some(placed) = st.zotero_placed(LIBRARY, key).await? {
+            if st.book_present(placed.book).await? {
+                if self.fits_zotero_library(st, placed.book, scope).await? {
                     return Ok(Landing::On(placed.book, ZoteroMatch::Identifier));
                 }
-            } else if !placed.changed && self.storage.zotero_gone_for_good(&placed, names).await? {
+            } else if !placed.changed && st.zotero_gone_for_good(&placed, names).await? {
                 report.passed_over += 1;
                 return Ok(Landing::PassedOver);
             } else if let Some(sync) = &placed.sync
-                && let Some(b) = self.storage.zotero_folded_into(sync).await?
-                && self.fits_zotero_library(b, scope).await?
+                && let Some(b) = st.zotero_folded_into(sync).await?
+                && self.fits_zotero_library(st, b, scope).await?
             {
                 return Ok(Landing::On(b, ZoteroMatch::Identifier));
             } else {
@@ -2001,28 +2127,26 @@ impl Engine {
             }
         }
         let mut held: BTreeSet<i64> = BTreeSet::new();
-        for attachment in self
-            .storage
+        for attachment in st
             .zotero_children(LIBRARY, key, "attachment", MAX_CHILDREN)
             .await?
         {
-            if let Some(b) = self.zotero_book_of(&attachment, scope).await? {
+            if let Some(b) = self.zotero_book_of(st, &attachment, scope).await? {
                 held.insert(b);
             }
         }
         if held.len() == 1
             && let Some(&b) = held.first()
-            && self.fits_zotero_library(b, scope).await?
+            && self.fits_zotero_library(st, b, scope).await?
         {
             return Ok(Landing::On(b, ZoteroMatch::Attachment));
         }
         if let Some(scope) = scope {
-            for b in self
-                .storage
+            for b in st
                 .books_holding_zotero(&work_id(scope, key), MAX_NEAR)
                 .await?
             {
-                if self.fits_zotero_library(b, Some(scope)).await? {
+                if self.fits_zotero_library(st, b, Some(scope)).await? {
                     return Ok(Landing::On(b, ZoteroMatch::Identifier));
                 }
             }
@@ -2031,10 +2155,10 @@ impl Engine {
             .into_iter()
             .flatten()
         {
-            if let Some(found) = self.storage.find_book_by_isbn(&isbn).await?
+            if let Some(found) = st.find_book_by_isbn(&isbn).await?
                 && let Some(b) = found.id
             {
-                if self.fits_zotero_library(b, scope).await? {
+                if self.fits_zotero_library(st, b, scope).await? {
                     return Ok(Landing::On(b, ZoteroMatch::Isbn));
                 }
                 let (thirteen, ten) = (book.isbn_13.take(), book.isbn_10.take());
@@ -2046,11 +2170,11 @@ impl Engine {
                 break;
             }
         }
-        let scored = self.zotero_title_scores(work, names, titles).await?;
+        let scored = self.zotero_title_scores(st, work, names, titles).await?;
         let mut fitting = Vec::new();
         for s in scored.into_iter().take(MAX_NEAR) {
             if let Some(b) = s.book.id
-                && self.may_be_zotero_work(b, &s.book, work, names).await?
+                && self.may_be_zotero_work(st, b, &s.book, work, names).await?
             {
                 fitting.push(s);
             }
@@ -2066,7 +2190,7 @@ impl Engine {
             return Ok(Landing::Near(candidates));
         }
         if lost && !place.new {
-            let holders = self.books_naming(work, names).await?;
+            let holders = self.books_naming(st, work, names).await?;
             if !holders.is_empty() {
                 return Ok(Landing::Waits(holders));
             }
@@ -2078,6 +2202,7 @@ impl Engine {
     /// them, among those holding no Zotero item but the work's own `names`.
     async fn zotero_title_scores(
         &self,
+        st: &Storage,
         work: &Work,
         names: &[String],
         titles: &mut Option<TitleIndex>,
@@ -2085,9 +2210,9 @@ impl Engine {
         let titles = match titles {
             Some(t) => t,
             None => {
-                let holding = self.storage.books_holding_any_zotero().await?;
+                let holding = st.books_holding_any_zotero().await?;
                 let mut index = TitleIndex::default();
-                for (id, title, authors) in self.storage.every_title().await? {
+                for (id, title, authors) in st.every_title().await? {
                     if !holding.contains(&id) {
                         index.note(id, title.as_deref(), &authors);
                     }
@@ -2100,11 +2225,11 @@ impl Engine {
         if let Some(prepared) = Prepared::new(&query) {
             let mut own = BTreeSet::new();
             for name in names {
-                own.extend(self.storage.books_holding_zotero(name, MAX_NEAR).await?);
+                own.extend(st.books_holding_zotero(name, MAX_NEAR).await?);
             }
             for id in own {
                 if !found.iter().any(|(b, _)| *b == id)
-                    && let Some(book) = self.storage.get_book(id).await?
+                    && let Some(book) = st.get_book(id).await?
                     && let Some(v) = prepared.compare(&book)
                     && v.score >= crate::matching::CANDIDATE_MIN
                 {
@@ -2113,12 +2238,17 @@ impl Engine {
             }
             found.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then(a.0.cmp(&b.0)));
         }
-        crate::koreader::scored(&self.storage, found).await
+        crate::koreader::scored(st, found).await
     }
 
     /// The books in the library or in Recently deleted that hold one of `names`, the work's DOI,
     /// arXiv id or ISBN, as candidates.
-    async fn books_naming(&self, work: &Work, names: &[String]) -> Result<Vec<MatchCandidate>> {
+    async fn books_naming(
+        &self,
+        st: &Storage,
+        work: &Work,
+        names: &[String],
+    ) -> Result<Vec<MatchCandidate>> {
         let mut ids: Vec<(String, String)> = names
             .iter()
             .map(|n| ("zotero".to_string(), n.clone()))
@@ -2138,29 +2268,26 @@ impl Engine {
         let mut found = BTreeSet::new();
         for (scheme, value) in &ids {
             let held = if scheme == "isbn" {
-                self.storage
-                    .find_book_by_isbn(value)
+                st.find_book_by_isbn(value)
                     .await?
                     .and_then(|b| b.id)
                     .into_iter()
                     .collect()
             } else {
-                self.storage
-                    .books_holding_identifier(scheme, value, MAX_NEAR)
-                    .await?
+                st.books_holding_identifier(scheme, value, MAX_NEAR).await?
             };
             found.extend(held);
         }
         let mut candidates = Vec::new();
         for id in found {
-            if let Some(book) = self.storage.get_book(id).await? {
+            if let Some(book) = st.get_book(id).await? {
                 candidates.push(MatchCandidate {
                     book_id: id,
                     title: book.display_title().to_string(),
                     authors_display: book.authors_in_display_order(),
                     publish_year: book.publish_year,
                     score: 1.0,
-                    in_recently_deleted: self.storage.is_removed(id).await?,
+                    in_recently_deleted: st.is_removed(id).await?,
                 });
             }
         }
@@ -2172,15 +2299,13 @@ impl Engine {
     /// work names one of that kind and they share none.
     async fn may_be_zotero_work(
         &self,
+        st: &Storage,
         id: i64,
         held: &Book,
         work: &Work,
         names: &[String],
     ) -> Result<bool> {
-        let ids = self
-            .storage
-            .identifiers_of(id, &["zotero", "doi", "arxiv"])
-            .await?;
+        let ids = st.identifiers_of(id, &["zotero", "doi", "arxiv"]).await?;
         if ids.iter().any(|(s, v)| s == "zotero" && !names.contains(v)) {
             return Ok(false);
         }
@@ -2221,10 +2346,12 @@ impl Engine {
     /// `None` where its book was removed for good.
     async fn place_work(
         &self,
+        st: &Storage,
         place: &Place<'_>,
         work: &Work,
         titles: &mut Option<TitleIndex>,
         report: &mut ZoteroReport,
+        after: &mut AfterCommit,
     ) -> Result<Option<ZoteroOutcome>> {
         let key = place.key;
         let scoped = place.scope.map(|s| work_id(s, key));
@@ -2234,13 +2361,22 @@ impl Engine {
         let onto = match place.chosen {
             Some(b) => Some((b, ZoteroMatch::Reader)),
             None => match self
-                .zotero_landing(place, work, &names, &mut book, &mut fields, titles, report)
+                .zotero_landing(
+                    st,
+                    place,
+                    work,
+                    &names,
+                    &mut book,
+                    &mut fields,
+                    titles,
+                    report,
+                )
                 .await?
             {
                 Landing::On(b, by) => Some((b, by)),
                 Landing::New => None,
                 Landing::Near(candidates) => {
-                    self.storage.unset_zotero_placed(LIBRARY, key).await?;
+                    st.unset_zotero_placed(LIBRARY, key).await?;
                     return Ok(Some(ZoteroOutcome::Unmatched { candidates }));
                 }
                 Landing::Waits(candidates) => {
@@ -2263,8 +2399,7 @@ impl Engine {
             .map(|s| ("zotero".to_string(), s))
             .collect();
         let own = [("zotero".to_string(), own_id(key))];
-        let written = self
-            .storage
+        let written = st
             .write_item_record(
                 RecordWrite {
                     book: &book,
@@ -2292,11 +2427,10 @@ impl Engine {
                 titles.forget(b);
             }
         }
-        for &b in &written.joined.remains {
-            self.follow_book_in_store(b).await;
-        }
-        self.remove_cover_files(&written.joined.orphaned_covers)
-            .await;
+        after.books.extend(&written.joined.remains);
+        after
+            .covers
+            .extend(written.joined.orphaned_covers.iter().cloned());
         if written.skipped.iter().any(|f| f == crate::citekey::FIELD)
             && let Some((_, citekey)) = fields.iter().find(|(f, _)| f == crate::citekey::FIELD)
         {

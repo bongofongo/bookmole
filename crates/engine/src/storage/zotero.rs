@@ -331,7 +331,7 @@ impl Storage {
         library: &str,
         rows: &[ZoteroRow],
     ) -> Result<Vec<Taken>> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let now = now_unix();
         let mut taken = Vec::with_capacity(rows.len());
         for row in rows {
@@ -419,7 +419,7 @@ impl Storage {
         items: &[(String, i64)],
     ) -> Result<()> {
         for chunk in items.chunks(500) {
-            let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+            let mut tx = self.begin_write().await?;
             for (key, version) in chunk {
                 sqlx::query(
                     "UPDATE zotero_items SET version = ?3
@@ -740,7 +740,7 @@ impl Storage {
         if written.is_empty() && highlights.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         for (key, w) in written {
             set_written_in(&mut tx, library, key, w).await?;
         }
@@ -768,7 +768,7 @@ impl Storage {
         h: &ImportedHighlight,
     ) -> Result<bool> {
         let name = h.origin_id.clone().unwrap_or_default();
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.begin_write().await?;
         let found: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM highlights
               WHERE book_id = ? AND origin = 'zotero' AND origin_id = ? ORDER BY id LIMIT 1",

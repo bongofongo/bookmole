@@ -5,9 +5,11 @@
 //! the index follows reads first, as the index reads its settings.
 
 use sqlx::sqlite::{SqliteConnection, SqlitePool};
-use sqlx::{Connection, Sqlite, Transaction};
+use sqlx::{Connection, Database, Sqlite, Transaction, TransactionManager};
 
 const WRITE: &str = "BEGIN IMMEDIATE";
+
+type Manager = <Sqlite as Database>::TransactionManager;
 
 /// A transaction that writes.
 pub(crate) async fn write(pool: &SqlitePool) -> sqlx::Result<Transaction<'static, Sqlite>> {
@@ -17,6 +19,22 @@ pub(crate) async fn write(pool: &SqlitePool) -> sqlx::Result<Transaction<'static
 /// [`write`] on a connection already held.
 pub(crate) async fn write_on(conn: &mut SqliteConnection) -> sqlx::Result<Transaction<'_, Sqlite>> {
     conn.begin_with(WRITE).await
+}
+
+/// A write within the transaction already open on the one connection of `pool`, a chunk's: a
+/// savepoint of it, as the chunk took the write lock when it began.
+pub(crate) async fn within(pool: &SqlitePool) -> sqlx::Result<Transaction<'static, Sqlite>> {
+    pool.begin().await
+}
+
+/// [`write`] on a connection whose transactions are kept by hand, level by level, as a chunk's.
+pub(crate) async fn write_by_hand(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    Manager::begin(conn, Some(WRITE.into())).await
+}
+
+/// A savepoint on a connection whose transactions are kept by hand, within its write.
+pub(crate) async fn savepoint_by_hand(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    Manager::begin(conn, None).await
 }
 
 /// A transaction that writes nothing to the library, so it takes no write lock and waits for no
