@@ -180,6 +180,12 @@ pub enum ErrorCode {
     /// The sync server deleted its copy of the library, as a hosted service may after a
     /// subscription lapsed. Everything on this device is kept; automatic sync stops. Older builds
     /// answered `sync_no_such_library`.
+    ///
+    /// To sync again, one device leaves and creates the library anew. Another device that joins
+    /// the new library with what it holds doubles every row that has no natural identity: books
+    /// without an ISBN with their highlights, and every copy, reading and list. One that joins
+    /// from an empty library doubles nothing but leaves behind what only it held. Say which
+    /// before offering to join.
     SyncLibraryDeleted,
     /// The library's subscription lapsed past the read-only stage of `sync_lapsed`: the sync
     /// server serves nothing of it until it is renewed (`PresentSyncEntitlement`), and keeps its
