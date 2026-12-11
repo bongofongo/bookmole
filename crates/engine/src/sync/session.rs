@@ -203,6 +203,23 @@ pub enum SyncError {
     /// the server is not the one the default site hosts. Name the site.
     #[error("the site that hosts that sync server is not known here; name the site")]
     SiteNeeded,
+    /// This library moved to another synced library, and the move stopped before this device
+    /// took up the new library's credentials, which are missing here, unreadable, or name another
+    /// library. Nothing syncs until following the new library with its recovery code
+    /// ([`crate::Engine::follow_sync_library`]) finishes the move; nothing is lost.
+    #[error(
+        "this library moved to another synced library, whose credentials are not here; follow it \
+         with its recovery code to finish the move"
+    )]
+    MoveUnfinished,
+    /// This library syncs with another library than the one the caller saw: another process or
+    /// app moved, joined or left it meanwhile. Nothing was done; the status shows the library it
+    /// syncs with now.
+    #[error(
+        "this library now syncs with another library than the one asked about, changed meanwhile \
+         by another app or process; nothing was done"
+    )]
+    LibraryChanged,
 }
 
 /// What a sync server may not offer, carried by [`SyncError::NotOffered`].
@@ -247,6 +264,7 @@ impl SyncError {
                 | SyncError::LibraryFull
                 | SyncError::OverAllowance
                 | SyncError::DeviceLimit
+                | SyncError::MoveUnfinished
         )
     }
 }
@@ -305,7 +323,7 @@ pub enum SecretsKept {
 
 /// The code that joins another device to a library. Whoever holds it holds the library: show it
 /// to the reader, never log it. `Debug` hides it.
-pub struct RecoveryCode(Zeroizing<String>);
+pub struct RecoveryCode(pub(super) Zeroizing<String>);
 
 impl RecoveryCode {
     pub fn as_str(&self) -> &str {
@@ -470,6 +488,11 @@ pub(crate) struct Held {
     /// How long the last create, join or sync held the write lock since it last paused, and
     /// when it ended: a sync that follows within the pace's pause starts from it.
     pub(crate) last: Option<(Duration, std::time::Instant)>,
+    /// The library the kernel said this database moved to, when the last sync was refused for it.
+    pub(crate) moved_to: Option<fongo_sync_client::protocol::LibraryId>,
+    /// Where a move stops, as a process that stops there would.
+    #[cfg(test)]
+    pub(crate) stop_move: Option<super::moving::MoveStop>,
     #[cfg(test)]
     pub(crate) opened: usize,
     #[cfg(test)]
@@ -511,10 +534,10 @@ impl Held {
 /// closes it and waits until it is closed, which is what lets the next writer in at once.
 /// Dropped unclosed, as when the future running a sync is dropped or panics, sqlx closes it on
 /// its worker thread straight away, ending any transaction it held; nothing waits for that.
-struct SyncConnection(Option<SqliteConnection>);
+pub(super) struct SyncConnection(Option<SqliteConnection>);
 
 impl SyncConnection {
-    async fn open(engine: &Engine, held: &mut Held) -> Result<SyncConnection> {
+    pub(super) async fn open(engine: &Engine, held: &mut Held) -> Result<SyncConnection> {
         let options = (*engine.storage.pool().connect_options())
             .clone()
             .busy_timeout(BUSY_TIMEOUT);
@@ -528,13 +551,13 @@ impl SyncConnection {
         Ok(SyncConnection(Some(conn)))
     }
 
-    fn get(&mut self) -> &mut SqliteConnection {
+    pub(super) fn get(&mut self) -> &mut SqliteConnection {
         self.0
             .as_mut()
             .expect("a sync connection is used only until it is closed")
     }
 
-    async fn close(mut self) {
+    pub(super) async fn close(mut self) {
         if let Some(conn) = self.0.take() {
             conn.close().await.ok();
         }
@@ -570,7 +593,7 @@ impl SyncLock {
 }
 
 /// How long leaving waits for another engine's sync to finish before it gives up.
-const LEAVE_WAIT: Duration = Duration::from_secs(5);
+pub(super) const LEAVE_WAIT: Duration = Duration::from_secs(5);
 const LEAVE_POLL: Duration = Duration::from_millis(100);
 
 /// Attempts after the first when another writer holds the database, and the first wait.
@@ -842,6 +865,7 @@ impl Engine {
         if !finishing_link {
             Box::pin(self.refuse_link_under_way()).await?;
         }
+        self.next_identities().remove().await?;
         let (credentials, hosted) = match self.unfinished(&origin, Purpose::Create).await? {
             Some(stored) => stored,
             None => (Credentials::for_new_library().map_err(engine_error)?, None),
@@ -919,6 +943,7 @@ impl Engine {
             return Err(SyncError::AlreadyOn.into());
         }
         Box::pin(self.refuse_link_under_way()).await?;
+        self.next_identities().remove().await?;
         let fresh = Credentials::for_recovery_code(recovery_code).map_err(engine_error)?;
         let credentials = match self.unfinished(&origin, Purpose::Join).await? {
             Some((stored, _)) if stored.recovery_code() == fresh.recovery_code() => stored,
@@ -973,7 +998,7 @@ impl Engine {
     /// device syncs, but cannot be sent a new library secret. Told the device was removed, it
     /// drops the stored credentials, since registering a removed key again restores it: a
     /// repeat registers a new device instead.
-    async fn registration(
+    pub(super) async fn registration(
         &self,
         answer: std::result::Result<Registered, ClientError>,
     ) -> Result<Registration> {
@@ -1091,8 +1116,10 @@ impl Engine {
             return Err(SyncError::SchemaMismatch.into());
         }
         *link = None;
-        // Identity first: a stop between the two leaves `NeedsCredentials`, which syncs nothing
-        // and which leaving again finishes, never a secret on disk under a status of off.
+        // The credentials a stopped move stored first, then the identity: a stop between the
+        // identity and the uninstall leaves `NeedsCredentials`, which syncs nothing and which
+        // leaving again finishes, never a secret on disk under a status of off.
+        self.next_identities().remove().await?;
         self.identities().remove().await?;
         #[cfg(test)]
         if held.fail_uninstall {
@@ -1134,7 +1161,7 @@ impl Engine {
         }
     }
 
-    async fn sync_lock_within(&self, wait: Duration) -> Result<SyncLock> {
+    pub(super) async fn sync_lock_within(&self, wait: Duration) -> Result<SyncLock> {
         let began = std::time::Instant::now();
         loop {
             match self.sync_lock() {
@@ -1234,20 +1261,43 @@ impl Engine {
         self.name_this_device(&identity).await;
         receiver.held = held.carried(&receiver.pace());
         held.last = None;
-        let device = identity.credentials.device_id().to_hex();
+        let mut device = identity.credentials.device_id().to_hex();
         receiver.wrote = report::Wrote::marking(self.data_dir(), device.clone());
         let noticed = self.storage.last_removal_notice().await?;
-        let result = match self
-            .sync_rounds(held, &identity, &transport, &mut receiver)
-            .await
-        {
-            Ok(outcome) => {
-                let outcome = self
-                    .remove_after_sync(held, &identity, &transport, &mut receiver, outcome)
-                    .await;
-                self.say_removals(outcome, noticed).await
+        let mut moved = false;
+        let result = loop {
+            let result = match self
+                .sync_rounds(held, &identity, &transport, &mut receiver)
+                .await
+            {
+                Ok(outcome) => {
+                    let outcome = self
+                        .remove_after_sync(held, &identity, &transport, &mut receiver, outcome)
+                        .await;
+                    self.say_removals(outcome, noticed).await
+                }
+                Err(e) => Err(e),
+            };
+            // A move that stopped before its switch: finished, the new library is synced at once
+            // where it is on the same server.
+            let Some(to) = held.moved_to.take() else {
+                break result;
+            };
+            if let Err(error) = self.finish_move(to).await {
+                break Err(error);
             }
-            Err(e) => Err(e),
+            if moved {
+                break result;
+            }
+            moved = true;
+            match self.identities().read().await? {
+                Stored::Found(next) if next.origin == identity.origin => {
+                    identity = next;
+                    device = identity.credentials.device_id().to_hex();
+                    receiver.wrote = report::Wrote::marking(self.data_dir(), device.clone());
+                }
+                _ => break result,
+            }
         };
         if result.is_ok() {
             held.last = Some((receiver.held, std::time::Instant::now()));
@@ -1577,10 +1627,7 @@ impl Engine {
                 Err(ClientError::ResolvedMeanwhile) if busy < BUSY_RETRIES => busy += 1,
                 Err(e) => {
                     self.keep_returned(conflicts);
-                    return Err(match e {
-                        ClientError::ConnectionUnsound { .. } => SyncError::Interrupted.into(),
-                        e => engine_error(e),
-                    });
+                    return Err(round_error(held, e));
                 }
             }
         }
@@ -2014,7 +2061,7 @@ fn is_busy(e: &ClientError) -> bool {
     }
 }
 
-fn db_error(e: sqlx::Error) -> EngineError {
+pub(super) fn db_error(e: sqlx::Error) -> EngineError {
     if sqlx_busy(&e) {
         SyncError::Interrupted.into()
     } else {
@@ -2029,6 +2076,19 @@ fn kernel_error(e: fongo_sync_sqlite::Error) -> EngineError {
         // Another process is part-way through updating the library with capture paused.
         Kernel::Suspended => SyncError::Interrupted.into(),
         e => kernel(e),
+    }
+}
+
+/// What a failed round of a sync means. The kernel's refusal of a library this database moved
+/// from is kept, for the sync to finish the move.
+fn round_error(held: &mut Held, e: ClientError) -> EngineError {
+    match e {
+        ClientError::MovedAway { to } => {
+            held.moved_to = Some(to);
+            SyncError::Interrupted.into()
+        }
+        ClientError::ConnectionUnsound { .. } => SyncError::Interrupted.into(),
+        e => engine_error(e),
     }
 }
 
@@ -2085,7 +2145,9 @@ pub(super) fn engine_error(e: ClientError) -> EngineError {
         ClientError::Database(e) => kernel_error(e),
         ClientError::TransactionEnded
         | ClientError::ConnectionUnsound { .. }
-        | ClientError::ResolvedMeanwhile => SyncError::Interrupted.into(),
+        | ClientError::ResolvedMeanwhile
+        | ClientError::MovedMeanwhile
+        | ClientError::MovedAway { .. } => SyncError::Interrupted.into(),
         e => EngineError::Other(format!("sync: {e}")),
     }
 }

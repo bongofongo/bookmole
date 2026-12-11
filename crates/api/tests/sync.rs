@@ -1,7 +1,7 @@
 //! Sync across the seam: two libraries, each its own data directory, syncing through a server on
 //! a loopback port, driven by typed methods and by dispatch as a frontend would.
 
-use bookmole::test_server::{HttpServer, TestServer};
+use bookmole::test_server::{HttpServer, RefusalCode, TestServer};
 use bookmole::test_site::TestSite;
 use bookmole_api::{
     Api, ApiError, BookDto, BookQueryDto, BooksAlikeDto, Call, CopyFormDto, DuplicateKindDto,
@@ -33,20 +33,22 @@ async fn wire(d: &Device, request: Request) -> Result<Response, ApiError> {
     }
 }
 
-/// A book with a copy of it, so the library's listing shows it.
 async fn save(d: &Device, title: &str, isbn_13: &str) -> i64 {
-    let id = d
-        .api
-        .save_book(BookDto {
+    shelve(
+        d,
+        BookDto {
             title: Some(title.into()),
             authors: vec!["George Eliot".into()],
             isbn_13: Some(isbn_13.into()),
             ..Default::default()
-        })
-        .await
-        .unwrap()
-        .id
-        .unwrap();
+        },
+    )
+    .await
+}
+
+/// A book with a copy of it, so the library's listing shows it.
+async fn shelve(d: &Device, book: BookDto) -> i64 {
+    let id = d.api.save_book(book).await.unwrap().id.unwrap();
     d.api
         .add_copy(NewCopyDto {
             book_id: id,
@@ -448,6 +450,77 @@ async fn counts(d: &Device) -> Counts {
 /// again is a new device whose rows the others have never seen, so every row with no natural
 /// identity arrives twice, on every device. Books with an ISBN, their highlights, notes and
 /// rating scales match up. A fix flips these counts.
+/// Unlike leaving and joining again, moving to a library made anew keeps one copy of a book
+/// without an ISBN on each device, and sends what the deleted library never took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_that_move_from_a_deleted_library_to_one_made_anew_double_nothing() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let (a, b) = (device().await, device().await);
+    save(&a, "Middlemarch", "9780141439549").await;
+    let felix = BookDto {
+        title: Some("Felix Holt".into()),
+        authors: vec!["George Eliot".into()],
+        ..Default::default()
+    };
+    shelve(&a, felix).await;
+    let code = a
+        .api
+        .create_sync_library(&http.url(), "Study")
+        .await
+        .unwrap();
+    b.api
+        .join_sync_library(&http.url(), &code, "Reading chair")
+        .await
+        .unwrap();
+    converge(&[&a, &b]).await;
+    let old = server.libraries();
+    server.refuse_library(Some((old[0], RefusalCode::LibraryDeleted)));
+    save(&b, "Romola", "9780140434705").await;
+    assert_eq!(
+        code_of(wire(&b, Request::SyncNow).await),
+        ErrorCode::SyncLibraryDeleted
+    );
+
+    let code = recovery_code(
+        wire(
+            &a,
+            Request::RemakeSyncLibrary {
+                server: http.url(),
+                device_label: "Study".into(),
+                library_id: old[0].to_hex(),
+                entitlement: None,
+            },
+        )
+        .await,
+    );
+    let follow = |library_id: String| Request::FollowSyncLibrary {
+        server: http.url(),
+        recovery_code: code.clone(),
+        device_label: "Reading chair".into(),
+        library_id,
+    };
+    assert_eq!(
+        wire(&b, follow(old[0].to_hex())).await.unwrap(),
+        Response::Unit
+    );
+    assert_eq!(
+        code_of(wire(&b, follow(old[0].to_hex())).await),
+        ErrorCode::SyncLibraryChanged
+    );
+    let SyncStatusDto::On { library_id, .. } = b.api.sync_status().await.unwrap() else {
+        panic!("b does not sync");
+    };
+    assert_eq!(
+        code_of(wire(&b, follow(library_id)).await),
+        ErrorCode::SyncAlreadyOn
+    );
+    converge(&[&a, &b]).await;
+    for d in [&a, &b] {
+        assert_eq!(titles(d).await, ["Felix Holt", "Middlemarch", "Romola"]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn known_rejoining_the_same_library_duplicates_rows_without_identity() {
     let server = TestServer::default();

@@ -118,6 +118,8 @@ pub(crate) struct MemoryKeychain {
     pub(crate) sets_left: Mutex<Option<usize>>,
     /// Every call waits this long first, as a keychain showing an unlock prompt nobody answers.
     pub(crate) stall: Mutex<Option<std::time::Duration>>,
+    /// Every removal fails, as a keychain that lets an item be read but not removed would.
+    pub(crate) refuse_deletes: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -171,6 +173,12 @@ impl Keychain for MemoryKeychain {
 
     fn delete(&self, name: &str) -> Result<(), KeychainError> {
         self.check()?;
+        if self
+            .refuse_deletes
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(KeychainError::Failed);
+        }
         self.items.lock().unwrap().remove(name);
         Ok(())
     }

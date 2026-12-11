@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use bookmole::test_server::TestServer;
+use bookmole::test_server::{RefusalCode, TestServer};
 use bookmole::test_site::TestSite;
 use bookmole::{Book, Engine, EngineConfig};
 
@@ -350,6 +350,53 @@ fn two_processes_sync_a_library_and_one_leaves_and_joins_again() {
     assert_eq!(b.page_count("Romola"), Some(592));
     for d in [&a, &b] {
         assert_eq!(d.titles(), ["Middlemarch", "Romola", "Silas Marner"]);
+    }
+}
+
+/// After the server deleted the library, `sync remake` on one device and `sync follow` on the
+/// other move both to a new library, each keeping one copy of a book without an ISBN.
+#[test]
+fn remake_and_follow_move_both_devices_from_a_deleted_library_doubling_nothing() {
+    let server = TestServer::default();
+    let http = server.serve().unwrap();
+    let url = http.url();
+    let (a, b) = (Device::new(), Device::new());
+    a.add("Middlemarch", "9780141439549");
+    a.engine(async |e| {
+        e.save_book(&Book {
+            title: Some("Felix Holt".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    });
+    let code = the_code(&a.run(&["sync", "create", &url, "--label", "Study"]));
+    let joined = b.try_run_with_stdin(&["sync", "join", &url], &format!("{code}\n"));
+    assert!(joined.ok, "{}", joined.text());
+    sync_all(&[&a, &b]);
+    server.refuse_library(Some((server.libraries()[0], RefusalCode::LibraryDeleted)));
+
+    let refused = a.try_run(&["sync", "now"]);
+    assert!(!refused.ok);
+    assert!(
+        refused.stderr.contains("bookmole sync remake"),
+        "{}",
+        refused.text()
+    );
+    let remade = a.run(&["sync", "remake", &url, "--label", "Study"]);
+    let anew = the_code(&remade);
+    assert_ne!(anew, code);
+    assert!(remade.stderr.contains("sync follow"), "{}", remade.text());
+    let followed = b.try_run_with_stdin(&["sync", "follow", &url], &format!("{anew}\n"));
+    assert!(followed.ok, "{}", followed.text());
+    hides(&followed, &anew);
+    let again = b.try_run_with_stdin(&["sync", "follow", &url], &format!("{anew}\n"));
+    assert!(!again.ok);
+    assert!(again.stderr.contains("already syncs"), "{}", again.text());
+    sync_all(&[&a, &b]);
+    for d in [&a, &b] {
+        assert_eq!(d.titles(), ["Felix Holt", "Middlemarch"]);
     }
 }
 
@@ -770,8 +817,6 @@ fn a_library_made_with_a_token_names_renames_and_removes_its_devices() {
 
 #[test]
 fn a_join_answered_that_this_device_was_removed_says_to_join_again() {
-    use bookmole::test_server::RefusalCode;
-
     let server = TestServer::default();
     let http = server.serve().unwrap();
     let url = http.url();
@@ -835,7 +880,6 @@ fn automatic_sync_is_this_devices_to_turn_off_and_status_says_when_it_runs() {
     );
     assert!(a.run(&["sync", "auto", "on"]).stdout.contains("is on"));
 
-    use bookmole::test_server::RefusalCode;
     a.add("Romola", "9780140434705");
     server.refuse_appends(Some(RefusalCode::NotEntitled));
     assert!(!a.try_run(&["sync", "now"]).ok);

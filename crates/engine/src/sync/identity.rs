@@ -48,6 +48,9 @@ use super::session::SyncError;
 use crate::error::Result;
 
 pub(crate) const FILE_NAME: &str = "sync-identity";
+/// The identity of a library this one is moving to, kept beside the current one until the move
+/// commits ([`super::moving`]); same format.
+pub(crate) const NEXT_FILE_NAME: &str = "sync-identity-next";
 
 const MAGIC: &[u8; 4] = b"BMSI";
 const FORMAT: u8 = 3;
@@ -351,6 +354,41 @@ impl Identities {
             }
         }
         stored
+    }
+
+    /// Makes `next`'s identity this one, by renaming its file over this one's, then removes the
+    /// keychain item of the identity it replaces. A keychain that cannot be asked keeps that item,
+    /// which names a library this device no longer syncs with.
+    pub(crate) async fn switch_to(&self, next: &Identities) -> Result<()> {
+        let replaced = match read_file(&self.path)? {
+            Stored::Found(Decoded {
+                header,
+                secrets: Secrets::InKeychain,
+                ..
+            }) => Some(item_name(header.library, header.device)),
+            _ => None,
+        };
+        std::fs::rename(&next.path, &self.path)?;
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        let kept = match read_file(&self.path)? {
+            Stored::Found(decoded) => {
+                Some(item_name(decoded.header.library, decoded.header.device))
+            }
+            _ => None,
+        };
+        if let (Some(name), Some(keychain)) = (replaced, self.keychain.clone())
+            && kept.as_ref() != Some(&name)
+            && blocking(move || keychain.delete(&name)).await.is_err()
+        {
+            tracing::warn!(
+                "the system keychain could not be asked to remove the sync secret of the library \
+                 this device moved from"
+            );
+        }
+        Ok(())
     }
 
     /// Removes the identity: its keychain item, then the file, and any temporary a write that

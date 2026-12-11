@@ -71,9 +71,14 @@ pub enum SyncCmd {
         /// Only finish a link already confirmed on the site, as after a failure once it was
         #[arg(long)]
         finish: bool,
+        /// Make this hosted library anew instead, as after the hosted server deleted it: a new
+        /// library is linked to the subscription you confirm, created, and this one moves to it,
+        /// as `sync remake` moves one; its recovery code is printed for `sync follow`
+        #[arg(long, conflicts_with = "server")]
+        remake: bool,
         /// Drop a link under way instead, with the credentials it stored while sync is off;
         /// nothing is sent to the site
-        #[arg(long, conflicts_with_all = ["finish", "label", "site", "server"])]
+        #[arg(long, conflicts_with_all = ["finish", "label", "site", "server", "remake"])]
         abandon: bool,
     },
     /// What the sync server says of the library: whether its subscription is current, and the
@@ -93,6 +98,39 @@ pub enum SyncCmd {
     Devices {
         #[command(subcommand)]
         cmd: Option<DevicesCmd>,
+    },
+    /// Make a new synced library from this one, as after the server deleted the one it synced
+    /// with, and print its recovery code
+    ///
+    /// Every book keeps its identity: the other devices follow the new library with `sync
+    /// follow`, and each keeps one copy of every book. Everything here goes to the new library at
+    /// the next `sync now`, with what the deleted library never took. After a failure, run the
+    /// same command again: it makes the same library and registers nothing twice. A hosted
+    /// library is made anew through its site: `sync link --remake`.
+    Remake {
+        /// The server's address: https://host[:port] (http:// is accepted too)
+        server: String,
+        /// What to call this device in `sync status` and `sync devices` [default: this
+        /// computer's name]
+        #[arg(long)]
+        label: Option<String>,
+        /// Make it with an entitlement token from the sync service, for a server that requires
+        /// one; read as `sync create --entitlement` reads it
+        #[arg(long)]
+        entitlement: bool,
+    },
+    /// Follow a library another device made with `sync remake` from the one both synced with
+    ///
+    /// The recovery code is read as `sync join` reads it. Unlike `sync join`, nothing is doubled:
+    /// every book keeps its identity. Everything here goes to the new library at the next `sync
+    /// now`, with what the old library never took.
+    Follow {
+        /// The server's address: https://host[:port] (http:// is accepted too)
+        server: String,
+        /// What to call this device in `sync status` and `sync devices` [default: this
+        /// computer's name]
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Bring this device back after it was removed from the library; what was written here
     /// meanwhile is sent by the next `sync now`
@@ -231,13 +269,27 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
             entitlement,
         } => create(engine, &server, label, entitlement, quiet).await,
         SyncCmd::Join { server, label } => join(engine, &server, label).await,
+        SyncCmd::Remake {
+            server,
+            label,
+            entitlement,
+        } => remake(engine, &server, label, entitlement, quiet).await,
+        SyncCmd::Follow { server, label } => follow(engine, &server, label).await,
         SyncCmd::Link {
             label,
             site,
             server,
             finish,
+            remake,
             abandon: false,
-        } => link(engine, label, site, server, finish, quiet).await,
+        } => {
+            let how = match (remake, finish) {
+                (true, false) => Linking::Remake,
+                (_, true) => Linking::Finish,
+                (false, false) => Linking::Start,
+            };
+            link(engine, label, site, server, how, quiet).await
+        }
         SyncCmd::Link { abandon: true, .. } => abandon_link(engine).await,
         SyncCmd::ServerStatus => server_status(engine).await,
         SyncCmd::Renew { token } => renew(engine, token).await,
@@ -275,11 +327,10 @@ pub async fn run(engine: &Engine, cmd: SyncCmd, quiet: bool) -> Result<()> {
 /// holds doubles what has no natural identity.
 macro_rules! made_anew {
     () => {
-        "Make the library anew on one device only: `bookmole sync leave`, then `bookmole sync \
-         create`. On the others, joining it with what they hold doubles every book without an \
-         ISBN, with its highlights, and every copy, reading and list; joining from an empty data \
-         directory (`bookmole --data-dir <new folder> sync join <server>`) doubles nothing but \
-         leaves behind what only that device held"
+        "Make the library anew on one device: `bookmole sync remake <server>` prints its \
+         recovery code; then `bookmole sync follow <server>` with that code on each other device. \
+         Every book keeps its identity, so nothing is doubled, and each device sends what the old \
+         library never took"
     };
 }
 
@@ -375,6 +426,15 @@ fn explain(e: EngineError) -> anyhow::Error {
              `bookmole sync link --abandon` drops it"
         }
         SyncError::SiteNeeded => "name the site with `--site <address>`",
+        SyncError::MoveUnfinished => {
+            "`bookmole sync follow <server>` with the new library's recovery code finishes the \
+             move (`bookmole sync recovery-code` shows it on a device that moved), and so does \
+             `bookmole sync remake <server>` on this one, which makes a library to move on to; \
+             everything here is kept"
+        }
+        SyncError::LibraryChanged => {
+            "`bookmole sync status` shows the library it syncs with now; nothing was changed"
+        }
         _ => return e.into(),
     };
     anyhow!("{e} — {next}")
@@ -494,10 +554,11 @@ fn hosted_lines(hosted: &HostedLinkStatus, now: i64) -> Vec<String> {
              forgets it"
         )],
         Some(HostedLinkStage::Unfinished) => vec![format!(
-            "a link to {site} was started and not confirmed here: `bookmole sync link` starts \
-             again for the same library (if you confirmed the earlier code, choose the \
-             subscription already paying for this library), or `bookmole sync link --abandon` \
-             drops it"
+            "this device holds no grant from {site} for this library — a link was started and not \
+             confirmed here, or the library moved to one made anew, which the old link does not \
+             cover: `bookmole sync link` links this device again (if you confirmed an earlier \
+             code, choose the subscription already paying for this library), or `bookmole sync \
+             link --abandon` drops it"
         )],
         Some(_) => Vec::new(),
         None => vec![format!(
@@ -652,6 +713,86 @@ async fn join(engine: &Engine, server: &str, label: Option<String>) -> Result<()
     Ok(())
 }
 
+/// The library this one syncs with as the status shows it, for a move to name; empty when it
+/// does not sync, which the move answers as it should.
+async fn library_seen(engine: &Engine) -> Result<String> {
+    Ok(match engine.sync_status().await? {
+        SyncStatus::On(state) => state.library_id,
+        _ => String::new(),
+    })
+}
+
+/// A line saying that this device's link to a hosted site needs making again, where it does.
+async fn say_link_again(engine: &Engine) {
+    if let Ok(Some(link)) = engine.hosted_link_status().await
+        && link.stage == Some(HostedLinkStage::Unfinished)
+    {
+        eprintln!(
+            "this device's link to {} was for the library left: `bookmole sync link` links it to \
+             the new one, which renewing from this device needs",
+            link.site
+        );
+    }
+}
+
+async fn remake(
+    engine: &Engine,
+    server: &str,
+    label: Option<String>,
+    entitlement: bool,
+    quiet: bool,
+) -> Result<()> {
+    let label = label.unwrap_or_else(bookmole::default_device_name);
+    let token = entitlement.then(read_token).transpose()?;
+    let seen = library_seen(engine).await?;
+    let code = match engine
+        .remake_sync_library(server, &label, &seen, token.as_deref())
+        .await
+    {
+        Err(EngineError::Sync(SyncError::EntitlementNeeded))
+            if engine.hosted_link_status().await.is_ok_and(|l| l.is_some()) =>
+        {
+            bail!(
+                "a hosted library is made anew through its site, which confirms the subscription \
+                 that pays for it: `bookmole sync link --remake`"
+            )
+        }
+        remade => remade.map_err(explain)?,
+    };
+    if !quiet {
+        eprintln!(
+            "this library now syncs with a new library; `bookmole sync now` sends everything here \
+             to it. below is its recovery code: on each other device, `bookmole sync follow \
+             <server>` asks for it and keeps one copy of every book. whoever has it can read and \
+             change the library: keep it somewhere safe."
+        );
+    }
+    say_link_again(engine).await;
+    println!("{}", code.as_str());
+    Ok(())
+}
+
+async fn follow(engine: &Engine, server: &str, label: Option<String>) -> Result<()> {
+    let label = label.unwrap_or_else(bookmole::default_device_name);
+    let code = read_code()?;
+    let seen = library_seen(engine).await?;
+    match engine
+        .follow_sync_library(server, &code, &label, &seen)
+        .await
+    {
+        Err(EngineError::Sync(SyncError::AlreadyOn)) => {
+            bail!("this library already syncs with the library that code names")
+        }
+        followed => followed.map_err(explain)?,
+    }
+    say_link_again(engine).await;
+    println!(
+        "this library now syncs with the new library. `bookmole sync now` brings it in and sends \
+         everything here."
+    );
+    Ok(())
+}
+
 fn read_code() -> Result<String> {
     let code = if std::io::stdin().is_terminal() {
         rpassword::prompt_password("recovery code (input hidden): ")?
@@ -731,20 +872,35 @@ const SITE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
 /// Keeps trying this long to store a grant the site gave, which it never gives again.
 const GRANT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// What `sync link` does: start a link, make the library anew through one, or finish one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linking {
+    Start,
+    Remake,
+    Finish,
+}
+
 async fn link(
     engine: &Engine,
     label: Option<String>,
     site: Option<String>,
     server: Option<String>,
-    finish: bool,
+    how: Linking,
     quiet: bool,
 ) -> Result<()> {
-    if !finish {
+    if how != Linking::Finish {
         let label = label.unwrap_or_else(bookmole::default_device_name);
-        let started = engine
-            .start_hosted_link(&label, site.as_deref(), server.as_deref())
-            .await
-            .map_err(explain)?;
+        let started = if how == Linking::Remake {
+            let seen = library_seen(engine).await?;
+            engine
+                .start_hosted_remake(&label, site.as_deref(), &seen)
+                .await
+        } else {
+            engine
+                .start_hosted_link(&label, site.as_deref(), server.as_deref())
+                .await
+        }
+        .map_err(explain)?;
         eprintln!(
             "open {} in a browser, sign in, and type this code: {}\n\
              type it only if you started this yourself, just now. it expires in {} minutes; \
@@ -821,7 +977,14 @@ async fn link(
             }
         }
     };
-    if !quiet {
+    if !quiet && how == Linking::Remake {
+        eprintln!(
+            "made anew: this library now syncs with a new hosted library; `bookmole sync now` \
+             sends everything here to it.\nbelow is its recovery code: on each other device, \
+             `bookmole sync follow <server>` asks for it and keeps one copy of every book. \
+             whoever has it can read and change the library: keep it somewhere safe."
+        );
+    } else if !quiet {
         eprintln!(
             "linked: this library now syncs with the hosted server; `bookmole sync now` sends it.\n\
              below is its recovery code. `bookmole sync join <server>` on another device asks \

@@ -115,7 +115,7 @@ pub(super) async fn add_book(d: &Device, title: &str) -> i64 {
 
 const PASSAGE: &str = "Who can quit young lives after being long in company with them?";
 
-async fn highlight(d: &Device, book: i64) {
+pub(super) async fn highlight(d: &Device, book: i64) {
     d.engine
         .storage()
         .insert_highlight(
@@ -2563,7 +2563,7 @@ async fn a_library_of_the_earlier_sync_layout_is_upgraded_and_keeps_its_outbox()
     let a = reopen(a).await;
     assert_eq!(
         scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        6
+        7
     );
     let got = sync(&a, &server).await;
     assert!(got.sent, "{got:?}");
@@ -3587,7 +3587,7 @@ async fn an_open_brings_older_kernel_tables_up_to_date_before_any_sync() {
     let a = reopen(a).await;
     assert_eq!(
         scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        6
+        7
     );
     a.engine
         .merge_books(twice, book(&a, "Middlemarch").await)

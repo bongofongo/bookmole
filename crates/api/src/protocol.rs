@@ -1682,6 +1682,51 @@ pub enum Request {
     ExportQuotes {
         book_id: i64,
     },
+    /// Make a new synced library on the server at `server` from this one, which syncs with a
+    /// library its server deleted (`sync_library_deleted`) or that its devices leave for another,
+    /// and move this library to it. Answers the new library's recovery code: each other device
+    /// follows it with `FollowSyncLibrary`. Every row keeps its identity, so no device doubles
+    /// what it holds, as joining would; the next `SyncNow` sends everything here, with what the
+    /// old library never took. After a failure, repeat it: it makes the same library and
+    /// registers nothing twice. `library_id` is the library the frontend saw this one sync with
+    /// (`SyncStatus`): `sync_library_changed`, doing nothing, when it syncs with another by
+    /// then. `entitlement` is the token for a server that requires one to create a library, as
+    /// `CreateSyncLibraryWithEntitlement` takes; without it such a server answers
+    /// `sync_entitlement_needed`, as does a hosted server at once: a hosted library is made anew
+    /// through its site (`StartHostedRemake`). `sync_off` when this library does not sync.
+    RemakeSyncLibrary {
+        server: String,
+        device_label: String,
+        library_id: String,
+        #[serde(default)]
+        entitlement: Option<EntitlementDto>,
+    },
+    /// Move this library to the synced library `recovery_code` names, on the server at `server`,
+    /// which another device made with `RemakeSyncLibrary` from the library both synced with. As
+    /// that request, every row keeps its identity, and `library_id` is as there. A link to a
+    /// hosted site is for the library it was made for: after the move `HostedLinkStatus` says
+    /// `unfinished`, and `StartHostedLink` links this device to the new library.
+    /// `sync_already_on` when this library already syncs with that one. Answered with `Unit`.
+    FollowSyncLibrary {
+        server: String,
+        recovery_code: RecoveryCodeDto,
+        device_label: String,
+        library_id: String,
+    },
+    /// Starts making this hosted library anew through its site, for a library the hosted server
+    /// deleted (`sync_library_deleted`): a new library is linked to the subscription the reader
+    /// confirms, as `StartHostedLink` links one, and once confirmed, `PollHostedLink` creates it
+    /// and moves this library to it, as `RemakeSyncLibrary` does, answering `linked` with its
+    /// recovery code for the other devices to follow (`FollowSyncLibrary`). `library_id` is as
+    /// `RemakeSyncLibrary` takes it; `site` defaults to the site this library is linked at.
+    /// Safe to repeat after an error or an expired code: the new library id stays.
+    /// `hosted_not_linked` when this library has no link to a site for its server. Answered
+    /// with `HostedLinkStarted`.
+    StartHostedRemake {
+        device_label: String,
+        site: Option<String>,
+        library_id: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]

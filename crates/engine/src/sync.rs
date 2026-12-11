@@ -1137,6 +1137,7 @@ mod hosted;
 pub(crate) mod http;
 pub(crate) mod identity;
 pub(crate) mod keychain;
+mod moving;
 mod notices;
 mod report;
 mod session;
@@ -1187,6 +1188,8 @@ mod item_tests;
 mod kept_notice_tests;
 #[cfg(test)]
 mod koreader_tests;
+#[cfg(test)]
+mod move_tests;
 #[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]

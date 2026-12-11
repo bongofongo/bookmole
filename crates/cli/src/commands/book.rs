@@ -196,8 +196,9 @@ pub async fn remove_now(engine: &Engine, selector: &str, title: Option<&str>) ->
         {
             println!(
                 "{title} waits in Recently deleted: the sync server deleted the library, so it \
-                 goes for good once this device leaves it; `bookmole sync leave` lets it go at \
-                 once and keeps everything else"
+                 goes for good after the first sync once this device moves to a library made \
+                 anew (`bookmole sync remake`, or `sync follow` on the others), or at once if it \
+                 leaves (`bookmole sync leave`, which keeps everything else)"
             );
         }
         bookmole::RemovedNow::AfterSync => println!(

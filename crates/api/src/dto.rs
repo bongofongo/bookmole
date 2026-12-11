@@ -7844,9 +7844,10 @@ pub enum HostedLinkStageDto {
     Linked,
     /// Started here and not confirmed while the app waited (expired, refused, or forgotten by a
     /// restart, since the polling secret is never stored), or the site answered a renewal that
-    /// it no longer accepts this device's grant: `StartHostedLink` again, for the same
-    /// library. A reader who confirmed the earlier code chooses the subscription already paying
-    /// for this library.
+    /// it no longer accepts this device's grant, or the library moved to one made anew
+    /// (`FollowSyncLibrary`), which a link made for the old library does not cover:
+    /// `StartHostedLink` again, for the same library. A reader who confirmed the earlier code
+    /// chooses the subscription already paying for this library.
     Unfinished,
 }
 
@@ -8570,8 +8571,9 @@ wire_enum! {
     /// What `DeleteBook` did: `removed`, the book is gone for good here and other devices follow
     /// at their next sync; `after_sync`, the library syncs and the sync that must come first
     /// could not be had, so the book waits in Recently deleted, asked to go, until the next sync,
-    /// or, while the schedule is stopped by `sync_library_deleted`, until this device leaves the
-    /// library;
+    /// or, while the schedule is stopped by `sync_library_deleted`, until the first sync after
+    /// this device moves to a library made anew (`RemakeSyncLibrary`, `FollowSyncLibrary`), or
+    /// until it leaves the library;
     /// `restored_elsewhere`, that sync showed another device had brought the book back, and it
     /// is in the library.
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]

@@ -181,17 +181,26 @@ pub enum ErrorCode {
     /// subscription lapsed. Everything on this device is kept; automatic sync stops. Older builds
     /// answered `sync_no_such_library`.
     ///
-    /// To sync again, one device leaves and creates the library anew. Another device that joins
-    /// the new library with what it holds doubles every row that has no natural identity: books
-    /// without an ISBN with their highlights, and every copy, reading and list. One that joins
-    /// from an empty library doubles nothing but leaves behind what only it held. Say which
-    /// before offering to join.
+    /// To sync again, one device makes the library anew (`RemakeSyncLibrary`) and the others
+    /// follow it with its recovery code (`FollowSyncLibrary`). Every row keeps its identity, so
+    /// nothing is doubled, and each device sends what the old library never took. Leaving and
+    /// joining instead doubles every row without a natural identity: books without an ISBN with
+    /// their highlights, and every copy, reading and list.
     SyncLibraryDeleted,
     /// The library's subscription lapsed past the read-only stage of `sync_lapsed`: the sync
     /// server serves nothing of it until it is renewed (`PresentSyncEntitlement`), and keeps its
     /// copy meanwhile. Nothing here is lost; edits here wait and are sent once it is renewed.
     /// Older builds answered `sync_lapsed`.
     SyncLibraryLapsed,
+    /// This library moved to another synced library (`RemakeSyncLibrary`, `FollowSyncLibrary`),
+    /// and the move stopped before this device took up the new library's credentials, which are
+    /// missing, unreadable, or name another library. `FollowSyncLibrary` with the new library's
+    /// recovery code finishes the move; nothing syncs until then, and nothing is lost.
+    SyncMoveUnfinished,
+    /// `RemakeSyncLibrary` or `FollowSyncLibrary` named a library this one no longer syncs with:
+    /// another app or process moved, joined or left it meanwhile. Nothing was done; show
+    /// `SyncStatus` again before offering the move.
+    SyncLibraryChanged,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -373,6 +382,8 @@ fn sync_code(e: &SyncError) -> ErrorCode {
         SyncError::SiteRefused { .. } => ErrorCode::HostedSiteRefused,
         SyncError::LinkUnderWay => ErrorCode::HostedLinkUnderWay,
         SyncError::SiteNeeded => ErrorCode::HostedSiteNeeded,
+        SyncError::MoveUnfinished => ErrorCode::SyncMoveUnfinished,
+        SyncError::LibraryChanged => ErrorCode::SyncLibraryChanged,
         _ => ErrorCode::Internal,
     }
 }
@@ -651,6 +662,8 @@ mod tests {
             (SyncError::LibraryFull, "sync_library_full"),
             (SyncError::OverAllowance, "sync_over_allowance"),
             (SyncError::DeviceLimit, "sync_device_limit"),
+            (SyncError::MoveUnfinished, "sync_move_unfinished"),
+            (SyncError::LibraryChanged, "sync_library_changed"),
             (
                 SyncError::NotOffered(bookmole::SyncFeature::DeviceRemoval),
                 "sync_not_offered",
