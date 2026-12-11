@@ -9,7 +9,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::engine_tests::{Device, converge, create, device, join, sync};
 use super::test_server::TestServer;
-use crate::zotero::{ZoteroOptions, ZoteroOutcome, ZoteroReport};
+use crate::zotero::{ZoteroMatch, ZoteroOptions, ZoteroOutcome, ZoteroReport};
 
 /// A Zotero beside one device: the library zotero.org keeps for `user` (0 before it is signed
 /// in), as its local API serves it.
@@ -554,80 +554,288 @@ async fn other_book(d: &Device, id: i64) -> i64 {
         .unwrap()
 }
 
-/// The reader merges, on one device, the books two devices' Zoteros made of one work, neither
-/// signed in to zotero.org, so no book holds a name of the work: the merge reaches the other
-/// device by sync and removes the book its Zotero placed the work on, and the work goes along,
-/// so its later annotations are written on the book that remains. The row a merge keeps is the
-/// same whichever way round the books are named, so the merge is made on the device whose book
-/// it keeps.
+/// The id in sync of the book a device's Zotero placed `key` on.
+async fn placed_gid(d: &Device, key: &str) -> fongo_sync_sqlite::core::Gid {
+    let book = placed_on(d, key).await;
+    let mut conn = d.engine.storage().pool().acquire().await.unwrap();
+    let gid = crate::sync::book_gid(&mut conn, book)
+        .await
+        .unwrap()
+        .unwrap();
+    fongo_sync_sqlite::core::Gid::from_hex(&gid).unwrap()
+}
+
+/// Two devices whose Zoteros each placed one work on a book of their own, as
+/// `(merging, receiving)`: a device that hears of a merge by sync keeps the row of the books'
+/// smallest id in sync, so the receiving device is the one whose book has the larger, and loses
+/// it to the merge.
+async fn by_sync_id<'a, T>(a: (&'a Device, T), b: (&'a Device, T)) -> [(&'a Device, T); 2] {
+    if placed_gid(a.0, "ARTICLE2").await < placed_gid(b.0, "ARTICLE2").await {
+        [a, b]
+    } else {
+        [b, a]
+    }
+}
+
+/// The reader merges, on one device, the books two devices' Zoteros made of one work. Neither
+/// Zotero is signed in to zotero.org, so only each device's record of the work leads to its
+/// book, and the record's trail of folds is off. The merge reaches the other device by sync and
+/// removes the book its Zotero placed the work on, and the repair takes the work along: its
+/// later annotation is written on the book that remains, and the work is not placed again.
 #[tokio::test]
 async fn a_merge_made_on_another_device_takes_the_work_along() {
-    for keep_first in [true, false] {
-        let server = TestServer::default();
-        let (a, b) = pair(&server).await;
-        let (on_a, a_zotero) = Zotero::start(0).await;
-        let (on_b, b_zotero) = Zotero::start(0).await;
-        read(&a, &on_a).await;
-        read(&b, &on_b).await;
-        converge(&[&a, &b], &server).await;
-        let (a_book, b_book) = (
-            placed_on(&a, "ARTICLE2").await,
-            placed_on(&b, "ARTICLE2").await,
-        );
-        let (stays, _) = {
-            let other = other_book(&a, a_book).await;
-            let mut conn = a.engine.storage().pool().acquire().await.unwrap();
-            crate::storage::survivor(&mut conn, "books", a_book, other)
-                .await
-                .unwrap()
-        };
-        let (merging, receiving, zotero, own) = if stays == a_book {
-            (&a, &b, (&on_b, &b_zotero), a_book)
-        } else {
-            (&b, &a, (&on_a, &a_zotero), b_book)
-        };
-        let other = other_book(merging, own).await;
-        let (src, dst) = if keep_first {
-            (other, own)
-        } else {
-            (own, other)
-        };
-        let removed_there = placed_on(receiving, "ARTICLE2").await;
-        merging.engine.merge_books(src, dst).await.unwrap();
-        converge(&[&a, &b], &server).await;
-        assert!(
-            !receiving
-                .engine
-                .storage()
-                .book_present(removed_there)
-                .await
-                .unwrap(),
-            "{keep_first}: the merge kept book {removed_there} of the device receiving it"
-        );
+    let _off = Off::trail();
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, a_zotero) = Zotero::start(0).await;
+    let (on_b, b_zotero) = Zotero::start(0).await;
+    read(&a, &on_a).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    let [(merging, _), (receiving, (its_server, its_zotero))] =
+        by_sync_id((&a, (&on_a, &a_zotero)), (&b, (&on_b, &b_zotero))).await;
+    let mine = placed_on(merging, "ARTICLE2").await;
+    let theirs = placed_on(receiving, "ARTICLE2").await;
+    let theirs_here = other_book(merging, mine).await;
+    merging.engine.merge_books(theirs_here, mine).await.unwrap();
+    converge(&[&a, &b], &server).await;
+    assert!(
+        !receiving
+            .engine
+            .storage()
+            .book_present(theirs)
+            .await
+            .unwrap()
+    );
 
-        zotero.1.put(edited(
-            annotation("ANNOTAT2", "had that kind of beauty"),
-            false,
-        ));
-        let r = read(receiving, zotero.0).await;
-        assert!(r.works.is_empty(), "{keep_first}: {r:?}");
+    its_zotero.put(edited(
+        annotation("ANNOTAT2", "had that kind of beauty"),
+        false,
+    ));
+    let r = read(receiving, its_server).await;
+    assert!(r.works.is_empty(), "{r:?}");
+    assert_eq!(
+        (r.highlights.inserted, r.annotations_waiting),
+        (1, 0),
+        "{r:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        let (_, marks) = one_book(d).await;
         assert_eq!(
-            (r.highlights.inserted, r.annotations_waiting),
-            (1, 0),
-            "{keep_first}: {r:?}"
+            marks
+                .iter()
+                .filter(|m| *m == "had that kind of beauty")
+                .count(),
+            1,
+            "{marks:?}"
         );
-        converge(&[&a, &b], &server).await;
-        for d in [&a, &b] {
-            let (_, marks) = one_book(d).await;
-            assert_eq!(
-                marks
-                    .iter()
-                    .filter(|m| *m == "had that kind of beauty")
-                    .count(),
-                1,
-                "{keep_first}: {marks:?}"
-            );
-        }
+    }
+}
+
+/// Turns one way a work follows its book's folds off for the test that holds it.
+struct Off(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+
+impl Off {
+    /// The repair's following of folds.
+    fn follow() -> Off {
+        Off::set(&crate::storage::synced::FOLLOW_FOLDS)
+    }
+
+    /// The fold trail: the id in sync written into a record once its book has one.
+    fn trail() -> Off {
+        Off::set(&crate::storage::zotero::FILL_SYNCS)
+    }
+
+    fn set(switch: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Off {
+        switch.with(|on| on.set(false));
+        Off(switch)
+    }
+}
+
+impl Drop for Off {
+    fn drop(&mut self) {
+        self.0.with(|on| on.set(true));
+    }
+}
+
+/// Neither Zotero is signed in, so only the receiving device's record of the work leads to its
+/// book, and the repair does not move it. That book was made by a read, before it had an id in
+/// sync; the device wrote the id into the record once sync gave it one. The other device merges
+/// the two books, then the one remaining into a shelf of the reader's: the folds reach the
+/// receiving device by sync, and the trail of folds from the recorded id leads its next read to
+/// the book that remains, where its new annotation is written once and nothing waits.
+#[tokio::test]
+async fn the_fold_trail_leads_a_work_through_two_folds() {
+    let _off = Off::follow();
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    a.engine
+        .save_book(&crate::Book {
+            title: Some("A shelf of fevers".into()),
+            authors: vec!["Tertius Lydgate".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    converge(&[&a, &b], &server).await;
+    let (on_a, a_zotero) = Zotero::start(0).await;
+    let (on_b, b_zotero) = Zotero::start(0).await;
+    read(&a, &on_a).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    let [(merging, _), (receiving, (its_server, its_zotero))] =
+        by_sync_id((&a, (&on_a, &a_zotero)), (&b, (&on_b, &b_zotero))).await;
+    let mine = placed_on(merging, "ARTICLE2").await;
+    let theirs = placed_on(receiving, "ARTICLE2").await;
+    let theirs_here: i64 = sqlx::query_scalar(
+        "SELECT id FROM books WHERE id <> ? AND title = 'Provincial Life in Middlemarch'",
+    )
+    .bind(mine)
+    .fetch_one(merging.engine.storage().pool())
+    .await
+    .unwrap();
+    let fevers: i64 = sqlx::query_scalar("SELECT id FROM books WHERE title = 'A shelf of fevers'")
+        .fetch_one(merging.engine.storage().pool())
+        .await
+        .unwrap();
+    let first = merging
+        .engine
+        .merge_books(theirs_here, mine)
+        .await
+        .unwrap()
+        .remains;
+    merging.engine.merge_books(first, fevers).await.unwrap();
+    converge(&[&a, &b], &server).await;
+    assert!(
+        !receiving
+            .engine
+            .storage()
+            .book_present(theirs)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        placed_on(receiving, "ARTICLE2").await,
+        theirs,
+        "the repair followed the folds"
+    );
+
+    its_zotero.put(edited(
+        annotation("ANNOTAT2", "had that kind of beauty"),
+        false,
+    ));
+    let r = read(receiving, its_server).await;
+    let (remains, _) = one_book(receiving).await;
+    // Matched by its identifier: by the record, through the trail, not by its title.
+    assert_eq!(
+        r.works.iter().map(|w| &w.outcome).collect::<Vec<_>>(),
+        [&ZoteroOutcome::Matched {
+            book_id: remains,
+            by: ZoteroMatch::Identifier
+        }],
+        "{r:?}"
+    );
+    assert_eq!(
+        (r.highlights.inserted, r.annotations_waiting),
+        (1, 0),
+        "{r:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        let (_, marks) = one_book(d).await;
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|m| *m == "had that kind of beauty")
+                .count(),
+            1,
+            "{marks:?}"
+        );
+    }
+}
+
+/// Each highlight a device holds, as `(text, name, Zotero's note, the reader's note)`.
+async fn named(d: &Device) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
+    sqlx::query_as("SELECT text, origin_id, origin_note, annotation FROM highlights ORDER BY id")
+        .fetch_all(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// Two devices read one zotero.org library, and the reader writes a note on its highlight; then
+/// B's Zotero signs out. B's reads keep the highlight's zotero.org name, so A, still signed in,
+/// finds it: A's edit of the annotation is written on the one highlight, the note kept, on both
+/// devices; and so after B's Zotero signs in again.
+#[tokio::test]
+async fn a_zotero_signing_out_takes_no_highlight_s_name_away() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let items = [
+        article_with_doi("ARTICLE2"),
+        pdf("PDFATTA3", "ARTICLE2"),
+        annotation("ANNOTAT1", "Miss Brooke"),
+    ];
+    let (on_a, a_zotero) = Zotero::of(42, items.clone()).await;
+    let (on_b, b_zotero) = Zotero::of(42, items).await;
+    read(&a, &on_a).await;
+    converge(&[&a, &b], &server).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    let h: i64 = sqlx::query_scalar("SELECT id FROM highlights WHERE text = 'Miss Brooke'")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    b.engine
+        .set_annotation(h, Some("the reader's own thought"))
+        .await
+        .unwrap();
+    converge(&[&a, &b], &server).await;
+    let one = |zotero_note: Option<&str>| {
+        vec![(
+            "Miss Brooke".to_string(),
+            Some("users/42/items/ANNOTAT1".to_string()),
+            zotero_note.map(str::to_string),
+            Some("the reader's own thought".to_string()),
+        )]
+    };
+
+    b_zotero.sign_in(0);
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    read(&a, &on_a).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(named(d).await, one(None), "signed out");
+    }
+
+    let mut edit = edited(annotation("ANNOTAT1", "Miss Brooke"), false);
+    edit["data"]["annotationComment"] = json!("edited in Zotero on A");
+    a_zotero.put(edit.clone());
+    let r = read(&a, &on_a).await;
+    assert_eq!(
+        (r.highlights.inserted, r.highlights.updated),
+        (0, 1),
+        "{r:?}"
+    );
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(named(d).await, one(Some("edited in Zotero on A")), "edited");
+    }
+
+    b_zotero.put(edit);
+    b_zotero.sign_in(42);
+    let r = read(&b, &on_b).await;
+    assert_eq!(r.highlights.inserted, 0, "{r:?}");
+    converge(&[&a, &b], &server).await;
+    read(&a, &on_a).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(
+            named(d).await,
+            one(Some("edited in Zotero on A")),
+            "signed in again"
+        );
     }
 }
 

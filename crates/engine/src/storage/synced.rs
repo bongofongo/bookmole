@@ -421,6 +421,23 @@ async fn forget_files_left_before(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Off, the repair leaves a Zotero record on a book folded away, as a test of the fold trail
+    /// alone needs.
+    pub(crate) static FOLLOW_FOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn follows_folds() -> bool {
+    FOLLOW_FOLDS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn follows_folds() -> bool {
+    true
+}
+
 /// Brings what this device derives from synced rows in line after an apply that wrote
 /// `touched`, which ran after [`watch_covers`]: the date a file was left by its book, and its place
 /// given to the record of the same bytes of the book its book became; sort keys;
@@ -469,15 +486,16 @@ pub(crate) async fn repair(
             kept.insert(t.gid, id);
         }
     }
-    for t in touched
+    let folds: Vec<(i64, i64)> = touched
         .iter()
         .filter(|t| t.collection == "books" && t.deleted)
-    {
-        if let (Some(&gone), Some(&to)) = (ids(&t.key).first(), kept.get(&t.gid))
-            && gone != to
-        {
-            super::zotero::follow_fold_in(conn, gone, to).await?;
-        }
+        .filter_map(|t| {
+            let (&gone, &to) = (ids(&t.key).first()?, kept.get(&t.gid)?);
+            (gone != to).then_some((gone, to))
+        })
+        .collect();
+    if follows_folds() {
+        super::zotero::follow_folds_in(conn, &folds).await?;
     }
     for &id in &books {
         let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM books WHERE id = ?")

@@ -2384,6 +2384,120 @@ async fn a_work_whose_book_went_where_nothing_says_waits_for_the_reader() {
     assert_eq!(marks(&engine, on).await, ["Miss Brooke"]);
 }
 
+/// Each card as `(its book, its highlight's book, word)`.
+async fn cards(engine: &Engine) -> Vec<(i64, Option<i64>, String)> {
+    let pool = sqlx::SqlitePool::connect(engine.db_url()).await.unwrap();
+    let all = sqlx::query_as(
+        "SELECT f.book_id, h.book_id, f.word FROM flashcards f
+           LEFT JOIN highlights h ON h.id = f.highlight_id ORDER BY f.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    all
+}
+
+/// A card on a highlight Zotero moves to another work's book goes along with it, as a merge of
+/// the two books takes it; where that book has a card of the same word, the card gives way to
+/// it, as in a merge. No card is left on a book its highlight is not on.
+#[tokio::test]
+async fn a_card_goes_with_its_highlight_to_another_work_s_book() {
+    for clash in [false, true] {
+        let (_tmp, engine) = engine_on_disk().await;
+        let (server, zotero) = Zotero::start().await;
+        zotero.put([
+            paper("WORKAAA1", TITLE, "Brooke"),
+            attachment("PDFAAAA1", "WORKAAA1"),
+            highlight("ANNA0001", "PDFAAAA1", "first passage"),
+            paper("WORKCCC3", "Dorothea's Letters from Rome", "Casaubon"),
+            attachment("PDFCCCC3", "WORKCCC3"),
+            highlight("ANNC0001", "PDFCCCC3", "a passage in Rome"),
+        ]);
+        let first = read(&engine, &server).await;
+        let (from, to) = (book_of(&first, "WORKAAA1"), book_of(&first, "WORKCCC3"));
+        let on_from = engine.list_highlights(from).await.unwrap()[0].id;
+        let on_to = engine.list_highlights(to).await.unwrap()[0].id;
+        engine
+            .create_flashcard(from, Some(on_from), "Brooke", Some("first passage"))
+            .await
+            .unwrap();
+        let theirs = if clash { "Brooke" } else { "Rome" };
+        engine
+            .create_flashcard(to, Some(on_to), theirs, Some("a passage in Rome"))
+            .await
+            .unwrap();
+        let mut moved = zotero.lib().items["PDFAAAA1"].clone();
+        moved["data"]["parentItem"] = json!("WORKCCC3");
+        zotero.put([moved]);
+        read(&engine, &server).await;
+        let held = cards(&engine).await;
+        assert!(
+            held.iter().all(|(book, on, _)| *on == Some(*book)),
+            "{clash}: {held:?}"
+        );
+        let expected: Vec<(i64, Option<i64>, String)> = if clash {
+            vec![(to, Some(to), "Brooke".into())]
+        } else {
+            vec![
+                (to, Some(to), "Brooke".into()),
+                (to, Some(to), "Rome".into()),
+            ]
+        };
+        assert_eq!(held, expected, "{clash}");
+    }
+}
+
+/// A highlight keeps one name through every change of the library its Zotero is known by: an
+/// installation's becomes a zotero.org library's once Zotero signs in, and stays so when Zotero
+/// signs out or is set up again, so no other device's next read finds it gone. Another
+/// zotero.org library is another library, its work another book. The reader's note stays on.
+#[tokio::test]
+async fn a_highlight_keeps_one_name_through_every_change_of_library() {
+    let (_tmp, engine) = engine_on_disk().await;
+    let (server, zotero) = Zotero::start().await;
+    zotero.put([
+        paper(ARTICLE, TITLE, "Brooke"),
+        attachment(PDF, ARTICLE),
+        highlight("ANNOTAT1", PDF, "Miss Brooke"),
+    ]);
+    let book = book_of(&read(&engine, &server).await, ARTICLE);
+    let h = engine.list_highlights(book).await.unwrap()[0].id;
+    engine
+        .set_annotation(h, Some("the reader's own thought"))
+        .await
+        .unwrap();
+    let named = |engine: &Engine| {
+        let url = engine.db_url().to_string();
+        async move {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let all: Vec<(i64, Option<String>, Option<String>)> =
+                sqlx::query_as("SELECT book_id, origin_id, annotation FROM highlights ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            all
+        }
+    };
+    let note = Some("the reader's own thought".to_string());
+    let one =
+        |book: i64, name: &str| vec![(book, Some(format!("{name}/items/ANNOTAT1")), note.clone())];
+    assert_eq!(named(&engine).await, one(book, "installation/install-1"));
+    zotero.sign_in(42);
+    read(&engine, &server).await;
+    assert_eq!(named(&engine).await, one(book, "users/42"));
+    zotero.sign_in(0);
+    zotero.set_up_again();
+    read(&engine, &server).await;
+    assert_eq!(named(&engine).await, one(book, "users/42"));
+    zotero.sign_in(43);
+    let r = read(&engine, &server).await;
+    let other = book_of(&r, ARTICLE);
+    assert_ne!(other, book);
+    assert_eq!(named(&engine).await, one(other, "users/43"));
+}
+
 /// A PDF moved in Zotero to another work, as filing it again or Zotero's Merge Items does,
 /// takes its highlights to that work's book, each once, with what the reader wrote on them.
 #[tokio::test]

@@ -9,10 +9,11 @@
 //! - `zotero_items.data`: the fields the bridge reads, as Zotero gave them; and under `bookmole`,
 //!   for a work, the book this device placed it on ([`ZoteroPlaced`]), and for an annotation, the
 //!   book its highlight was written to and the name it was written under ([`ZoteroWritten`]).
-//!   Every fold of two books moves both to the book that remains ([`follow_fold_in`]).
+//!   Every fold of two books moves both to the book that remains ([`follow_folds_in`]).
 //! - `zotero_libraries.name`: as JSON, the Zotero the kept versions are of: its
 //!   `Zotero-Server-ID` (Zotero 10 and later) and the zotero.org library it is signed in to; and
-//!   the name this device gave that Zotero's library, for one that names itself by neither.
+//!   the name this device gave that Zotero's library, for one that names itself by neither;
+//!   `unsynced` while a work's record waits for its book's id in sync ([`fill_record_syncs`]).
 //!   `version`: the library's version at the last read that took in every change. `read_at`:
 //!   Zotero's time of its newest edit as a read began; every edit before it was taken in once a
 //!   read completes.
@@ -109,6 +110,18 @@ impl ZoteroSource {
             (None, Some(server)) => format!("installation/{server}"),
             (None, None) => format!("here/{}", self.here),
         }
+    }
+}
+
+/// How surely the name of a highlight's library tells one annotation on every device: a
+/// zotero.org library's, then an installation's, then the name one device gave a Zotero.
+pub(crate) fn name_strength(name: &str) -> u8 {
+    if name.starts_with("here/") {
+        0
+    } else if name.starts_with("installation/") {
+        1
+    } else {
+        2
     }
 }
 
@@ -217,43 +230,144 @@ pub(crate) async fn set_placed_in(
     .bind(UNFINISHED)
     .execute(&mut *conn)
     .await?;
+    if placed.sync.is_none() {
+        await_book_ids(conn, library).await?;
+    }
     Ok(())
 }
 
-/// Moves, in the caller's transaction, what this device recorded of Zotero items on the book
-/// `goes`, folded away, to `stays`, the book that remains of the two: the works placed there and
-/// the highlights written there.
-pub(crate) async fn follow_fold_in(
-    conn: &mut SqliteConnection,
-    goes: i64,
-    stays: i64,
-) -> Result<()> {
-    let moved: Vec<(String, String)> = sqlx::query_as(
-        "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book', ?2)
-          WHERE instr(data, '\"bookmole\"') > 0 AND json_extract(data, '$.bookmole.book') = ?1
-          RETURNING library, key",
+/// Marks that a work's record of `library` waits for its book's id in sync: a book has none
+/// until sync collects it, and none at all while the library does not sync.
+async fn await_book_ids(conn: &mut SqliteConnection, library: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE zotero_libraries SET name = json_set(COALESCE(name, '{}'), '$.unsynced', 1)
+          WHERE library = ? AND json_extract(name, '$.unsynced') IS NOT 1",
     )
-    .bind(goes)
-    .bind(stays)
+    .bind(library)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off, no record is given its book's id in sync later, as a test of the repair's following
+    /// of folds alone needs.
+    pub(crate) static FILL_SYNCS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Writes into each work's record the id its book has in sync, where the record was written
+/// before the book had one, so that the fold trail ([`Storage::zotero_folded_into`]) leads from
+/// it once the book is folded away. Reads the records only while one is marked as waiting.
+pub(crate) async fn fill_record_syncs(conn: &mut SqliteConnection) -> Result<()> {
+    #[cfg(test)]
+    if !FILL_SYNCS.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT library FROM zotero_libraries WHERE json_extract(name, '$.unsynced') = 1",
+    )
     .fetch_all(&mut *conn)
     .await?;
-    if moved.is_empty() {
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let records: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT z.library, z.key, b.id FROM zotero_items z
+           JOIN books b ON b.id = json_extract(z.data, '$.bookmole.book')
+          WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
+            AND json_extract(z.data, '$.bookmole.sync') IS NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let books: Vec<i64> = records.iter().map(|(_, _, b)| *b).collect();
+    let gids = crate::sync::book_gids(&mut *conn, &books).await?;
+    let mut still: Vec<&str> = Vec::new();
+    for (library, key, book) in &records {
+        match gids.get(book) {
+            Some(gid) => {
+                sqlx::query(
+                    "UPDATE zotero_items SET data = json_set(data, '$.bookmole.sync', ?3)
+                      WHERE library = ?1 AND key = ?2",
+                )
+                .bind(library)
+                .bind(key)
+                .bind(gid)
+                .execute(&mut *conn)
+                .await?;
+            }
+            None => still.push(library),
+        }
+    }
+    for library in waiting {
+        if !still.contains(&library.as_str()) {
+            sqlx::query(
+                "UPDATE zotero_libraries SET name = json_remove(name, '$.unsynced')
+                  WHERE library = ?",
+            )
+            .bind(&library)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// `?1`: the folds as `[[goes, stays], ...]`. The records are read once, however many folds.
+const FOLLOW_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book',
+          (SELECT value ->> 1 FROM json_each(?1)
+            WHERE value ->> 0 = json_extract(data, '$.bookmole.book')))
+  WHERE instr(data, '\"bookmole\"') > 0
+    AND json_extract(data, '$.bookmole.book') IN (SELECT value ->> 0 FROM json_each(?1))
+  RETURNING library, key, item_type, json_extract(data, '$.bookmole.book')";
+
+/// Moves, in the caller's transaction, what this device recorded of Zotero items on each book
+/// folded away to the book that remains of its fold, `(goes, stays)`: the works placed there and
+/// the highlights written there. One look through the records for all of them.
+pub(crate) async fn follow_folds_in(
+    conn: &mut SqliteConnection,
+    folds: &[(i64, i64)],
+) -> Result<()> {
+    if folds.is_empty() {
+        return Ok(());
+    }
+    let pairs = serde_json::to_string(folds)?;
+    let moved: Vec<(String, String, String, i64)> = sqlx::query_as(FOLLOW_SQL)
+        .bind(pairs)
+        .fetch_all(&mut *conn)
+        .await?;
+    let works: Vec<&(String, String, String, i64)> = moved
+        .iter()
+        .filter(|(_, _, item_type, _)| item_type != "annotation")
+        .collect();
+    if works.is_empty() {
         return Ok(());
     }
     // A work's record names its book in sync too, by which a removal for good is known.
-    let sync = crate::sync::book_gid(&mut *conn, stays).await?;
-    for (library, key) in moved {
+    let mut stays: Vec<i64> = works.iter().map(|w| w.3).collect();
+    stays.sort_unstable();
+    stays.dedup();
+    let gids = crate::sync::book_gids(&mut *conn, &stays).await?;
+    let mut waiting = Vec::new();
+    for (library, key, _, book) in works {
+        let sync = gids.get(book);
         sqlx::query(
             "UPDATE zotero_items SET data = CASE WHEN ?3 IS NULL
                      THEN json_remove(data, '$.bookmole.sync')
                      ELSE json_set(data, '$.bookmole.sync', ?3) END
-              WHERE library = ?1 AND key = ?2 AND item_type <> 'annotation'",
+              WHERE library = ?1 AND key = ?2",
         )
-        .bind(&library)
-        .bind(&key)
-        .bind(sync.as_deref())
+        .bind(library)
+        .bind(key)
+        .bind(sync)
         .execute(&mut *conn)
         .await?;
+        if sync.is_none() && !waiting.contains(library) {
+            waiting.push(library.clone());
+        }
+    }
+    for library in waiting {
+        await_book_ids(conn, &library).await?;
     }
     Ok(())
 }
@@ -290,7 +404,10 @@ impl Storage {
         });
         sqlx::query(
             "INSERT INTO zotero_libraries (library, name, version, read_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (library) DO UPDATE SET name = ?2, version = ?3, read_at = ?4",
+             ON CONFLICT (library) DO UPDATE SET
+               name = CASE WHEN json_extract(zotero_libraries.name, '$.unsynced') = 1
+                           THEN json_set(?2, '$.unsynced', 1) ELSE ?2 END,
+               version = ?3, read_at = ?4",
         )
         .bind(library)
         .bind(name.to_string())
@@ -793,6 +910,25 @@ impl Storage {
                 .bind(&hash)
                 .fetch_optional(&mut *tx)
                 .await?;
+        if was.book != to {
+            // What hangs off the highlight goes with it, as the reader's merge takes it along: a
+            // card of a word the new book has a card of gives way to that one.
+            for sql in [
+                "UPDATE notes SET book_id = ?3 WHERE highlight_id = ?1 AND book_id = ?2",
+                "DELETE FROM flashcards WHERE highlight_id = ?1 AND book_id = ?2
+                    AND word IN (SELECT word FROM flashcards WHERE book_id = ?3)",
+                "UPDATE flashcards SET book_id = ?3 WHERE highlight_id = ?1 AND book_id = ?2",
+                "UPDATE readings SET card_highlight_id = NULL
+                  WHERE card_highlight_id = ?1 AND book_id = ?2 AND ?3 IS NOT NULL",
+            ] {
+                sqlx::query(sql)
+                    .bind(id)
+                    .bind(was.book)
+                    .bind(to)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         match held {
             Some(keep) if keep != id => {
                 super::highlights::fold_highlight(&mut tx, id, keep).await?
@@ -811,22 +947,6 @@ impl Storage {
                 .bind(&hash)
                 .execute(&mut *tx)
                 .await?;
-                if was.book != to {
-                    for sql in [
-                        "UPDATE notes SET book_id = ?3 WHERE highlight_id = ?1 AND book_id = ?2",
-                        "UPDATE OR IGNORE flashcards SET book_id = ?3
-                          WHERE highlight_id = ?1 AND book_id = ?2",
-                        "UPDATE readings SET card_highlight_id = NULL
-                          WHERE card_highlight_id = ?1 AND book_id = ?2 AND ?3 IS NOT NULL",
-                    ] {
-                        sqlx::query(sql)
-                            .bind(id)
-                            .bind(was.book)
-                            .bind(to)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-                }
             }
         }
         set_written_in(&mut tx, library, key, &written).await?;
@@ -855,7 +975,62 @@ async fn set_written_in(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// Several folds at once, as one apply brings them: each record moves to the book that
+    /// remains of its own book's fold, in one read of the records, and no other record moves.
+    #[tokio::test]
+    async fn the_records_follow_every_fold_of_an_apply_in_one_read() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {FOLLOW_SQL}"))
+            .bind("[]")
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap())
+            .collect();
+        let scans = plan.iter().filter(|d| d.contains("zotero_items")).count();
+        assert_eq!(scans, 1, "{plan:?}");
+
+        let records = [
+            ("WORKAAA1", "journalArticle", 2),
+            ("ANNA0001", "annotation", 2),
+            ("WORKBBB2", "book", 3),
+            ("WORKCCC3", "book", 4),
+            ("WORKDDD4", "book", 1),
+        ];
+        for (key, item_type, book) in records {
+            sqlx::query(
+                "INSERT INTO zotero_items (library, key, version, item_type, data, read_at)
+                 VALUES ('library', ?, 1, ?, ?, 0)",
+            )
+            .bind(key)
+            .bind(item_type)
+            .bind(json!({"title": "Middlemarch", "bookmole": {"book": book}}).to_string())
+            .execute(s.pool())
+            .await
+            .unwrap();
+        }
+        let mut conn = s.pool().acquire().await.unwrap();
+        follow_folds_in(&mut conn, &[(2, 1), (3, 4)]).await.unwrap();
+        let books: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, json_extract(data, '$.bookmole.book') FROM zotero_items ORDER BY key",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let expected = [
+            ("ANNA0001", 1),
+            ("WORKAAA1", 1),
+            ("WORKBBB2", 4),
+            ("WORKCCC3", 4),
+            ("WORKDDD4", 1),
+        ];
+        assert_eq!(books, expected.map(|(k, b)| (k.to_string(), b)).to_vec());
+    }
 
     #[tokio::test]
     async fn the_children_of_an_item_are_found_by_their_parent_not_the_whole_library() {
