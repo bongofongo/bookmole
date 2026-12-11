@@ -486,8 +486,22 @@ async fn repoint_fields(
 }
 
 /// A fold of `goes` into `stays` gives `stays` the offers `goes` had; an offer both have stays
-/// as `stays` had it.
+/// as `stays` had it, dismissed where either book had it dismissed.
 async fn repoint_suggestions(conn: &mut SqliteConnection, goes: i64, stays: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE item_suggestions AS s
+            SET dismissed_at = (SELECT g.dismissed_at FROM item_suggestions g
+                                 WHERE g.book_id = ?2 AND g.provider = s.provider
+                                   AND g.key = s.key)
+          WHERE s.book_id = ?1 AND s.dismissed_at IS NULL
+            AND EXISTS (SELECT 1 FROM item_suggestions g
+                         WHERE g.book_id = ?2 AND g.provider = s.provider AND g.key = s.key
+                           AND g.dismissed_at IS NOT NULL)",
+    )
+    .bind(stays)
+    .bind(goes)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("UPDATE OR IGNORE item_suggestions SET book_id = ? WHERE book_id = ?")
         .bind(stays)
         .bind(goes)
