@@ -264,6 +264,55 @@ async fn a_highlight_moved_on_the_device_is_refreshed_not_new() {
 /// The reader changes only how a highlight is drawn on the device (KOReader keeps the colour
 /// apart): the scan says what the sync will refresh, from a fresh parse and from the cache.
 #[tokio::test]
+async fn a_later_version_alone_is_counted_alike_by_scan_dry_run_and_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KOBOeReader");
+    let middlemarch = place(&root, "Middlemarch.sdr", "Middlemarch.sdr");
+    let s = Storage::connect("sqlite::memory:").await.unwrap();
+    seed(&s, "Middlemarch").await;
+    device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+
+    // The device stamped a change of something not kept here: only the version is later.
+    let lua = std::fs::read_to_string(&middlemarch).unwrap();
+    let stamped = lua.replacen(
+        r#"["datetime"] = "2026-01-05 21:14:08","#,
+        r#"["datetime"] = "2026-01-05 21:14:08", ["datetime_updated"] = "2026-03-09 08:00:00","#,
+        1,
+    );
+    assert_ne!(stamped, lua);
+    std::fs::write(&middlemarch, stamped).unwrap();
+    let sdr = middlemarch.parent().unwrap();
+    let counted =
+        |r: &bookmole::koreader::ImportReport| (r.imported[0].inserted, r.imported[0].updated);
+    let dry = bookmole::koreader::import(&s, sdr, true).await.unwrap();
+    assert_eq!(counted(&dry), (0, 1), "dry run");
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Updated {
+            new_highlights: 0,
+            refreshed: 1,
+        },
+        "scan"
+    );
+    let reports = device::sync_device(&s, std::slice::from_ref(&middlemarch))
+        .await
+        .unwrap();
+    assert_eq!(
+        (reports[0].stats.inserted, reports[0].stats.updated),
+        (0, 1),
+        "import"
+    );
+    let again = bookmole::koreader::import(&s, sdr, true).await.unwrap();
+    assert_eq!(counted(&again), (0, 0));
+    assert_eq!(
+        device::scan_device(&s, &root).await.unwrap().books[0].state,
+        DeviceState::Unchanged
+    );
+}
+
+#[tokio::test]
 async fn a_style_changed_on_the_device_is_refreshed() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("KOBOeReader");

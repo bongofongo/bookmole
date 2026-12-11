@@ -2754,7 +2754,7 @@ return {
     fn a_version_that_is_not_a_time_is_read_as_none_and_counted() {
         let entry = |n: usize, changed: &str| {
             format!(
-                r#"[{n}] = {{ ["datetime"] = "2026-01-05 21:14:0{n}", {changed}
+                r#"[{n}] = {{ ["datetime"] = "2026-01-05 21:14:{n:02}", {changed}
                     ["pos0"] = "/body/p[{n}]/text().0", ["pos1"] = "/body/p[{n}]/text().9",
                     ["text"] = "passage {n}" }},"#
             )
@@ -2768,6 +2768,12 @@ return {
             r#"["datetime_updated"] = "2026-3-9 8:00:00","#,
             r#"["datetime_updated"] = "2026-03-09 08:00:00 ","#,
             r#"["datetime_updated"] = "","#,
+            r#"["datetime_updated"] = "9999-99-99 99:99:99","#,
+            r#"["datetime_updated"] = "2026-13-09 08:00:00","#,
+            r#"["datetime_updated"] = "2026-03-00 08:00:00","#,
+            r#"["datetime_updated"] = "2026-03-09 24:00:00","#,
+            r#"["datetime_updated"] = "2026-03-09 08:60:00","#,
+            r#"["datetime_updated"] = "2026-12-31 23:59:59","#,
         ];
         let entries: String = changed
             .iter()
@@ -2793,9 +2799,15 @@ return {
                 None,
                 None,
                 None,
-                None
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("2026-12-31 23:59:59")
             ]
         );
-        assert_eq!(sc.unreadable_versions, 6);
+        assert_eq!(sc.unreadable_versions, 11);
     }
 }

@@ -346,23 +346,39 @@ const MOVED_ON_DEVICE: &str = "book_id = ?1 AND origin = 'koreader' AND ko_datet
 /// ([`is_ko_time`]); a highlight with neither has the earliest version there is.
 const HELD_VERSION: &str = "COALESCE(
     CASE WHEN ko_datetime_updated GLOB
-         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+         '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+          AND substr(ko_datetime_updated, 6, 2) BETWEEN '01' AND '12'
+          AND substr(ko_datetime_updated, 9, 2) BETWEEN '01' AND '31'
+          AND substr(ko_datetime_updated, 12, 2) <= '23'
          THEN ko_datetime_updated END,
     CASE WHEN ko_datetime GLOB
-         '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'
+         '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+          AND substr(ko_datetime, 6, 2) BETWEEN '01' AND '12'
+          AND substr(ko_datetime, 9, 2) BETWEEN '01' AND '31'
+          AND substr(ko_datetime, 12, 2) <= '23'
          THEN ko_datetime END,
     '')";
 
-/// Whether `s` is a time as KOReader writes one, `YYYY-MM-DD HH:MM:SS`. Only such a time is a
-/// version: anything else ("~", or a number Lua gives as text) compares later than every date.
+/// Whether `s` is a time as KOReader writes one, `YYYY-MM-DD HH:MM:SS`, each field in its range
+/// (a day up to 31 in any month). Only such a time is a version: anything else ("~", a number Lua
+/// gives as text, "9999-99-99 99:99:99") compares later than every date.
 pub(crate) fn is_ko_time(s: &str) -> bool {
-    s.len() == 19
-        && s.bytes().enumerate().all(|(i, c)| match i {
-            4 | 7 => c == b'-',
-            10 => c == b' ',
-            13 | 16 => c == b':',
+    let b = s.as_bytes();
+    let shaped = b.len() == 19
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b':',
             _ => c.is_ascii_digit(),
-        })
+        });
+    // Read only once `shaped` holds, so each byte is a digit.
+    let field = |at: usize| (b[at] - b'0') * 10 + (b[at + 1] - b'0');
+    shaped
+        && (1..=12).contains(&field(5))
+        && (1..=31).contains(&field(8))
+        && field(11) < 24
+        && field(14) < 60
+        && field(17) < 60
 }
 
 /// The version of a sidecar's highlight: when the device last changed it, else when it was made,
@@ -1642,9 +1658,15 @@ mod tests {
     /// compares later than every date, and would hold a highlight still for good.
     #[tokio::test]
     async fn a_version_that_is_not_a_time_is_no_version_held_or_offered() {
+        for odd in ["~", "9999-99-99 99:99:99", "2026-19-39 29:59:59"] {
+            a_version_held_or_offered_as(odd).await;
+        }
+    }
+
+    async fn a_version_held_or_offered_as(odd: &str) {
         let (s, book_id) = seeded().await;
         let held = NewHighlight {
-            ko_datetime_updated: Some("~".into()),
+            ko_datetime_updated: Some(odd.into()),
             ..hl("We are all of us born in moral stupidity")
         };
         s.insert_highlight(book_id, &held).await.unwrap();
@@ -1664,22 +1686,25 @@ mod tests {
                 .is_some()
         );
 
-        let odd = NewHighlight {
+        let odd_copy = NewHighlight {
             pos0: Some("/body/DocFragment[8]/p[3]/text().14".into()),
-            ko_datetime_updated: Some("~".into()),
+            ko_datetime_updated: Some(odd.into()),
             ..hl("born in moral stupidity")
         };
         assert_eq!(
-            s.device_revision(book_id, &odd).await.unwrap(),
+            s.device_revision(book_id, &odd_copy).await.unwrap(),
             Revision::Earlier
         );
-        assert_eq!(s.move_device_highlight(book_id, &odd).await.unwrap(), None);
+        assert_eq!(
+            s.move_device_highlight(book_id, &odd_copy).await.unwrap(),
+            None
+        );
         let noted = NewHighlight {
             note: Some("a note from the odd copy".into()),
             ..later.clone()
         };
         let noted = NewHighlight {
-            ko_datetime_updated: Some("~".into()),
+            ko_datetime_updated: Some(odd.into()),
             ..noted
         };
         assert!(!s.device_copy_changes(book_id, &noted, None).await.unwrap());
