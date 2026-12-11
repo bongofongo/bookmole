@@ -388,6 +388,7 @@ dependencies = [
  "hmac 0.12.1",
  "image",
  "keyring-core",
+ "landlock",
  "lopdf",
  "md-5 0.10.6",
  "mlua",
@@ -2084,6 +2085,17 @@ checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
  "bitflags",
  "libc",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror",
 ]
 
 [[package]]

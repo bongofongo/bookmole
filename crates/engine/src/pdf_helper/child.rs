@@ -1,5 +1,5 @@
-//! The helper's side: bounds itself, then answers one request at a time until its input ends or
-//! it has waited too long for the next.
+//! The helper's side: bounds itself and gives up what it never needs, then answers one request
+//! at a time until its input ends or it has waited too long for the next.
 
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,9 +28,16 @@ pub(crate) fn serve() -> i32 {
         },
         None => return 0,
     };
-    let watch = Watch::start(&setup);
     bound_memory(&setup);
-    if writeln!(output, "ready")
+    // Before the watch's thread starts, which then holds to it too.
+    let missing = super::sandbox::enter();
+    let watch = Watch::start(&setup);
+    let ready = if missing.is_empty() {
+        "ready".to_string()
+    } else {
+        format!("ready without {}", missing.join(", "))
+    };
+    if writeln!(output, "{ready}")
         .and_then(|()| output.flush())
         .is_err()
     {
@@ -83,7 +90,42 @@ fn body(read: Read, path: &std::path::Path) -> Body {
                 .map(Into::into)
                 .map_err(Into::into),
         ),
+        #[cfg(feature = "internals")]
+        Read::Probe => Body::Probe(probe(path)),
     }
+}
+
+/// Tries what a helper must not be able to do, in the folder `dir`; how each went.
+#[cfg(feature = "internals")]
+fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
+    let outcome = |r: std::io::Result<()>| r.err().map(|e| e.to_string());
+    let port = || -> std::io::Result<u16> {
+        let text = std::fs::read_to_string(dir.join("port"))?;
+        text.trim().parse().map_err(std::io::Error::other)
+    };
+    let connect = port().and_then(|p| std::net::TcpStream::connect(("127.0.0.1", p)).map(drop));
+    let thread = std::thread::Builder::new()
+        .spawn(|| ())
+        .and_then(|t| t.join().map_err(|_| std::io::Error::other("it panicked")));
+    [
+        ("write", std::fs::write(dir.join("written"), b"Middlemarch")),
+        ("connect", connect),
+        (
+            "socket",
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).map(drop),
+        ),
+        (
+            "exec",
+            std::process::Command::new("/bin/true").status().map(drop),
+        ),
+        ("thread", thread),
+    ]
+    .into_iter()
+    .map(|(act, r)| super::wire::Attempt {
+        act: act.into(),
+        refused: outcome(r),
+    })
+    .collect()
 }
 
 /// One line of the program's, without its newline; `None` at the end of input, on a read

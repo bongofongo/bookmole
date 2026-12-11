@@ -120,8 +120,9 @@ keyring-core = "1"
 # the list of interfaces can tell a tunnel from a network. `nix` is MIT, was
 # already resolved in `Cargo.lock` at this version (as was `memoffset`, which
 # the `net` feature pulls in), and its `getifaddrs` is a safe wrapper. The engine's only
-# `unsafe` is in `src/pdf_helper/alloc.rs`: the PDF helper's counting allocator, and its
-# question of how much memory the machine has.
+# `unsafe` is the PDF helper's: its counting allocator and its question of how much memory the
+# machine has (`src/pdf_helper/alloc.rs`), and the seccomp filter it installs on Linux
+# (`src/pdf_helper/sandbox.rs`).
 [target.'cfg(unix)'.dependencies]
 # `fs` and `dir`: the book store creates, renames and deletes through handles on folders held
 # open (`openat`, `renameat`, `unlinkat`), so a folder swapped for a link cannot redirect them.
@@ -132,10 +133,15 @@ nix = { version = "0.31", default-features = false, features = ["net", "fs", "di
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service (GNOME Keyring, KWallet) over D-Bus, spoken by zbus in pure Rust with
 # RustCrypto's ciphers: no libdbus or OpenSSL to build against.
-[target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+# The PDF helper's landlock ruleset: reading files and nothing more. **MIT OR Apache-2.0**, from
+# the landlock maintainers; it needs enumflags2 and thiserror, both permissive. Its seccomp filter
+# is written out in `src/pdf_helper/sandbox.rs` instead: seccompiler, the obvious crate, does not
+# refuse x32 calls, which pass a filter written for x86_64 untouched.
+landlock = "0.4.8"
 
 [dev-dependencies]
 # A package depending on itself, which cargo permits for dev-dependencies and
