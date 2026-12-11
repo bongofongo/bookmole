@@ -5953,6 +5953,81 @@ async fn a_part_and_its_whole_list_each_other() {
     assert!(api.get_book(early).await.unwrap().is_some());
 }
 
+/// A detail the reader cleared is not cited: a cleared volume is left out and a cleared key
+/// gives way to a made one. A chapter whose own editor was cleared is cited with its whole's
+/// editor, as a chapter that never named one is.
+#[tokio::test]
+async fn a_cleared_detail_is_not_cited_and_a_chapter_then_takes_its_wholes_editor() {
+    let (api, _tmp) = api().await;
+    let saved = |title: &'static str, authors: Vec<String>| {
+        let api = &api;
+        async move {
+            api.save_book(BookDto {
+                title: Some(title.into()),
+                authors,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap()
+        }
+    };
+    let volume = saved("The Cambridge Companion to George Eliot", Vec::new()).await;
+    let chapter = saved(
+        "George Eliot and Science",
+        vec!["Diana Postlethwaite".into()],
+    )
+    .await;
+    api.set_item_kind(chapter, "chapter").await.unwrap();
+    api.set_item_part_of(chapter, volume, None, Some("98-118"))
+        .await
+        .unwrap();
+    for (book, field, value) in [
+        (
+            volume,
+            "editor",
+            r#"[{"family":"Levine","given":"George"}]"#,
+        ),
+        (
+            chapter,
+            "editor",
+            r#"[{"family":"Brooke","given":"Dorothea"}]"#,
+        ),
+        (chapter, "volume", "2"),
+        (chapter, "citation-key", "Science2001"),
+    ] {
+        api.set_item_field(book, field, value).await.unwrap();
+    }
+    let cited = async || {
+        let bib = api
+            .export_bibliography(BibliographyFormatDto::CslJson, Some(&[chapter]))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&bib.text).unwrap();
+        (parsed[0].clone(), bib.keys[0].generated)
+    };
+
+    let (before, generated) = cited().await;
+    assert_eq!(before["id"], "Science2001");
+    assert!(!generated);
+    assert_eq!(before["editor"][0]["family"], "Brooke");
+    assert_eq!(before["volume"], "2");
+
+    for field in ["editor", "volume", "citation-key"] {
+        assert!(
+            api.clear_item_field(chapter, field).await.unwrap(),
+            "{field}"
+        );
+    }
+    let (after, generated) = cited().await;
+    assert_ne!(after["id"], "Science2001");
+    assert!(generated);
+    assert_eq!(after["editor"][0]["family"], "Levine");
+    assert!(after.get("volume").is_none(), "{after}");
+    assert_eq!(after["page"], "98-118");
+}
+
 /// A citation key is given as a detail, read back by itself, and finds its book, with or
 /// without the `@` and whatever its case; a key no book holds, or text that could not be a key,
 /// finds none. The typed methods and `dispatch` agree.

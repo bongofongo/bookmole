@@ -147,7 +147,8 @@ impl Storage {
             "SELECT b.id, b.title, b.authors, b.publish_year, b.created_at,
                     b.removed_at IS NOT NULL AS removed,
                     (SELECT f.value FROM item_fields f
-                      WHERE f.book_id = b.id AND f.field = 'citation-key') AS stored
+                      WHERE f.book_id = b.id AND f.field = 'citation-key' AND f.value != '')
+                    AS stored
                FROM books b ORDER BY b.id",
         )
         .fetch_all(self.pool())
@@ -179,7 +180,8 @@ impl Storage {
         for chunk in ids.chunks(super::IDS_PER_QUERY) {
             let rows = sqlx::query(
                 "SELECT book_id, field, value, source, fetched_at FROM item_fields
-                  WHERE book_id IN (SELECT value FROM json_each(?)) ORDER BY book_id, field",
+                  WHERE book_id IN (SELECT value FROM json_each(?)) AND value != ''
+                  ORDER BY book_id, field",
             )
             .bind(serde_json::to_string(chunk)?)
             .fetch_all(self.pool())
@@ -616,6 +618,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kind_of().await.as_deref(), Some("essay"));
+    }
+
+    /// What an export reads holds no detail the reader cleared, so a cleared key is no key held.
+    #[tokio::test]
+    async fn what_an_export_reads_holds_no_cleared_detail() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let id = book(&s).await;
+        for (field, value, source) in [
+            ("volume", "2", Source::User),
+            ("page", "98-118", Source::Crossref),
+            (crate::citekey::FIELD, "eliot1871", Source::User),
+        ] {
+            s.set_item_field(id, field, value, source).await.unwrap();
+        }
+        assert!(s.clear_item_field(id, "volume").await.unwrap());
+        assert!(s.clear_item_field(id, crate::citekey::FIELD).await.unwrap());
+        let read = s.item_fields_of(&[id]).await.unwrap();
+        let fields: Vec<&str> = read[&id].iter().map(|f| f.field.as_str()).collect();
+        assert_eq!(fields, ["page"]);
+        let seeds = s.cite_key_seeds().await.unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].stored, None);
     }
 
     /// Two books made one keep a kind the reader cleared on the book whose claim wins, though
