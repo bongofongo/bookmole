@@ -194,7 +194,7 @@ impl CoverClient {
     }
 
     /// A client for tests that reaches every host at loopback, over plain HTTP.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "internals"))]
     pub(crate) fn loopback() -> CoverClient {
         let loopback = IpAddr::from([127, 0, 0, 1]);
         CoverClient::build(

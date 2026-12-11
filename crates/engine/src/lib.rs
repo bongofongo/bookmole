@@ -759,6 +759,13 @@ impl Engine {
         *write(&self.item_providers) = Arc::new(items);
     }
 
+    /// Fetches covers for tests from loopback over plain HTTP, whatever host a URL names.
+    #[cfg(feature = "internals")]
+    #[doc(hidden)]
+    pub fn fetch_covers_from_loopback(&mut self) {
+        self.covers = images::CoverClient::loopback();
+    }
+
     /// The providers a search, an ISBN lookup or an enrichment asks.
     fn providers(&self) -> Arc<Vec<Box<dyn MetadataProvider>>> {
         read(&self.providers).clone()

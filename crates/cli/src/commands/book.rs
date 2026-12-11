@@ -14,17 +14,12 @@ pub async fn add_isbn(engine: &Engine, isbn: &str, no_cover: bool) -> Result<()>
     let Some(found) = outcome.results.into_iter().next() else {
         bail!("no edition found for ISBN {isbn}");
     };
-    let mut book = found.book;
-    if !no_cover && book.cover_url.is_some() {
-        match engine.download_cover(&mut book).await {
-            Ok(Some(p)) => println!("cover -> {}", p.display()),
-            Ok(None) => {}
-            Err(e) => eprintln!("cover download failed: {e}"),
-        }
-    }
     let saved = engine
-        .save_search_result_unrecorded(&book, &found.claims)
+        .save_search_result_unrecorded(&found.book, &found.claims)
         .await?;
+    if !no_cover && found.book.cover_url.is_some() {
+        super::search::cover_for(engine, &saved).await;
+    }
     println!("saved {}", render::book_line(&saved));
     Ok(())
 }
@@ -420,5 +415,67 @@ fn print_highlight(h: &bookmole::Highlight, indent: &str) {
     }
     if let Some(annotation) = &h.annotation {
         println!("{indent}    » {annotation}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use bookmole::providers::{MetadataProvider, ProviderBook, ProviderId, SearchRequest};
+    use bookmole::{Book, EngineConfig};
+
+    use super::*;
+
+    /// One edition, found by its ISBN and by any search.
+    struct OneEdition(Book);
+
+    #[async_trait]
+    impl MetadataProvider for OneEdition {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenLibrary
+        }
+        async fn search(&self, _req: &SearchRequest) -> bookmole::Result<Vec<ProviderBook>> {
+            Ok(vec![ProviderBook {
+                book: self.0.clone(),
+                provider: ProviderId::OpenLibrary,
+                position: 0,
+            }])
+        }
+        async fn by_isbn(&self, _isbn: &str) -> bookmole::Result<Option<ProviderBook>> {
+            Ok(self
+                .search(&SearchRequest::default())
+                .await?
+                .into_iter()
+                .next())
+        }
+    }
+
+    /// A book added by its ISBN with its cover is in the library, cover and all.
+    #[tokio::test]
+    async fn a_book_added_by_isbn_with_its_cover_is_in_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(EngineConfig::rooted_at(dir.path()))
+            .await
+            .unwrap();
+        engine.fetch_covers_from_loopback();
+        let (_covers, cover_url) = bookmole::test_server::serve_cover().unwrap();
+        engine.replace_providers(vec![Box::new(OneEdition(Book {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            isbn_13: Some("9780141439549".into()),
+            cover_url: Some(cover_url),
+            ..Book::default()
+        }))]);
+
+        add_isbn(&engine, "9780141439549", false).await.unwrap();
+
+        let storage = engine.storage();
+        let book = storage
+            .find_book_by_isbn("9780141439549")
+            .await
+            .unwrap()
+            .expect("saved");
+        assert!(book.cover_path.is_some(), "the cover came: {book:?}");
+        assert!(storage.in_library(book.id.unwrap()).await.unwrap());
     }
 }

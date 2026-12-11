@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bookmole::{Engine, SearchRequest};
+use bookmole::{Book, Engine, SearchRequest};
 use clap::Args;
 
 use crate::{prompt, render};
@@ -90,17 +90,22 @@ pub async fn run(engine: &Engine, args: SearchArgs) -> Result<()> {
         return Ok(());
     };
 
-    let mut book = shown[i].book.clone();
-    if !args.no_cover && book.cover_url.is_some() {
-        match engine.download_cover(&mut book).await {
-            Ok(Some(p)) => println!("cover -> {}", p.display()),
-            Ok(None) => {}
-            Err(e) => eprintln!("cover download failed: {e}"),
-        }
-    }
     let saved = engine
-        .save_search_result_unrecorded(&book, &shown[i].claims)
+        .save_search_result_unrecorded(&shown[i].book, &shown[i].claims)
         .await?;
+    if !args.no_cover && shown[i].book.cover_url.is_some() {
+        cover_for(engine, &saved).await;
+    }
     println!("saved {}", render::book_line(&saved));
     Ok(())
+}
+
+/// Downloads the cover of a book just saved. After the save, not before: a download for a book
+/// with no id adds it by its ISBN, and the save would then find it there and record no copy.
+pub(super) async fn cover_for(engine: &Engine, saved: &Book) {
+    match engine.download_cover(&mut saved.clone()).await {
+        Ok(Some(p)) => println!("cover -> {}", p.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("cover download failed: {e}"),
+    }
 }
