@@ -188,7 +188,10 @@ impl From<GlyphArg> for render3d::GlyphSet {
 fn main() -> Result<()> {
     // Before the runtime starts: a helper serves from here and never returns.
     bookmole::run_helper_if_asked();
-    run()
+    let ran = run();
+    // A helper that ignores the end of its input would otherwise outlive the program.
+    bookmole::end_helpers();
+    ran
 }
 
 #[tokio::main]

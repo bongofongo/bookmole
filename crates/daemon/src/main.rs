@@ -49,7 +49,10 @@ struct Cli {
 fn main() -> anyhow::Result<()> {
     // Before the runtime starts: a helper serves from here and never returns.
     bookmole_api::run_helper_if_asked();
-    run()
+    let ran = run();
+    // A helper that ignores the end of its input would otherwise outlive the daemon.
+    bookmole_api::end_helpers();
+    ran
 }
 
 #[tokio::main]

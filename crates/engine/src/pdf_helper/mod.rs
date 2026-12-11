@@ -41,6 +41,10 @@
 //! limits and no process more, and may otherwise do whatever its user may: macOS's
 //! `sandbox_init` and a Windows Job Object are still to come.
 //!
+//! A helper ends with the program. On Linux the kernel ends it, as it ends with the program's
+//! thread that starts every helper; and the program's exit paths end each helper not reading
+//! ([`end_helpers`]), which elsewhere one that ignores the end of its input would outlive.
+//!
 //! A program has two helpers. Each [`Operation`] (an import of one file, a file identified) reads
 //! through one: the import helper for imports, folder imports and identifying in the background;
 //! the interactive helper for what a reader waits on (a file identified, a PDF's annotations
@@ -463,17 +467,28 @@ impl Helpers {
     }
 }
 
+static GLOBAL: OnceLock<Helpers> = OnceLock::new();
+
 fn global() -> &'static Helpers {
     #[cfg(test)]
     if let Some(helpers) = tests::GLOBAL.with(std::cell::Cell::get) {
         return helpers;
     }
-    static GLOBAL: OnceLock<Helpers> = OnceLock::new();
     GLOBAL.get_or_init(|| {
         Helpers::new(Arc::new(this_program), Limits::default(), || {
             ARMED.load(Relaxed)
         })
     })
+}
+
+/// Ends this program's helpers that are not reading, for its exit paths: one that ignores the
+/// end of its input would otherwise outlive the program. On Linux one still reading ends with
+/// the program, as every helper does.
+pub fn end_helpers() {
+    if let Some(helpers) = GLOBAL.get() {
+        helpers.batch.end_idle();
+        helpers.interactive.end_idle();
+    }
 }
 
 /// This program, as the file it was started from: on Linux the very file, even where an update
@@ -972,7 +987,27 @@ impl Helper {
                 std::os::unix::process::CommandExt::pre_exec(&mut command, move || hand_over(fd));
             }
         }
-        let mut process = command.spawn().map_err(|_| "it could not be started")?;
+        // Linux: ended with the program, even should the program not end it.
+        #[cfg(target_os = "linux")]
+        {
+            let program = std::process::id();
+            // SAFETY: `prctl` and `getppid` are safe to call between fork and exec, and touch no
+            // memory.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+                    use nix::libc;
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The program ended before the helper was to end with it.
+                    if libc::getppid().cast_unsigned() != program {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut process = spawn(command).map_err(|_| "it could not be started")?;
         #[cfg(target_os = "linux")]
         drop(theirs);
         let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
@@ -1043,6 +1078,18 @@ impl Helper {
     fn end(&self, mut running: Running, ended: bool) -> Option<ExitStatus> {
         self.pid.store(0, Relaxed);
         running.finish(ended)
+    }
+
+    /// Ends its helper unless it is reading, which holds the state throughout.
+    fn end_idle(&self) {
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if let Some(running) = state.running.take() {
+            self.end(running, false);
+        }
     }
 }
 
@@ -1199,6 +1246,39 @@ impl Running {
         let _ = self.process.wait();
         None
     }
+}
+
+/// Starts `command`, on Linux from a thread that lives as long as the program: a helper ends
+/// with the thread that started it.
+#[cfg(target_os = "linux")]
+fn spawn(command: Command) -> std::io::Result<Child> {
+    type Ask = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static SPAWNER: OnceLock<Option<mpsc::Sender<Ask>>> = OnceLock::new();
+    let spawner = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Ask>();
+        std::thread::Builder::new()
+            .name("pdf-helper-spawner".into())
+            .spawn(move || {
+                for (mut command, answer) in rx {
+                    let _ = answer.send(command.spawn());
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let unstarted = || std::io::Error::other("no thread to start it from");
+    let (answer, started) = mpsc::channel();
+    spawner
+        .as_ref()
+        .ok_or_else(unstarted)?
+        .send((command, answer))
+        .map_err(|_| unstarted())?;
+    started.recv().map_err(|_| unstarted())?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn(mut command: Command) -> std::io::Result<Child> {
+    command.spawn()
 }
 
 /// The helper's descriptor that each file comes to it on, open, on Linux.
@@ -1384,6 +1464,12 @@ impl TestHelper {
     /// The process of the import helper running now, if one is.
     pub fn pid(&self) -> Option<u32> {
         Some(self.0.batch.pid.load(Relaxed)).filter(|p| *p != 0)
+    }
+
+    /// Ends its helpers that are not reading, as [`end_helpers`] does a program's.
+    pub fn end_idle(&self) {
+        self.0.batch.end_idle();
+        self.0.interactive.end_idle();
     }
 
     /// The process of the interactive helper running now, if one is.
