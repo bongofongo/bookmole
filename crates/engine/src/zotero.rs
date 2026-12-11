@@ -59,7 +59,9 @@ use crate::koreader::MatchCandidate;
 use crate::matching::{Prepared, Query, TitleIndex};
 use crate::providers::{RELATION_SUFFIX, bounded, normalize_language};
 use crate::storage::item_records::RecordWrite;
-use crate::storage::zotero::{UNFINISHED, ZoteroKept, ZoteroSource, ZoteroWritten, new_here};
+use crate::storage::zotero::{
+    UNFINISHED, ZoteroKept, ZoteroSource, ZoteroWritten, name_strength, new_here,
+};
 use crate::storage::{CHILD_TYPES, Chunk, Source, Storage, ZoteroRow};
 
 /// Where Zotero serves its local API.
@@ -1983,7 +1985,16 @@ impl Engine {
         let mut first = Vec::new();
         let mut carried = Vec::with_capacity(writing.len());
         let mut batch = Vec::with_capacity(writing.len());
-        for (key, h, book_id, was) in writing {
+        for (key, mut h, book_id, was) in writing {
+            // A highlight once named in a zotero.org library keeps that name where this Zotero
+            // now gives a weaker one, as when it signs out: other devices know it by that name.
+            if let Some(was) = &was
+                && name_strength(&was.highlight)
+                    > name_strength(h.origin_id.as_deref().unwrap_or_default())
+            {
+                h.identity.clone_from(&was.highlight);
+                h.origin_id = Some(was.highlight.clone());
+            }
             let here = ZoteroWritten {
                 book: book_id,
                 highlight: h.origin_id.clone().unwrap_or_default(),
