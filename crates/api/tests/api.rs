@@ -5605,7 +5605,7 @@ async fn a_file_import_takes_an_ebook_and_refuses_another_file_by_name() {
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(
         err.message.contains("Middlemarch notes.txt is a .txt file")
-            && err.message.contains("MOBI"),
+            && err.message.contains("a Kindle book (.mobi"),
         "{}",
         err.message
     );

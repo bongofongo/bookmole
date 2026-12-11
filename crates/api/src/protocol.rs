@@ -261,8 +261,8 @@ pub enum Request {
     },
     /// A book in Recently deleted that the file matches is brought back with all it had. Taken:
     /// PDF, EPUB (and `kepub`), MOBI, PRC, AZW, AZW3, KFX, DjVu (`djvu`, `djv`), FB2, LIT, CBZ
-    /// and CBR, by extension in any case; any other file is `invalid_input`, its message naming
-    /// the file and what is taken, and nothing is written.
+    /// and CBR, by extension in any case; a `kepub` is read as an EPUB. Any other file, or an
+    /// empty one, is `invalid_input`, its message naming the file, and nothing is written.
     ImportFile {
         path: String,
         /// Create a book even over a near-miss candidate; otherwise an ambiguous file is `Unmatched` and

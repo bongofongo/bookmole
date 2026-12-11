@@ -19,19 +19,68 @@ pub const BOOK_EXTENSIONS: &[&str] = &[
     "cbz", "cbr",
 ];
 
-/// What an import that refuses `path` says: which file it is, and the files it takes.
-pub fn not_a_book_file(path: &Path) -> String {
-    let name = path.file_name().map_or_else(
+/// What a reader calls the files of `ext`, one of [`BOOK_EXTENSIONS`].
+fn kind_of_book_file(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "pdf" => "a PDF",
+        "epub" | "kepub" => "an EPUB",
+        "mobi" | "prc" | "azw" | "azw3" | "kfx" => "a Kindle book",
+        "djvu" | "djv" => "a DjVu",
+        "fb2" => "an FB2",
+        "lit" => "a LIT",
+        "cbz" | "cbr" => "a comic book",
+        _ => return None,
+    })
+}
+
+/// The files an import takes, each kind with its extensions: every one of [`BOOK_EXTENSIONS`].
+fn book_files_taken() -> String {
+    let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
+    for ext in BOOK_EXTENSIONS {
+        let kind = kind_of_book_file(ext).map_or_else(|| format!("a .{ext} file"), str::to_owned);
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, exts)) => exts.push(format!(".{ext}")),
+            None => kinds.push((kind, vec![format!(".{ext}")])),
+        }
+    }
+    let mut said: Vec<String> = kinds
+        .into_iter()
+        .map(|(kind, exts)| format!("{kind} ({})", exts.join(", ")))
+        .collect();
+    let last = said.pop().unwrap_or_default();
+    if said.is_empty() {
+        last
+    } else {
+        format!("{} or {last}", said.join(", "))
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    );
+    )
+}
+
+/// What an import that refuses `path` says: which file it is, and the files it takes.
+pub fn not_a_book_file(path: &Path) -> String {
     let what = match path.extension().and_then(|e| e.to_str()) {
         Some(ext) if !ext.is_empty() => format!("a .{ext} file"),
         _ => "a file with no extension".to_owned(),
     };
     format!(
-        "{name} is {what}, which is not added: an item comes from a PDF, an EPUB, a Kindle book \
-         (MOBI, PRC, AZW, AZW3, KFX), a DjVu, an FB2, a LIT or a comic book (CBZ, CBR)"
+        "{} is {what}, which is not added: an item comes from {}",
+        file_name(path),
+        book_files_taken()
+    )
+}
+
+/// What an import that refuses the empty file at `path` says.
+pub fn empty_book_file(path: &Path) -> String {
+    format!(
+        "{} is empty, so it is not added: a file still being downloaded or copied can be added \
+         once it is whole",
+        file_name(path)
     )
 }
 
@@ -184,6 +233,26 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal names every extension an import takes, each with what a reader calls it, and
+    /// says of a file with none that it has none.
+    #[test]
+    fn a_refusal_lists_every_file_taken() {
+        let said = not_a_book_file(Path::new("/books/Middlemarch notes.txt"));
+        assert!(
+            said.starts_with("Middlemarch notes.txt is a .txt file"),
+            "{said}"
+        );
+        for ext in BOOK_EXTENSIONS {
+            assert!(said.contains(&format!(".{ext}")), "{ext}: {said}");
+            assert!(kind_of_book_file(ext).is_some(), "{ext} has no name");
+        }
+        assert!(said.contains("an EPUB (.epub, .kepub)"), "{said}");
+        assert!(said.contains(" or a comic book (.cbz, .cbr)"), "{said}");
+        assert!(
+            not_a_book_file(Path::new("/books/Middlemarch")).contains("a file with no extension")
+        );
+    }
 
     fn touch(root: &Path, rel: &str) -> PathBuf {
         let p = root.join(rel);

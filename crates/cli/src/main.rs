@@ -66,7 +66,7 @@ enum Cmd {
     Epub { path: PathBuf },
     /// Add a file as an item: a PDF, EPUB, MOBI, PRC, AZW, AZW3, KFX, DjVu, FB2, LIT, CBZ or
     /// CBR. Identified from the DOI, arXiv id or ISBN it names where a provider's record bears
-    /// out its title; a PDF's marks are read too. Other files are refused
+    /// out its title; a PDF's marks are read too. Other files, and empty ones, are refused
     Import {
         path: PathBuf,
         /// Add it as its own item even when it looks like a book you already have

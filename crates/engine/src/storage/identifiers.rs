@@ -412,19 +412,28 @@ impl Storage {
     }
 
     /// At most `limit` books in the library with no kind, the user not having cleared it, that
-    /// have an EPUB file on this device: in the file store, or at a path last seen present.
+    /// have an EPUB file ([`crate::files::EPUB_FORMATS`]) on this device: in the file store, or
+    /// at a path last seen present.
     pub async fn epub_books_without_kind(&self, limit: usize) -> Result<Vec<i64>> {
+        let epub = crate::files::EPUB_FORMATS;
+        let formats = epub.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>();
+        let paths = epub
+            .iter()
+            .map(|f| format!("lower(p.ref) LIKE '%.{f}'"))
+            .collect::<Vec<_>>();
         Ok(sqlx::query_scalar(&format!(
             "SELECT b.id FROM books b
               WHERE b.kind IS NULL AND b.removed_at IS NULL AND NOT {}
                 AND (EXISTS (SELECT 1 FROM book_files f
-                              WHERE f.book_id = b.id AND f.format = 'epub')
+                              WHERE f.book_id = b.id AND f.format IN ({}))
                      OR EXISTS (SELECT 1 FROM copies c JOIN copy_places p ON p.copy_id = c.id
                                  WHERE c.book_id = b.id AND p.kind = 'path'
                                    AND p.missing_since IS NULL
-                                   AND lower(p.ref) LIKE '%.epub'))
+                                   AND ({})))
               ORDER BY b.id LIMIT ?",
-            super::field_provenance::user_owns("b.id", "kind")
+            super::field_provenance::user_owns("b.id", "kind"),
+            formats.join(", "),
+            paths.join(" OR ")
         ))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(self.pool())

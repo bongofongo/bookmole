@@ -1940,7 +1940,8 @@ impl Engine {
     /// a book only when nothing plausibly claims the file; a near miss returns
     /// [`FileOutcome::Unmatched`] with nothing written, overridden by `FileImportOptions { new: true
     /// }`. A file whose extension is not one of [`folders::BOOK_EXTENSIONS`] is refused as
-    /// invalid input, saying which files are taken, with nothing written.
+    /// invalid input, saying which files are taken, and so is an empty file, with nothing
+    /// written.
     #[tracing::instrument(skip(self), fields(path = %path.display(), new = opts.new))]
     pub async fn import_file(
         &self,
@@ -2008,7 +2009,7 @@ impl Engine {
     /// `None`: no readable epub. `Some` of an empty list: the epub has no navigable TOC.
     /// An owned epub that fails to parse is an error.
     pub async fn table_of_contents(&self, book_id: i64) -> Result<Option<TableOfContents>> {
-        let Some(file) = self.readable_file(book_id, "epub").await? else {
+        let Some(file) = self.readable_file(book_id, files::is_epub).await? else {
             return Ok(None);
         };
         let entries = epub::table_of_contents(&file.path)?;
@@ -2021,11 +2022,12 @@ impl Engine {
     /// The one way a book's file is found to be read. When Bookmole is the home of files, the book
     /// store's file comes first; then a file kept in the content store, then the first `path`
     /// place whose file is on disk and whose copy is not `unreadable`, then (when calibre is the
-    /// home) the book store's. A gone file is skipped, never an error.
+    /// home) the book store's, each of a format `format` takes. A gone file is skipped, never an
+    /// error.
     pub(crate) async fn readable_file(
         &self,
         book_id: i64,
-        format: &str,
+        format: fn(&str) -> bool,
     ) -> Result<Option<ReadableFile>> {
         let home = self.storage.file_home().await?.home;
         if home == FileHome::Bookmole
@@ -2042,10 +2044,14 @@ impl Engine {
         Ok(None)
     }
 
-    async fn store_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
+    async fn store_readable(
+        &self,
+        book_id: i64,
+        format: fn(&str) -> bool,
+    ) -> Result<Option<ReadableFile>> {
         let location = self.store_location().await?;
         for file in self.storage.store_files_for_book(book_id).await? {
-            if file.format != format
+            if !format(&file.format)
                 || book_store::presence(&location.root, location.state, &file) != Presence::Present
             {
                 continue;
@@ -2064,13 +2070,17 @@ impl Engine {
         Ok(None)
     }
 
-    async fn other_readable(&self, book_id: i64, format: &str) -> Result<Option<ReadableFile>> {
+    async fn other_readable(
+        &self,
+        book_id: i64,
+        format: fn(&str) -> bool,
+    ) -> Result<Option<ReadableFile>> {
         if let Some(file) = self
             .storage
             .book_files(book_id)
             .await?
             .into_iter()
-            .find(|f| f.format == format)
+            .find(|f| format(&f.format))
         {
             return Ok(Some(ReadableFile {
                 path: self.file_path(&file),
@@ -2083,7 +2093,7 @@ impl Engine {
             }
             for place in copy.places.iter().filter(|p| p.kind == PlaceKind::Path) {
                 let path = PathBuf::from(&place.reference);
-                if files::format_of(&path) != format {
+                if !format(&files::format_of(&path)) {
                     continue;
                 }
                 if !path.is_file() {
