@@ -591,6 +591,22 @@ fn unhurried() -> Limits {
     }
 }
 
+/// Asserts that a helper read the file `name` as this process did, where this process read it.
+/// This process holds a loaded document to `preview::MAX_HELD_BYTES`, far less than a helper's
+/// heap cap, so it may refuse as too large a file a helper reads; never the other way round.
+fn agree<T: std::fmt::Debug>(name: &str, helper: &T, here: &T) {
+    let (helper, here) = (format!("{helper:?}"), format!("{here:?}"));
+    let too_large = |said: &str| said.contains("too large to read");
+    if too_large(&here) {
+        return;
+    }
+    assert!(
+        !too_large(&helper),
+        "{name}: the helper refused as too large what this process read: {helper}"
+    );
+    assert_eq!(helper, here, "{name}");
+}
+
 #[test]
 fn real_pdfs_read_the_same_in_a_helper() {
     let mut files: Vec<PathBuf> = real_pdf_dirs()
@@ -614,22 +630,14 @@ fn real_pdfs_read_the_same_in_a_helper() {
         let ((evidence, route), took, peak) =
             watched(&helper, || helper.evidence(p, &Operation::batch()));
         assert_eq!(route, Route::Helper, "{name}");
-        assert_eq!(evidence, here.evidence(p, &Operation::batch()).0, "{name}");
+        agree(&name, &evidence, &here.evidence(p, &Operation::batch()).0);
         let ((marks, route), marks_took, marks_peak) =
             watched(&helper, || helper.marks(p, &Operation::batch()));
         assert_eq!(route, Route::Helper, "{name}");
-        assert_eq!(
-            format!("{marks:?}"),
-            format!("{:?}", here.marks(p, &Operation::batch()).0),
-            "{name}"
-        );
+        agree(&name, &marks, &here.marks(p, &Operation::batch()).0);
         let (info, route) = helper.info(p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{name}");
-        assert_eq!(
-            format!("{info:?}"),
-            format!("{:?}", here.info(p, &Operation::batch()).0),
-            "{name}"
-        );
+        agree(&name, &info, &here.info(p, &Operation::batch()).0);
         println!(
             "{name}: evidence {took:?}, marks {marks_took:?}; the helper held at most {} MiB \
              resident, {} MiB of address space",

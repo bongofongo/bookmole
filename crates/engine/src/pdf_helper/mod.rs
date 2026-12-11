@@ -53,7 +53,8 @@
 //! - the file's size ([`FILE_LIMIT`]), which lopdf reads whole into memory;
 //! - what the loaded document holds, its streams' bytes and its objects' near enough
 //!   ([`crate::preview::MAX_HELD_BYTES`]), past which it is refused as too large: a file can name
-//!   one stream as many objects, each a copy;
+//!   one stream as many objects, each a copy. A large PDF, a 38 MB textbook among them, is
+//!   refused there as too large to read, where a helper, held to its heap cap instead, reads it;
 //! - what one stream inflates to while loading (64 MiB), and what a reading inflates of a
 //!   document's page contents and fonts across all its pages (192 MiB);
 //! - a walk of the page tree that trusts no page count a file states and follows no chain of
