@@ -1637,13 +1637,21 @@ impl Engine {
     /// the annotations of works placed before are written. What is done is committed a chunk at a
     /// time, each item kept done with in the chunk that did it.
     async fn settle_zotero(&self, r: &mut Reading) -> Result<()> {
+        // Before the chunk takes the write lock: one look per annotation held it for seconds.
+        let annotations: Vec<&String> = r
+            .todo
+            .iter()
+            .filter(|(_, t)| t.item_type == "annotation")
+            .map(|(k, _)| k)
+            .collect();
+        let in_trash = self.storage.zotero_trashed(LIBRARY, &annotations).await?;
         let mut c = Chunked {
             chunk: self.storage.chunk().await?,
             units: 0,
             done: Vec::new(),
             paused: Instant::now(),
         };
-        let settled = self.settle_in(&mut c, r).await;
+        let settled = self.settle_in(&mut c, r, &in_trash).await;
         let kept = async {
             // What was done before a failure is kept, as a read cut short keeps it, but not the
             // unit it stopped in.
@@ -1657,7 +1665,12 @@ impl Engine {
         settled.and(kept)
     }
 
-    async fn settle_in(&self, c: &mut Chunked, r: &mut Reading) -> Result<()> {
+    async fn settle_in(
+        &self,
+        c: &mut Chunked,
+        r: &mut Reading,
+        trashed: &BTreeSet<String>,
+    ) -> Result<()> {
         let todo = std::mem::take(&mut r.todo);
         let mut brought: BTreeSet<String> = BTreeSet::new();
         let (mut annotations, mut works, mut others) = (Vec::new(), Vec::new(), Vec::new());
@@ -1676,11 +1689,7 @@ impl Engine {
         let mut kept_annotations = Vec::new();
         let mut in_trash = Vec::new();
         for (key, version) in annotations {
-            let trashed = match c.st().zotero_item(LIBRARY, &key).await? {
-                Some(a) => trashed(&serde_json::from_str(&a.data)?),
-                None => false,
-            };
-            if trashed {
+            if trashed.contains(&key) {
                 in_trash.push((key, version));
             } else {
                 kept_annotations.push((key, version));

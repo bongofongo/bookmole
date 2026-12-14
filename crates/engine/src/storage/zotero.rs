@@ -443,6 +443,27 @@ impl Storage {
         Ok(())
     }
 
+    /// Which of the kept items `keys` Zotero has in its trash, in one look.
+    pub(crate) async fn zotero_trashed(
+        &self,
+        library: &str,
+        keys: &[&String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        if keys.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let found: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT z.key FROM zotero_items z
+              WHERE z.library = ?1 AND z.key IN (SELECT value FROM json_each(?2))
+                AND {TRASHED_SQL}"
+        ))
+        .bind(library)
+        .bind(serde_json::to_string(keys)?)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(found.into_iter().collect())
+    }
+
     /// Whether anything of `library` is kept.
     pub(crate) async fn zotero_has_items(&self, library: &str) -> Result<bool> {
         Ok(
