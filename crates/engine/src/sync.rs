@@ -389,6 +389,23 @@ pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Opt
 /// The book here that holds the book known in sync as `gid` (in hex), or a book it was folded
 /// into; `None` where the library does not sync or no row holds it.
 pub(crate) async fn book_of_gid(conn: &mut SqliteConnection, gid: &str) -> Result<Option<i64>> {
+    row_of_gid(conn, "books", gid).await
+}
+
+/// The highlight here that holds the highlight known in sync as `gid` (in hex), or one it was
+/// folded into; `None` where the library does not sync or no row holds it.
+pub(crate) async fn highlight_of_gid(
+    conn: &mut SqliteConnection,
+    gid: &str,
+) -> Result<Option<i64>> {
+    row_of_gid(conn, "highlights", gid).await
+}
+
+async fn row_of_gid(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    gid: &str,
+) -> Result<Option<i64>> {
     let Some(gid) = fongo_sync_sqlite::core::Gid::from_hex(gid) else {
         return Ok(None);
     };
@@ -396,7 +413,7 @@ pub(crate) async fn book_of_gid(conn: &mut SqliteConnection, gid: &str) -> Resul
         return Ok(None);
     }
     let key = replica()?
-        .key_for_gid(conn, "books", gid)
+        .key_for_gid(conn, collection, gid)
         .await
         .map_err(kernel)?;
     Ok(key.as_deref().and_then(|k| {
