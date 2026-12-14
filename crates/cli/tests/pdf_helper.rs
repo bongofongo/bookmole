@@ -2,13 +2,16 @@
 //! its memory or time end the helper and are refused, the program goes on, and every other file
 //! reads as it does in-process. Memory is measured from outside, in `/proc`.
 
+/// What a reader is told of a file whose reading ran out of memory.
+const TOO_LARGE: &str = "too large to read on this device";
+
 mod sandbox;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bookmole::pdf_helper::{
-    EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, FILE_LIMIT_HERE, Limits, Route, Stop, TestHelper,
+    EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, HEAP_CEILING, Limits, Route, Stop, TestHelper,
 };
 use bookmole::preview::SyntheticPage;
 
@@ -339,32 +342,71 @@ fn every_pdf_reads_the_same_in_a_helper_as_in_this_process() {
     }
 }
 
+/// `path` quoted for `sh`.
+#[cfg(unix)]
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+#[cfg(unix)]
 #[test]
-fn a_pdf_too_large_to_read_here_is_read_in_a_helper() {
+fn a_helper_starts_with_none_of_the_programs_environment_in_the_temporary_folder() {
+    const SENTINEL: &str = "BOOKMOLE_SENTINEL_THE_HELPER_MUST_NOT_SEE";
     let root = tempfile::tempdir().unwrap();
-    // A paper whose file holds an image larger than the cap where no helper bounds the reading.
-    let image = vec![0; usize::try_from(FILE_LIMIT_HERE).unwrap()];
-    let large = one_page(
-        "4 0 R",
-        vec![
-            (4, stream("", TEXT)),
-            (6, b"<< /Title (Middlemarch) >>".to_vec()),
-            (30, stream("/Type /XObject /Subtype /Image", &image)),
-        ],
+    let seen = root.path().join("seen");
+    // The helper as started writes down what it was given, then becomes the program, which as
+    // a helper opens no library; the sandbox's folders are named all the same.
+    let script = format!(
+        "{{ env; echo \"cwd=$(pwd -P)\"; }} > {seen}; \
+         HOME={home} BOOKMOLE_DATA_DIR={data} exec {bin} \"$@\"",
+        seen = quoted(&seen),
+        home = quoted(&root.path().join("home")),
+        data = quoted(&root.path().join("data")),
+        bin = quoted(Path::new(sandbox::BIN)),
     );
-    let large =
-        String::from_utf8_lossy(&large).replace("/Root 1 0 R >>", "/Root 1 0 R /Info 6 0 R >>");
-    let p = write(root.path(), "large.pdf", large.as_bytes());
+    let helper = TestHelper::new(
+        move || {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", &script, "sh"])
+                .env(SENTINEL, "set by the program");
+            sh
+        },
+        Limits::default(),
+    );
+    let (read, route) = helper.info(&plain(root.path()));
+    assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap().title.as_deref(), Some("Middlemarch"));
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    for name in [SENTINEL, "HOME", "BOOKMOLE_DATA_DIR"] {
+        let set = format!("{name}=");
+        assert!(!seen.lines().any(|l| l.starts_with(&set)), "{seen}");
+    }
+    let cwd = seen.lines().find_map(|l| l.strip_prefix("cwd=")).unwrap();
+    // The folder itself, which the helper works in; nothing is written to it.
+    #[allow(clippy::disallowed_methods)]
+    let temp = std::env::temp_dir();
+    assert_eq!(Path::new(cwd), temp.canonicalize().unwrap(), "{seen}");
+}
+
+#[test]
+fn a_pdf_named_relative_to_the_program_is_read_by_its_helper() {
+    // Relative to this package's folder, where tests run; from the helper's folder it is nothing.
+    let relative = Path::new(
+        "../../corpus/generated/calibre/library/Jonathan Swift/A Modest Proposal (15)/\
+         A Modest Proposal - Jonathan Swift.pdf",
+    );
+    assert!(relative.is_file(), "{}", relative.display());
+    let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), Limits::default());
-    let (read, route) = helper.evidence(&p);
+    let here = TestHelper::in_process();
+    let (read, route) = helper.info(relative);
     assert_eq!(route, Route::Helper);
-    assert!(read.unwrap().titles.contains(&"Middlemarch".to_string()));
-    let (read, route) = helper.marks(&p);
+    assert_eq!(format!("{read:?}"), format!("{:?}", here.info(relative).0));
+    assert!(read.unwrap().title.is_some());
+    let (read, route) = helper.evidence(relative);
     assert_eq!(route, Route::Helper);
-    assert_eq!(read.unwrap().annotations.len(), 1);
-    let (read, route) = TestHelper::in_process().evidence(&p);
-    assert_eq!(route, Route::Here);
-    assert_eq!(read.unwrap_err().detail, "too large to read");
+    assert_eq!(read, here.evidence(relative).0);
+    assert!(read.is_ok());
 }
 
 #[cfg(target_os = "linux")]
@@ -384,7 +426,7 @@ fn a_pdf_past_the_heap_cap_ends_the_helper_alone_and_the_next_is_read() {
     let before = this_process();
     let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb));
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)), "{took:?}");
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
+    assert_eq!(read.unwrap_err().detail, TOO_LARGE);
     assert!(peak.resident > 0, "the helper was never seen");
     assert!(
         peak.resident < cap + 128 * MIB,
@@ -421,7 +463,7 @@ fn a_pdf_past_the_address_space_ends_the_helper() {
         Route::Refused(Stop::Exited(EXIT_SYSTEM_MEMORY)),
         "{took:?}"
     );
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
+    assert_eq!(read.unwrap_err().detail, TOO_LARGE);
     assert!(
         peak.address_space <= space,
         "the helper's address space reached {} MiB",
@@ -433,16 +475,20 @@ fn a_pdf_past_the_address_space_ends_the_helper() {
 fn the_default_limits_refuse_a_file_that_asks_for_more_memory_than_they_allow() {
     let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), Limits::default());
-    let wide = write(root.path(), "wide.pdf", &wide_rows(4_000_000_000));
+    // Past the heap any machine gives a helper.
+    let wide = write(root.path(), "wide.pdf", &wide_rows(2 * HEAP_CEILING));
     let started = Instant::now();
     let (read, route) = helper.evidence(&wide);
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
+    assert_eq!(read.unwrap_err().detail, TOO_LARGE);
     assert!(started.elapsed() < Duration::from_secs(20));
-    // The program's metadata of it does not decode its pages, so it still reads.
+    // Its other reads are refused at once, though its metadata alone would read.
+    let started = Instant::now();
     let (read, route) = helper.info(&wide);
-    assert_eq!(route, Route::Helper);
-    assert_eq!(read.unwrap().page_count, Some(1));
+    assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
+    assert!(read.is_err());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(helper.pid(), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -489,13 +535,12 @@ fn a_slow_pdf_is_ended_by_each_clock_on_its_own() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn a_pdf_that_runs_a_reading_out_of_stack_ends_only_the_helper() {
-    const SIGABRT: i32 = 6;
+fn a_page_whose_parents_go_deeper_than_a_page_tree_reads_without_its_fonts() {
     let root = tempfile::tempdir().unwrap();
+    // lopdf gathers a page's fonts up its parents by recursion: read as it is, this chain
+    // overflows the stack.
     let deep = write(root.path(), "deep.pdf", &deep_parents(200_000));
-    // The memory limits a helper has, with time enough for an unoptimised build to run out.
     let limits = Limits {
         cpu_seconds: None,
         helper_deadline: None,
@@ -504,10 +549,12 @@ fn a_pdf_that_runs_a_reading_out_of_stack_ends_only_the_helper() {
     };
     let helper = helper(root.path(), limits);
     let (read, route) = helper.marks(&deep);
-    assert_eq!(route, Route::Refused(Stop::Signal(SIGABRT)));
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
-    let (_, route) = helper.marks(&plain(root.path()));
     assert_eq!(route, Route::Helper);
+    let read = read.unwrap();
+    assert_eq!(read.annotations.len(), 1);
+    let (here, route) = TestHelper::in_process().marks(&deep);
+    assert_eq!(route, Route::Here);
+    assert_eq!(here.unwrap(), read);
 }
 
 /// Where real PDFs are, which are never committed: the engine's gitignored
@@ -560,28 +607,16 @@ fn real_pdfs_read_the_same_in_a_helper() {
     let here = TestHelper::in_process();
     for p in &files {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let too_large_here = std::fs::metadata(p).unwrap().len() > FILE_LIMIT_HERE;
         let ((evidence, route), took, peak) = watched(&helper, || helper.evidence(p));
         assert_eq!(route, Route::Helper, "{name}");
-        let (evidence_here, _) = here.evidence(p);
-        if too_large_here {
-            assert_eq!(
-                evidence_here.unwrap_err().detail,
-                "too large to read",
-                "{name}"
-            );
-        } else {
-            assert_eq!(evidence, evidence_here, "{name}");
-        }
+        assert_eq!(evidence, here.evidence(p).0, "{name}");
         let ((marks, route), marks_took, marks_peak) = watched(&helper, || helper.marks(p));
         assert_eq!(route, Route::Helper, "{name}");
-        if !too_large_here {
-            assert_eq!(
-                format!("{marks:?}"),
-                format!("{:?}", here.marks(p).0),
-                "{name}"
-            );
-        }
+        assert_eq!(
+            format!("{marks:?}"),
+            format!("{:?}", here.marks(p).0),
+            "{name}"
+        );
         let (info, route) = helper.info(p);
         assert_eq!(route, Route::Helper, "{name}");
         assert_eq!(
@@ -591,9 +626,7 @@ fn real_pdfs_read_the_same_in_a_helper() {
         );
         let (refusal, route) = helper.refusal(p);
         assert_eq!(route, Route::Helper, "{name}");
-        if !too_large_here {
-            assert_eq!(refusal, here.refusal(p).0, "{name}");
-        }
+        assert_eq!(refusal, here.refusal(p).0, "{name}");
         println!(
             "{name}: evidence {took:?}, marks {marks_took:?}; the helper held at most {} MiB \
              resident, {} MiB of address space",
@@ -604,8 +637,8 @@ fn real_pdfs_read_the_same_in_a_helper() {
 }
 
 #[test]
-fn real_books_too_large_to_read_here_are_read_whole_in_a_helper() {
-    // Public books at or past what a reading with no helper is allowed: two by size, one by memory.
+fn real_books_are_read_whole_in_a_helper() {
+    // Public books; the last took the most memory to read of 115 real PDFs measured.
     let books = [
         ("d2l-en.pdf", Some("Dive into Deep Learning"), 3251),
         ("RLbook2020.pdf", None, 548),
@@ -613,7 +646,6 @@ fn real_books_too_large_to_read_here_are_read_whole_in_a_helper() {
     ];
     let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), unhurried());
-    let here = TestHelper::in_process();
     for (name, title, pages) in books {
         let Some(p) = real_pdf_dirs()
             .into_iter()
@@ -639,15 +671,11 @@ fn real_books_too_large_to_read_here_are_read_whole_in_a_helper() {
         }
         let (refusal, route) = helper.refusal(&p);
         assert_eq!((refusal, route), (None, Route::Helper), "{name}");
-        if std::fs::metadata(&p).unwrap().len() > FILE_LIMIT_HERE {
-            let (read, _) = here.evidence(&p);
-            assert_eq!(read.unwrap_err().detail, "too large to read", "{name}");
-        }
     }
 }
 
-/// A page, then a branch of the page tree that states `count` pages and holds one: lopdf makes
-/// room for every page stated before it reads past the first.
+/// A page, then a branch of the page tree that states `count` pages and holds one: lopdf's
+/// `get_pages` makes room for every page stated before it reads past the first.
 fn stated_pages(count: u64) -> Vec<u8> {
     let page = |n: usize, parent: usize| {
         (
@@ -679,19 +707,17 @@ fn stated_pages(count: u64) -> Vec<u8> {
 }
 
 #[test]
-fn a_pdf_stating_a_trillion_pages_is_refused_by_its_helper() {
+fn a_pdf_stating_a_trillion_pages_reads_the_pages_it_holds() {
     let root = tempfile::tempdir().unwrap();
-    // Read in this process, the room asked for aborts it.
     let p = write(root.path(), "pages.pdf", &stated_pages(1_000_000_000_000));
     let helper = helper(root.path(), Limits::default());
+    let here = TestHelper::in_process();
     let (read, route) = helper.evidence(&p);
-    assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
-    let (read, route) = helper.marks(&p);
-    assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
-    assert_eq!(read.unwrap_err().detail, "too complex to read");
-    let (_, route) = helper.evidence(&plain(root.path()));
     assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap(), here.evidence(&p).0.unwrap());
+    let (read, route) = helper.marks(&p);
+    assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap(), here.marks(&p).0.unwrap());
 }
 
 /// `bookmole import` of `file` in a library with every provider off, watching the program and
@@ -729,12 +755,12 @@ fn import(root: &Path, file: &str) -> (std::process::Output, u64) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn importing_a_pdf_too_complex_to_read_adds_it_titled_from_its_name() {
+fn importing_a_pdf_too_large_to_read_adds_it_titled_from_its_name_and_says_why() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("papers");
     std::fs::create_dir_all(&dir).unwrap();
-    // Read in-process, this file takes the program past a gigabyte.
-    write(&dir, "Middlemarch notes.pdf", &wide_rows(1_200_000_000));
+    // Past the heap any machine gives a helper.
+    write(&dir, "Middlemarch notes.pdf", &wide_rows(2 * HEAP_CEILING));
     let (out, held) = import(root.path(), "papers/Middlemarch notes.pdf");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -744,12 +770,16 @@ fn importing_a_pdf_too_complex_to_read_adds_it_titled_from_its_name() {
     );
     assert!(stdout.contains("added #"), "{stdout}");
     assert!(stdout.contains("Middlemarch notes"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("its text was not read: {TOO_LARGE}")),
+        "{stdout}"
+    );
     assert!(held < 512 * MIB, "the program held {} MiB", held / MIB);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn importing_a_pdf_that_would_abort_the_program_adds_it() {
+fn importing_a_pdf_stating_a_trillion_pages_adds_it() {
     let root = tempfile::tempdir().unwrap();
     write(root.path(), "Pages.pdf", &stated_pages(1_000_000_000_000));
     let (out, _) = import(root.path(), "Pages.pdf");
@@ -764,7 +794,7 @@ fn importing_a_pdf_that_would_abort_the_program_adds_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn importing_a_pdf_that_would_run_the_program_out_of_stack_does_not_end_it() {
+fn importing_a_pdf_whose_parents_go_deeper_than_a_page_tree_adds_it() {
     let root = tempfile::tempdir().unwrap();
     write(root.path(), "Deep.pdf", &deep_parents(200_000));
     let (out, _) = import(root.path(), "Deep.pdf");

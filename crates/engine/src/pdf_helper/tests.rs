@@ -1,5 +1,7 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,9 +22,34 @@ fn quick() -> Limits {
 }
 
 fn pdf(dir: &Path) -> PathBuf {
-    let path = dir.join("middlemarch.pdf");
+    pdf_named(dir, "middlemarch.pdf")
+}
+
+fn pdf_named(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
     std::fs::write(&path, crate::pdf::synthetic_pdf(3, Some(b"Middlemarch"))).unwrap();
     path
+}
+
+/// An answer of evidence to the request whose id is in `$id`.
+const EVIDENCE: &str = r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["Middlemarch"]}}}}\n' "$id""#;
+
+/// `program`, and how many times it was started.
+fn counted(
+    program: impl Fn() -> Command + Send + Sync + 'static,
+) -> (
+    impl Fn() -> Command + Send + Sync + 'static,
+    Arc<AtomicUsize>,
+) {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&starts);
+    (
+        move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            program()
+        },
+        starts,
+    )
 }
 
 #[test]
@@ -186,19 +213,28 @@ fn a_helper_that_hangs_on_a_file_is_killed_and_the_file_refused() {
 fn a_helper_that_dies_on_a_file_refuses_it_with_how_it_died() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
-    for (then, stop) in [
-        ("kill -TERM $$", Stop::Signal(15)),
-        ("exit 70", Stop::Exited(EXIT_HEAP)),
-        ("exit 0", Stop::Exited(0)),
+    for (then, stop, said) in [
+        ("kill -TERM $$", Stop::Signal(15), "too complex to read"),
+        (
+            "exit 70",
+            Stop::Exited(EXIT_HEAP),
+            "too large to read on this device",
+        ),
+        (
+            "exit 71",
+            Stop::Exited(EXIT_SYSTEM_MEMORY),
+            "too large to read on this device",
+        ),
+        ("exit 0", Stop::Exited(0), "too complex to read"),
     ] {
         let helper = TestHelper::new(fake(then), quick());
         let (read, route) = helper.marks(&p);
         assert_eq!(route, Route::Refused(stop), "{then}");
-        assert_eq!(read.unwrap_err().detail, "too complex to read", "{then}");
+        assert_eq!(read.unwrap_err().detail, said, "{then}");
         let (read, route) = helper.info(&p);
         assert_eq!(route, Route::Refused(stop), "{then}");
         let e = read.unwrap_err().to_string();
-        assert!(e.ends_with("middlemarch.pdf: too complex to read"), "{e}");
+        assert!(e.ends_with(&format!("middlemarch.pdf: {said}")), "{e}");
     }
 }
 
@@ -244,9 +280,8 @@ fn after_a_refusal_the_next_file_is_read_by_a_new_helper() {
     let p = pdf(dir.path());
     let starts = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&starts);
-    let answering = fake(
-        r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["Middlemarch"]}}}}\n' "$id""#,
-    );
+    let next = pdf_named(dir.path(), "next.pdf");
+    let answering = fake(EVIDENCE);
     let dying = fake("kill -KILL $$");
     let helper = TestHelper::new(
         move || {
@@ -259,7 +294,7 @@ fn after_a_refusal_the_next_file_is_read_by_a_new_helper() {
     let (_, route) = helper.evidence(&p);
     assert_eq!(route, Route::Refused(Stop::Signal(9)));
     for _ in 0..3 {
-        let (read, route) = helper.evidence(&p);
+        let (read, route) = helper.evidence(&next);
         assert_eq!(route, Route::Helper);
         assert_eq!(read.unwrap().titles, ["Middlemarch"]);
     }
@@ -301,10 +336,9 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 
 #[cfg(unix)]
 #[test]
-fn a_helper_that_does_not_answer_as_one_leaves_the_file_read_here_and_says_so() {
+fn a_helper_that_does_not_start_leaves_the_file_unread_and_the_next_read_tries_again() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
-    let here = crate::pdf::evidence_here(&p).unwrap();
     let missing = dir.path().join("no-such-program");
     type Program = Box<dyn Fn() -> Command + Send + Sync>;
     let cases: Vec<(&str, Program)> = vec![
@@ -324,25 +358,178 @@ fn a_helper_that_does_not_answer_as_one_leaves_the_file_read_here_and_says_so() 
         ),
     ];
     for (name, command) in cases {
+        let (command, starts) = counted(command);
         let helper = TestHelper::new(command, quick());
         let started = Instant::now();
         let ((read, route), lines) = logged(|| helper.evidence(&p));
-        assert_eq!(route, Route::Here, "{name}");
-        assert_eq!(read.unwrap(), here, "{name}");
+        assert_eq!(route, Route::Unread, "{name}");
+        assert_eq!(
+            read.unwrap_err().detail,
+            "not read: the PDF reader did not start",
+            "{name}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5), "{name}");
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("PDFs are read in this process")),
+            lines.iter().any(|l| l.contains("a PDF is not read")),
             "{name}: {lines:?}"
         );
-        // Not tried again at once: the next file does not wait on a helper.
-        let started = Instant::now();
-        let (_, route) = helper.evidence(&p);
-        assert_eq!(route, Route::Here, "{name}");
-        assert!(started.elapsed() < Duration::from_millis(500), "{name}");
+        // Never read here instead, and the next read starts a helper again.
+        let before = starts.load(Ordering::SeqCst);
+        let (read, route) = helper.marks(&p);
+        assert_eq!(route, Route::Unread, "{name}");
+        assert!(read.is_err(), "{name}");
+        assert!(starts.load(Ordering::SeqCst) > before, "{name}");
         assert_eq!(helper.pid(), None, "{name}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_a_helper_stopped_on_is_refused_at_once_until_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let (command, starts) = counted(fake("exit 70"));
+    let helper = TestHelper::new(command, quick());
+    let refused = Route::Refused(Stop::Exited(EXIT_HEAP));
+    assert_eq!(helper.evidence(&p).1, refused);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    // The import's other reads of it, and a reader's, start no helper.
+    let (read, route) = helper.marks(&p);
+    assert_eq!(route, refused);
+    assert_eq!(read.unwrap_err().detail, "too large to read on this device");
+    assert_eq!(helper.info(&p).1, refused);
+    assert_eq!(helper.refusal(&p).1, refused);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    // Another file is read anew, and so is this one once it changes.
+    assert_eq!(
+        helper.evidence(&pdf_named(dir.path(), "other.pdf")).1,
+        refused
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&p)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    assert_eq!(helper.evidence(&p).1, refused);
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_helpers_heap_is_a_quarter_of_the_machines_memory_within_bounds() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(heap_limit_for(None), HEAP_FLOOR);
+    assert_eq!(heap_limit_for(Some(2 * GIB)), HEAP_FLOOR);
+    assert_eq!(heap_limit_for(Some(8 * GIB)), 2 * GIB);
+    assert_eq!(heap_limit_for(Some(10 * GIB)), 10 * GIB / 4);
+    assert_eq!(heap_limit_for(Some(64 * GIB)), HEAP_CEILING);
+    assert_eq!(heap_limit(), heap_limit_for(alloc::physical_memory()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(alloc::physical_memory().is_some_and(|m| m > GIB / 4));
+    let limits = Limits::default();
+    assert_eq!(limits.heap_bytes, Some(heap_limit()));
+    assert_eq!(limits.address_space_bytes, Some(heap_limit() / 2 * 3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_is_sent_the_limits_of_this_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let seen = dir.path().join("setup");
+    let helper = TestHelper::new(
+        sh(format!(
+            "printf '%s\\n' '{}'; read setup; printf '%s' \"$setup\" > '{}'; printf 'ready\\n'; \
+             while read request; do \
+               id=$(printf '%s' \"$request\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/'); \
+               printf 'ack %s\\n' \"$id\"; {EVIDENCE}; \
+             done",
+            handshake(),
+            seen.display()
+        )),
+        Limits::default(),
+    );
+    assert_eq!(helper.evidence(&p).1, Route::Helper);
+    let setup: Setup = serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
+    assert_eq!(setup, Limits::default().setup());
+    assert_eq!(setup.heap_bytes, Some(heap_limit()));
+    assert_eq!(setup.address_space_bytes, Some(heap_limit() / 2 * 3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_that_writes_while_it_has_no_request_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (command, starts) = counted(fake(&format!("{EVIDENCE}; printf 'unasked\\n'")));
+    let helper = TestHelper::new(command, quick());
+    for (n, name) in ["one.pdf", "two.pdf", "three.pdf"].into_iter().enumerate() {
+        let (read, route) = helper.evidence(&pdf_named(dir.path(), name));
+        assert_eq!(route, Route::Helper, "{name}");
+        assert_eq!(read.unwrap().titles, ["Middlemarch"], "{name}");
+        assert_eq!(starts.load(Ordering::SeqCst), n + 1, "{name}");
+    }
+}
+
+#[test]
+fn an_answer_is_counted_in_values_before_it_is_parsed() {
+    assert_eq!(values(br#"{"a":[1,2,3],"b":"x,[{"}"#), 5);
+    assert_eq!(values(br#"["\",[",""]"#), 2);
+    assert_eq!(values(b"7"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_of_too_many_values_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let few = Limits {
+        max_answer_values: 10,
+        ..quick()
+    };
+    let helper = TestHelper::new(
+        fake(
+            r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["","","","","","","","","","","",""]}}}}\n' "$id""#,
+        ),
+        few,
+    );
+    let (read, route) = helper.evidence(&p);
+    assert_eq!(route, Route::Refused(Stop::TooLong));
+    assert_eq!(read.unwrap_err().detail, "too complex to read");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_a_reader_waits_on_is_not_held_up_by_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = pdf_named(dir.path(), "book.pdf");
+    let other = pdf_named(dir.path(), "other.pdf");
+    let slow_imports = Limits {
+        file_timeout: Duration::from_secs(20),
+        ..quick()
+    };
+    let helper = TestHelper::new(
+        fake(&format!(
+            "case \"$request\" in \
+               *'\"read\":\"refusal\"'*) printf '{{\"id\":%s,\"body\":{{\"Refusal\":null}}}}\\n' \"$id\";; \
+               *) sleep 4; {EVIDENCE};; \
+             esac"
+        )),
+        slow_imports,
+    );
+    std::thread::scope(|s| {
+        let import = s.spawn(|| helper.evidence(&book));
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = Instant::now();
+        let (refusal, route) = helper.refusal(&other);
+        assert_eq!((refusal, route), (None, Route::Helper));
+        assert!(
+            asked.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(import.join().unwrap().1, Route::Helper);
+    });
 }
 
 #[test]
@@ -366,8 +553,18 @@ fn a_program_that_never_asked_reads_here_and_says_so_once() {
 }
 
 #[test]
-fn a_reading_here_is_held_to_the_strict_caps() {
-    // Only a helper, bounded by its own limits, has the loose ones.
-    assert_eq!(file_limit(), FILE_LIMIT_HERE);
-    assert_eq!(reckoned_limit(), RECKONED_LIMIT_HERE);
+fn a_reading_here_refuses_a_file_past_the_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(FILE_LIMIT + 1)
+        .unwrap();
+    let helper = TestHelper::in_process();
+    let (read, route) = helper.evidence(&p);
+    assert_eq!(route, Route::Here);
+    assert_eq!(read.unwrap_err().detail, "too large to read");
+    assert!(helper.refusal(&p).0.is_some());
 }

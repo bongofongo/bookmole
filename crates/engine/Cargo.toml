@@ -119,8 +119,9 @@ keyring-core = "1"
 # install stamped `198.51.100.2` into a Kindle that lives on `192.0.2.0/24`. Only
 # the list of interfaces can tell a tunnel from a network. `nix` is MIT, was
 # already resolved in `Cargo.lock` at this version (as was `memoffset`, which
-# the `net` feature pulls in), and its `getifaddrs` is a safe wrapper. The engine's one
-# `unsafe` is the PDF helper's counting allocator (`src/pdf_helper/alloc.rs`).
+# the `net` feature pulls in), and its `getifaddrs` is a safe wrapper. The engine's only
+# `unsafe` is in `src/pdf_helper/alloc.rs`: the PDF helper's counting allocator, and its
+# question of how much memory the machine has.
 [target.'cfg(unix)'.dependencies]
 # `fs` and `dir`: the book store creates, renames and deletes through handles on folders held
 # open (`openat`, `renameat`, `unlinkat`), so a folder swapped for a link cannot redirect them.

@@ -198,6 +198,9 @@ pub(crate) fn refusal_here(path: &Path) -> Option<Diagnostic> {
     load_untrusted(path).err()
 }
 
+/// What a file larger than [`crate::pdf_helper::FILE_LIMIT`] is refused as.
+pub(crate) const FILE_TOO_LARGE: &str = "too large to read";
+
 /// Loads a PDF from bytes nobody vouches for, within this module's size caps. `Err` is a typed
 /// [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
 pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagnostic> {
@@ -243,13 +246,13 @@ fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
     if !meta.is_file() {
         return Err(unreadable(ErrorClass::Io, "not a file".into()));
     }
-    if meta.len() > crate::pdf_helper::file_limit() {
-        return Err(unreadable(ErrorClass::Other, "too large to read".into()));
+    if meta.len() > crate::pdf_helper::FILE_LIMIT {
+        return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
     }
     let bytes = std::fs::read(path)
         .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if bytes.len() as u64 > crate::pdf_helper::file_limit() {
-        return Err(unreadable(ErrorClass::Other, "too large to read".into()));
+    if bytes.len() as u64 > crate::pdf_helper::FILE_LIMIT {
+        return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
     }
     // A panic inside the measure becomes a diagnostic.
     match crate::crash::catch(|| crate::pdf_measure::measure(&bytes, MAX_STREAM_BYTES)) {

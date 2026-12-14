@@ -5015,6 +5015,66 @@ impl bookmole::providers::MetadataProvider for ByDoi {
     }
 }
 
+/// A PDF whose text is not read is still identified and imported, and why crosses the seam.
+#[tokio::test]
+async fn why_a_pdf_was_not_read_crosses_the_seam() {
+    use bookmole_api::PdfUnreadDto;
+    let (api, tmp) = api_answering(provincial_life()).await;
+    let damaged = tmp.path().join("Middlemarch notes.pdf");
+    std::fs::write(
+        &damaged,
+        b"%PDF-1.7\nnot a PDF past its first line\n%%EOF\n",
+    )
+    .unwrap();
+    let readable = tmp.path().join("Middlemarch.pdf");
+    std::fs::write(
+        &readable,
+        bookmole::pdf::synthetic_pdf(3, Some(b"Middlemarch")),
+    )
+    .unwrap();
+    let path = |p: &std::path::Path| p.display().to_string();
+
+    let identity = |p| {
+        let api = &api;
+        async move {
+            match ok(api.dispatch(Request::IdentifyFile { path: p }).await) {
+                Response::FileIdentity(i) => i,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(
+        identity(path(&damaged)).await.unread,
+        Some(PdfUnreadDto::Unreadable)
+    );
+    assert_eq!(identity(path(&readable)).await.unread, None);
+
+    let import = |p| {
+        let api = &api;
+        async move {
+            match ok(api
+                .dispatch(Request::ImportFile { path: p, new: true })
+                .await)
+            {
+                Response::FileImport(r) => r,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let report = import(path(&damaged)).await;
+    assert!(report.created_book);
+    assert_eq!(report.unread, Some(PdfUnreadDto::Unreadable));
+    let wire = serde_json::to_value(&report).unwrap();
+    assert_eq!(wire["unread"], "unreadable");
+    let book = api
+        .get_book(report.book_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.title.as_deref(), Some("Middlemarch notes"));
+    assert_eq!(import(path(&readable)).await.unread, None);
+}
+
 async fn api_answering(record: bookmole::ItemRecord) -> (Api, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let engine = Engine::open(EngineConfig::in_memory(tmp.path()))

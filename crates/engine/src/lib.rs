@@ -151,6 +151,7 @@ pub use notes::{
 };
 pub use partial_md5::partial_md5;
 pub use pdf::{PdfInfo, pdf_info};
+pub use pdf_helper::PdfUnread;
 pub use pdf_helper::run_helper_if_asked;
 pub use plugin::{
     InstallReport, PLUGIN_DIR_NAME, PLUGIN_VERSION, Pairing, PluginCondition, PluginRefusal,
