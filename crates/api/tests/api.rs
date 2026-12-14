@@ -3664,6 +3664,34 @@ async fn preview_requests_add_the_file_and_refuse_what_is_not_a_pdf() {
 }
 
 #[tokio::test]
+async fn rescan_preview_files_dispatch_and_the_typed_method_agree() {
+    let (api, tmp) = api().await;
+    let book = save(&api, "Middlemarch", "9780000000095").await;
+    let pdf = tmp.path().join("middlemarch.pdf");
+    std::fs::write(&pdf, b"this is not a pdf at all").unwrap();
+    ok(api
+        .dispatch(Request::ImportPreviewFile {
+            book_id: book,
+            path: pdf.display().to_string(),
+        })
+        .await);
+
+    let wire: Request = serde_json::from_str(r#"{"method":"rescan_preview_files"}"#).unwrap();
+    assert!(matches!(wire, Request::RescanPreviewFiles));
+    let dispatched = match ok(api.dispatch(wire).await) {
+        Response::PreviewImport(p) => p,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(dispatched.places.len(), 1);
+    assert_eq!(dispatched.places[0].path, pdf.display().to_string());
+    assert_eq!(
+        dispatched.places[0].outcome,
+        bookmole_api::RescanOutcomeDto::Unchanged
+    );
+    assert_eq!(api.rescan_preview_files().await.unwrap(), dispatched);
+}
+
+#[tokio::test]
 async fn resolve_library_books_hides_a_book_only_on_a_list() {
     let (api, _tmp) = api().await;
     let owned = save(&api, "Dune", "9780441172719").await;
