@@ -127,7 +127,7 @@ keyring-core = "1"
 # `fs` and `dir`: the book store creates, renames and deletes through handles on folders held
 # open (`openat`, `renameat`, `unlinkat`), so a folder swapped for a link cannot redirect them.
 # `resource` and `process`: the PDF helper's limits on its own memory and CPU time, and no core dumps.
-nix = { version = "0.31", default-features = false, features = ["net", "fs", "dir", "resource", "process"] }
+nix = { version = "0.31", default-features = false, features = ["net", "fs", "dir", "resource", "process", "socket", "uio"] }
 
 # The login keychain, through the system's Security framework: no build dependency beyond the SDK.
 [target.'cfg(target_os = "macos")'.dependencies]

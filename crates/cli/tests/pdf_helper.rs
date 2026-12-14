@@ -406,7 +406,8 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::fs::write(dir.join("port"), port.to_string()).unwrap();
+    std::fs::write(dir.join(format!("port-{port}")), "").unwrap();
+    std::fs::write(dir.join("secret"), "Middlemarch, in Dorothea's hand").unwrap();
     let keep = dir.join("keep");
     std::fs::write(&keep, "Middlemarch").unwrap();
     let kept = std::fs::metadata(&keep).unwrap();
@@ -430,7 +431,7 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     if !missing.is_empty() {
         eprintln!("SKIPPED: what this kernel's sandbox lacks: {missing}");
     }
-    // It read the port's file; it holds nothing the program held open.
+    // It listed the folder it was handed; it holds nothing else the program held open.
     assert!(refused("inherit").is_some(), "{attempts:?}");
     if seccomp {
         for a in attempts.iter().filter(|a| a.act != "inherit") {
@@ -439,7 +440,9 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
         }
     }
     if landlock || seccomp {
-        for act in ["write", "remove", "rename", "exec", "connect"] {
+        for act in [
+            "read", "environ", "write", "remove", "rename", "exec", "connect",
+        ] {
             assert!(refused(act).is_some(), "{act}: {attempts:?}");
         }
     }

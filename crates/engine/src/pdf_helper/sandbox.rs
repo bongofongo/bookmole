@@ -1,22 +1,23 @@
-//! What a helper gives up before it reads a request. On Linux, three layers, each holding what it
-//! can where the kernel lacks another:
-//! - Landlock: files are read and nothing more is done to them, none written, made, removed,
+//! What a helper gives up before it reads a request. It opens no file: on Linux the program
+//! hands it each one open. On Linux, three layers, each holding what it can where the kernel
+//! lacks another:
+//! - Landlock: no file is opened, nor anything else done to one by its path, none made, removed,
 //!   renamed or run, nor truncated (ABI 3); no TCP port is bound or connected to (ABI 4), no
 //!   device sent an ioctl (ABI 5), no signal sent to and no abstract socket reached of a process
 //!   outside (ABI 6), no unix socket connected to (ABI 9), no UDP (ABI 10); and no process outside
 //!   is traced or its `/proc` files read.
-//! - A seccomp filter, on x86_64 and aarch64, refuses sockets, programs, processes and threads,
-//!   tracing, ioctls, and io_uring; opening a file to write, and making, removing, renaming,
-//!   linking or truncating one; changes to a file's mode, owner, times or extended attributes;
-//!   signals to, and the memory of, another process; the user's keyrings; namespaces; and any
-//!   change to the helper's own limits or to whether it may be traced.
+//! - A seccomp filter, on x86_64 and aarch64, refuses opening any file; sockets, and sending on
+//!   one; programs, processes and threads; tracing, ioctls and io_uring; making, removing,
+//!   renaming, linking or truncating a file; changes to a file's mode, owner, times or extended
+//!   attributes; signals to, and the memory of, another process; the user's keyrings;
+//!   namespaces; and any change to the helper's own limits or to whether it may be traced.
 //! - `RLIMIT_NPROC` at 0, on Unix: no process or thread more. It does not bind a helper run as
 //!   root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
 //!
 //! Without the filter, Landlock and the process limit leave UDP and unix sockets (before ABI 10
 //! and 9), signals to other processes (before ABI 6), changes to a file's mode, owner, times and
-//! extended attributes, and the user's keyrings. Without Landlock, the filter leaves every file
-//! the user may read readable, other processes' `/proc` files among them.
+//! extended attributes, and the user's keyrings. Without Landlock, the filter leaves what a path
+//! tells without opening it: whether something is there, its size and its times.
 
 /// What [`enter`] gave up, for [`finish`] to report.
 pub(crate) struct Entered {
@@ -93,23 +94,21 @@ fn no_more_processes() {
     }
 }
 
-/// Files may be read, anywhere, and nothing else done to them; no port is bound or connected to;
-/// no signal reaches a process outside, nor a socket of one. The ABI the kernel held to.
+/// No file is opened, nor anything else done to one; no port is bound or connected to; no signal
+/// reaches a process outside, nor a socket of one. The ABI the kernel held to.
 #[cfg(target_os = "linux")]
 fn landlock() -> Option<landlock::ABI> {
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, LandlockStatus, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus, Scope, path_beneath_rules,
+        ABI, Access, AccessFs, AccessNet, LandlockStatus, Ruleset, RulesetAttr, RulesetStatus,
+        Scope,
     };
     // Every right this crate knows, so each the kernel adds is given up as it arrives.
     let abi = ABI::V10;
-    let read = AccessFs::ReadFile | AccessFs::ReadDir;
     let restricted = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
         .and_then(|r| r.handle_access(AccessNet::from_all(abi)))
         .and_then(|r| r.scope(Scope::from_all(abi)))
         .and_then(|r| r.create())
-        .and_then(|r| r.add_rules(path_beneath_rules(["/"], read)))
         .and_then(|r| r.restrict_self());
     match restricted {
         Ok(s) if s.ruleset != RulesetStatus::NotEnforced => match s.landlock {
@@ -161,15 +160,18 @@ mod bpf {
     const SYS_REMOVEXATTRAT: c_long = 466;
     const SYS_FILE_SETATTR: c_long = 469;
 
-    /// Opening a file with any of these writes to it, makes it, or empties it.
-    const WRITING: u32 =
-        (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as u32;
-
     /// Refused outright.
     const REFUSED: &[c_long] = &[
+        libc::SYS_openat,
+        libc::SYS_openat2,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
         libc::SYS_socket,
         libc::SYS_socketpair,
         libc::SYS_connect,
+        libc::SYS_sendto,
+        libc::SYS_sendmsg,
+        libc::SYS_sendmmsg,
         libc::SYS_execve,
         libc::SYS_execveat,
         libc::SYS_clone,
@@ -217,6 +219,8 @@ mod bpf {
         #[cfg(target_arch = "x86_64")]
         libc::SYS_vfork,
         #[cfg(target_arch = "x86_64")]
+        libc::SYS_open,
+        #[cfg(target_arch = "x86_64")]
         libc::SYS_creat,
         #[cfg(target_arch = "x86_64")]
         libc::SYS_mkdir,
@@ -255,9 +259,6 @@ mod bpf {
     pub(super) enum End {
         Allow,
         Refuse,
-        /// As though the kernel had no such call, so the C library falls back to one a filter
-        /// can read.
-        Absent,
         Kill,
     }
 
@@ -275,7 +276,6 @@ mod bpf {
     pub(super) enum Test {
         Equal,
         AtLeast,
-        AnyBit,
     }
 
     /// The steps for one call: those after the test of its number, each ending in a return.
@@ -296,14 +296,7 @@ mod bpf {
         // x32 calls carry this bit under the same architecture, and would pass every test below.
         #[cfg(target_arch = "x86_64")]
         steps.push(If(AtLeast, 0x4000_0000, Refuse));
-        // Its flags are behind a pointer no filter reads.
-        steps.push(If(Equal, libc::SYS_openat2 as u32, Absent));
         steps.extend(REFUSED.iter().map(|&nr| If(Equal, nr as u32, Refuse)));
-        let opened =
-            |flags: u32| vec![Load(arg(flags)), If(AnyBit, WRITING, Refuse), Return(Allow)];
-        #[cfg(target_arch = "x86_64")]
-        steps.extend(call(libc::SYS_open, opened(1)));
-        steps.extend(call(libc::SYS_openat, opened(2)));
         for nr in [
             libc::SYS_kill,
             libc::SYS_tgkill,
@@ -338,7 +331,7 @@ mod bpf {
         steps
     }
 
-    const ENDS: [End; 4] = [End::Allow, End::Refuse, End::Absent, End::Kill];
+    const ENDS: [End; 3] = [End::Allow, End::Refuse, End::Kill];
 
     /// `steps` as BPF, then one return for each end, in the order of [`End`].
     pub(super) fn assemble(steps: &[Step]) -> Vec<libc::sock_filter> {
@@ -357,14 +350,12 @@ mod bpf {
                 | match t {
                     Test::Equal => libc::BPF_JEQ,
                     Test::AtLeast => libc::BPF_JGE,
-                    Test::AnyBit => libc::BPF_JSET,
                 }
         };
         let ret = |end: End| {
             let action = match end {
                 End::Allow => libc::SECCOMP_RET_ALLOW,
                 End::Refuse => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-                End::Absent => libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
                 End::Kill => libc::SECCOMP_RET_KILL_PROCESS,
             };
             op(libc::BPF_RET | libc::BPF_K, action, 0, 0)

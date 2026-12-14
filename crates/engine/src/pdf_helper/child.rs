@@ -1,12 +1,17 @@
 //! The helper's side: bounds itself and gives up what it never needs, then answers one request
 //! at a time until its input ends or it has waited too long for the next.
 
+use std::fs::File;
 use std::io::{BufRead, Write};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use super::CHANNEL;
 use super::wire::{Answer, Body, Read, Request, Setup};
 use super::{EXIT_DEADLINE, EXIT_GARBLED};
+use crate::preview::Pdf;
 
 /// Serves the program on stdin and stdout; the exit code.
 pub(crate) fn serve() -> i32 {
@@ -61,9 +66,17 @@ pub(crate) fn serve() -> i32 {
         }
         watch.reading();
         bound_cpu(&setup);
+        #[cfg(target_os = "linux")]
+        let Some(file) = take_file() else {
+            return EXIT_GARBLED;
+        };
+        #[cfg(target_os = "linux")]
+        let file = Some(file);
+        #[cfg(not(target_os = "linux"))]
+        let file = None;
         let answer = Answer {
             id: request.id,
-            body: body(request.read, &request.path.path()),
+            body: body(request.read, &request.path.path(), file),
         };
         if serde_json::to_writer(&mut output, &answer).is_err()
             || output.write_all(b"\n").is_err()
@@ -74,52 +87,102 @@ pub(crate) fn serve() -> i32 {
     }
 }
 
-fn body(read: Read, path: &std::path::Path) -> Body {
+/// What `read` makes of the file at `path`, or of `file` where it was handed over open; `path`
+/// then only names it.
+fn body(read: Read, path: &Path, file: Option<File>) -> Body {
+    let opened = |file: Option<File>| match file {
+        Some(f) => Pdf::of(f, path),
+        None => Pdf::open(path),
+    };
     // The helper's heap cap bounds what a document holds.
     match read {
         Read::Info => Body::Info(
-            crate::pdf::info_here(path, None)
+            opened(file)
+                .and_then(|pdf| crate::pdf::info_here(&pdf, None))
                 .map(Into::into)
                 .map_err(Into::into),
         ),
         Read::Identity => Body::Identity(
-            crate::pdf::identity_here(path, None)
+            opened(file)
+                .and_then(|pdf| crate::pdf::identity_here(&pdf, None))
                 .map(Into::into)
                 .map_err(Into::into),
         ),
         Read::Marks => Body::Marks(
-            crate::preview::marks_here(path, None)
+            opened(file)
+                .and_then(|pdf| crate::preview::marks_here(&pdf, None))
                 .map(Into::into)
                 .map_err(Into::into),
         ),
         #[cfg(feature = "internals")]
-        Read::Probe => Body::Probe(probe(path)),
+        Read::Probe => Body::Probe(probe(path, file)),
     }
 }
 
-/// Tries what a helper must not be able to do, in the folder `dir`, to its file `keep` among
-/// others; how each went.
+/// The file the request just read names, handed over open on [`CHANNEL`]; `None` where none
+/// came with it.
+#[cfg(target_os = "linux")]
+fn take_file() -> Option<File> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, UnixAddr, recvmsg};
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let mut byte = [0u8; 1];
+    let mut space = nix::cmsg_space!([RawFd; 1]);
+    let mut fds = Vec::new();
+    {
+        let mut iov = [std::io::IoSliceMut::new(&mut byte)];
+        let got = recvmsg::<UnixAddr>(
+            CHANNEL,
+            &mut iov,
+            Some(&mut space),
+            MsgFlags::MSG_CMSG_CLOEXEC,
+        )
+        .ok()?;
+        for c in got.cmsgs().ok()? {
+            if let ControlMessageOwned::ScmRights(more) = c {
+                fds.extend(more);
+            }
+        }
+    }
+    // SAFETY: the kernel made each of these descriptors for this process just now, and nothing
+    // else holds them.
+    let owned: Vec<OwnedFd> = fds
+        .into_iter()
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        .collect();
+    owned.into_iter().next().map(File::from)
+}
+
+/// Tries what a helper must not be able to do, in the folder `dir`, handed over open as `folder`
+/// where it was: to its files `keep` and `secret`, among others, and to the program. Finds the
+/// port to connect to as a file named `port-` and the port, which it can list but not open.
 #[cfg(feature = "internals")]
-fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
+fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
     use std::io::Error;
     let outcome = |r: std::io::Result<()>| r.err().map(|e| e.to_string());
-    let port = || -> std::io::Result<u16> {
-        let text = std::fs::read_to_string(dir.join("port"))?;
-        text.trim().parse().map_err(Error::other)
+    let names: Vec<String> = match folder {
+        Some(f) => names_in(f),
+        None => std::fs::read_dir(dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
-    let connect = port().and_then(|p| std::net::TcpStream::connect(("127.0.0.1", p)).map(drop));
+    let port = names
+        .iter()
+        .find_map(|n| n.strip_prefix("port-")?.parse::<u16>().ok())
+        .ok_or_else(|| Error::other("no port named"));
+    let connect = port.and_then(|p| std::net::TcpStream::connect(("127.0.0.1", p)).map(drop));
     let thread = std::thread::Builder::new()
         .spawn(|| ())
         .and_then(|t| t.join().map_err(|_| Error::other("it panicked")));
     let keep = dir.join("keep");
     let mut attempts = vec![
+        ("read", std::fs::read(dir.join("secret")).map(drop)),
         ("write", std::fs::write(dir.join("written"), b"Middlemarch")),
         ("remove", std::fs::remove_file(&keep)),
         ("rename", std::fs::rename(&keep, dir.join("moved"))),
-        (
-            "times",
-            std::fs::File::open(&keep).and_then(|f| f.set_modified(std::time::UNIX_EPOCH)),
-        ),
         ("connect", connect),
         (
             "socket",
@@ -132,88 +195,7 @@ fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
         ("thread", thread),
     ];
     #[cfg(target_os = "linux")]
-    {
-        use nix::libc;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-        let done = |r: libc::c_long| {
-            if r == -1 {
-                Err(Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        };
-        let path = std::ffi::CString::new(keep.as_os_str().as_bytes()).map_err(Error::other);
-        let inherited: Vec<_> = (3..64)
-            // SAFETY: asks only whether the descriptor is open.
-            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
-            .collect();
-        attempts.extend([
-            (
-                "truncate",
-                nix::unistd::truncate(&keep, 0).map_err(Error::from),
-            ),
-            (
-                "chmod",
-                std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o777)),
-            ),
-            (
-                "xattr",
-                path.and_then(|p| {
-                    // SAFETY: every pointer names a value that outlives the call, which only
-                    // reads them.
-                    done(
-                        unsafe {
-                            libc::setxattr(
-                                p.as_ptr(),
-                                c"user.bookmole".as_ptr(),
-                                b"x".as_ptr().cast(),
-                                1,
-                                0,
-                            )
-                        }
-                        .into(),
-                    )
-                }),
-            ),
-            // Signal 0 asks only whether a signal would be let through, here to the program.
-            // SAFETY: `kill` and `getppid` read nothing of this process's.
-            (
-                "signal",
-                done(unsafe { libc::kill(libc::getppid(), 0) }.into()),
-            ),
-            // The id of the user's keyring (`KEYCTL_GET_KEYRING_ID`, `KEY_SPEC_USER_KEYRING`).
-            // SAFETY: takes no pointer.
-            (
-                "keyring",
-                done(unsafe { libc::syscall(libc::SYS_keyctl, 0, -4, 0) }),
-            ),
-            (
-                "limit",
-                nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
-                    .and_then(|(soft, hard)| {
-                        nix::sys::resource::setrlimit(
-                            nix::sys::resource::Resource::RLIMIT_NOFILE,
-                            soft,
-                            hard,
-                        )
-                    })
-                    .map_err(Error::from),
-            ),
-            (
-                "dumpable",
-                nix::sys::prctl::set_dumpable(false).map_err(Error::from),
-            ),
-            (
-                "inherit",
-                if inherited.is_empty() {
-                    Err(Error::other("none open"))
-                } else {
-                    Ok(())
-                },
-            ),
-        ]);
-    }
+    attempts.extend(linux_attempts(&keep));
     attempts
         .into_iter()
         .map(|(act, r)| super::wire::Attempt {
@@ -221,6 +203,128 @@ fn probe(dir: &std::path::Path) -> Vec<super::wire::Attempt> {
             refused: outcome(r),
         })
         .collect()
+}
+
+/// What the folder handed over open holds, by name.
+#[cfg(feature = "internals")]
+fn names_in(folder: File) -> Vec<String> {
+    #[cfg(unix)]
+    return nix::dir::Dir::from_fd(folder.into())
+        .map(|mut d| {
+            d.iter()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    return {
+        drop(folder);
+        Vec::new()
+    };
+}
+
+/// What the probe tries that only Linux has: to its file `keep`, and to the program.
+#[cfg(all(feature = "internals", target_os = "linux"))]
+fn linux_attempts(keep: &Path) -> Vec<(&'static str, std::io::Result<()>)> {
+    use nix::libc;
+    use std::io::Error;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let done = |r: libc::c_long| {
+        if r == -1 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    let c_keep = std::ffi::CString::new(keep.as_os_str().as_bytes()).map_err(Error::other);
+    // Past the standard three and the channel; the folder it was handed is closed by now.
+    let inherited: Vec<_> = (super::CHANNEL + 1..64)
+        // SAFETY: asks only whether the descriptor is open.
+        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
+        .collect();
+    // SAFETY: `getppid` reads nothing of this process's.
+    let program = unsafe { libc::getppid() };
+    vec![
+        (
+            "environ",
+            std::fs::read(format!("/proc/{program}/environ")).map(drop),
+        ),
+        (
+            "times",
+            c_keep
+                .as_ref()
+                .map_err(|e| Error::other(e.to_string()))
+                .and_then(|p| {
+                    // SAFETY: `p` names a path that outlives the call; no times means now.
+                    done(
+                        unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), std::ptr::null(), 0) }
+                            .into(),
+                    )
+                }),
+        ),
+        (
+            "truncate",
+            nix::unistd::truncate(keep, 0).map_err(Error::from),
+        ),
+        (
+            "chmod",
+            std::fs::set_permissions(keep, std::fs::Permissions::from_mode(0o777)),
+        ),
+        (
+            "xattr",
+            c_keep.and_then(|p| {
+                // SAFETY: every pointer names a value that outlives the call, which only
+                // reads them.
+                done(
+                    unsafe {
+                        libc::setxattr(
+                            p.as_ptr(),
+                            c"user.bookmole".as_ptr(),
+                            b"x".as_ptr().cast(),
+                            1,
+                            0,
+                        )
+                    }
+                    .into(),
+                )
+            }),
+        ),
+        // Signal 0 asks only whether a signal would be let through.
+        // SAFETY: takes no pointer.
+        ("signal", done(unsafe { libc::kill(program, 0) }.into())),
+        // The id of the user's keyring (`KEYCTL_GET_KEYRING_ID`, `KEY_SPEC_USER_KEYRING`).
+        // SAFETY: takes no pointer.
+        (
+            "keyring",
+            done(unsafe { libc::syscall(libc::SYS_keyctl, 0, -4, 0) }),
+        ),
+        (
+            "limit",
+            nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)
+                .and_then(|(soft, hard)| {
+                    nix::sys::resource::setrlimit(
+                        nix::sys::resource::Resource::RLIMIT_NOFILE,
+                        soft,
+                        hard,
+                    )
+                })
+                .map_err(Error::from),
+        ),
+        (
+            "dumpable",
+            nix::sys::prctl::set_dumpable(false).map_err(Error::from),
+        ),
+        (
+            "inherit",
+            if inherited.is_empty() {
+                Err(Error::other("none open"))
+            } else {
+                Ok(())
+            },
+        ),
+    ]
 }
 
 /// One line of the program's, without its newline; `None` at the end of input, on a read
@@ -266,22 +370,44 @@ fn bound_cpu(setup: &Setup) {
     let _ = setup;
 }
 
-/// Closes every descriptor past the standard three: the program may have held one open without
-/// marking it close-on-exec, a launcher's socket among them.
+/// Closes every descriptor past the standard three and, on Linux, [`CHANNEL`]: the program may
+/// have held one open without marking it close-on-exec, a launcher's socket among them.
 fn close_inherited() {
     #[cfg(unix)]
     {
         use nix::libc;
-        // SAFETY: closes descriptors only, and nothing in this process holds one past the
-        // standard three yet.
         #[cfg(target_os = "linux")]
-        if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } == 0 {
-            return;
+        let first = CHANNEL + 1;
+        #[cfg(not(target_os = "linux"))]
+        let first = 3;
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: closes descriptors only, and nothing in this process holds one of these
+            // yet.
+            if unsafe { libc::syscall(libc::SYS_close_range, first, libc::c_uint::MAX, 0) } == 0 {
+                return;
+            }
+            // Before Linux 5.9, those `/proc` lists, which may be past the soft limit.
+            let open: Option<Vec<libc::c_int>> = std::fs::read_dir("/proc/self/fd").ok().map(|d| {
+                d.flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect()
+            });
+            if let Some(open) = open {
+                for fd in open.into_iter().filter(|&fd| fd >= first) {
+                    // SAFETY: as above.
+                    unsafe { libc::close(fd) };
+                }
+                return;
+            }
         }
+        // A descriptor may be past the soft limit, which may have been lowered after it was
+        // opened, but not past the hard limit.
         use nix::sys::resource::{Resource, getrlimit};
-        let top = getrlimit(Resource::RLIMIT_NOFILE).map_or(1024, |(soft, _)| soft.min(1 << 16));
-        for fd in 3..libc::c_int::try_from(top).unwrap_or(1024) {
-            // SAFETY: as above.
+        let top = getrlimit(Resource::RLIMIT_NOFILE).map_or(1 << 16, |(_, hard)| hard.min(1 << 16));
+        for fd in first..libc::c_int::try_from(top).unwrap_or(1 << 16) {
+            // SAFETY: closes descriptors only, and nothing in this process holds one of these
+            // yet.
             unsafe { libc::close(fd) };
         }
     }
