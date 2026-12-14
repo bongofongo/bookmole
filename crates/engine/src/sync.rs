@@ -11,9 +11,12 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_client::{Apply, Error as ClientError, Pace, merge_applied};
 use fongo_sync_sqlite::core::{Change, Strategy};
-use fongo_sync_sqlite::{Applied, Collected, Collection, Fetch, LocalDefault, Registry, Replica};
+use fongo_sync_sqlite::{
+    Applied, Collected, Collection, Fetch, Installed, LocalDefault, Registry, Replica,
+};
 use sqlx::SqliteConnection;
 
 use crate::error::{EngineError, Result};
@@ -405,14 +408,11 @@ pub(crate) async fn book_gids(
     Ok(out)
 }
 
-/// Whether sync was ever installed on this database. Asked before anything writes to it.
+/// Whether sync was ever installed on this database: whether any of the kernel's tables are
+/// here, of whatever layout, all of them or not. Asked before anything writes to it.
 pub(crate) async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
-    let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_meta'",
-    )
-    .fetch_optional(conn)
-    .await?;
-    Ok(found.is_some())
+    let state = replica()?.installed_state(conn).await.map_err(kernel)?;
+    Ok(state != Installed::Absent)
 }
 
 /// Most changes one apply is given. Half the kernel's default: its time per apply follows rows
@@ -777,7 +777,7 @@ impl Receiver {
 /// kernel begins its own deferred, which fails at once while another connection writes.
 pub(crate) async fn note_files(
     conn: &mut SqliteConnection,
-    library: fongo_sync_client::protocol::LibraryId,
+    library: LibraryId,
     changes: &fongo_sync_client::sqlite::FileChanges,
     at: u64,
 ) -> Result<()> {
@@ -962,10 +962,11 @@ pub(crate) struct After {
     pub note_files: Option<crate::note_files::NoteFilesOutcome>,
 }
 
-/// Removes cover files no book uses, and reads the books whose covers are to be fetched and the
-/// notes whose paths are refused.
+/// Removes cover files no book uses and none waits to be sent to `library`, and reads the books
+/// whose covers are to be fetched and the notes whose paths are refused.
 pub(crate) async fn after_sync(
     storage: &Storage,
+    library: LibraryId,
     images_dir: &Path,
     vault: &Path,
 ) -> Result<After> {
@@ -977,7 +978,7 @@ pub(crate) async fn after_sync(
             .iter()
             .filter_map(|r| fongo_sync_client::protocol::FileRef::decode(r).ok())
             .map(|f| crate::storage::sha256_hex(&f.hash))
-            .chain(storage.queued_to_send().await?)
+            .chain(storage.queued_to_send(library).await?)
             .collect(),
     };
     let notes = storage.note_files().await?;

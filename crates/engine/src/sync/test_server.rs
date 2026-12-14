@@ -114,6 +114,8 @@ struct State {
     tokens: HashSet<String>,
     /// A removal is answered with a list that lacks the device named, and removes nothing.
     loses_removals: bool,
+    /// The protocol versions the server says it serves, in place of this build's alone.
+    protocols: Option<Vec<u32>>,
 }
 
 /// Cheap to clone; every clone is the same server.
@@ -202,6 +204,12 @@ impl TestServer {
     /// Allows at most `n` devices not removed in a library from now on.
     pub fn max_devices(&self, n: u32) {
         self.with(|s| s.max_devices = Some(n));
+    }
+
+    /// Says from now on that the server serves these protocol versions, the last its own, and
+    /// still answers as it does.
+    pub fn serve_protocols(&self, versions: Vec<u32>) {
+        self.with(|s| s.protocols = Some(versions));
     }
 
     /// Answers each removal from now on with a list that lacks the device named, removing
@@ -1231,8 +1239,15 @@ impl State {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            protocol_version: PROTOCOL_VERSION,
-            protocol_versions: Vec::new(),
+            protocol_version: self
+                .protocols
+                .as_ref()
+                .and_then(|v| v.last().copied())
+                .unwrap_or(PROTOCOL_VERSION),
+            protocol_versions: self
+                .protocols
+                .clone()
+                .unwrap_or_else(|| vec![PROTOCOL_VERSION]),
             blobs: self.blobs,
             notifications: false,
             skew_secs: SKEW,

@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fongo_sync_client::Transport;
+use fongo_sync_sqlite::Mark;
 use serde::{Deserialize, Serialize};
 
 use super::http::{HttpTransport, Origin};
@@ -167,6 +168,10 @@ struct Kept {
     /// cannot hide a write.
     #[serde(default)]
     started_write: Option<i64>,
+    /// The kernel's node that count is of. Without one, as kept by an earlier version, every
+    /// write no collect has looked at counts.
+    #[serde(default)]
+    started_node: Option<[u8; 16]>,
     #[serde(default)]
     ended_at: Option<i64>,
     #[serde(default)]
@@ -243,7 +248,7 @@ impl Memory {
 
 /// A sync about to run, as the schedule records it.
 pub(super) struct Attempt {
-    started_write: Option<i64>,
+    started: Option<Mark>,
 }
 
 fn ms(d: Duration) -> i64 {
@@ -448,14 +453,20 @@ impl Engine {
     }
 
     async fn next_sync(&self, kept: &Kept, now: i64) -> Result<Next> {
-        let (first, last): (Option<i64>, Option<i64>) =
-            sqlx::query_as("SELECT min(at), max(at) FROM fongo_dirty WHERE seq > ?")
-                .bind(kept.started_write.unwrap_or(0))
-                .fetch_one(self.storage.pool())
-                .await?;
+        let since = Mark {
+            node: kept.started_node.unwrap_or_default(),
+            written: kept.started_write.unwrap_or(0),
+        };
+        let written = {
+            let mut conn = self.storage.pool().acquire().await?;
+            super::replica()?
+                .unsent_since(&mut conn, &since)
+                .await
+                .map_err(super::kernel)?
+        };
         let mut seen = self.sync.auto.seen();
-        let unsent = match (first, last) {
-            (Some(first), Some(last)) => {
+        let unsent = match written {
+            Some((first, last)) => {
                 let first = seen.first_unsent.map_or(first, |seen| seen.min(first));
                 seen.first_unsent = Some(first);
                 Some(Unsent {
@@ -463,7 +474,7 @@ impl Engine {
                     last: last.min(now),
                 })
             }
-            _ => {
+            None => {
                 seen.first_unsent = None;
                 None
             }
@@ -474,14 +485,16 @@ impl Engine {
     /// Records that a sync, asked for or automatic, is starting.
     pub(super) async fn sync_starting(&self) -> Attempt {
         self.sync.auto.seen().first_unsent = None;
-        let written = sqlx::query_scalar::<_, i64>(
-            "SELECT CAST(value AS INTEGER) FROM fongo_meta WHERE key = 'written'",
-        )
-        .fetch_optional(self.storage.pool())
-        .await;
+        let mark = async {
+            let mut conn = self.storage.pool().acquire().await?;
+            super::replica()?
+                .mark(&mut conn)
+                .await
+                .map_err(super::kernel)
+        };
         Attempt {
-            started_write: match written {
-                Ok(written) => written,
+            started: match mark.await {
+                Ok(mark) => Some(mark),
                 Err(error) => {
                     tracing::warn!(%error, "could not read how far local writes are counted");
                     None
@@ -504,8 +517,9 @@ impl Engine {
         self.sync.auto.seen().attempted = true;
         let dir = self.data_dir();
         let mut kept = self.kept();
-        if attempt.started_write.is_some() {
-            kept.started_write = attempt.started_write;
+        if let Some(mark) = attempt.started {
+            kept.started_write = Some(mark.written);
+            kept.started_node = Some(mark.node);
         }
         kept.ended_at = Some(self.sync.auto.now());
         let stop = match error {

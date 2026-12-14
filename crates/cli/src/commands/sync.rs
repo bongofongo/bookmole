@@ -722,7 +722,7 @@ async fn create(
     } else {
         engine.create_sync_library(server, &label).await
     }
-    .map_err(explain)?;
+    .map_err(refused_create)?;
     if !quiet {
         eprintln!(
             "this library now syncs; `bookmole sync now` sends it to the server.\n\
@@ -733,6 +733,22 @@ async fn create(
     }
     println!("{}", code.as_str());
     Ok(())
+}
+
+/// A create's refusal. Where the server finds the library an earlier try made, one whose answer
+/// was lost, deleted or lapsed since, the reader learns which and what running it again does.
+fn refused_create(e: EngineError) -> anyhow::Error {
+    match e {
+        EngineError::Sync(SyncError::LibraryDeleted) => anyhow!(
+            "the server deleted the library an earlier try of this command made, so nothing was \
+             made; run the same command again to make a new one"
+        ),
+        EngineError::Sync(SyncError::LibraryLapsed) => anyhow!(
+            "the subscription of the library an earlier try of this command made has lapsed, so \
+             nothing was made; renew it, then run the same command again to take that library up"
+        ),
+        e => explain(e),
+    }
 }
 
 async fn join(engine: &Engine, server: &str, label: Option<String>) -> Result<()> {
@@ -1934,6 +1950,19 @@ mod tests {
     #[test]
     fn a_library_a_newer_version_used_asks_for_an_update() {
         let said = explain(EngineError::Sync(SyncError::SchemaMismatch)).to_string();
+        assert!(said.ends_with("update bookmole, then try again"), "{said}");
+    }
+
+    /// A create repeated after its lost answer, refused for what became of the library it made,
+    /// says what running it again does; other refusals read as anywhere else.
+    #[test]
+    fn a_create_refused_for_its_own_library_says_what_running_it_again_does() {
+        let said = refused_create(EngineError::Sync(SyncError::LibraryDeleted)).to_string();
+        assert!(said.contains("make a new one"), "{said}");
+        let said = refused_create(EngineError::Sync(SyncError::LibraryLapsed)).to_string();
+        assert!(said.contains("renew it"), "{said}");
+        assert!(!said.contains("sync renew"), "{said}");
+        let said = refused_create(EngineError::Sync(SyncError::SchemaMismatch)).to_string();
         assert!(said.ends_with("update bookmole, then try again"), "{said}");
     }
 

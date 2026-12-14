@@ -96,16 +96,13 @@ tempfile = "3"
 # over the connection sqlx already holds. MIT OR Apache-2.0. It links the same
 # `libsqlite3-sys` 0.30.1 that sqlx does, so the workspace patch below vendors
 # one SQLite for both. Pinned by commit: the kernel is not on crates.io.
-# Moving this pin: check `src/sync/auto.rs` again. It reads the kernel's private tables: `at`
-# and `seq` of `fongo_dirty` as the time and number of each row's last local write, and the
-# write count `written` in `fongo_meta`.
-fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "2206ed1953124ccce033ceb0372dd879de7d905a" }
+fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "713bb682ffe62c5dc838511f0b4b028136b76656" }
 # The kernel's client: creating and joining a library, and a sync round with the server over a
 # transport the engine supplies. Same repository and commit as the adapter above; MIT OR
 # Apache-2.0. What it brings is MIT or Apache-2.0 (RustCrypto's AEAD crates), BSD-3-Clause
 # (ed25519-dalek, curve25519-dalek) and MIT OR Apache-2.0 OR BSD-1-Clause (fiat-crypto), all
 # in deny.toml's allow list.
-fongo-sync-client = { git = "https://github.com/bongofongo/fongo-sync", rev = "2206ed1953124ccce033ceb0372dd879de7d905a" }
+fongo-sync-client = { git = "https://github.com/bongofongo/fongo-sync", rev = "713bb682ffe62c5dc838511f0b4b028136b76656" }
 # Clears the sync identity's bytes from memory once read or written. Already in the graph
 # through the client; MIT OR Apache-2.0.
 zeroize = "1"
@@ -161,6 +158,8 @@ tracing-subscriber.workspace = true
 # time, via #[tokio::test(start_paused = true)].
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 serde_json.workspace = true
+# The kernel's calls for tests alone, such as dating local writes: the same commit as above.
+fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "713bb682ffe62c5dc838511f0b4b028136b76656", features = ["testing"] }
 
 [lints]
 workspace = true

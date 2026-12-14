@@ -50,20 +50,20 @@ async fn not_due(d: &Device, server: &TestServer) -> (Option<i64>, SyncDue) {
     }
 }
 
+/// Runs `write`, then has the kernel date every local write it made at `at`, in unix
+/// milliseconds.
+async fn dated<T>(d: &Device, at: i64, write: impl std::future::Future<Output = T>) -> T {
+    let replica = crate::sync::replica().unwrap();
+    let mut conn = d.engine.storage().pool().acquire().await.unwrap();
+    let before = replica.mark(&mut conn).await.unwrap();
+    let out = write.await;
+    replica.date_writes(&mut conn, &before, at).await.unwrap();
+    out
+}
+
 /// A local write the kernel marks as made at `at`, in unix milliseconds.
 async fn write_at(d: &Device, title: &str, at: i64) {
-    let pool = d.engine.storage().pool();
-    let before: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM fongo_dirty")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    add_book(d, title).await;
-    sqlx::query("UPDATE fongo_dirty SET at = ? WHERE seq > ?")
-        .bind(at)
-        .bind(before)
-        .execute(pool)
-        .await
-        .unwrap();
+    dated(d, at, add_book(d, title)).await;
 }
 
 /// A device that has synced once, automatically, at `at`.
@@ -674,19 +674,11 @@ async fn a_row_held_for_its_size_keeps_no_sync_due() {
     server.max_batch_bytes(8 << 10);
     let t = base();
     let d = opened_and_synced(&server, t).await;
-    let pool = d.engine.storage().pool();
-    let before: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM fongo_dirty")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let book = add_book(&d, "Romola").await;
-    add_note(&d, Some(book), "Romola/proem.md", &too_long()).await;
-    sqlx::query("UPDATE fongo_dirty SET at = ? WHERE seq > ?")
-        .bind(t + 1_000)
-        .bind(before)
-        .execute(pool)
-        .await
-        .unwrap();
+    dated(&d, t + 1_000, async {
+        let book = add_book(&d, "Romola").await;
+        add_note(&d, Some(book), "Romola/proem.md", &too_long()).await;
+    })
+    .await;
     let ran_at = t + 1_000 + ms(SETTLE);
     set_clock(&d, ran_at);
     let SyncIfDue::Ran(outcome) = if_due(&d, &server).await.unwrap() else {

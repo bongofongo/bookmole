@@ -226,6 +226,23 @@ impl Storage {
         })
     }
 
+    /// Has every idle connection read the schema again, after another dropped tables and
+    /// triggers. A connection prepares against the schema it last read and reads it again only
+    /// once a statement runs, so a trigger it kept that names a table it already lacks fails the
+    /// prepare itself.
+    pub(crate) async fn reread_schema(&self) -> Result<()> {
+        let mut idle = Vec::new();
+        while let Some(conn) = self.pool.try_acquire() {
+            idle.push(conn);
+        }
+        for conn in &mut idle {
+            sqlx::query("SELECT count(*) FROM main.sqlite_master")
+                .execute(&mut **conn)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }

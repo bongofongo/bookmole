@@ -1530,21 +1530,21 @@ async fn deliver_removal(
 
     let out = outbox((&ra, &a)).await;
     let changes = &out.changes;
-    // Inside a book's row only the removal's own fields are places, since whether
-    // `last_modified` travels depends on the second the fold was made in; and the row's alias,
-    // since which of two rows the alias is written on depends on their random ids, and so
-    // whether it begins a row of its own.
+    // Whether a book's `last_modified` travels depends on the second the fold was made in, so
+    // no place is before one, wherever the kernel puts it among the rows. Inside a book's row
+    // only the removal's own fields are places, and the row's alias, since which of two rows the
+    // alias is written on depends on their random ids, and so whether it begins a row of its own.
+    let books = |c: usize, fields: &[&str]| {
+        changes[c].collection == "books" && fields.contains(&changes[c].field.as_str())
+    };
     let cuts: Vec<usize> = (0..=changes.len())
         .filter(|&c| {
             c == 0
                 || c == changes.len()
-                || (changes[c].collection == "books"
-                    && matches!(
-                        changes[c].field.as_str(),
-                        "removal_token" | "removed_at" | "$alias"
-                    ))
-                || (&changes[c - 1].collection, changes[c - 1].gid)
-                    != (&changes[c].collection, changes[c].gid)
+                || (!books(c, &["last_modified"])
+                    && (books(c, &["removal_token", "removed_at", "$alias"])
+                        || (&changes[c - 1].collection, changes[c - 1].gid)
+                            != (&changes[c].collection, changes[c].gid)))
         })
         .collect();
     let places = cuts.len();
