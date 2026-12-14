@@ -3859,3 +3859,55 @@ async fn a_note_held_for_its_size_is_listed_after_a_sync_of_several_rounds() {
     assert_eq!(listed, got.too_large);
     assert_eq!(listed[0].place.book.as_ref().map(|t| t.id), Some(book));
 }
+
+/// One ISBN given one book on two devices before they meet, each device spelling it its own way
+/// (one plain, the other typed with hyphens) or giving it in another form: the two books are one
+/// on both devices once they meet, holding that ISBN.
+#[tokio::test]
+async fn one_isbn_given_two_ways_on_two_devices_is_one_book_after_sync() {
+    let titled = |isbn_10: Option<&str>, isbn_13: Option<&str>| Book {
+        title: Some("Middlemarch".into()),
+        isbn_10: isbn_10.map(Into::into),
+        isbn_13: isbn_13.map(Into::into),
+        ..Default::default()
+    };
+    for (on_a, on_b) in [
+        (
+            (None, Some("9781900000178")),
+            (None, Some("978-1-900000-17-8")),
+        ),
+        ((Some("1900000172"), None), (None, Some("9781900000178"))),
+    ] {
+        let server = TestServer::default();
+        let (a, b) = (device().await, device().await);
+        let code = create(&a, &server).await;
+        join(&b, &server, &code).await;
+        a.engine.save_book(&titled(on_a.0, on_a.1)).await.unwrap();
+        let id = b
+            .engine
+            .save_book(&titled(None, None))
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        b.engine
+            .set_book_fields(id, &titled(on_b.0, on_b.1))
+            .await
+            .unwrap();
+        converge(&[&a, &b], &server).await;
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            let held: Vec<Option<String>> = sqlx::query_scalar("SELECT isbn_13 FROM books")
+                .fetch_all(d.engine.storage().pool())
+                .await
+                .unwrap();
+            assert_eq!(held.len(), 1, "{on_a:?} / {on_b:?}: {held:?}");
+            assert!(
+                held[0]
+                    .as_deref()
+                    .is_some_and(|h| crate::storage::same_isbn(h, "9781900000178")),
+                "{on_a:?} / {on_b:?}: {held:?}"
+            );
+        }
+    }
+}
