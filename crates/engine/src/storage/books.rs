@@ -2216,7 +2216,9 @@ pub(crate) async fn fold_books(
         return Ok(Some(report));
     };
     let other = row_to_book(&other_row)?;
-    let (keep, user_wins) = kept_details(conn, row_to_book(&keep_row)?, &other, how).await?;
+    let held = row_to_book(&keep_row)?;
+    let isbns = isbn_pairs(&held, &other);
+    let (keep, user_wins) = kept_details(conn, held, &other, how).await?;
     report.src_existed = true;
 
     let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
@@ -2241,6 +2243,8 @@ pub(crate) async fn fold_books(
     .bind(stays)
     .execute(&mut *conn)
     .await?;
+    // The kept details are written over the remaining row below.
+    give_up_isbns_spelt_otherwise(conn, goes, &isbns).await?;
     let mark = ids_gone_mark(conn).await?;
     let declared = match how {
         Fold::Manual => super::fold_away(conn, "books", stays, goes).await?,
@@ -2319,6 +2323,35 @@ pub(crate) async fn fold_books(
     refresh_sort_keys(conn, stays).await?;
 
     Ok(Some(report))
+}
+
+/// The two books' values of `isbn_10`, then of `isbn_13`.
+fn isbn_pairs(a: &Book, b: &Book) -> [(Option<String>, Option<String>); 2] {
+    [
+        (a.isbn_10.clone(), b.isbn_10.clone()),
+        (a.isbn_13.clone(), b.isbn_13.clone()),
+    ]
+}
+
+/// Clears in `goes` each ISBN column whose pair ([`isbn_pairs`]) is one ISBN spelt two ways.
+/// Sync declares two rows one only where an identity column both fill is written alike.
+async fn give_up_isbns_spelt_otherwise(
+    conn: &mut SqliteConnection,
+    goes: i64,
+    isbns: &[(Option<String>, Option<String>); 2],
+) -> Result<()> {
+    for (col, (a, b)) in ["isbn_10", "isbn_13"].into_iter().zip(isbns) {
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+            && same_isbn(a, b)
+        {
+            sqlx::query(&format!("UPDATE books SET {col} = NULL WHERE id = ?"))
+                .bind(goes)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// The kind `book_id` shows, if any.
