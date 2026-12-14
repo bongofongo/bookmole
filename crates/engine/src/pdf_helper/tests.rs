@@ -1272,6 +1272,31 @@ fn a_helper_that_cannot_read_the_programs_own_file_reads_no_other_and_refuses_no
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_helper_that_fails_the_programs_own_file_is_logged_with_how() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let refused = format!("exit {EXIT_REFUSED}");
+    let unmapped = format!("exit {EXIT_SYSTEM_MEMORY}");
+    for (then, why) in [
+        // Not `SIGSEGV`: the system may take longer than the file's time over its core.
+        ("kill -TERM $$", CRASHED),
+        ("exec sleep 60", SLOW),
+        (refused.as_str(), REFUSES),
+        (unmapped.as_str(), REFUSES),
+        (EVIDENCE, REFUSES),
+    ] {
+        let helper = TestHelper::tried(fake(then), quick());
+        let ((read, route), logs) = logged(|| helper.evidence(&p, &batch()));
+        assert_eq!(route, Route::Unread, "{then}");
+        assert_eq!(read.unwrap_err().detail, NOT_STARTED, "{then}");
+        let warned: Vec<_> = logs.iter().filter(|l| l.starts_with("WARN")).collect();
+        assert_eq!(warned.len(), 1, "{then}: {logs:?}");
+        assert!(warned[0].contains(why), "{then}: {logs:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_helper_refused_a_read_of_its_file_leaves_it_unread_and_unrefused() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
@@ -1308,7 +1333,7 @@ fn a_helpers_cpu_limit_ends_it_a_second_after_its_time_and_is_never_raised() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_helper_that_ignores_its_cpu_limit_is_killed_a_second_later() {
+fn a_helper_that_ignores_its_cpu_limit_is_killed_a_second_later_for_that_limit() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
     let limits = Limits {
@@ -1318,18 +1343,24 @@ fn a_helper_that_ignores_its_cpu_limit_is_killed_a_second_later() {
     };
     let helper = TestHelper::new(fake("trap '' XCPU; while :; do :; done"), limits);
     let started = Instant::now();
-    let (_, route) = helper.evidence(&p, &batch());
+    let (read, route) = helper.evidence(&p, &batch());
     assert_eq!(
         route,
-        Route::Refused(Stop::Signal(SIGKILL)),
+        Route::Refused(Stop::CpuLimit),
         "{:?}",
         started.elapsed()
     );
+    assert_eq!(read.unwrap_err().detail, TOO_COMPLEX);
     assert!(
         started.elapsed() < Duration::from_secs(45),
         "{:?}",
         started.elapsed()
     );
+    // Killed within its time, as the system's out-of-memory killer kills it.
+    let helper = TestHelper::new(fake("kill -KILL $$"), limits);
+    let (read, route) = helper.evidence(&p, &batch());
+    assert_eq!(route, Route::Refused(Stop::Signal(SIGKILL)));
+    assert_eq!(read.unwrap_err().detail, TOO_LARGE);
 }
 
 #[cfg(target_os = "linux")]

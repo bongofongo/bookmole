@@ -54,7 +54,7 @@ pub(crate) fn finish(entered: Entered) -> Vec<&'static str> {
     no_more_processes();
     #[cfg(target_os = "linux")]
     {
-        faults_end_it();
+        signals_end_it();
         let filtered = entered.privs && seccomp();
         let mut missing = match entered.landlock {
             None => vec!["landlock"],
@@ -99,12 +99,13 @@ fn no_more_processes() {
     }
 }
 
-/// A fault ends the helper. The standard library's handler for one off a stack's guard puts the
-/// default back by a call the filter refuses, and returns to the fault, again and again.
+/// A fault, or its CPU limit, ends the helper. The standard library's handler for a fault off a
+/// stack's guard puts the default back by a call the filter refuses, and returns to the fault,
+/// again and again; `SIGXCPU` ignored by whoever started the program stays ignored in it.
 #[cfg(target_os = "linux")]
-fn faults_end_it() {
+fn signals_end_it() {
     use nix::libc;
-    for signal in [libc::SIGSEGV, libc::SIGBUS] {
+    for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGXCPU] {
         // SAFETY: puts back the system's own handling of a signal; no handler of this process's
         // runs.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
@@ -296,14 +297,25 @@ mod bpf {
                 Return(Allow),
             ],
         ));
-        // Its own clocks, not another process's, which a negative id names.
-        for nr in [libc::SYS_clock_gettime, libc::SYS_clock_nanosleep] {
+        // The time, and its own CPU clocks. A negative id names a process's or a thread's CPU
+        // clock, `!id << 3` above the clock's three bits, where 0 is the caller's own. A thread
+        // is named only where its id is the helper's, its first thread; the watch thread's clock
+        // by its id is refused.
+        let own = (!pid) << 3;
+        for nr in [
+            libc::SYS_clock_gettime,
+            libc::SYS_clock_getres,
+            libc::SYS_clock_nanosleep,
+        ] {
             steps.extend(call(
                 nr,
                 vec![
                     Load(arg(0)),
-                    If(AtLeast, 0x8000_0000, Refuse),
-                    Return(Allow),
+                    Unless(AtLeast, 0x8000_0000, Allow),
+                    And(!7),
+                    If(Equal, own, Allow),
+                    If(Equal, !7, Allow),
+                    Return(Refuse),
                 ],
             ));
         }
@@ -479,6 +491,7 @@ mod bpf {
             libc::SYS_tgkill,
             libc::SYS_tkill,
             libc::SYS_clock_gettime,
+            libc::SYS_clock_getres,
             libc::SYS_clock_nanosleep,
             libc::SYS_futex,
         ];
@@ -529,6 +542,32 @@ mod bpf {
                 [0xFFFF_FFF2, 0, 0, 0, 0, 0],
                 refuse,
             ),
+            (libc::SYS_clock_getres, [1, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_clock_getres, [0xFFFF_FFF2, 0, 0, 0, 0, 0], refuse),
+            // Its own CPU clock and its first thread's, by its id, and the caller's by 0.
+            (
+                libc::SYS_clock_gettime,
+                [u64::from((!4242u32) << 3 | 2), 0, 0, 0, 0, 0],
+                allow,
+            ),
+            (
+                libc::SYS_clock_gettime,
+                [u64::from((!4242u32) << 3 | 6), 0, 0, 0, 0, 0],
+                allow,
+            ),
+            (
+                libc::SYS_clock_getres,
+                [u64::from((!4242u32) << 3 | 2), 0, 0, 0, 0, 0],
+                allow,
+            ),
+            (libc::SYS_clock_gettime, [0xFFFF_FFFA, 0, 0, 0, 0, 0], allow),
+            (libc::SYS_clock_gettime, [0xFFFF_FFFE, 0, 0, 0, 0, 0], allow),
+            // Another thread's, by its id.
+            (
+                libc::SYS_clock_gettime,
+                [u64::from((!4243u32) << 3 | 6), 0, 0, 0, 0, 0],
+                refuse,
+            ),
             // Waits and wakes, private or shared, by either clock.
             (libc::SYS_futex, [0, 0, 0, 0, 0, 0], allow),
             (libc::SYS_futex, [0, 128 | 9, 0, 0, 0, 0], allow),
@@ -553,5 +592,33 @@ mod bpf {
             refuse,
             "an x32 read"
         );
+    }
+
+    #[test]
+    fn its_own_cpu_clocks_are_let_through_as_the_c_library_names_them() {
+        let clock_of = |named: &dyn Fn(&mut libc::clockid_t) -> libc::c_int| {
+            let mut clock = 0;
+            assert_eq!(named(&mut clock), 0);
+            u64::from(clock as u32)
+        };
+        // SAFETY: each writes only to `clock`, which outlives the call.
+        let process = clock_of(&|c| unsafe { libc::clock_getcpuclockid(0, c) });
+        let pid = std::process::id();
+        let by_pid = clock_of(&|c| unsafe { libc::clock_getcpuclockid(pid as libc::pid_t, c) });
+        // SAFETY: as above; `pthread_self` is this thread, which outlives the call.
+        let thread = clock_of(&|c| unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), c) });
+        // As the helper's first thread, whose id is its pid.
+        // SAFETY: `gettid` reads nothing of this process's.
+        let tid = unsafe { libc::gettid() } as u32;
+        for (helper, clock) in [(pid, process), (pid, by_pid), (tid, thread)] {
+            let program = assemble(&filter(helper));
+            for nr in [libc::SYS_clock_gettime, libc::SYS_clock_getres] {
+                assert_eq!(
+                    run(&program, AUDIT_ARCH, nr as u32, [clock, 0, 0, 0, 0, 0]),
+                    libc::SECCOMP_RET_ALLOW,
+                    "call {nr} clock {clock:#x}"
+                );
+            }
+        }
     }
 }
