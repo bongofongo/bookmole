@@ -1180,3 +1180,181 @@ async fn an_edit_after_two_highlights_were_folded_into_one_lands_on_it() {
         assert_eq!(record_of(d, "ANNOTAT1").await.0, here);
     }
 }
+
+/// Every highlight a device holds, as `(id, created_at, name, text, Zotero's note)`.
+async fn highlight_rows(d: &Device) -> Vec<(i64, i64, Option<String>, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT id, created_at, origin_id, text, origin_note FROM highlights ORDER BY id",
+    )
+    .fetch_all(d.engine.storage().pool())
+    .await
+    .unwrap()
+}
+
+/// This device's record of the annotation `key`: the highlight's id and its `created_at`.
+async fn recorded_at(d: &Device, key: &str) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT json_extract(data, '$.bookmole.id'), json_extract(data, '$.bookmole.at')
+           FROM zotero_items WHERE key = ?",
+    )
+    .bind(key)
+    .fetch_one(d.engine.storage().pool())
+    .await
+    .unwrap()
+}
+
+async fn forget_gone(d: &Device) {
+    sqlx::query("DELETE FROM zotero_highlights_gone")
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+}
+
+/// users/42 copied into users/43, keys kept, the copy's ANNOTAT1 edited apart. A reads users/42
+/// and B the copy, the copy's highlight made in the second A's was. A's Zotero signs out and
+/// trashes ANNOTAT1, so A's highlight goes; the copy's then reaches A and takes its id. A's
+/// Zotero restoring ANNOTAT1 edited, or editing it in the trash, never reaches the copy's.
+/// Cases: A's record without its id in sync; with it; with it, the delete made before this
+/// device kept the ids of deleted highlights, so only the id in sync tells the rows apart.
+#[tokio::test]
+async fn a_highlight_given_a_trashed_one_s_id_in_its_second_is_never_taken_for_it() {
+    let original = [
+        article_with_doi("ARTICLE2"),
+        pdf("PDFATTA3", "ARTICLE2"),
+        annotation("ANNOTAT1", "Miss Brooke"),
+    ];
+    let mut copy = original.clone();
+    copy[2] = annotation_with(
+        "ANNOTAT1",
+        "a passage only the copy holds",
+        "written in the copy",
+        1,
+    );
+    let the_copy = || {
+        vec![(
+            "a passage only the copy holds".to_string(),
+            Some("written in the copy".to_string()),
+        )]
+    };
+    for case in ["no gid", "gid", "gid, gone forgotten"] {
+        for restore in [true, false] {
+            let at = format!("{case}, restore {restore}");
+            let server = TestServer::default();
+            let (a, b) = pair(&server).await;
+            let (on_a, a_zotero) = Zotero::of(42, original.clone()).await;
+            let (on_b, _) = Zotero::of(43, copy.clone()).await;
+            read(&a, &on_a).await;
+            if case != "no gid" {
+                converge(&[&a, &b], &server).await;
+                assert!(record_of(&a, "ANNOTAT1").await.1.is_some(), "{at}");
+            }
+            let (id, created) = recorded_at(&a, "ANNOTAT1").await;
+            read(&b, &on_b).await;
+            sqlx::query("UPDATE highlights SET created_at = ? WHERE origin_id = ?")
+                .bind(created)
+                .bind("users/43/items/ANNOTAT1")
+                .execute(b.engine.storage().pool())
+                .await
+                .unwrap();
+            a_zotero.sign_in(0);
+            read(&a, &on_a).await;
+            a_zotero.put(edited(annotation("ANNOTAT1", "Miss Brooke"), true));
+            assert_eq!(read(&a, &on_a).await.removed, 1, "{at}");
+            if case.ends_with("forgotten") {
+                forget_gone(&a).await;
+            }
+            converge(&[&a, &b], &server).await;
+            let reused = highlight_rows(&a).await;
+            assert!(
+                reused.iter().any(|h| h.0 == id
+                    && h.1 == created
+                    && h.2.as_deref() == Some("users/43/items/ANNOTAT1")),
+                "{at}: the copy's highlight did not take id {id} of second {created}: {reused:?}"
+            );
+
+            let r = if restore {
+                a_zotero.put(annotation_with("ANNOTAT1", "Miss Brooke", "edited on A", 3));
+                read(&a, &on_a).await
+            } else {
+                let mut t = edited(
+                    annotation_with("ANNOTAT1", "Miss Brooke", "edited in the trash", 3),
+                    true,
+                );
+                t["version"] = json!(3);
+                a_zotero.put(t);
+                read(&a, &on_a).await
+            };
+            assert_eq!((r.highlights.updated, r.removed), (0, 0), "{at}: {r:?}");
+            converge(&[&a, &b], &server).await;
+            for d in [&a, &b] {
+                assert_eq!(
+                    known_as(d, "users/43/items/ANNOTAT1").await,
+                    the_copy(),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// A's highlight of ANNOTAT1 is trashed, and the delete made before this device kept the ids of
+/// deleted highlights. The highlight of another annotation, ANNOTAT2, then takes its id in its
+/// second. Zotero restoring ANNOTAT1 edited, or editing it in the trash, leaves ANNOTAT2's.
+#[tokio::test]
+async fn a_trashed_highlight_s_id_taken_by_another_annotation_s_is_left_to_it() {
+    for restore in [true, false] {
+        let a = device().await;
+        let (on_a, a_zotero) = Zotero::of(
+            42,
+            [
+                article_with_doi("ARTICLE2"),
+                pdf("PDFATTA3", "ARTICLE2"),
+                annotation("ANNOTAT1", "Miss Brooke"),
+            ],
+        )
+        .await;
+        read(&a, &on_a).await;
+        let (id, created) = recorded_at(&a, "ANNOTAT1").await;
+        a_zotero.put(edited(annotation("ANNOTAT1", "Miss Brooke"), true));
+        assert_eq!(read(&a, &on_a).await.removed, 1, "{restore}");
+        forget_gone(&a).await;
+        let mut other = on("ANNOTAT2", "PDFATTA3", "her finest touch");
+        other["version"] = json!(2);
+        a_zotero.put(other);
+        assert_eq!(read(&a, &on_a).await.highlights.inserted, 1, "{restore}");
+        sqlx::query("UPDATE highlights SET created_at = ? WHERE id = ?")
+            .bind(created)
+            .bind(id)
+            .execute(a.engine.storage().pool())
+            .await
+            .unwrap();
+        let before = highlight_rows(&a).await;
+        assert_eq!(
+            before
+                .iter()
+                .map(|h| (h.0, h.2.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(id, Some("users/42/items/ANNOTAT2"))],
+            "{restore}"
+        );
+
+        if restore {
+            a_zotero.put(annotation_with("ANNOTAT1", "Miss Brooke", "edited", 3));
+        } else {
+            let mut t = edited(
+                annotation_with("ANNOTAT1", "Miss Brooke", "edited", 3),
+                true,
+            );
+            t["version"] = json!(3);
+            a_zotero.put(t);
+        }
+        let r = read(&a, &on_a).await;
+        assert_eq!(
+            (r.highlights.updated, r.removed),
+            (0, 0),
+            "{restore}: {r:?}"
+        );
+        let after = highlight_rows(&a).await;
+        assert_eq!(after[0], before[0], "{restore}");
+    }
+}

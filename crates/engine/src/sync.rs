@@ -424,6 +424,23 @@ async fn row_of_gid(
     }))
 }
 
+/// Whether highlight `id` is the one known in sync as `gid` (in hex). True where sync is not
+/// installed, so there is nothing to tell them apart by.
+pub(crate) async fn highlight_carries(
+    conn: &mut SqliteConnection,
+    id: i64,
+    gid: &str,
+) -> Result<bool> {
+    if !installed(&mut *conn).await? {
+        return Ok(true);
+    }
+    let carried = replica()?
+        .gid_of(conn, "highlights", id)
+        .await
+        .map_err(kernel)?;
+    Ok(carried.is_some_and(|g| g.to_hex().eq_ignore_ascii_case(gid)))
+}
+
 /// [`book_gid`] of each of `ids` that has one.
 pub(crate) async fn book_gids(
     conn: &mut SqliteConnection,
