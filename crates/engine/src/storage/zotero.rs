@@ -169,9 +169,13 @@ pub(crate) struct ZoteroWritten {
     #[serde(default)]
     pub id: Option<i64>,
     /// Its `created_at`. `highlights.id` is no `AUTOINCREMENT`: the largest id, deleted, is given
-    /// to the next row, which this tells apart.
+    /// to the next row, which this tells apart unless both came in one second.
     #[serde(default)]
     pub at: Option<i64>,
+    /// The largest `zotero_highlights_gone.seq` when the id was recorded: a larger one for the id
+    /// means the row was deleted since, and the id is another row's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<i64>,
     /// Its id in sync, once sync collected it: the trail to the row it was folded into after it
     /// is gone from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,7 +311,10 @@ const FILL_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmol
 /// SQL: the highlight the record of the annotation `z` names is here, the row it wrote.
 const WRITTEN_HERE_SQL: &str = "EXISTS (SELECT 1 FROM highlights h
       WHERE h.id = json_extract(z.data, '$.bookmole.id')
-        AND h.created_at = json_extract(z.data, '$.bookmole.at'))";
+        AND h.created_at = json_extract(z.data, '$.bookmole.at'))
+  AND NOT EXISTS (SELECT 1 FROM zotero_highlights_gone g
+      WHERE g.id = json_extract(z.data, '$.bookmole.id')
+        AND g.seq > coalesce(json_extract(z.data, '$.bookmole.gone'), 0))";
 
 /// Annotations' records written before their highlights had an id in sync, whose highlights
 /// have one now, as [`FILLABLE_SQL`] for works.
@@ -858,11 +865,16 @@ impl Storage {
         let mut conn = self.pool().acquire().await?;
         let mut found: Option<(i64, i64, Option<String>)> = match (was.id, was.at) {
             (Some(id), Some(at)) => {
-                sqlx::query_as(&format!("{AT} AND id = ? AND created_at = ?"))
-                    .bind(id)
-                    .bind(at)
-                    .fetch_optional(&mut *conn)
-                    .await?
+                sqlx::query_as(&format!(
+                    "{AT} AND id = ? AND created_at = ?
+                       AND NOT EXISTS (SELECT 1 FROM zotero_highlights_gone
+                                        WHERE id = highlights.id AND seq > ?)"
+                ))
+                .bind(id)
+                .bind(at)
+                .bind(was.gone.unwrap_or(0))
+                .fetch_optional(&mut *conn)
+                .await?
             }
             _ => {
                 sqlx::query_as(&format!(
@@ -874,6 +886,11 @@ impl Storage {
                 .await?
             }
         };
+        if let (Some((id, _, _)), Some(gid)) = (&found, &was.gid)
+            && !crate::sync::highlight_carries(&mut conn, *id, gid).await?
+        {
+            found = None;
+        }
         if found.is_none()
             && let Some(gid) = &was.gid
             && let Some(id) = crate::sync::highlight_of_gid(&mut conn, gid).await?
@@ -1159,9 +1176,13 @@ async fn set_written_in(
         "UPDATE zotero_items SET data = json_set(data, '$.bookmole', json_object(
                 'book', ?3, 'highlight', ?4, 'id', ?5,
                 'at', (SELECT created_at FROM highlights WHERE id = ?5),
+                'gone', (SELECT coalesce(max(seq), 0) FROM zotero_highlights_gone),
                 'gid', CASE WHEN json_extract(data, '$.bookmole.id') = ?5
                              AND json_extract(data, '$.bookmole.at')
                                  = (SELECT created_at FROM highlights WHERE id = ?5)
+                             AND NOT EXISTS (SELECT 1 FROM zotero_highlights_gone
+                                  WHERE id = ?5
+                                    AND seq > coalesce(json_extract(data, '$.bookmole.gone'), 0))
                             THEN json_extract(data, '$.bookmole.gid') END))
           WHERE library = ?1 AND key = ?2
           RETURNING json_extract(data, '$.bookmole.gid') IS NULL",
