@@ -156,13 +156,34 @@ pub(crate) struct ZoteroPlaced {
     pub changed: bool,
 }
 
-/// The highlight this device wrote of an annotation: on which book, under which name. A read
-/// that finds the annotation's work on another book, or knows it by another name, moves that
-/// highlight rather than writing a second.
+/// The highlight this device wrote of an annotation: on which book, under which name, and which
+/// row it is. A read that finds the annotation's work on another book, or knows it by another
+/// name, moves that highlight rather than writing a second. The row is followed wherever another
+/// device takes it, never looked for by the annotation's key: another library's annotation may
+/// share the key.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ZoteroWritten {
     pub book: i64,
     pub highlight: String,
+    /// The highlight's id here.
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// Its `created_at`. `highlights.id` is no `AUTOINCREMENT`: the largest id, deleted, is given
+    /// to the next row, which this tells apart.
+    #[serde(default)]
+    pub at: Option<i64>,
+    /// Its id in sync, once sync collected it: the trail to the row it was folded into after it
+    /// is gone from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<String>,
+}
+
+/// Where a highlight this device wrote of an annotation is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WrittenAt {
+    pub id: i64,
+    pub book: i64,
+    pub name: String,
 }
 
 /// What taking an item found of it as kept.
@@ -237,8 +258,9 @@ pub(crate) async fn set_placed_in(
     Ok(())
 }
 
-/// Marks that a work's record of `library` waits for its book's id in sync: a book has none
-/// until sync collects it, and none at all while the library does not sync.
+/// Marks that a record of `library` waits for an id in sync, its work's book's or its
+/// highlight's: a row has none until sync collects it, and none at all while the library does
+/// not sync.
 async fn await_book_ids(conn: &mut SqliteConnection, library: &str) -> Result<()> {
     sqlx::query(
         "UPDATE zotero_libraries SET name = json_set(COALESCE(name, '{}'), '$.unsynced', 1)
@@ -281,6 +303,40 @@ const FILL_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmol
     AND json_extract(data, '$.bookmole.sync') IS NULL
     AND EXISTS (SELECT 1 FROM fongo_ids i
                  WHERE i.collection = 'books' AND i.local = json_extract(data, '$.bookmole.book'))";
+
+/// SQL: the highlight the record of the annotation `z` names is here, the row it wrote.
+const WRITTEN_HERE_SQL: &str = "EXISTS (SELECT 1 FROM highlights h
+      WHERE h.id = json_extract(z.data, '$.bookmole.id')
+        AND h.created_at = json_extract(z.data, '$.bookmole.at'))";
+
+/// Annotations' records written before their highlights had an id in sync, whose highlights
+/// have one now, as [`FILLABLE_SQL`] for works.
+fn fillable_highlights_sql() -> String {
+    format!(
+        "SELECT z.rowid FROM zotero_items z
+          WHERE z.item_type = 'annotation' AND instr(z.data, '\"bookmole\"') > 0
+            AND json_extract(z.data, '$.bookmole.gid') IS NULL AND {WRITTEN_HERE_SQL}
+            AND EXISTS (SELECT 1 FROM fongo_ids i
+                         WHERE i.collection = 'highlights'
+                           AND i.local = json_extract(z.data, '$.bookmole.id'))
+          ORDER BY z.rowid"
+    )
+}
+
+/// `?1`: the rows of [`fillable_highlights_sql`] to fill.
+fn fill_highlights_sql() -> String {
+    format!(
+        "UPDATE zotero_items AS z SET data = json_set(z.data, '$.bookmole.gid',
+              (SELECT lower(hex(i.gid)) FROM fongo_ids i
+                WHERE i.collection = 'highlights'
+                  AND i.local = json_extract(z.data, '$.bookmole.id')))
+          WHERE z.rowid IN (SELECT value FROM json_each(?1))
+            AND json_extract(z.data, '$.bookmole.gid') IS NULL AND {WRITTEN_HERE_SQL}
+            AND EXISTS (SELECT 1 FROM fongo_ids i
+                         WHERE i.collection = 'highlights'
+                           AND i.local = json_extract(z.data, '$.bookmole.id'))"
+    )
+}
 
 /// `?1`: the folds as `[[goes, stays], ...]`. The records are read once, however many folds.
 const FOLLOW_SQL: &str = "UPDATE zotero_items SET data = json_set(data, '$.bookmole.book',
@@ -768,46 +824,49 @@ impl Storage {
         .await?)
     }
 
-    /// Whether the book `book` holds the Zotero highlight known by `name`.
-    pub(crate) async fn zotero_highlight_on(&self, book: i64, name: &str) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM highlights
-                             WHERE book_id = ? AND origin = 'zotero' AND origin_id = ?)",
-        )
-        .bind(book)
-        .bind(name)
-        .fetch_one(self.pool())
-        .await?)
-    }
-
-    /// Where another device took the highlight this device wrote of the annotation `key` under
-    /// `name`, as `(book, name)`: the highlight known by `name` on any book; else, where `renamed`,
-    /// one of the annotation that another device named in a zotero.org library.
-    pub(crate) async fn zotero_highlight_went(
+    /// Where the highlight this device wrote of the annotation `key`, as `was` records it, is
+    /// now: the row it wrote, on whatever book and under whatever name another device gave it;
+    /// where that row was folded away, the one it was folded into. `None` where it is gone, or
+    /// is no longer a Zotero highlight of that annotation.
+    pub(crate) async fn zotero_highlight_written(
         &self,
         key: &str,
-        name: &str,
-        renamed: bool,
-    ) -> Result<Option<(i64, String)>> {
-        let found: Option<(i64, String)> = sqlx::query_as(
-            "SELECT book_id, origin_id FROM highlights
-              WHERE origin = 'zotero' AND origin_id = ? ORDER BY id LIMIT 1",
-        )
-        .bind(name)
-        .fetch_optional(self.pool())
-        .await?;
-        if found.is_some() || !renamed {
-            return Ok(found);
+        was: &ZoteroWritten,
+    ) -> Result<Option<WrittenAt>> {
+        const AT: &str = "SELECT id, book_id, origin_id FROM highlights WHERE origin = 'zotero'";
+        let mut conn = self.pool().acquire().await?;
+        let mut found: Option<(i64, i64, Option<String>)> = match (was.id, was.at) {
+            (Some(id), Some(at)) => {
+                sqlx::query_as(&format!("{AT} AND id = ? AND created_at = ?"))
+                    .bind(id)
+                    .bind(at)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            _ => {
+                sqlx::query_as(&format!(
+                    "{AT} AND book_id = ? AND origin_id = ? ORDER BY id LIMIT 1"
+                ))
+                .bind(was.book)
+                .bind(&was.highlight)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+        };
+        if found.is_none()
+            && let Some(gid) = &was.gid
+            && let Some(id) = crate::sync::highlight_of_gid(&mut conn, gid).await?
+        {
+            found = sqlx::query_as(&format!("{AT} AND id = ?"))
+                .bind(id)
+                .fetch_optional(&mut *conn)
+                .await?;
         }
-        Ok(sqlx::query_as(
-            "SELECT book_id, origin_id FROM highlights
-              WHERE origin = 'zotero' AND origin_id LIKE '%/items/' || ?1
-                AND (origin_id LIKE 'users/%' OR origin_id LIKE 'groups/%')
-              ORDER BY id LIMIT 1",
-        )
-        .bind(key)
-        .fetch_optional(self.pool())
-        .await?)
+        let annotation = format!("/items/{key}");
+        Ok(found.and_then(|(id, book, name)| {
+            let name = name.filter(|n| n.ends_with(&annotation))?;
+            Some(WrittenAt { id, book, name })
+        }))
     }
 
     /// Moves this device's record of the kept work `key` to the book `book`, leaving whether the
@@ -858,33 +917,40 @@ impl Storage {
         {
             return Ok(Vec::new());
         }
-        let rows: Vec<i64> = sqlx::query_scalar(FILLABLE_SQL)
-            .fetch_all(self.pool())
-            .await?;
         let mut filled = Vec::new();
-        for (n, chunk) in rows.chunks(FILL_CHUNK).enumerate() {
-            if n > 0 {
-                tokio::time::sleep(FILL_PAUSE).await;
+        for (fillable, fill) in [
+            (FILLABLE_SQL.to_string(), FILL_SQL.to_string()),
+            (fillable_highlights_sql(), fill_highlights_sql()),
+        ] {
+            let rows: Vec<i64> = sqlx::query_scalar(&fillable).fetch_all(self.pool()).await?;
+            for chunk in rows.chunks(FILL_CHUNK) {
+                if !filled.is_empty() {
+                    tokio::time::sleep(FILL_PAUSE).await;
+                }
+                let began = std::time::Instant::now();
+                let mut tx = self.begin_write().await?;
+                let done = sqlx::query(&fill)
+                    .bind(serde_json::to_string(chunk)?)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                let records = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX);
+                filled.push((records, began.elapsed()));
             }
-            let began = std::time::Instant::now();
-            let mut tx = self.begin_write().await?;
-            let done = sqlx::query(FILL_SQL)
-                .bind(serde_json::to_string(chunk)?)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            let records = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX);
-            filled.push((records, began.elapsed()));
         }
         // In one transaction with the look, so that no record written meanwhile loses its mark.
         let mut tx = self.begin_write().await?;
-        let still: Vec<String> = sqlx::query_scalar(
+        let still: Vec<String> = sqlx::query_scalar(&format!(
             "SELECT DISTINCT z.library FROM zotero_items z
               WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
                 AND json_extract(z.data, '$.bookmole.sync') IS NULL
                 AND EXISTS (SELECT 1 FROM books b
-                             WHERE b.id = json_extract(z.data, '$.bookmole.book'))",
-        )
+                             WHERE b.id = json_extract(z.data, '$.bookmole.book'))
+             UNION
+             SELECT z.library FROM zotero_items z
+              WHERE z.item_type = 'annotation' AND instr(z.data, '\"bookmole\"') > 0
+                AND json_extract(z.data, '$.bookmole.gid') IS NULL AND {WRITTEN_HERE_SQL}"
+        ))
         .fetch_all(&mut *tx)
         .await?;
         for library in waiting.iter().filter(|l| !still.contains(l)) {
@@ -945,64 +1011,61 @@ impl Storage {
             .and_then(|w| serde_json::from_str(&w).ok()))
     }
 
-    /// Writes each of `highlights` as [`Storage::upsert_imported_highlight`] does, and records
-    /// for each kept annotation of `written` where its highlight is; in one transaction, so that
-    /// no highlight is ever where the record does not lead. A highlight refused as invalid is
-    /// refused alone.
+    /// Writes each of `highlights`, `(annotation, book, highlight)`, as
+    /// [`Storage::upsert_imported_highlight`] does, and records for each kept annotation which
+    /// highlight it is; in one transaction, so that no highlight is ever where the record does not
+    /// lead. A highlight refused as invalid is refused alone, and its record left as it was.
     pub(crate) async fn write_zotero_highlights(
         &self,
         library: &str,
-        written: &[(String, ZoteroWritten)],
-        highlights: &[(i64, ImportedHighlight)],
+        highlights: &[(String, i64, ImportedHighlight)],
     ) -> Result<Vec<Result<ImportedOutcome>>> {
-        if written.is_empty() && highlights.is_empty() {
+        if highlights.is_empty() {
             return Ok(Vec::new());
         }
         let mut tx = self.begin_write().await?;
-        for (key, w) in written {
-            set_written_in(&mut tx, library, key, w).await?;
-        }
         let mut outcomes = Vec::with_capacity(highlights.len());
-        for (book_id, h) in highlights {
+        let mut waits = false;
+        for (key, book_id, h) in highlights {
             match upsert_imported_in(&mut tx, *book_id, h).await {
+                Ok(outcome) => {
+                    let name = h.origin_id.as_deref().unwrap_or_default();
+                    waits |=
+                        set_written_in(&mut tx, library, key, *book_id, name, outcome.id()).await?;
+                    outcomes.push(Ok(outcome));
+                }
                 Err(e) if !matches!(e, EngineError::InvalidInput(_)) => return Err(e),
-                outcome => outcomes.push(outcome),
+                Err(e) => outcomes.push(Err(e)),
             }
+        }
+        if waits {
+            await_book_ids(&mut tx, library).await?;
         }
         tx.commit().await?;
         Ok(outcomes)
     }
 
-    /// Moves the highlight of the kept annotation `key`, written as `was` says, to the book `to`
-    /// under `h`'s name, with everything the reader hangs off it; where `to` already holds a
-    /// highlight by that name, the two are folded into it. Records where it now is, in the same
-    /// transaction. False where `was` leads to no highlight.
+    /// Moves the highlight `from` of the kept annotation `key` to the book `to` under `h`'s
+    /// name, with everything the reader hangs off it; where `to` already holds a highlight by
+    /// that name, the two are folded into it. Records which highlight it now is, in the same
+    /// transaction. Gives that highlight; `None` where `from` is gone.
     pub(crate) async fn carry_zotero_highlight(
         &self,
         library: &str,
         key: &str,
-        was: &ZoteroWritten,
+        from: &WrittenAt,
         to: i64,
         h: &ImportedHighlight,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         let name = h.origin_id.clone().unwrap_or_default();
         let mut tx = self.begin_write().await?;
-        let found: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM highlights
-              WHERE book_id = ? AND origin = 'zotero' AND origin_id = ? ORDER BY id LIMIT 1",
-        )
-        .bind(was.book)
-        .bind(&was.highlight)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let written = ZoteroWritten {
-            book: to,
-            highlight: name.clone(),
-        };
-        let Some(id) = found else {
-            set_written_in(&mut tx, library, key, &written).await?;
-            tx.commit().await?;
-            return Ok(false);
+        let here: Option<i64> = sqlx::query_scalar("SELECT book_id FROM highlights WHERE id = ?")
+            .bind(from.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (id, was_book) = match here {
+            Some(book) => (from.id, book),
+            None => return Ok(None),
         };
         let hash = super::imported_highlights::imported_identity_hash(h);
         let held: Option<i64> =
@@ -1011,7 +1074,7 @@ impl Storage {
                 .bind(&hash)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if was.book != to {
+        if was_book != to {
             // What hangs off the highlight goes with it, as the reader's merge takes it along: a
             // card of a word the new book has a card of gives way to that one.
             for sql in [
@@ -1024,15 +1087,16 @@ impl Storage {
             ] {
                 sqlx::query(sql)
                     .bind(id)
-                    .bind(was.book)
+                    .bind(was_book)
                     .bind(to)
                     .execute(&mut *tx)
                     .await?;
             }
         }
-        match held {
+        let now = match held {
             Some(keep) if keep != id => {
-                super::highlights::fold_highlight(&mut tx, id, keep).await?
+                super::highlights::fold_highlight(&mut tx, id, keep).await?;
+                keep
             }
             _ => {
                 // A copy or reading of the book it leaves is not the new book's.
@@ -1048,30 +1112,47 @@ impl Storage {
                 .bind(&hash)
                 .execute(&mut *tx)
                 .await?;
+                id
             }
+        };
+        if set_written_in(&mut tx, library, key, to, &name, now).await? {
+            await_book_ids(&mut tx, library).await?;
         }
-        set_written_in(&mut tx, library, key, &written).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(now))
     }
 }
 
+/// Records, in the caller's transaction, that the highlight of the kept annotation `key` is the
+/// row `id`, on the book `book` under `name`. The id in sync recorded stays where the row does.
+/// True where the record has no id in sync.
 async fn set_written_in(
     conn: &mut SqliteConnection,
     library: &str,
     key: &str,
-    written: &ZoteroWritten,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE zotero_items SET data = json_set(data, '$.bookmole', json(?3))
-          WHERE library = ?1 AND key = ?2",
+    book: i64,
+    name: &str,
+    id: i64,
+) -> Result<bool> {
+    let waits: Option<bool> = sqlx::query_scalar(
+        "UPDATE zotero_items SET data = json_set(data, '$.bookmole', json_object(
+                'book', ?3, 'highlight', ?4, 'id', ?5,
+                'at', (SELECT created_at FROM highlights WHERE id = ?5),
+                'gid', CASE WHEN json_extract(data, '$.bookmole.id') = ?5
+                             AND json_extract(data, '$.bookmole.at')
+                                 = (SELECT created_at FROM highlights WHERE id = ?5)
+                            THEN json_extract(data, '$.bookmole.gid') END))
+          WHERE library = ?1 AND key = ?2
+          RETURNING json_extract(data, '$.bookmole.gid') IS NULL",
     )
     .bind(library)
     .bind(key)
-    .bind(serde_json::to_string(written)?)
-    .execute(&mut *conn)
+    .bind(book)
+    .bind(name)
+    .bind(id)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(())
+    Ok(waits.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -1108,7 +1189,13 @@ mod tests {
             }
             let (from, to) = (books[0], books[1]);
             let written = s
-                .write_zotero_highlights("library", &[], &[(from, named(here)), (to, named(there))])
+                .write_zotero_highlights(
+                    "library",
+                    &[
+                        ("ANNOTAT1".into(), from, named(here)),
+                        ("ANNOTAT1".into(), to, named(there)),
+                    ],
+                )
                 .await
                 .unwrap();
             assert!(written.iter().all(Result::is_ok), "{written:?}");
@@ -1131,15 +1218,16 @@ mod tests {
                 .await
                 .unwrap();
 
-            let was = ZoteroWritten {
+            let was = WrittenAt {
+                id: carried,
                 book: from,
-                highlight: here.into(),
+                name: here.into(),
             };
             let moved = s
                 .carry_zotero_highlight("library", "ANNOTAT1", &was, to, &named(there))
                 .await
                 .unwrap();
-            assert!(moved);
+            assert_eq!(moved, Some(twin));
             let highlights: Vec<(i64, i64)> = sqlx::query_as("SELECT id, book_id FROM highlights")
                 .fetch_all(s.pool())
                 .await

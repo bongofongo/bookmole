@@ -991,3 +991,192 @@ async fn two_zoteros_holding_one_paper_by_one_doi_keep_to_the_book_joined_in_syn
         }
     }
 }
+
+/// `annotation` at `version`, with Zotero's comment `comment`.
+fn annotation_with(key: &str, text: &str, comment: &str, version: u64) -> Value {
+    let mut a = annotation(key, text);
+    a["version"] = json!(version);
+    a["data"]["annotationComment"] = json!(comment);
+    a
+}
+
+/// The highlight a device holds by the name `name`, as `(text, Zotero's note)`.
+async fn known_as(d: &Device, name: &str) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT text, origin_note FROM highlights WHERE origin_id = ? ORDER BY id")
+        .bind(name)
+        .fetch_all(d.engine.storage().pool())
+        .await
+        .unwrap()
+}
+
+/// users/42 copied into users/43, keys kept, the copy's annotation edited apart: each library
+/// has a highlight of ANNOTAT1. A's Zotero, on users/42, signs out; its trash and its edits of
+/// ANNOTAT1 then reach only the highlight A wrote, never the copy's, whose key is the same: with
+/// two devices, A trashes the annotation and restores it edited; with three, C (still on
+/// users/42) trashes it and A edits it.
+#[tokio::test]
+async fn a_signed_out_zotero_never_takes_a_copied_library_s_highlight_by_its_key() {
+    let original = [
+        article_with_doi("ARTICLE2"),
+        pdf("PDFATTA3", "ARTICLE2"),
+        annotation("ANNOTAT1", "Miss Brooke"),
+    ];
+    let mut copy = original.clone();
+    copy[2] = annotation_with(
+        "ANNOTAT1",
+        "a passage only the copy holds",
+        "written in the copy",
+        1,
+    );
+    let the_copy = || {
+        vec![(
+            "a passage only the copy holds".to_string(),
+            Some("written in the copy".to_string()),
+        )]
+    };
+    let ours = |comment: &str| vec![("Miss Brooke".to_string(), Some(comment.to_string()))];
+
+    for three in [false, true] {
+        let server = TestServer::default();
+        let (a, b, c) = (device().await, device().await, device().await);
+        let code = create(&a, &server).await;
+        join(&b, &server, &code).await;
+        join(&c, &server, &code).await;
+        let all = [&a, &b, &c];
+        converge(&all, &server).await;
+        let (on_a, a_zotero) = Zotero::of(42, original.clone()).await;
+        let (on_b, _) = Zotero::of(43, copy.clone()).await;
+        let (on_c, c_zotero) = Zotero::of(42, original.clone()).await;
+        read(&a, &on_a).await;
+        converge(&all, &server).await;
+        if three {
+            read(&c, &on_c).await;
+            converge(&all, &server).await;
+        }
+        read(&b, &on_b).await;
+        converge(&all, &server).await;
+        a_zotero.sign_in(0);
+        read(&a, &on_a).await;
+        converge(&all, &server).await;
+
+        let trashing = edited(annotation("ANNOTAT1", "Miss Brooke"), true);
+        if three {
+            c_zotero.put(trashing);
+            read(&c, &on_c).await;
+        } else {
+            a_zotero.put(trashing);
+            read(&a, &on_a).await;
+        }
+        converge(&all, &server).await;
+        for d in all {
+            assert!(
+                known_as(d, "users/42/items/ANNOTAT1").await.is_empty(),
+                "{three}"
+            );
+            assert_eq!(
+                known_as(d, "users/43/items/ANNOTAT1").await,
+                the_copy(),
+                "{three}"
+            );
+        }
+
+        a_zotero.put(annotation_with("ANNOTAT1", "Miss Brooke", "edited on A", 3));
+        let r = read(&a, &on_a).await;
+        assert_eq!(r.highlights.inserted, 1, "{three}: {r:?}");
+        converge(&all, &server).await;
+        for d in all {
+            assert_eq!(
+                known_as(d, "users/43/items/ANNOTAT1").await,
+                the_copy(),
+                "{three}"
+            );
+            assert_eq!(
+                known_as(d, "users/42/items/ANNOTAT1").await,
+                ours("edited on A"),
+                "{three}"
+            );
+        }
+    }
+}
+
+/// This device's record of the annotation `key`: the highlight's id and its id in sync.
+async fn record_of(d: &Device, key: &str) -> (i64, Option<String>) {
+    sqlx::query_as(
+        "SELECT json_extract(data, '$.bookmole.id'), json_extract(data, '$.bookmole.gid')
+           FROM zotero_items WHERE key = ?",
+    )
+    .bind(key)
+    .fetch_one(d.engine.storage().pool())
+    .await
+    .unwrap()
+}
+
+/// Two devices whose Zoteros name their library alike, as copies of one database would, each
+/// write a highlight of ANNOTAT1 of one name on a book of their own (no book of a library no
+/// number names joins another), and each record takes its highlight's id in sync; both devices
+/// then hold both. Both Zoteros sign in to one zotero.org library and are read: each device
+/// names its own book and highlight in it, and sync joins the two books, which folds the two
+/// highlights into one. An edit of the annotation in either Zotero then lands on that one,
+/// whichever device's highlight was folded away.
+#[tokio::test]
+async fn an_edit_after_two_highlights_were_folded_into_one_lands_on_it() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, a_zotero) = Zotero::start(0).await;
+    let (on_b, b_zotero) = Zotero::start(0).await;
+    for d in [&a, &b] {
+        sqlx::query(
+            "INSERT INTO zotero_libraries (library, name, version, read_at)
+             VALUES ('library', '{\"here\":\"0a1b2c3d4e5f6071\"}', 0, 0)",
+        )
+        .execute(d.engine.storage().pool())
+        .await
+        .unwrap();
+    }
+    read(&a, &on_a).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(live_books(&a).await, 2);
+    for d in [&a, &b] {
+        assert!(record_of(d, "ANNOTAT1").await.1.is_some());
+    }
+    a_zotero.sign_in(475_425);
+    b_zotero.sign_in(475_425);
+    read(&a, &on_a).await;
+    read(&b, &on_b).await;
+    converge(&[&a, &b], &server).await;
+    for d in [&a, &b] {
+        assert_eq!(one_book(d).await.1, ["Miss Brooke"]);
+    }
+
+    for (version, (d, zotero, served)) in [(&a, &a_zotero, &on_a), (&b, &b_zotero, &on_b)]
+        .into_iter()
+        .enumerate()
+    {
+        let comment = format!("edited in Zotero, {version}");
+        let version = 2 + u64::try_from(version).unwrap();
+        zotero.put(annotation_with(
+            "ANNOTAT1",
+            "Miss Brooke",
+            &comment,
+            version,
+        ));
+        let r = read(d, served).await;
+        assert_eq!(
+            (r.highlights.inserted, r.highlights.updated),
+            (0, 1),
+            "{r:?}"
+        );
+        converge(&[&a, &b], &server).await;
+        for d in [&a, &b] {
+            let held = placed_highlights(d).await;
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert_eq!(held[0].3.as_deref(), Some(comment.as_str()));
+        }
+        let here: i64 = sqlx::query_scalar("SELECT id FROM highlights")
+            .fetch_one(d.engine.storage().pool())
+            .await
+            .unwrap();
+        assert_eq!(record_of(d, "ANNOTAT1").await.0, here);
+    }
+}
