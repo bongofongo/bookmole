@@ -472,6 +472,29 @@ fn a_helper_reads_files_and_can_do_nothing_else() {
     assert_eq!(read.unwrap().titles, ["Middlemarch"]);
 }
 
+/// A helper started with `SIGXCPU` ignored is ended by it all the same, not killed a second later.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_started_with_its_cpu_signal_ignored_is_ended_by_it() {
+    const SIGXCPU: i32 = 24;
+    let root = tempfile::tempdir().unwrap();
+    let slow = write(root.path(), "slow.pdf", &slow_contents(64, 100_000));
+    let dir = root.path().to_path_buf();
+    let helper = TestHelper::tried(
+        move || sandbox::command_ignoring_cpu_signal(&dir),
+        Limits {
+            cpu_seconds: Some(1),
+            ..bare()
+        },
+    );
+    let (read, route) = helper.marks(&slow, &Operation::batch());
+    assert_eq!(route, Route::Refused(Stop::Signal(SIGXCPU)));
+    assert_eq!(read.unwrap_err().detail, "too complex to read");
+    let (read, route) = helper.marks(&plain(root.path()), &Operation::batch());
+    assert_eq!(route, Route::Helper);
+    assert!(read.is_ok());
+}
+
 /// A fault off any stack's guard, as a reading gone wrong in a way no limit catches, ends the
 /// helper at once rather than at the end of the file's time.
 #[cfg(unix)]

@@ -43,8 +43,9 @@
 //! helper is first asked to read a file the program makes, whose reading needs every call a read
 //! of any file does: where one cannot, as where this system's C library needs a call the filter
 //! refuses, the file it was asked for is left unread as though no helper started, and the log
-//! says once that its sandbox refuses a call this system needs. So is a file whose read the
-//! helper was refused (`EPERM`) once it held the file open. Elsewhere a helper is held by its
+//! says once why: that its sandbox refuses a call this system needs, or that it crashed or ran
+//! out of time on that file. So is a file whose read the helper was refused (`EPERM`) once it
+//! held the file open, for the first reason. Elsewhere a helper is held by its
 //! limits and no process more, and may otherwise do whatever its user may: macOS's
 //! `sandbox_init` and a Windows Job Object are still to come.
 //!
@@ -168,8 +169,15 @@ const SIGKILL: i32 = 9;
 const TOO_COMPLEX: &str = "too complex to read";
 const TOO_LARGE: &str = "too large to read on this device";
 const NOT_STARTED: &str = "not read: the PDF reader did not start";
-/// Why no helper reads where its sandbox refuses a call this system needs, for the log.
+/// Why no helper reads, for the log: its sandbox refuses a call this system needs, as where it
+/// read the program's own file wrong or was refused a read of a file it held.
 const REFUSES: &str = "its sandbox refuses a call this system needs";
+/// Why no helper reads, for the log: it died on the program's own file.
+#[cfg(target_os = "linux")]
+const CRASHED: &str = "the PDF reader crashed on its start-up test";
+/// Why no helper reads, for the log: it ran out of time on the program's own file.
+#[cfg(target_os = "linux")]
+const SLOW: &str = "the PDF reader did not answer in time on its start-up test";
 /// What the file a helper is first asked to read says of itself: its title, in `/Info`, and its
 /// page's heading.
 const TRIAL_TITLE: &str = "Middlemarch";
@@ -290,8 +298,8 @@ pub enum Route {
     /// this one waited on, or twice within [`REFUSAL_MEMORY`] while the file is unchanged. The
     /// file is refused.
     Refused(Stop),
-    /// Nowhere: no helper started, none answered as one, or its sandbox refused a call this
-    /// system needs.
+    /// Nowhere: no helper started, none answered as one, none read the program's own file, or
+    /// one was refused a read of the file it held.
     Unread,
     /// In this process: read there, or refused there before it was opened.
     Here,
@@ -302,10 +310,12 @@ pub enum Route {
 pub enum Stop {
     /// It exited with this code: one of the `EXIT_` codes where a limit of its own ended it.
     Exited(i32),
-    /// Unix: a signal ended it: `SIGXCPU` for its CPU limit, and on Linux `SIGKILL` a second
-    /// after should it go on; `SIGSEGV` for a stack overflow; `SIGKILL` from the system's
-    /// out-of-memory killer.
+    /// Unix: a signal ended it: `SIGXCPU` for its CPU limit; `SIGSEGV` for a stack overflow;
+    /// `SIGKILL` from the system's out-of-memory killer.
     Signal(i32),
+    /// Linux: the system killed it (`SIGKILL`) at its hard CPU limit, having gone on a second
+    /// past `SIGXCPU`.
+    CpuLimit,
     /// It ended without saying how.
     Ended,
     /// It took longer than [`Limits::file_timeout`] and was killed.
@@ -318,14 +328,18 @@ pub enum Stop {
 }
 
 impl Stop {
-    fn of(status: Option<ExitStatus>) -> Stop {
-        let Some(status) = status else {
-            return Stop::Ended;
-        };
+    /// How a helper that ended by itself stopped; with `over_cpu`, one that had used the CPU
+    /// time it was given, which a kill then ended for that.
+    fn of(status: ExitStatus, over_cpu: bool) -> Stop {
         #[cfg(unix)]
         if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+            if signal == SIGKILL && over_cpu {
+                return Stop::CpuLimit;
+            }
             return Stop::Signal(signal);
         }
+        #[cfg(not(unix))]
+        let _ = over_cpu;
         status.code().map_or(Stop::Ended, Stop::Exited)
     }
 }
@@ -915,7 +929,7 @@ impl Helper {
                 }
                 Asked::Stopped(stop) => {
                     let stop = match stop {
-                        Stop::Ended => Stop::of(self.end(running, true)),
+                        Stop::Ended => self.end(running, true),
                         other => {
                             self.end(running, false);
                             other
@@ -1093,6 +1107,8 @@ impl Helper {
             channel,
             #[cfg(target_os = "linux")]
             fresh: true,
+            #[cfg(target_os = "linux")]
+            soft: None,
         };
         match running.next(self.limits.start_timeout) {
             Some(Line::Text(l)) if l == handshake().as_bytes() => {}
@@ -1143,10 +1159,7 @@ impl Helper {
         };
         #[cfg(target_os = "linux")]
         if trial == Trial::Due {
-            if !self.trial(&mut running) {
-                self.end(running, false);
-                return Err(REFUSES);
-            }
+            running = self.trial(running)?;
             lock(&self.shared).trial = Trial::Done;
         }
         #[cfg(not(target_os = "linux"))]
@@ -1154,30 +1167,51 @@ impl Helper {
         Ok(running)
     }
 
-    /// Linux: whether `running` reads, as its sandbox holds it, a file of this program's own
-    /// whose reading needs every call a read of any file does. Where a call the sandbox refuses
-    /// is one this system needs, every file would otherwise be refused, each as though for its
-    /// own sake. Where the file cannot be made, it is not asked.
+    /// Linux: `running`, once it has read, as its sandbox holds it, a file of this program's own
+    /// whose reading needs every call a read of any file does; else, having ended it, why not.
+    /// Where a call the sandbox refuses is one this system needs, every file would otherwise be
+    /// refused, each as though for its own sake. Where the file cannot be made, it is not asked.
     #[cfg(target_os = "linux")]
-    fn trial(&self, running: &mut Running) -> bool {
+    fn trial(&self, mut running: Running) -> std::result::Result<Running, &'static str> {
         let path = Path::new("trial.pdf");
         let Some(pdf) = trial_file().ok().and_then(|f| Pdf::of(f, path).ok()) else {
-            return true;
+            return Ok(running);
         };
         running.give_cpu(&self.limits);
         let take = |b| match b {
             Body::Identity(Ok(i)) => i.identity().map(|(_, evidence)| evidence),
             _ => None,
         };
-        matches!(
-            running.ask(0, path, &pdf, Read::Identity, &self.limits, take),
-            Asked::Answered(e) if trial_read(&e)
-        )
+        let stop = match running.ask(0, path, &pdf, Read::Identity, &self.limits, take) {
+            Asked::Answered(e) if trial_read(&e) => return Ok(running),
+            Asked::Answered(_) => {
+                self.end(running, false);
+                Stop::Garbled
+            }
+            Asked::NotTaken | Asked::Stopped(Stop::Ended) => self.end(running, true),
+            Asked::Stopped(stop) => {
+                self.end(running, false);
+                stop
+            }
+        };
+        tracing::debug!(?stop, "the PDF helper did not read the program's own file");
+        Err(match stop {
+            // The trial needs little memory: a mapping refused it is a call the sandbox refused.
+            Stop::Exited(EXIT_REFUSED | EXIT_SYSTEM_MEMORY) | Stop::Garbled | Stop::TooLong => {
+                REFUSES
+            }
+            Stop::Signal(nix::libc::SIGXCPU)
+            | Stop::CpuLimit
+            | Stop::TimedOut
+            | Stop::Exited(EXIT_DEADLINE)
+            | Stop::Ended => SLOW,
+            Stop::Signal(_) | Stop::Exited(_) => CRASHED,
+        })
     }
 
     /// Ends a helper; with `ended`, one that has closed its output, so it is given a moment to
-    /// exit before it is killed. `Some` is how it exited by itself.
-    fn end(&self, mut running: Running, ended: bool) -> Option<ExitStatus> {
+    /// exit before it is killed. How it stopped where it exited by itself, else [`Stop::Ended`].
+    fn end(&self, mut running: Running, ended: bool) -> Stop {
         self.pid.store(0, Relaxed);
         running.finish(ended)
     }
@@ -1257,6 +1291,9 @@ struct Running {
     /// Linux: whether it has been given CPU time for no file yet.
     #[cfg(target_os = "linux")]
     fresh: bool,
+    /// Linux: its soft CPU limit, in seconds, as last set: a kill past it is that limit's.
+    #[cfg(target_os = "linux")]
+    soft: Option<u64>,
 }
 
 impl Running {
@@ -1327,16 +1364,28 @@ impl Running {
         }
     }
 
-    fn finish(&mut self, ended: bool) -> Option<ExitStatus> {
+    fn finish(&mut self, ended: bool) -> Stop {
         if self.reaped {
-            return None;
+            return Stop::Ended;
         }
         self.reaped = true;
         if ended {
             let until = Instant::now() + Duration::from_secs(2);
             while Instant::now() < until {
+                // Linux: the CPU time it used, read once it has ended and before it is reaped.
+                #[cfg(target_os = "linux")]
+                let over_cpu = match cpu_at_end(self.process.id()) {
+                    Ok(None) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Ok(Some(used)) => self.soft.is_some_and(|s| used >= Duration::from_secs(s)),
+                    Err(_) => false,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let over_cpu = false;
                 match self.process.try_wait() {
-                    Ok(Some(status)) => return Some(status),
+                    Ok(Some(status)) => return Stop::of(status, over_cpu),
                     Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                     Err(_) => break,
                 }
@@ -1344,7 +1393,7 @@ impl Running {
         }
         let _ = self.process.kill();
         let _ = self.process.wait();
-        None
+        Stop::Ended
     }
 }
 
@@ -1442,6 +1491,7 @@ impl Running {
         match cpu_limits(used, seconds, hard, fresh) {
             Some(given) => {
                 set_cpu(pid, given);
+                self.soft = Some(given[0]);
                 true
             }
             None => false,
@@ -1488,6 +1538,40 @@ fn cpu_spent(pid: u32) -> Option<(u64, u64)> {
             ) == 0
     };
     read.then(|| (u64::try_from(used.tv_sec).unwrap_or(0) + 1, limit[1]))
+}
+
+/// Linux: the CPU time the helper `pid` used, once it has ended, read without reaping it, which
+/// its `Child` does; `None` while it runs.
+#[cfg(target_os = "linux")]
+fn cpu_at_end(pid: u32) -> std::io::Result<Option<Duration>> {
+    use nix::libc;
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the kernel writes only to `info` and `usage`, which outlive the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_waitid,
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            usage.as_mut_ptr(),
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zeroed before the call, which writes both whole where a child ended.
+    let (info, usage) = unsafe { (info.assume_init(), usage.assume_init()) };
+    // SAFETY: an answer of `waitid`, whose pid is 0 where no child ended.
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let time = |t: libc::timeval| {
+        Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(0))
+            + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+    };
+    Ok(Some(time(usage.ru_utime) + time(usage.ru_stime)))
 }
 
 /// Linux: sets the CPU limits of the helper `pid`, soft then hard.

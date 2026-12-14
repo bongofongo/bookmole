@@ -54,6 +54,17 @@ pub fn command_holding(root: &Path, file: &Path) -> Command {
     sandboxed(root, cmd)
 }
 
+/// `bookmole` under `root` as [`command`] has it, started with `SIGXCPU` ignored, as a parent
+/// that ignores it leaves a program.
+#[allow(dead_code)]
+pub fn command_ignoring_cpu_signal(root: &Path) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("trap '' XCPU; exec \"$0\" \"$@\"")
+        .arg(BIN);
+    sandboxed(root, cmd)
+}
+
 fn sandboxed(root: &Path, mut cmd: Command) -> Command {
     let home = root.join("home");
     for dir in [&home, &root.join("config"), &root.join("data")] {
