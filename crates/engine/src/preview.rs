@@ -19,6 +19,10 @@ use crate::pdf_content::ContentOps;
 use crate::pdf_helper::Operation;
 use crate::storage::Storage;
 
+/// The largest file read, in a helper or not. lopdf holds the whole file and every object it
+/// parses at once; a paper is a few megabytes, and a book scanned page by page may be past this
+/// and is not read. The program checks it before a file goes to a helper.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Most one content stream, a page's or a form's, may inflate to.
 pub(crate) const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
@@ -195,7 +199,7 @@ pub(crate) fn marks_here(
     }
 }
 
-/// What a file larger than [`crate::pdf_helper::FILE_LIMIT`], or holding more than
+/// What a file larger than [`MAX_FILE_BYTES`], or holding more than
 /// [`MAX_HELD_BYTES`] once loaded, is refused as.
 pub(crate) const FILE_TOO_LARGE: &str = "too large to read";
 
@@ -278,13 +282,14 @@ pub(crate) fn load_untrusted(
     Ok(doc)
 }
 
-/// Why [`load_untrusted`] gives no document for a file, where it gives none.
-pub(crate) fn refusal(path: &Path) -> Option<Diagnostic> {
-    load_untrusted(path, Some(MAX_HELD_BYTES)).err()
+/// Why [`load_untrusted`] gives no document for a file, where it gives none: on a desktop as a
+/// helper finds it.
+pub(crate) fn refusal(path: &Path, reads: &Operation) -> Option<Diagnostic> {
+    crate::pdf_helper::refusal(path, reads)
 }
 
-/// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.
-fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
+/// Refuses, unread, what is no regular file or is past [`MAX_FILE_BYTES`].
+pub(crate) fn sized(path: &Path) -> std::result::Result<(), Diagnostic> {
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
@@ -293,12 +298,21 @@ fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
     if !meta.is_file() {
         return Err(unreadable(ErrorClass::Io, "not a file".into()));
     }
-    if meta.len() > crate::pdf_helper::FILE_LIMIT {
+    if meta.len() > MAX_FILE_BYTES {
         return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
     }
+    Ok(())
+}
+
+/// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.
+fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
+    let unreadable = |class: ErrorClass, detail: String| {
+        Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
+    };
+    sized(path)?;
     let bytes = std::fs::read(path)
         .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if bytes.len() as u64 > crate::pdf_helper::FILE_LIMIT {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
     }
     // A panic inside the measure becomes a diagnostic.

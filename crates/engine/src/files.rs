@@ -248,38 +248,8 @@ fn copy_and_hash_to(src: &Path, mut writer: std::fs::File) -> Result<(String, i6
     Ok((hex(&hasher.finalize()), size))
 }
 
-async fn pdf_info_of(path: &Path, reads: &Operation) -> crate::pdf::PdfInfo {
-    let owned = path.to_path_buf();
-    let reads = reads.clone();
-    match tokio::task::spawn_blocking(move || crate::pdf::pdf_info(&owned, &reads)).await {
-        Ok(read) => read.unwrap_or_default(),
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(_) => crate::pdf::PdfInfo::default(),
-    }
-}
-
-/// `Err` says why nothing was read, where the reading said.
-async fn pdf_evidence_of(
-    path: &Path,
-    reads: &Operation,
-) -> std::result::Result<crate::pdf::PdfEvidence, Option<PdfUnread>> {
-    let owned = path.to_path_buf();
-    let reads = reads.clone();
-    match tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned, &reads)).await {
-        Ok(Ok(ev)) => Ok(ev),
-        Ok(Err(d)) => {
-            tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
-            Err(Some(PdfUnread::of(&d)))
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
-            Err(None)
-        }
-    }
-}
-
 /// Read-only: copies nothing and writes no row. Rungs are tried in descending certainty; the first
-/// answer wins. A PDF is read in `reads`, its metadata before what its first pages say.
+/// answer wins. A PDF is read in `reads`, its metadata and what its first pages say in one parse.
 pub async fn identify(storage: &Storage, path: &Path, reads: &Operation) -> Result<FileIdentity> {
     if !path.is_file() {
         return Err(EngineError::InvalidInput(format!(
@@ -299,7 +269,10 @@ pub async fn identify(storage: &Storage, path: &Path, reads: &Operation) -> Resu
         .flatten();
     let (pdf, evidence, unread) = if format == "pdf" {
         let owned = path.to_path_buf();
-        pdf_read(tokio::task::spawn_blocking(move || crate::pdf::pdf_identity(&owned)).await)
+        let reads = reads.clone();
+        pdf_read(
+            tokio::task::spawn_blocking(move || crate::pdf::pdf_identity(&owned, &reads)).await,
+        )
     } else {
         Default::default()
     };
@@ -405,7 +378,11 @@ fn pdf_read(
         Ok(Ok((info, evidence))) => (info, evidence, None),
         Ok(Err(d)) => {
             tracing::debug!(diagnostic = %d, "a pdf's own details were not read");
-            (Default::default(), Default::default(), Some(PdfUnread::of(&d)))
+            (
+                Default::default(),
+                Default::default(),
+                Some(PdfUnread::of(&d)),
+            )
         }
         // The reading catches its own panics, so one here is a crash.
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),

@@ -33,19 +33,31 @@ pub fn pdf_info(path: &Path, reads: &Operation) -> Result<PdfInfo> {
     crate::pdf_helper::info(path, reads)
 }
 
-/// [`pdf_info`] in this process; `held_limit` as [`preview::load_untrusted`] takes it. `Err` says
-/// why it was not read.
+/// [`pdf_info`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
 pub(crate) fn info_here(
     path: &Path,
     held_limit: Option<usize>,
-) -> std::result::Result<PdfInfo, String> {
-    let doc = preview::load_untrusted(path, held_limit).map_err(|d| d.detail)?;
-    crate::crash::catch(|| info_of_document(&doc)).map_err(|_| "malformed PDF".to_string())
+) -> std::result::Result<PdfInfo, Diagnostic> {
+    let doc = preview::load_untrusted(path, held_limit)?;
+    crate::crash::catch(|| info_of_document(&doc)).map_err(|_| {
+        Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
+    })
 }
 
-/// [`pdf_info`] and [`pdf_evidence`] from one load of the file.
-pub(crate) fn pdf_identity(path: &Path) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
-    let doc = preview::load_untrusted(path)?;
+/// [`pdf_info`] and [`pdf_evidence`] from one load of the file: one request to a helper.
+pub(crate) fn pdf_identity(
+    path: &Path,
+    reads: &Operation,
+) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
+    crate::pdf_helper::identity(path, reads)
+}
+
+/// [`pdf_identity`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
+pub(crate) fn identity_here(
+    path: &Path,
+    held_limit: Option<usize>,
+) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
+    let doc = preview::load_untrusted(path, held_limit)?;
     crate::crash::catch(|| (info_of_document(&doc), evidence_of(&doc))).map_err(|_| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
     })
@@ -191,18 +203,7 @@ pub fn pdf_evidence(
     path: &Path,
     reads: &Operation,
 ) -> std::result::Result<PdfEvidence, Diagnostic> {
-    crate::pdf_helper::evidence(path, reads)
-}
-
-/// [`pdf_evidence`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
-pub(crate) fn evidence_here(
-    path: &Path,
-    held_limit: Option<usize>,
-) -> std::result::Result<PdfEvidence, Diagnostic> {
-    let doc = preview::load_untrusted(path, held_limit)?;
-    crate::crash::catch(|| evidence_of(&doc)).map_err(|_| {
-        Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
-    })
+    pdf_identity(path, reads).map(|(_, evidence)| evidence)
 }
 
 fn evidence_of(doc: &Document) -> PdfEvidence {
@@ -981,8 +982,14 @@ mod tests {
             "doc.pdf",
         );
         let title = "Middlemarch \u{2014} a Study";
-        assert_eq!(pdf_info(&p, &Operation::batch()).unwrap().title.as_deref(), Some(title));
-        assert_eq!(pdf_evidence(&p, &Operation::batch()).unwrap().titles, vec![title.to_string()]);
+        assert_eq!(
+            pdf_info(&p, &Operation::batch()).unwrap().title.as_deref(),
+            Some(title)
+        );
+        assert_eq!(
+            pdf_evidence(&p, &Operation::batch()).unwrap().titles,
+            vec![title.to_string()]
+        );
     }
 
     #[test]
@@ -1015,7 +1022,10 @@ mod tests {
     fn pages_are_counted_as_the_tree_holds_them_and_not_as_it_says() {
         let s = String::from_utf8(synthetic_pdf(3, None)).unwrap();
         let (_d, p) = write(s.replace("/Count 3", "/Count 7").as_bytes(), "count.pdf");
-        assert_eq!(pdf_info(&p, &Operation::batch()).unwrap().page_count, Some(3));
+        assert_eq!(
+            pdf_info(&p, &Operation::batch()).unwrap().page_count,
+            Some(3)
+        );
     }
 
     #[test]

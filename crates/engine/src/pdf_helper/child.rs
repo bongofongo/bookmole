@@ -66,11 +66,15 @@ pub(crate) fn serve() -> i32 {
 }
 
 fn body(read: Read, path: &std::path::Path) -> Body {
+    // The helper's heap cap bounds what a document holds.
     match read {
-        Read::Info => Body::Info(crate::pdf::info_here(path, None).map(Into::into)),
-        // The helper's heap cap bounds what a document holds.
-        Read::Evidence => Body::Evidence(
-            crate::pdf::evidence_here(path, None)
+        Read::Info => Body::Info(
+            crate::pdf::info_here(path, None)
+                .map(Into::into)
+                .map_err(Into::into),
+        ),
+        Read::Identity => Body::Identity(
+            crate::pdf::identity_here(path, None)
                 .map(Into::into)
                 .map_err(Into::into),
         ),

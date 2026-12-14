@@ -14,10 +14,11 @@ use crate::preview::{AnnotKind, PdfAnnotation, PdfScan};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Read {
-    /// [`crate::pdf::pdf_info`].
+    /// [`crate::pdf::pdf_info`], and whether the file can be read at all
+    /// ([`crate::preview::refusal`]).
     Info,
-    /// [`crate::pdf::pdf_evidence`].
-    Evidence,
+    /// [`crate::pdf::pdf_identity`]: the info and the evidence of one parse.
+    Identity,
     /// [`crate::preview::scan_pdf_annotations`].
     Marks,
 }
@@ -27,7 +28,7 @@ impl Read {
     pub fn depth(self) -> u8 {
         match self {
             Read::Info => 0,
-            Read::Evidence => 1,
+            Read::Identity => 1,
             Read::Marks => 2,
         }
     }
@@ -58,9 +59,8 @@ pub(crate) struct Answer {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Body {
-    /// `Err` is lopdf's own words.
-    Info(Result<Info, String>),
-    Evidence(Result<Evidence, Refusal>),
+    Info(Result<Info, Refusal>),
+    Identity(Result<Identity, Refusal>),
     Marks(Result<Scan, Refusal>),
 }
 
@@ -68,7 +68,7 @@ impl Body {
     pub fn read(&self) -> Read {
         match self {
             Body::Info(_) => Read::Info,
-            Body::Evidence(_) => Read::Evidence,
+            Body::Identity(_) => Read::Identity,
             Body::Marks(_) => Read::Marks,
         }
     }
@@ -194,6 +194,29 @@ impl Refusal {
                 Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
             }
         })
+    }
+}
+
+/// What [`Read::Identity`] answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Identity {
+    pub info: Info,
+    pub evidence: Evidence,
+}
+
+impl From<(PdfInfo, PdfEvidence)> for Identity {
+    fn from((info, evidence): (PdfInfo, PdfEvidence)) -> Identity {
+        Identity {
+            info: info.into(),
+            evidence: evidence.into(),
+        }
+    }
+}
+
+impl Identity {
+    /// `None` where the evidence holds what this build does not know.
+    pub fn identity(self) -> Option<(PdfInfo, PdfEvidence)> {
+        Some((self.info.into(), self.evidence.evidence()?))
     }
 }
 

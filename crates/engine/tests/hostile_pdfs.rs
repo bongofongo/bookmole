@@ -8,6 +8,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use bookmole::diagnostic::Diagnostic;
+use bookmole::pdf_helper::Operation;
 use bookmole::preview::PdfScan;
 
 mod common;
@@ -173,8 +174,8 @@ fn read(name: &str, bytes: &[u8]) -> Read {
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
-            let scan = bookmole::preview::scan_pdf_annotations(&path);
-            let evidence = bookmole::pdf::pdf_evidence(&path);
+            let scan = bookmole::preview::scan_pdf_annotations(&path, &Operation::batch());
+            let evidence = bookmole::pdf::pdf_evidence(&path, &Operation::batch());
             let _ = tx.send((scan, evidence));
         })
         .unwrap();

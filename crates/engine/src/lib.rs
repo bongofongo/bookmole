@@ -47,8 +47,8 @@ pub mod notes;
 pub mod partial_md5;
 pub mod pdf;
 mod pdf_content;
-mod pdf_measure;
 pub mod pdf_helper;
+mod pdf_measure;
 pub mod plugin;
 pub mod preview;
 pub mod progress;
@@ -2099,7 +2099,8 @@ impl Engine {
         let Some(file) = self.readable_file(book_id, |f| f == "pdf").await? else {
             return Ok(None);
         };
-        tokio::task::spawn_blocking(move || preview::refusal(&file.path))
+        let reads = pdf_helper::Operation::interactive();
+        tokio::task::spawn_blocking(move || preview::refusal(&file.path, &reads))
             .await
             .map_err(|e| EngineError::Other(format!("pdf check task: {e}")))
     }

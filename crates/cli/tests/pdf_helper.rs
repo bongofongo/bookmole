@@ -14,7 +14,7 @@ use bookmole::pdf_helper::{
     EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, HEAP_CEILING, Limits, Operation, Route, Stop,
     TestHelper,
 };
-use bookmole::preview::SyntheticPage;
+use bookmole::preview::{MAX_FILE_BYTES, SyntheticPage};
 
 const MIB: u64 = 1 << 20;
 
@@ -102,6 +102,10 @@ fn one_page(contents: &str, extra: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
     objects.extend(extra);
     table_pdf(&objects, &[])
 }
+
+/// Names of the stream in [`copies_of_one_stream`] past the original: 512 MiB in all, past what
+/// the memory tests let a helper hold and within what the measure lets lopdf load.
+const COPIES: usize = 63;
 
 /// A page and one stream of 8 MiB that the table names `copies` times over, each name read
 /// into memory of its own: a file of 8 MiB that asks for `copies` times that.
@@ -324,16 +328,22 @@ fn every_pdf_reads_the_same_in_a_helper_as_in_this_process() {
     let helper = helper(root.path(), Limits::default());
     let here = TestHelper::in_process();
     for p in &paths {
+        // What is no file to open, the program refuses itself.
+        let read_by = if p.is_file() {
+            Route::Helper
+        } else {
+            Route::Here
+        };
         let (a, route) = helper.info(p, &Operation::batch());
-        assert_eq!(route, Route::Helper, "{}", p.display());
+        assert_eq!(route, read_by, "{}", p.display());
         let (b, _) = here.info(p, &Operation::batch());
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", p.display());
         let (a, route) = helper.evidence(p, &Operation::batch());
-        assert_eq!(route, Route::Helper, "{}", p.display());
+        assert_eq!(route, read_by, "{}", p.display());
         let (b, _) = here.evidence(p, &Operation::batch());
         assert_eq!(a, b, "{}", p.display());
         let (a, route) = helper.marks(p, &Operation::batch());
-        assert_eq!(route, Route::Helper, "{}", p.display());
+        assert_eq!(route, read_by, "{}", p.display());
         let (b, _) = here.marks(p, &Operation::batch());
         assert_eq!(a, b, "{}", p.display());
     }
@@ -422,7 +432,7 @@ fn a_pdf_past_the_heap_cap_ends_the_helper_alone_and_the_next_is_read() {
         ..bare()
     };
     let helper = helper(root.path(), limits);
-    let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(256));
+    let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(COPIES));
     let before = this_process();
     let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb, &Operation::batch()));
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)), "{took:?}");
@@ -449,14 +459,14 @@ fn a_pdf_past_the_address_space_ends_the_helper() {
     // The system limit before the heap count, which is set past it only so a limit that failed
     // cannot take the machine's memory.
     let root = tempfile::tempdir().unwrap();
-    let space = 768 * MIB;
+    let space = 384 * MIB;
     let limits = Limits {
         address_space_bytes: Some(space),
         heap_bytes: Some(space + 256 * MIB),
         ..bare()
     };
     let helper = helper(root.path(), limits);
-    let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(256));
+    let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(COPIES));
     let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb, &Operation::batch()));
     assert_eq!(
         route,
@@ -472,27 +482,22 @@ fn a_pdf_past_the_address_space_ends_the_helper() {
 }
 
 #[test]
-fn the_default_limits_refuse_a_file_that_asks_for_more_memory_than_they_allow() {
+fn rows_wider_than_any_heap_are_declined_by_the_reading_and_the_helper_stays() {
     let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), Limits::default());
-    // Past the heap any machine gives a helper.
+    // Rows past the heap any machine gives a helper: the reading declines the stream before it
+    // makes room for a row, so no limit is reached.
     let wide = write(root.path(), "wide.pdf", &wide_rows(2 * HEAP_CEILING));
-    let import = Operation::batch();
+    let here = TestHelper::in_process();
     let started = Instant::now();
-    let (read, route) = helper.evidence(&wide, &import);
-    assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
-    assert_eq!(read.unwrap_err().detail, TOO_LARGE);
-    assert!(started.elapsed() < Duration::from_secs(20));
-    // The rest of the import reads no more of it at once, and still reads its metadata.
-    let started = Instant::now();
-    let (read, route) = helper.marks(&wide, &import);
-    assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
-    assert!(read.is_err());
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(helper.pid(), None);
-    let (read, route) = helper.info(&wide, &import);
+    let (a, route) = helper.evidence(&wide, &Operation::batch());
     assert_eq!(route, Route::Helper);
-    assert_eq!(read.unwrap().page_count, Some(1));
+    assert_eq!(a, here.evidence(&wide, &Operation::batch()).0);
+    let (a, route) = helper.marks(&wide, &Operation::batch());
+    assert_eq!(route, Route::Helper);
+    assert_eq!(a, here.marks(&wide, &Operation::batch()).0);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(helper.pid().is_some());
 }
 
 #[cfg(target_os = "linux")]
@@ -627,6 +632,9 @@ fn real_pdfs_read_the_same_in_a_helper() {
     let here = TestHelper::in_process();
     for p in &files {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if past_the_file_cap(&helper, p, &name) {
+            continue;
+        }
         let ((evidence, route), took, peak) =
             watched(&helper, || helper.evidence(p, &Operation::batch()));
         assert_eq!(route, Route::Helper, "{name}");
@@ -647,13 +655,36 @@ fn real_pdfs_read_the_same_in_a_helper() {
     }
 }
 
+/// Whether the file at `p` is past [`MAX_FILE_BYTES`], and so refused by the program, unread,
+/// before any helper is asked.
+fn past_the_file_cap(helper: &TestHelper, p: &Path, name: &str) -> bool {
+    if std::fs::metadata(p).unwrap().len() <= MAX_FILE_BYTES {
+        return false;
+    }
+    let (read, route) = helper.identity(p, &Operation::batch());
+    assert_eq!(route, Route::Here, "{name}");
+    assert_eq!(read.unwrap_err().detail, "too large to read", "{name}");
+    let (read, route) = helper.marks(p, &Operation::batch());
+    assert_eq!(route, Route::Here, "{name}");
+    assert_eq!(read.unwrap_err().detail, "too large to read", "{name}");
+    println!("{name}: past the file cap, refused unread");
+    true
+}
+
 #[test]
 fn real_books_are_read_whole_in_a_helper() {
-    // Public books; the last took the most memory to read of 115 real PDFs measured.
+    // Public books. The first two are past the file cap, which the program checks before a
+    // helper reads anything; the third holds more objects than the measure lets lopdf load, so
+    // its helper refuses it unread; the last is the largest of the rest to read.
     let books = [
-        ("d2l-en.pdf", Some("Dive into Deep Learning"), 3251),
-        ("RLbook2020.pdf", None, 548),
-        ("stacks-book.pdf", None, 7654),
+        ("d2l-en.pdf", Some("Dive into Deep Learning"), Some(3251)),
+        ("RLbook2020.pdf", None, Some(548)),
+        ("stacks-book.pdf", None, None),
+        (
+            "mml-book.pdf",
+            Some("Mathematics for Machine Learning"),
+            Some(417),
+        ),
     ];
     let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), unhurried());
@@ -664,6 +695,27 @@ fn real_books_are_read_whole_in_a_helper() {
             .find(|p| p.is_file())
         else {
             skipped(&format!("{name} is not there"));
+            continue;
+        };
+        if past_the_file_cap(&helper, &p, name) {
+            continue;
+        }
+        let Some(pages) = pages else {
+            let (info, route) = helper.info(&p, &Operation::batch());
+            assert_eq!(route, Route::Helper, "{name}");
+            let info = info.unwrap_err().to_string();
+            assert!(info.ends_with("too complex to read"), "{name}: {info}");
+            let (evidence, route) = helper.evidence(&p, &Operation::batch());
+            assert_eq!(route, Route::Helper, "{name}");
+            assert_eq!(
+                evidence.unwrap_err().detail,
+                "too complex to read",
+                "{name}"
+            );
+            let (marks, route) = helper.marks(&p, &Operation::batch());
+            assert_eq!(route, Route::Helper, "{name}");
+            assert_eq!(marks.unwrap_err().detail, "too complex to read", "{name}");
+            println!("{name}: past the measure, refused unread by its helper");
             continue;
         };
         let (info, route) = helper.info(&p, &Operation::batch());
@@ -810,8 +862,18 @@ fn importing_a_pdf_too_large_to_read_adds_it_titled_from_its_name_and_says_why()
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("papers");
     std::fs::create_dir_all(&dir).unwrap();
-    // Past the heap any machine gives a helper.
-    write(&dir, "Middlemarch notes.pdf", &wide_rows(2 * HEAP_CEILING));
+    // Past the file cap, which the program checks before any helper reads it.
+    let file = write(
+        &dir,
+        "Middlemarch notes.pdf",
+        &bookmole::pdf::synthetic_pdf(3, None),
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
     let (out, held) = import(root.path(), "papers/Middlemarch notes.pdf");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

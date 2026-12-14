@@ -179,7 +179,7 @@ fn real_pdfs_read_as_poppler_reads_them() {
     let (mut marks, mut agree, mut long_marks, mut long_agree, mut short) = (0, 0, 0, 0, 0);
     for path in files {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let Ok(scan) = bookmole::preview::scan_pdf_annotations(&path) else {
+        let Ok(scan) = bookmole::preview::scan_pdf_annotations(&path, &Operation::batch()) else {
             println!("{file}: annotations not read");
             continue;
         };
