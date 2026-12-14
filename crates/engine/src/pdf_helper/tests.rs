@@ -32,7 +32,7 @@ fn pdf_named(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// An answer of evidence to the request whose id is in `$id`.
-const EVIDENCE: &str = r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["Middlemarch"]}}}}\n' "$id""#;
+const EVIDENCE: &str = r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":3,"title":"Middlemarch"},"evidence":{"identifiers":[],"titles":["Middlemarch"]}}}}}\n' "$id""#;
 /// An answer of metadata to the request whose id is in `$id`.
 const INFO: &str =
     r#"printf '{"id":%s,"body":{"Info":{"Ok":{"page_count":3,"title":"Middlemarch"}}}}\n' "$id""#;
@@ -175,6 +175,49 @@ fn fake(then: &str) -> impl Fn() -> Command + Send + Sync + 'static {
     ))
 }
 
+thread_local! {
+    /// The helpers the program's own reads go to on this thread, in place of its global ones.
+    pub(super) static GLOBAL: std::cell::Cell<Option<&'static Helpers>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn the_programs_own_reads_go_to_its_helper() {
+    // What the helper answers, the file does not hold: read in this process, it is Middlemarch
+    // of three pages, unencrypted, its marks read whole.
+    let answers = r#"case "$request" in
+        *'"read":"identity"'*) printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":7,"title":"Daniel Deronda"},"evidence":{"identifiers":[],"titles":["Daniel Deronda"]}}}}}\n' "$id" ;;
+        *'"read":"info"'*) printf '{"id":%s,"body":{"Info":{"Err":"Encrypted"}}}\n' "$id" ;;
+        *'"read":"marks"'*) printf '{"id":%s,"body":{"Marks":{"Ok":{"annotations":[],"unparsed":0,"truncated":true}}}}\n' "$id" ;;
+    esac"#;
+    let (helper, starts) = counted(fake(answers));
+    let helpers = Box::leak(Box::new(Helpers::new(
+        Arc::new(move || Ok(helper())),
+        quick(),
+        || true,
+    )));
+    GLOBAL.with(|g| g.set(Some(helpers)));
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let (info, evidence) = crate::pdf::pdf_identity(&p, &batch()).unwrap();
+    assert_eq!(info.page_count, Some(7));
+    assert_eq!(evidence.titles, ["Daniel Deronda"]);
+    assert_eq!(
+        crate::pdf::pdf_evidence(&p, &batch()).unwrap().titles,
+        ["Daniel Deronda"]
+    );
+    assert!(crate::pdf::pdf_info(&p, &batch()).is_err());
+    let refused = crate::preview::refusal(&p, &Operation::interactive()).unwrap();
+    assert!(matches!(refused.kind, DiagnosticKind::PdfEncrypted { .. }));
+    assert!(
+        crate::preview::scan_pdf_annotations(&p, &batch())
+            .unwrap()
+            .truncated
+    );
+    // The import helper and the interactive one.
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
 fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -266,7 +309,7 @@ fn a_helper_that_answers_garbage_refuses_the_file() {
         ("printf 'not an answer\\n'", Stop::Garbled),
         // An answer to another request.
         (
-            r#"printf '{"id":99,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":[]}}}}\n'"#,
+            r#"printf '{"id":99,"body":{"Identity":{"Ok":{"info":{"page_count":null,"title":null},"evidence":{"identifiers":[],"titles":[]}}}}}\n'"#,
             Stop::Garbled,
         ),
         // An answer of another kind.
@@ -276,7 +319,7 @@ fn a_helper_that_answers_garbage_refuses_the_file() {
         ),
         // A scheme this build does not know.
         (
-            r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[{"scheme":"isan","value":"0","found_in":"xmp"}],"titles":[]}}}}\n' "$id""#,
+            r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":null,"title":null},"evidence":{"identifiers":[{"scheme":"isan","value":"0","found_in":"xmp"}],"titles":[]}}}}}\n' "$id""#,
             Stop::Garbled,
         ),
         ("head -c 5000 /dev/zero | tr '\\0' x; echo", Stop::TooLong),
@@ -664,7 +707,7 @@ fn an_answer_of_too_many_values_is_refused() {
     };
     let helper = TestHelper::new(
         fake(
-            r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["","","","","","","","","","","",""]}}}}\n' "$id""#,
+            r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":null,"title":null},"evidence":{"identifiers":[],"titles":["","","","","","","","","","","",""]}}}}}\n' "$id""#,
         ),
         few,
     );
@@ -716,7 +759,10 @@ fn a_program_that_never_asked_reads_here_and_says_so_once() {
     let helper = TestHelper::in_process();
     let ((read, route), lines) = logged(|| helper.evidence(&p, &batch()));
     assert_eq!(route, Route::Here);
-    assert_eq!(read.unwrap(), crate::pdf::evidence_here(&p, None).unwrap());
+    assert_eq!(
+        read.unwrap(),
+        crate::pdf::identity_here(&p, None).unwrap().1
+    );
     assert!(
         lines.iter().any(|l| l.contains("run_helper_if_asked")),
         "{lines:?}"
@@ -737,7 +783,7 @@ fn a_reading_here_refuses_a_file_past_the_size_cap() {
         .write(true)
         .open(&p)
         .unwrap()
-        .set_len(FILE_LIMIT + 1)
+        .set_len(crate::preview::MAX_FILE_BYTES + 1)
         .unwrap();
     let helper = TestHelper::in_process();
     let (read, route) = helper.evidence(&p, &batch());
@@ -746,6 +792,37 @@ fn a_reading_here_refuses_a_file_past_the_size_cap() {
     let (read, route) = helper.info(&p, &batch());
     assert_eq!(route, Route::Here);
     assert!(read.unwrap_err().to_string().ends_with("too large to read"));
+}
+
+#[test]
+fn a_file_past_the_size_cap_is_refused_before_any_helper_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(crate::preview::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let helper = TestHelper::new(|| Command::new("/nonexistent/helper"), Limits::default());
+    for reads in [batch(), Operation::interactive()] {
+        let (read, route) = helper.identity(&p, &reads);
+        assert_eq!(
+            (read.unwrap_err().detail.as_str(), route),
+            ("too large to read", Route::Here)
+        );
+        let (read, route) = helper.marks(&p, &reads);
+        assert_eq!(
+            (read.unwrap_err().detail.as_str(), route),
+            ("too large to read", Route::Here)
+        );
+        let (refusal, route) = helper.refusal(&p, &reads);
+        assert_eq!(
+            (refusal.unwrap().detail.as_str(), route),
+            ("too large to read", Route::Here)
+        );
+    }
+    assert_eq!((helper.pid(), helper.interactive_pid()), (None, None));
 }
 
 /// A PDF of `objects`, numbered as given, whose table also gives each of `aliases` (number,
@@ -833,8 +910,8 @@ fn counting_what_a_document_holds_changes_nothing_it_reads() {
         assert!(counted.unwrap().objects == loaded.objects, "{name}");
         let held = Some(crate::preview::MAX_HELD_BYTES);
         assert_eq!(
-            crate::pdf::evidence_here(&p, held),
-            crate::pdf::evidence_here(&p, None),
+            crate::pdf::identity_here(&p, held),
+            crate::pdf::identity_here(&p, None),
             "{name}"
         );
         let marks = crate::preview::marks_here(&p, None).unwrap();

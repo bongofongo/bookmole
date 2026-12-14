@@ -1378,7 +1378,7 @@ fn words_under(
         "typeset.pdf",
         &synthetic_typeset_pdf(content, resources, objects, marks),
     );
-    let scan = scan_pdf_annotations(&pdf).unwrap();
+    let scan = scan_pdf_annotations(&pdf, &Operation::batch()).unwrap();
     assert_eq!(scan.annotations.len(), marks.len());
     scan.annotations.into_iter().map(|a| a.text).collect()
 }
@@ -1594,7 +1594,7 @@ fn a_title_drawn_by_a_form_is_read_from_the_first_page() {
             &[],
         ),
     );
-    let evidence = bookmole::pdf::pdf_evidence(&pdf).unwrap();
+    let evidence = bookmole::pdf::pdf_evidence(&pdf, &Operation::batch()).unwrap();
     assert!(
         format!("{:?}", evidence.titles).contains("A Study of Provincial Life"),
         "{:?}",
@@ -1941,7 +1941,9 @@ async fn a_rescan_that_reads_no_words_keeps_the_words_read_before() {
         "a.pdf",
         &pdf("ABCD fg", "WinAnsiEncoding", "first"),
     );
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(
         read().await,
         ("ABCD fg".into(), false, Some("first".into()))
@@ -1952,13 +1954,17 @@ async fn a_rescan_that_reads_no_words_keeps_the_words_read_before() {
         "a.pdf",
         &pdf("ABCD fg", "FooEncoding", "second"),
     );
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.updated), (0, 1));
     assert_eq!(
         read().await,
         ("ABCD fg".into(), false, Some("second".into()))
     );
-    let again = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let again = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((again.updated, again.unchanged), (0, 1));
 
     write(
@@ -1966,7 +1972,9 @@ async fn a_rescan_that_reads_no_words_keeps_the_words_read_before() {
         "a.pdf",
         &pdf("CD fg", "WinAnsiEncoding", "second"),
     );
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(sum.updated, 1);
     assert_eq!(read().await, ("CD fg".into(), false, Some("second".into())));
 }
@@ -2087,7 +2095,7 @@ fn forms_past_the_cap_are_skipped_and_the_page_is_still_read() {
             &[over(60.0, 300.0, 700.0), boxed(5.0, 40.0, 95.0, 70.0)],
         ),
     );
-    let scan = scan_pdf_annotations(&pdf).unwrap();
+    let scan = scan_pdf_annotations(&pdf, &Operation::batch()).unwrap();
     assert!(scan.is_complete());
     let words: Vec<_> = scan.annotations.into_iter().map(|a| a.text).collect();
     assert_eq!(words, [some("Dorothea Brooke"), None]);

@@ -50,7 +50,8 @@
 //! PDFs are read in this process only where a program cannot start another (iOS and its siblings,
 //! Android, chosen at compile time) and in a program that never called [`run_helper_if_asked`],
 //! which says so once in the log. There only the reading's own caps bound it:
-//! - the file's size ([`FILE_LIMIT`]), which lopdf reads whole into memory;
+//! - the file's size ([`crate::preview::MAX_FILE_BYTES`]), which lopdf reads whole into memory
+//!   and which the program checks before any reading, in a helper or not;
 //! - what the loaded document holds, its streams' bytes and its objects' near enough
 //!   ([`crate::preview::MAX_HELD_BYTES`]), past which it is refused as too large: a file can name
 //!   one stream as many objects, each a copy. A large PDF, a 38 MB textbook among them, is
@@ -97,14 +98,12 @@ const SPAWNS: bool = cfg!(not(any(
 /// The only argument of a program started as a helper.
 pub const HELPER_ARG: &str = "--bookmole-pdf-helper";
 /// Changes whenever the lines between a program and its helper change.
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 
 /// Least heap a helper is allowed: its cap where the machine's memory is not known.
 pub const HEAP_FLOOR: u64 = 1 << 30;
 /// Most heap a helper is allowed, however much memory the machine has.
 pub const HEAP_CEILING: u64 = 4 << 30;
-/// Largest PDF read, in a helper or not.
-pub const FILE_LIMIT: u64 = 256 << 20;
 /// Longest one file is read for.
 pub const FILE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much longer than [`FILE_TIMEOUT`] a helper gives a file before it ends itself.
@@ -314,7 +313,7 @@ fn unread_diagnostic(path: &Path, route: Route) -> Diagnostic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfUnread {
     /// Reading it takes more memory than this device gives a reading, or the file is larger than
-    /// [`FILE_LIMIT`].
+    /// [`crate::preview::MAX_FILE_BYTES`].
     TooLarge,
     /// Reading it took too long, or stopped the reader some other way.
     TooComplex,
@@ -398,15 +397,29 @@ impl Operation {
 
 /// [`crate::pdf::pdf_info`], read in a helper.
 pub(crate) fn info(path: &Path, reads: &Operation) -> Result<PdfInfo> {
-    global().of(reads).info(path, reads).0
+    global()
+        .of(reads)
+        .info(path, reads)
+        .0
+        .map_err(|d| info_failed(path, &d))
 }
 
-/// [`crate::pdf::pdf_evidence`], read in a helper.
-pub(crate) fn evidence(
+/// [`crate::preview::refusal`], read in a helper: the info read's refusal.
+pub(crate) fn refusal(path: &Path, reads: &Operation) -> Option<Diagnostic> {
+    global().of(reads).info(path, reads).0.err()
+}
+
+/// [`crate::pdf::pdf_identity`], read in a helper: one parse, one request.
+pub(crate) fn identity(
     path: &Path,
     reads: &Operation,
-) -> std::result::Result<PdfEvidence, Diagnostic> {
-    global().of(reads).evidence(path, reads).0
+) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
+    global().of(reads).identity(path, reads).0
+}
+
+/// What [`crate::pdf::pdf_info`] says of a file it did not read.
+fn info_failed(path: &Path, d: &Diagnostic) -> EngineError {
+    EngineError::Pdf(format!("{}: {}", path.display(), d.detail))
 }
 
 /// [`crate::preview::scan_pdf_annotations`], read in a helper.
@@ -438,6 +451,10 @@ impl Helpers {
 }
 
 fn global() -> &'static Helpers {
+    #[cfg(test)]
+    if let Some(helpers) = tests::GLOBAL.with(std::cell::Cell::get) {
+        return helpers;
+    }
     static GLOBAL: OnceLock<Helpers> = OnceLock::new();
     GLOBAL.get_or_init(|| {
         Helpers::new(Arc::new(this_program), Limits::default(), || {
@@ -679,9 +696,17 @@ impl Helper {
         }
     }
 
-    fn info(&self, path: &Path, reads: &Operation) -> (Result<PdfInfo>, Route) {
+    fn info(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (std::result::Result<PdfInfo, Diagnostic>, Route) {
+        if let Err(d) = crate::preview::sized(path) {
+            return (Err(d), Route::Here);
+        }
         let (read, route) = self.read(path, reads, Read::Info, |b| match b {
-            Body::Info(r) => Some(r.map(Into::into)),
+            Body::Info(Ok(i)) => Some(Ok(i.into())),
+            Body::Info(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
         });
         let read = match read {
@@ -689,26 +714,31 @@ impl Helper {
             None if route == Route::Here => {
                 crate::pdf::info_here(path, Some(crate::preview::MAX_HELD_BYTES))
             }
-            None => Err(unread(route).into()),
+            None => Err(unread_diagnostic(path, route)),
         };
-        let read = read.map_err(|e| EngineError::Pdf(format!("{}: {e}", path.display())));
         (read, route)
     }
 
-    fn evidence(
+    fn identity(
         &self,
         path: &Path,
         reads: &Operation,
-    ) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
-        let (read, route) = self.read(path, reads, Read::Evidence, |b| match b {
-            Body::Evidence(Ok(e)) => e.evidence().map(Ok),
-            Body::Evidence(Err(r)) => r.diagnostic(path).map(Err),
+    ) -> (
+        std::result::Result<(PdfInfo, PdfEvidence), Diagnostic>,
+        Route,
+    ) {
+        if let Err(d) = crate::preview::sized(path) {
+            return (Err(d), Route::Here);
+        }
+        let (read, route) = self.read(path, reads, Read::Identity, |b| match b {
+            Body::Identity(Ok(i)) => i.identity().map(Ok),
+            Body::Identity(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
         });
         let read = match read {
             Some(r) => r,
             None if route == Route::Here => {
-                crate::pdf::evidence_here(path, Some(crate::preview::MAX_HELD_BYTES))
+                crate::pdf::identity_here(path, Some(crate::preview::MAX_HELD_BYTES))
             }
             None => Err(unread_diagnostic(path, route)),
         };
@@ -720,6 +750,9 @@ impl Helper {
         path: &Path,
         reads: &Operation,
     ) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
+        if let Err(d) = crate::preview::sized(path) {
+            return (Err(d), Route::Here);
+        }
         let (read, route) = self.read(path, reads, Read::Marks, |b| match b {
             Body::Marks(Ok(s)) => s.scan().map(Ok),
             Body::Marks(Err(r)) => r.diagnostic(path).map(Err),
@@ -1136,15 +1169,35 @@ impl TestHelper {
     }
 
     pub fn info(&self, path: &Path, reads: &Operation) -> (Result<PdfInfo>, Route) {
-        self.0.of(reads).info(path, reads)
+        let (read, route) = self.0.of(reads).info(path, reads);
+        (read.map_err(|d| info_failed(path, &d)), route)
     }
 
+    /// Why the file cannot be read, as [`TestHelper::info`] finds it.
+    pub fn refusal(&self, path: &Path, reads: &Operation) -> (Option<Diagnostic>, Route) {
+        let (read, route) = self.0.of(reads).info(path, reads);
+        (read.err(), route)
+    }
+
+    pub fn identity(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (
+        std::result::Result<(PdfInfo, PdfEvidence), Diagnostic>,
+        Route,
+    ) {
+        self.0.of(reads).identity(path, reads)
+    }
+
+    /// The evidence of [`TestHelper::identity`].
     pub fn evidence(
         &self,
         path: &Path,
         reads: &Operation,
     ) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
-        self.0.of(reads).evidence(path, reads)
+        let (read, route) = self.identity(path, reads);
+        (read.map(|(_, evidence)| evidence), route)
     }
 
     pub fn marks(
