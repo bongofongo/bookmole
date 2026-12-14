@@ -35,12 +35,12 @@ pub fn pdf_info(path: &Path, reads: &Operation) -> Result<PdfInfo> {
 
 /// [`pdf_info`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
 pub(crate) fn info_here(
-    path: &Path,
+    pdf: &preview::Pdf<'_>,
     held_limit: Option<usize>,
 ) -> std::result::Result<PdfInfo, Diagnostic> {
-    let doc = preview::load_untrusted(path, held_limit)?;
+    let doc = preview::load_untrusted(pdf, held_limit)?;
     crate::crash::catch(|| info_of_document(&doc)).map_err(|_| {
-        Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
+        Diagnostic::pdf_unreadable(pdf.path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
     })
 }
 
@@ -54,12 +54,12 @@ pub(crate) fn pdf_identity(
 
 /// [`pdf_identity`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
 pub(crate) fn identity_here(
-    path: &Path,
+    pdf: &preview::Pdf<'_>,
     held_limit: Option<usize>,
 ) -> std::result::Result<(PdfInfo, PdfEvidence), Diagnostic> {
-    let doc = preview::load_untrusted(path, held_limit)?;
+    let doc = preview::load_untrusted(pdf, held_limit)?;
     crate::crash::catch(|| (info_of_document(&doc), evidence_of(&doc))).map_err(|_| {
-        Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
+        Diagnostic::pdf_unreadable(pdf.path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
     })
 }
 

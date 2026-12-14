@@ -185,10 +185,11 @@ pub fn scan_pdf_annotations(
 
 /// [`scan_pdf_annotations`] in this process; `held_limit` as [`load_untrusted`] takes it.
 pub(crate) fn marks_here(
-    path: &Path,
+    pdf: &Pdf<'_>,
     held_limit: Option<usize>,
 ) -> std::result::Result<PdfScan, Diagnostic> {
-    let doc = load_untrusted(path, held_limit)?;
+    let path = pdf.path;
+    let doc = load_untrusted(pdf, held_limit)?;
     match crate::crash::catch(|| scan_document(&doc)) {
         Ok(scan) => Ok(scan),
         Err(_) => Err(Diagnostic::pdf_unreadable(
@@ -242,17 +243,158 @@ fn weight(o: &Object) -> usize {
         }
 }
 
+/// A PDF opened to be read. What its file held when it was opened is what is read, once, and
+/// its path only names it in what is said of it.
+pub(crate) struct Pdf<'a> {
+    pub path: &'a Path,
+    file: std::fs::File,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl<'a> Pdf<'a> {
+    /// Opens the file at `path`, unless it is not a regular file or is past
+    /// [`MAX_FILE_BYTES`]. A pipe or a device is refused unopened, and refused
+    /// again should one be swapped in before it is opened, which then neither blocks nor takes a
+    /// terminal.
+    pub(crate) fn open(path: &'a Path) -> std::result::Result<Pdf<'a>, Diagnostic> {
+        let seen = std::fs::metadata(path).map_err(|e| unreadable_at(path, &e))?;
+        checked(path, &seen)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY,
+        );
+        let file = options.open(path).map_err(|e| unreadable_at(path, &e))?;
+        let pdf = Pdf::of(file, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = pdf.file.metadata().map_err(|e| unreadable_at(path, &e))?;
+            if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+                return Err(changed(path));
+            }
+        }
+        Ok(pdf)
+    }
+
+    /// A file another process opened, refused unless it is a regular file within the limit.
+    pub(crate) fn of(
+        file: std::fs::File,
+        path: &'a Path,
+    ) -> std::result::Result<Pdf<'a>, Diagnostic> {
+        let meta = file.metadata().map_err(|e| unreadable_at(path, &e))?;
+        checked(path, &meta)?;
+        Ok(Pdf {
+            path,
+            file,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// The folder at `path`, open, for a helper's probe to be handed as it is a file.
+    #[cfg(feature = "internals")]
+    pub(crate) fn folder(path: &'a Path) -> std::io::Result<Pdf<'a>> {
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        Ok(Pdf {
+            path,
+            file,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    pub(crate) fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    /// Its length and when it last changed, as it was opened.
+    pub(crate) fn stamp(&self) -> (u64, Option<std::time::SystemTime>) {
+        (self.len, self.modified)
+    }
+
+    /// All it holds, from its start. Refused if it grew, shrank or changed while it was read.
+    pub(crate) fn bytes(&self) -> std::result::Result<Vec<u8>, Diagnostic> {
+        let len = usize::try_from(self.len).map_err(|_| too_large(self.path))?;
+        let mut bytes = vec![0; len + 1];
+        let mut read = 0;
+        while read < bytes.len() {
+            match read_at(&self.file, &mut bytes[read..], read as u64) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(unreadable_at(self.path, &e)),
+            }
+        }
+        let after = self
+            .file
+            .metadata()
+            .map_err(|e| unreadable_at(self.path, &e))?;
+        if read != len || after.len() != self.len || after.modified().ok() != self.modified {
+            return Err(changed(self.path));
+        }
+        bytes.truncate(len);
+        Ok(bytes)
+    }
+}
+
+fn checked(path: &Path, meta: &std::fs::Metadata) -> std::result::Result<(), Diagnostic> {
+    if !meta.is_file() {
+        return Err(Diagnostic::pdf_unreadable(
+            path.to_path_buf(),
+            ErrorClass::Io,
+            "not a file",
+        ));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_large(path));
+    }
+    Ok(())
+}
+
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buf, at);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buf, at);
+}
+
+fn unreadable_at(path: &Path, e: &std::io::Error) -> Diagnostic {
+    Diagnostic::pdf_unreadable(
+        path.to_path_buf(),
+        ErrorClass::Io,
+        format!("cannot read: {}", e.kind()),
+    )
+}
+
+fn too_large(path: &Path) -> Diagnostic {
+    Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Other, FILE_TOO_LARGE)
+}
+
+fn changed(path: &Path) -> Diagnostic {
+    Diagnostic::pdf_unreadable(
+        path.to_path_buf(),
+        ErrorClass::Io,
+        "changed while it was read",
+    )
+}
+
 /// Loads a PDF from bytes nobody vouches for, within this module's size caps and, given
 /// `held_limit`, holding no more than that once loaded. `Err` is a typed [`Diagnostic`] (not a
 /// PDF, truncated, encrypted, too large), never a panic.
 pub(crate) fn load_untrusted(
-    path: &Path,
+    pdf: &Pdf<'_>,
     held_limit: Option<usize>,
 ) -> std::result::Result<Document, Diagnostic> {
+    let path = pdf.path;
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
-    let bytes = measured(path)?;
+    let bytes = measured(pdf)?;
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_STREAM_BYTES),
         filter: held_limit.map(|_| hold as lopdf::FilterFunc),
@@ -288,33 +430,13 @@ pub(crate) fn refusal(path: &Path, reads: &Operation) -> Option<Diagnostic> {
     crate::pdf_helper::refusal(path, reads)
 }
 
-/// Refuses, unread, what is no regular file or is past [`MAX_FILE_BYTES`].
-pub(crate) fn sized(path: &Path) -> std::result::Result<(), Diagnostic> {
-    let unreadable = |class: ErrorClass, detail: String| {
-        Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
-    };
-    let meta = std::fs::metadata(path)
-        .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if !meta.is_file() {
-        return Err(unreadable(ErrorClass::Io, "not a file".into()));
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
-    }
-    Ok(())
-}
-
 /// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.
-fn measured(path: &Path) -> std::result::Result<Vec<u8>, Diagnostic> {
+fn measured(pdf: &Pdf<'_>) -> std::result::Result<Vec<u8>, Diagnostic> {
+    let path = pdf.path;
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
-    sized(path)?;
-    let bytes = std::fs::read(path)
-        .map_err(|e| unreadable(ErrorClass::Io, format!("cannot read: {}", e.kind())))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
-    }
+    let bytes = pdf.bytes()?;
     // A panic inside the measure becomes a diagnostic.
     match crate::crash::catch(|| crate::pdf_measure::measure(&bytes, MAX_STREAM_BYTES)) {
         Ok(Ok(())) => Ok(bytes),

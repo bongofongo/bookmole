@@ -28,10 +28,13 @@
 //! - Windows has the heap count and both clocks; no system memory limit (Job Object) yet.
 //!
 //! A helper starts with none of the program's environment (on Windows, only `SystemRoot`), in the
-//! system's temporary folder, and is sent every path made absolute.
+//! system's temporary folder, and is sent every path made absolute. The program opens each file
+//! first, and refuses there what is no file or is past [`crate::preview::MAX_FILE_BYTES`]; on
+//! Linux it hands the helper the file open, on a socket at the helper's descriptor 3, and the path
+//! only names it.
 //!
 //! A helper then gives up, before its first request, what it never needs (`sandbox`). On Linux
-//! Landlock leaves it reading files and nothing more, a seccomp filter refuses it sockets,
+//! Landlock and a seccomp filter both refuse it opening any file, the filter refuses it sockets,
 //! programs, changes to files and their metadata, signals to other processes and changes to its
 //! own limits, and its process limit refuses it any process or thread more; on Linux the program
 //! sets its CPU limit before each file. It says what of that the kernel could not hold it to,
@@ -92,7 +95,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::diagnostic::{Diagnostic, DiagnosticKind, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::pdf::{PdfEvidence, PdfInfo};
-use crate::preview::PdfScan;
+use crate::preview::{Pdf, PdfScan};
 #[cfg(feature = "internals")]
 pub use wire::Attempt;
 use wire::{Answer, Body, Read, Request, Setup, WirePath};
@@ -109,7 +112,7 @@ const SPAWNS: bool = cfg!(not(any(
 /// The only argument of a program started as a helper.
 pub const HELPER_ARG: &str = "--bookmole-pdf-helper";
 /// Changes whenever the lines between a program and its helper change.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 
 /// Least heap a helper is allowed: its cap where the machine's memory is not known.
 pub const HEAP_FLOOR: u64 = 1 << 30;
@@ -269,7 +272,7 @@ pub enum Route {
     Refused(Stop),
     /// Nowhere: no helper started, or none answered as one.
     Unread,
-    /// In this process.
+    /// In this process: read there, or refused there before it was opened.
     Here,
 }
 
@@ -575,17 +578,6 @@ struct FileKey {
     modified: Option<SystemTime>,
 }
 
-impl FileKey {
-    fn of(path: &Path) -> Option<FileKey> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(FileKey {
-            path: path.to_path_buf(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
 impl Shared {
     /// The stop that refuses `read` of `file` to every operation: the second on it.
     fn refused(&mut self, file: &FileKey, read: Read) -> Option<Stop> {
@@ -715,10 +707,11 @@ impl Helper {
         path: &Path,
         reads: &Operation,
     ) -> (std::result::Result<PdfInfo, Diagnostic>, Route) {
-        if let Err(d) = crate::preview::sized(path) {
-            return (Err(d), Route::Here);
-        }
-        let (read, route) = self.read(path, reads, Read::Info, |b| match b {
+        let pdf = match Pdf::open(path) {
+            Ok(pdf) => pdf,
+            Err(d) => return (Err(d), Route::Here),
+        };
+        let (read, route) = self.read(&pdf, reads, Read::Info, |b| match b {
             Body::Info(Ok(i)) => Some(Ok(i.into())),
             Body::Info(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
@@ -726,7 +719,7 @@ impl Helper {
         let read = match read {
             Some(r) => r,
             None if route == Route::Here => {
-                crate::pdf::info_here(path, Some(crate::preview::MAX_HELD_BYTES))
+                crate::pdf::info_here(&pdf, Some(crate::preview::MAX_HELD_BYTES))
             }
             None => Err(unread_diagnostic(path, route)),
         };
@@ -741,10 +734,11 @@ impl Helper {
         std::result::Result<(PdfInfo, PdfEvidence), Diagnostic>,
         Route,
     ) {
-        if let Err(d) = crate::preview::sized(path) {
-            return (Err(d), Route::Here);
-        }
-        let (read, route) = self.read(path, reads, Read::Identity, |b| match b {
+        let pdf = match Pdf::open(path) {
+            Ok(pdf) => pdf,
+            Err(d) => return (Err(d), Route::Here),
+        };
+        let (read, route) = self.read(&pdf, reads, Read::Identity, |b| match b {
             Body::Identity(Ok(i)) => i.identity().map(Ok),
             Body::Identity(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
@@ -752,7 +746,7 @@ impl Helper {
         let read = match read {
             Some(r) => r,
             None if route == Route::Here => {
-                crate::pdf::identity_here(path, Some(crate::preview::MAX_HELD_BYTES))
+                crate::pdf::identity_here(&pdf, Some(crate::preview::MAX_HELD_BYTES))
             }
             None => Err(unread_diagnostic(path, route)),
         };
@@ -764,10 +758,11 @@ impl Helper {
         path: &Path,
         reads: &Operation,
     ) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
-        if let Err(d) = crate::preview::sized(path) {
-            return (Err(d), Route::Here);
-        }
-        let (read, route) = self.read(path, reads, Read::Marks, |b| match b {
+        let pdf = match Pdf::open(path) {
+            Ok(pdf) => pdf,
+            Err(d) => return (Err(d), Route::Here),
+        };
+        let (read, route) = self.read(&pdf, reads, Read::Marks, |b| match b {
             Body::Marks(Ok(s)) => s.scan().map(Ok),
             Body::Marks(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
@@ -775,7 +770,7 @@ impl Helper {
         let read = match read {
             Some(r) => r,
             None if route == Route::Here => {
-                crate::preview::marks_here(path, Some(crate::preview::MAX_HELD_BYTES))
+                crate::preview::marks_here(&pdf, Some(crate::preview::MAX_HELD_BYTES))
             }
             None => Err(unread_diagnostic(path, route)),
         };
@@ -786,7 +781,7 @@ impl Helper {
     /// `None` with [`Route::Here`] where this process is to read the file itself.
     fn read<T>(
         &self,
-        path: &Path,
+        pdf: &Pdf<'_>,
         reads: &Operation,
         read: Read,
         take: impl Fn(Body) -> Option<T>,
@@ -802,22 +797,21 @@ impl Helper {
             }
             return (None, Route::Here);
         }
-        let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let file = FileKey::of(&full);
+        let full = std::path::absolute(pdf.path).unwrap_or_else(|_| pdf.path.to_path_buf());
+        let (len, modified) = pdf.stamp();
+        let file = FileKey {
+            path: full.clone(),
+            len,
+            modified,
+        };
         let asked = Instant::now();
         let (mut state, mut departed) = loop {
-            if let Some(stop) = file
-                .as_ref()
-                .and_then(|f| self.wait_for_others(f, reads, read))
-            {
+            if let Some(stop) = self.wait_for_others(&file, reads, read) {
                 return (None, Route::Refused(stop));
             }
             let state = lock(&self.state);
-            let Some(file) = &file else {
-                break (state, None);
-            };
-            match self.depart(file, reads, read, asked) {
-                Departure::Off(departed) => break (state, Some(departed)),
+            match self.depart(&file, reads, read, asked) {
+                Departure::Off(departed) => break (state, departed),
                 Departure::Behind => {}
                 Departure::Refused(stop) => return (None, Route::Refused(stop)),
             }
@@ -843,7 +837,7 @@ impl Helper {
                 },
             };
             state.last_id += 1;
-            match running.ask(state.last_id, &full, read, &self.limits, &take) {
+            match running.ask(state.last_id, &full, pdf, read, &self.limits, &take) {
                 Asked::Answered(t) => {
                     state.running = Some(running);
                     lock(&self.shared).said_not_started = false;
@@ -862,9 +856,7 @@ impl Helper {
                         }
                     };
                     tracing::info!(?stop, "the PDF helper stopped on a file, which is refused");
-                    if let Some(departed) = &mut departed {
-                        departed.stop = Some(stop);
-                    }
+                    departed.stop = Some(stop);
                     return (None, Route::Refused(stop));
                 }
             }
@@ -967,7 +959,23 @@ impl Helper {
         }
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        // Linux: each file is handed over open, on the helper's descriptor `CHANNEL`.
+        #[cfg(target_os = "linux")]
+        let (channel, theirs) =
+            std::os::unix::net::UnixStream::pair().map_err(|_| "it has no channel")?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = theirs.as_raw_fd();
+            // SAFETY: `dup2` and `fcntl` are safe to call between fork and exec, and touch no
+            // memory.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, move || hand_over(fd));
+            }
+        }
         let mut process = command.spawn().map_err(|_| "it could not be started")?;
+        #[cfg(target_os = "linux")]
+        drop(theirs);
         let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
             let _ = process.kill();
             let _ = process.wait();
@@ -991,6 +999,8 @@ impl Helper {
             stdin,
             lines,
             reaped: false,
+            #[cfg(target_os = "linux")]
+            channel,
         };
         match running.next(self.limits.start_timeout) {
             Some(Line::Text(l)) if l == handshake().as_bytes() => {}
@@ -1099,6 +1109,9 @@ struct Running {
     stdin: ChildStdin,
     lines: mpsc::Receiver<Line>,
     reaped: bool,
+    /// Linux: where each file goes to the helper, open.
+    #[cfg(target_os = "linux")]
+    channel: std::os::unix::net::UnixStream,
 }
 
 impl Running {
@@ -1126,6 +1139,7 @@ impl Running {
         &mut self,
         id: u64,
         path: &Path,
+        pdf: &Pdf<'_>,
         read: Read,
         limits: &Limits,
         take: impl Fn(Body) -> Option<T>,
@@ -1139,9 +1153,16 @@ impl Running {
             return Asked::NotTaken;
         };
         #[cfg(target_os = "linux")]
-        if let Some(seconds) = limits.cpu_seconds {
-            give_cpu(self.process.id(), seconds);
+        {
+            if let Some(seconds) = limits.cpu_seconds {
+                give_cpu(self.process.id(), seconds);
+            }
+            if send_file(&self.channel, pdf.file()).is_err() {
+                return Asked::NotTaken;
+            }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pdf;
         if self.send(line).is_err() {
             return Asked::NotTaken;
         }
@@ -1185,6 +1206,49 @@ impl Running {
         let _ = self.process.wait();
         None
     }
+}
+
+/// The helper's descriptor that each file comes to it on, open, on Linux.
+#[cfg(target_os = "linux")]
+const CHANNEL: std::os::fd::RawFd = 3;
+
+/// Between fork and exec: the helper's end of its channel, `fd`, as [`CHANNEL`], kept open
+/// across exec.
+#[cfg(target_os = "linux")]
+fn hand_over(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    use nix::libc;
+    // SAFETY: each changes only this process's table of descriptors.
+    let done = unsafe {
+        if fd == CHANNEL {
+            libc::fcntl(CHANNEL, libc::F_SETFD, 0)
+        } else {
+            libc::dup2(fd, CHANNEL)
+        }
+    };
+    if done == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Hands the helper `file`, open, ahead of the request that reads it. Never waits: a helper that
+/// has not taken the files before it, or has ended, takes no request.
+#[cfg(target_os = "linux")]
+fn send_file(
+    channel: &std::os::unix::net::UnixStream,
+    file: &std::fs::File,
+) -> std::io::Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, UnixAddr, sendmsg};
+    use std::os::fd::AsRawFd;
+    let fds = [file.as_raw_fd()];
+    sendmsg::<UnixAddr>(
+        channel.as_raw_fd(),
+        &[std::io::IoSlice::new(&[0])],
+        &[ControlMessage::ScmRights(&fds)],
+        MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
+        None,
+    )?;
+    Ok(())
 }
 
 /// Linux: lets the helper's next file take `seconds` of CPU time more than its files before it
@@ -1307,9 +1371,12 @@ impl TestHelper {
     /// What a helper tried in the folder `dir` that it must not be able to do, and how each went.
     #[cfg(feature = "internals")]
     pub fn probe(&self, dir: &Path) -> (Option<Vec<Attempt>>, Route) {
+        let Ok(folder) = Pdf::folder(dir) else {
+            return (None, Route::Here);
+        };
         self.0
             .batch
-            .read(dir, &Operation::batch(), Read::Probe, |b| match b {
+            .read(&folder, &Operation::batch(), Read::Probe, |b| match b {
                 Body::Probe(attempts) => Some(attempts),
                 _ => None,
             })

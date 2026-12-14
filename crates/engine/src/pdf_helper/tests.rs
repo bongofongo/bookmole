@@ -31,6 +31,10 @@ fn pdf_named(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+fn opened(path: &Path) -> Pdf<'_> {
+    Pdf::open(path).unwrap()
+}
+
 /// An answer of evidence to the request whose id is in `$id`.
 const EVIDENCE: &str = r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":3,"title":"Middlemarch"},"evidence":{"identifiers":[],"titles":["Middlemarch"]}}}}}\n' "$id""#;
 /// An answer of metadata to the request whose id is in `$id`.
@@ -801,7 +805,7 @@ fn a_program_that_never_asked_reads_here_and_says_so_once() {
     assert_eq!(route, Route::Here);
     assert_eq!(
         read.unwrap(),
-        crate::pdf::identity_here(&p, None).unwrap().1
+        crate::pdf::identity_here(&opened(&p), None).unwrap().1
     );
     assert!(
         lines.iter().any(|l| l.contains("run_helper_if_asked")),
@@ -913,11 +917,11 @@ fn a_document_read_here_that_holds_past_its_limit_is_refused() {
     // One stream named as twenty objects, each a copy of it once loaded.
     let aliases: Vec<_> = (5..25).map(|n| (n, 4)).collect();
     std::fs::write(&p, table_pdf(&objects, &aliases)).unwrap();
-    let d = crate::preview::load_untrusted(&p, Some(8 << 20)).unwrap_err();
+    let d = crate::preview::load_untrusted(&opened(&p), Some(8 << 20)).unwrap_err();
     assert_eq!(d.detail, "too large to read");
     assert_eq!(PdfUnread::of(&d), PdfUnread::TooLarge);
-    assert!(crate::preview::load_untrusted(&p, Some(32 << 20)).is_ok());
-    assert!(crate::preview::load_untrusted(&p, None).is_ok());
+    assert!(crate::preview::load_untrusted(&opened(&p), Some(32 << 20)).is_ok());
+    assert!(crate::preview::load_untrusted(&opened(&p), None).is_ok());
 }
 
 #[test]
@@ -944,19 +948,20 @@ fn counting_what_a_document_holds_changes_nothing_it_reads() {
     ] {
         let p = dir.path().join(name);
         std::fs::write(&p, bytes).unwrap();
-        let counted = crate::preview::load_untrusted(&p, Some(crate::preview::MAX_HELD_BYTES));
-        let loaded = crate::preview::load_untrusted(&p, None).unwrap();
+        let counted =
+            crate::preview::load_untrusted(&opened(&p), Some(crate::preview::MAX_HELD_BYTES));
+        let loaded = crate::preview::load_untrusted(&opened(&p), None).unwrap();
         assert!(loaded.objects.len() > 3, "{name}");
         assert!(counted.unwrap().objects == loaded.objects, "{name}");
         let held = Some(crate::preview::MAX_HELD_BYTES);
         assert_eq!(
-            crate::pdf::identity_here(&p, held),
-            crate::pdf::identity_here(&p, None),
+            crate::pdf::identity_here(&opened(&p), held),
+            crate::pdf::identity_here(&opened(&p), None),
             "{name}"
         );
-        let marks = crate::preview::marks_here(&p, None).unwrap();
+        let marks = crate::preview::marks_here(&opened(&p), None).unwrap();
         assert_eq!(
-            crate::preview::marks_here(&p, held).unwrap(),
+            crate::preview::marks_here(&opened(&p), held).unwrap(),
             marks,
             "{name}"
         );
@@ -980,4 +985,105 @@ fn the_systems_loader_is_known_by_its_name() {
     ] {
         assert!(!is_loader(Path::new(program)), "{program}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_or_a_device_named_as_the_pdf_is_refused_unopened_and_no_helper_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("middlemarch.pdf");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let helper = Arc::new(TestHelper::new(fake(EVIDENCE), quick()));
+    for path in [fifo, PathBuf::from("/dev/null")] {
+        let (sent, came) = std::sync::mpsc::channel();
+        let asking = Arc::clone(&helper);
+        // Opening a pipe to read waits for a writer, here forever.
+        std::thread::spawn(move || {
+            let evidence = asking.evidence(&path, &batch());
+            let marks = asking.marks(&path, &batch());
+            let info = asking.info(&path, &batch());
+            sent.send((evidence, marks, info)).unwrap();
+        });
+        let ((evidence, e_route), (marks, m_route), (info, i_route)) =
+            came.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(evidence.unwrap_err().detail, "not a file");
+        assert_eq!(marks.unwrap_err().detail, "not a file");
+        assert!(info.unwrap_err().to_string().ends_with(": not a file"));
+        assert_eq!([e_route, m_route, i_route], [Route::Here; 3]);
+    }
+    assert_eq!(helper.pid(), None);
+}
+
+#[test]
+fn a_file_swapped_after_it_is_opened_is_read_as_it_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let first = std::fs::read(&p).unwrap();
+    let pdf = Pdf::open(&p).unwrap();
+    let other = dir.path().join("other.pdf");
+    std::fs::write(
+        &other,
+        crate::pdf::synthetic_pdf(5, Some(b"Daniel Deronda")),
+    )
+    .unwrap();
+    std::fs::rename(&other, &p).unwrap();
+    assert_eq!(pdf.bytes().unwrap(), first);
+    assert_eq!(
+        crate::pdf::info_here(&pdf, None).unwrap().title.as_deref(),
+        Some("Middlemarch")
+    );
+}
+
+#[test]
+fn a_file_that_grows_or_shrinks_after_it_is_opened_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let grown = Pdf::open(&p).unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+    file.write_all(b"%%EOF\n").unwrap();
+    let shrunk = Pdf::open(&p).unwrap();
+    file.set_len(64).unwrap();
+    for pdf in [grown, shrunk] {
+        assert_eq!(pdf.bytes().unwrap_err().detail, "changed while it was read");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_cannot_be_handed_the_file_leaves_it_unread_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let closed = sh(format!(
+        "exec 3<&-; printf '%s\\n' '{}'; read setup; printf 'ready\\n'; \
+         while read request; do sleep 60; done",
+        handshake()
+    ));
+    let helper = TestHelper::new(closed, quick());
+    let started = Instant::now();
+    let (read, route) = helper.evidence(&p, &batch());
+    assert_eq!(route, Route::Unread);
+    assert!(read.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_is_handed_the_file_on_its_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pdf(dir.path());
+    let channel = dir.path().join("channel");
+    let then = format!(
+        "readlink /proc/$$/fd/3 > '{}'; {EVIDENCE}",
+        channel.display()
+    );
+    let helper = TestHelper::new(fake(&then), quick());
+    let (read, route) = helper.evidence(&p, &batch());
+    assert_eq!(route, Route::Helper);
+    assert!(read.is_ok());
+    let channel = std::fs::read_to_string(&channel).unwrap();
+    assert!(channel.starts_with("socket:"), "{channel}");
 }
