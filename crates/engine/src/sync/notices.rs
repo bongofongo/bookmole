@@ -406,15 +406,13 @@ impl Storage {
         )
     }
 
-    pub(crate) async fn forget_sync_notices(&self) -> Result<()> {
-        let mut tx = begin::write(self.pool()).await?;
+    pub(crate) async fn forget_sync_notices(conn: &mut SqliteConnection) -> Result<()> {
         sqlx::query("DELETE FROM sync_notices")
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         sqlx::query("DELETE FROM sync_standing")
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
         Ok(())
     }
 }

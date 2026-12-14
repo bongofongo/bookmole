@@ -588,17 +588,7 @@ async fn a_stored_library_the_server_refuses_for_good_is_made_afresh() {
     stopped_at(&a, &server, MoveStop::Registered).await;
     let stored = next_library(&a).await;
     server.refuse_library(Some((stored, RefusalCode::LibraryDeleted)));
-    // A kernel whose create meets the deletion in the read that follows answers it, an older
-    // one that the library exists.
-    let got = remade(&a, &server).await;
-    assert!(
-        matches!(&got, Err(EngineError::Sync(SyncError::LibraryDeleted)))
-            || matches!(
-                &got,
-                Err(EngineError::Sync(SyncError::Refused { code, .. })) if code == "library_exists"
-            ),
-        "{got:?}"
-    );
+    refused_with(&remade(&a, &server).await, &SyncError::LibraryDeleted);
     assert!(!a.root.join(NEXT_FILE_NAME).exists());
 
     let code = remake(&a, &server).await;

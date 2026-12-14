@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use fongo_sync_client::protocol::LibraryId;
 use fongo_sync_sqlite::Touched;
 use fongo_sync_sqlite::core::Gid;
 use sqlx::query::Query;
@@ -1852,24 +1853,14 @@ impl Storage {
         .await?)
     }
 
-    /// The SHA-256s, in hex, of the files the sync kernel still has to send from here, read
-    /// from its upload queue, which only it writes.
-    pub(crate) async fn queued_to_send(&self) -> Result<Vec<String>> {
-        let queued: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fongo_client_uploads'",
-        )
-        .fetch_optional(self.pool())
-        .await?;
-        if queued.is_none() {
-            return Ok(Vec::new());
-        }
-        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT hash FROM fongo_client_uploads")
-            .fetch_all(self.pool())
-            .await?;
-        Ok(hashes
-            .iter()
-            .map(|h| h.iter().map(|b| format!("{b:02x}")).collect())
-            .collect())
+    /// The SHA-256s, in hex, of the files the sync kernel still has to send to `library` from
+    /// here, queued or parked.
+    pub(crate) async fn queued_to_send(&self, library: LibraryId) -> Result<Vec<String>> {
+        let mut conn = self.pool().acquire().await?;
+        let hashes = fongo_sync_client::queued_uploads(&mut conn, library)
+            .await
+            .map_err(crate::sync::client_error)?;
+        Ok(hashes.iter().map(super::sha256_hex).collect())
     }
 
     /// Whether a book names `reference` as a cover sync carries, shown or not.

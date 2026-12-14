@@ -21,7 +21,7 @@ use super::report::{self, Kept, KeptConflict, KeptRow, SyncEnded, SyncRowPlace, 
 use super::{Receiver, Step, kernel, replica, step_and_repair, unwrap_application};
 use crate::Engine;
 use crate::error::{EngineError, Result};
-use crate::storage::{begin, sqlite_busy, sqlx_busy};
+use crate::storage::{Storage, begin, sqlite_busy, sqlx_busy};
 
 /// Why sync could not do what was asked. None carries a secret or an address with a query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -944,6 +944,16 @@ impl Engine {
                     None => SyncError::EntitlementNeeded.into(),
                 });
             }
+            // The library a create whose answer was lost made has been deleted since, and its id
+            // is never made again: the next create makes new credentials. A lapsed one keeps
+            // them, since renewing restores it.
+            Err(ClientError::Server {
+                code: ErrorCode::LibraryDeleted,
+                ..
+            }) => {
+                self.identities().remove().await?;
+                return Err(SyncError::LibraryDeleted.into());
+            }
             answer => answer,
         };
         identity.registration = self.registration(registered).await?;
@@ -1169,10 +1179,6 @@ impl Engine {
         report::remove(self.data_dir())?;
         self.forget_revoked_site()?;
         super::auto::remove(self.data_dir())?;
-        self.storage.forget_sync_notices().await?;
-        sqlx::query("DELETE FROM device_names")
-            .execute(self.storage.pool())
-            .await?;
         *self
             .sync
             .problem
@@ -1214,11 +1220,20 @@ impl Engine {
     }
 
     /// Drops the kernel's tables and triggers, every one, the client's state among them.
+    /// Removes the kernel's tables, and the notices and device names syncing kept, on the one
+    /// connection that drops them: another may still hold the schema from before, where kernel
+    /// tables left partly in place leave a capture trigger naming a table already gone.
     async fn uninstall(&self) -> Result<()> {
         let mut conn = self.storage.pool().acquire().await?;
         let mut tx = begin::write_on(&mut conn).await.map_err(db_error)?;
         replica()?.uninstall(&mut tx).await.map_err(kernel_error)?;
-        tx.commit().await.map_err(db_error)
+        Storage::forget_sync_notices(&mut tx).await?;
+        sqlx::query("DELETE FROM device_names")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await.map_err(db_error)?;
+        drop(conn);
+        self.storage.reread_schema().await
     }
 
     /// Sends what was written here since the last sync and applies what other devices sent,
@@ -1689,7 +1704,9 @@ impl Engine {
             }
         };
         let (reported, after, too_large) = match self
-            .finish(&replica, receiver, &carried, &conflicts, too_large)
+            .finish(
+                &replica, identity, receiver, &carried, &conflicts, too_large,
+            )
             .await
         {
             Ok(finished) => finished,
@@ -1711,6 +1728,7 @@ impl Engine {
     async fn finish(
         &self,
         replica: &Replica,
+        identity: &Identity,
         receiver: &mut Receiver,
         carried: &[KeptConflict],
         conflicts: &[Vec<Conflict>],
@@ -1748,6 +1766,7 @@ impl Engine {
         reported.extend(fresh);
         let mut after = super::after_sync(
             &self.storage,
+            identity.credentials.library_id(),
             &self.config.images_dir,
             &self.config.vault_dir,
         )

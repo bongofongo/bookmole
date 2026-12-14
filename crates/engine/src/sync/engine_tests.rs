@@ -113,6 +113,16 @@ pub(super) async fn add_book(d: &Device, title: &str) -> i64 {
     d.engine.storage().upsert_book(&book, None).await.unwrap()
 }
 
+/// What the kernel's tables on `d` are.
+async fn installed_state(d: &Device) -> super::Installed {
+    let mut conn = d.engine.storage().pool().acquire().await.unwrap();
+    super::replica()
+        .unwrap()
+        .installed_state(&mut conn)
+        .await
+        .unwrap()
+}
+
 const PASSAGE: &str = "Who can quit young lives after being long in company with them?";
 
 pub(super) async fn highlight(d: &Device, book: i64) {
@@ -2561,10 +2571,7 @@ async fn a_library_of_the_earlier_sync_layout_is_upgraded_and_keeps_its_outbox()
             .unwrap();
     }
     let a = reopen(a).await;
-    assert_eq!(
-        scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        7
-    );
+    assert_eq!(installed_state(&a).await, super::Installed::Current);
     let got = sync(&a, &server).await;
     assert!(got.sent, "{got:?}");
     assert_eq!(
@@ -2772,6 +2779,64 @@ async fn a_leave_stopped_part_way_syncs_nothing_and_leaving_again_finishes_it() 
         SyncStatus::On(_)
     ));
     assert_eq!(titles(&a).await, ["Middlemarch"]);
+}
+
+/// Kernel tables left partly in place read as installed, so a status, the schedule or a due sync
+/// refuses them; the first leave after any of them removes the rest and finishes.
+#[tokio::test]
+async fn a_leave_after_a_call_refused_kernel_tables_left_partly_in_place_finishes() {
+    for (table, call) in [
+        ("fongo_meta", "status"),
+        ("fongo_meta", "schedule"),
+        ("fongo_meta", "due"),
+        ("fongo_dirty", "due"),
+    ] {
+        let server = TestServer::default();
+        let a = device().await;
+        add_book(&a, "Middlemarch").await;
+        create(&a, &server).await;
+        sync(&a, &server).await;
+        raw_sql(&a, &format!("DROP TABLE {table}")).await;
+        let a = reopen(a).await;
+        let refused = match call {
+            "status" => a.engine.sync_status().await.err(),
+            "schedule" => a.engine.sync_schedule().await.err(),
+            _ => a
+                .engine
+                .sync_if_due_with(|_| Ok(server.clone()), Receiver::default())
+                .await
+                .err(),
+        };
+        assert!(refused.is_some(), "{table}, {call}");
+
+        if let Err(e) = a.engine.leave_sync_library().await {
+            panic!("{table}, {call}: {e:?}");
+        }
+        // On every connection: one that kept the schema from before the leave can fail to
+        // prepare a write to a table the kernel captured.
+        let pool = a.engine.storage().pool();
+        let mut idle = Vec::new();
+        while let Some(conn) = pool.try_acquire() {
+            idle.push(conn);
+        }
+        for conn in &mut idle {
+            if let Err(e) = sqlx::query("UPDATE books SET title = title")
+                .execute(&mut **conn)
+                .await
+            {
+                panic!("{table}, {call}: {e:?}");
+            }
+        }
+        drop(idle);
+        assert_eq!(a.engine.sync_status().await.unwrap(), SyncStatus::Off);
+        assert_eq!(kernel_tables(&a).await, Vec::<String>::new());
+        assert_eq!(
+            scalar::<i64>(&a, "SELECT count(*) FROM device_names").await,
+            0
+        );
+        add_book(&a, "Romola").await;
+        assert_eq!(titles(&a).await, ["Middlemarch", "Romola"]);
+    }
 }
 
 /// A leave waits for the sync running in its engine, and then removes what that sync used.
@@ -3299,6 +3364,114 @@ async fn a_create_and_a_join_whose_answers_were_lost_register_nothing_twice() {
     assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
 }
 
+/// The library a create whose answer was lost made, as the credentials stored for it name it.
+async fn lost_create(d: &Device, server: &TestServer) -> fongo_sync_client::protocol::LibraryId {
+    server.lose_answer_at(3);
+    let lost = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        d.engine.create_sync_library_via(origin(), "Study", server),
+    )
+    .await;
+    assert!(lost.is_err());
+    assert_eq!(server.libraries().len(), 1);
+    match d.engine.identities().peek().unwrap() {
+        super::identity::Stored::Found(header) => header.library,
+        _ => panic!("no credentials stored for the create"),
+    }
+}
+
+/// A create whose answer was lost, repeated after the server deleted the library it made, is
+/// refused as deleted, since the server never makes that id again; the credentials stored for it
+/// go, and the next create makes a new library, which other devices join.
+#[tokio::test]
+async fn a_create_repeated_after_its_library_was_deleted_makes_a_new_one() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    add_book(&a, "Middlemarch").await;
+    let made = lost_create(&a, &server).await;
+    server.refuse_library(Some((made, RefusalCode::LibraryDeleted)));
+    let got = a
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await;
+    assert!(
+        matches!(got, Err(EngineError::Sync(SyncError::LibraryDeleted))),
+        "{got:?}"
+    );
+    assert!(matches!(
+        a.engine.identities().peek().unwrap(),
+        super::identity::Stored::Missing
+    ));
+    assert_eq!(a.engine.sync_status().await.unwrap(), SyncStatus::Off);
+
+    let code = create(&a, &server).await;
+    assert_eq!(server.libraries().len(), 2);
+    assert_ne!(a.engine.library_here(), Some(made.to_hex()));
+    join(&b, &server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
+}
+
+/// A create whose answer was lost, repeated while the subscription of the library it made has
+/// lapsed, is refused as lapsed and keeps its credentials: renewed, the library is its own, and
+/// the next create takes it up rather than make another.
+#[tokio::test]
+async fn a_create_repeated_while_its_library_lapsed_takes_it_up_once_renewed() {
+    use super::test_server::RefusalCode;
+
+    let server = TestServer::default();
+    let (a, b) = (device().await, device().await);
+    add_book(&a, "Middlemarch").await;
+    let made = lost_create(&a, &server).await;
+    server.refuse_library(Some((made, RefusalCode::LibraryLapsed)));
+    let got = a
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await;
+    assert!(
+        matches!(got, Err(EngineError::Sync(SyncError::LibraryLapsed))),
+        "{got:?}"
+    );
+    assert_eq!(a.engine.library_here(), Some(made.to_hex()));
+
+    server.refuse_library(None);
+    let code = create(&a, &server).await;
+    assert_eq!(server.libraries().len(), 1);
+    assert_eq!(a.engine.library_here(), Some(made.to_hex()));
+    assert_eq!(server.devices(), 1);
+    join(&b, &server, &code).await;
+    converge(&[&a, &b], &server).await;
+    assert_eq!(rows(&b, "SELECT title FROM books").await, ["Middlemarch"]);
+}
+
+/// A server that serves only a later protocol asks for an update, and changes nothing here; one
+/// that serves this build's among later ones is synced with.
+#[tokio::test]
+async fn a_server_of_only_a_later_protocol_asks_for_an_update() {
+    let server = TestServer::default();
+    let a = device().await;
+    add_book(&a, "Middlemarch").await;
+    let ours = fongo_sync_client::protocol::PROTOCOL_VERSION;
+    server.serve_protocols(vec![ours + 1]);
+    let got = a
+        .engine
+        .create_sync_library_via(origin(), "Study", &server)
+        .await;
+    assert!(
+        matches!(got, Err(EngineError::Sync(SyncError::SchemaMismatch))),
+        "{got:?}"
+    );
+    assert!(server.libraries().is_empty());
+    assert_eq!(a.engine.sync_status().await.unwrap(), SyncStatus::Off);
+
+    server.serve_protocols(vec![ours, ours + 1]);
+    create(&a, &server).await;
+    sync(&a, &server).await;
+    assert_eq!(server.libraries().len(), 1);
+}
+
 /// A change larger than a server that lowered its limit accepts, collected before this device
 /// learnt of the lower limit, stops this device's sending with an error that names the row and
 /// field, every sync until it is cleared; what other devices send still arrives.
@@ -3585,10 +3758,7 @@ async fn an_open_brings_older_kernel_tables_up_to_date_before_any_sync() {
     sync(&a, &server).await;
     raw_sql(&a, "UPDATE fongo_meta SET value = 4 WHERE key = 'layout'").await;
     let a = reopen(a).await;
-    assert_eq!(
-        scalar::<i64>(&a, "SELECT value FROM fongo_meta WHERE key = 'layout'").await,
-        7
-    );
+    assert_eq!(installed_state(&a).await, super::Installed::Current);
     a.engine
         .merge_books(twice, book(&a, "Middlemarch").await)
         .await

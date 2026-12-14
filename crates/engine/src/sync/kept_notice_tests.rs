@@ -334,15 +334,15 @@ async fn a_save_from_a_base_a_sync_changed_is_refused_writes_nothing_and_succeed
     sync(&b, &server).await;
 
     let typed = format!("{PRELUDE}\n\n{TYPED_HERE}");
-    let outbox = dirty(&b).await;
+    let before = mark(&b).await;
     let refused = b
         .engine
         .update_note_body_from(&on_b, &given.base, &typed)
         .await
         .unwrap_err();
     assert_eq!(
-        dirty(&b).await,
-        outbox,
+        unsent_since(&b, &before).await,
+        None,
         "a refused save left a change to send"
     );
     let now = stored_body(refused);
@@ -438,9 +438,17 @@ async fn an_annotation_is_saved_only_over_the_one_the_editor_was_given() {
     assert_eq!(stored.as_deref(), Some("typed here"));
 }
 
-async fn dirty(d: &Device) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM fongo_dirty")
-        .fetch_one(d.engine.storage().pool())
+async fn mark(d: &Device) -> fongo_sync_sqlite::Mark {
+    let mut conn = d.engine.storage().pool().acquire().await.unwrap();
+    super::replica().unwrap().mark(&mut conn).await.unwrap()
+}
+
+/// When the first and last local writes since `mark` that no collect has taken were made.
+async fn unsent_since(d: &Device, mark: &fongo_sync_sqlite::Mark) -> Option<(i64, i64)> {
+    let mut conn = d.engine.storage().pool().acquire().await.unwrap();
+    super::replica()
+        .unwrap()
+        .unsent_since(&mut conn, mark)
         .await
         .unwrap()
 }
