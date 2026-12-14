@@ -459,6 +459,25 @@ impl Storage {
         rows.iter().map(row_to_place).collect()
     }
 
+    /// Each `path` place, with its copy's book, of a copy not ended (`have_now` not explicitly
+    /// false) of a book not in Recently deleted.
+    pub async fn live_path_places(&self) -> Result<Vec<(i64, CopyPlace)>> {
+        let rows = sqlx::query(&format!(
+            "SELECT c.book_id, p.copy_id, p.kind, p.ref, p.detail, p.last_hash, p.last_seen_at,
+                    p.last_mtime, p.missing_since
+               FROM copy_places p JOIN copies c ON c.id = p.copy_id
+              WHERE p.kind = ? AND (c.have_now IS NULL OR c.have_now <> 0) AND {}
+              ORDER BY c.book_id, p.copy_id, p.ref",
+            super::removals::present_sql("c.book_id")
+        ))
+        .bind(PlaceKind::Path.as_str())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("book_id")?, row_to_place(row)?)))
+            .collect()
+    }
+
     pub async fn set_place_detail(
         &self,
         kind: PlaceKind,

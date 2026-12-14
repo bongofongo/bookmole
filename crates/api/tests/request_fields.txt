@@ -186,6 +186,7 @@ DeleteCopy copy_id
 BookStanding book_id
 LibraryCopies
 ImportPreviewAnnotations book_id
+RescanPreviewFiles
 ImportPreviewFile book_id path
 ImportAppleBooks dry_run
 LinkAppleBooksAsset asset_id book_id

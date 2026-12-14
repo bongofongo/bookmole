@@ -1001,6 +1001,9 @@ pub enum Request {
     ImportPreviewAnnotations {
         book_id: i64,
     },
+    /// Preview: `import_preview_annotations` for every book, over the PDFs of copies not ended.
+    /// Cheap when nothing changed; a second call made during one waits and finds it done.
+    RescanPreviewFiles,
     /// Preview: make this PDF a file of the book and import its annotations now.
     /// Not a `.pdf`, or already another book's copy, is `invalid_input`.
     ImportPreviewFile {

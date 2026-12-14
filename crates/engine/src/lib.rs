@@ -448,6 +448,8 @@ pub struct Engine {
     sync: sync::Slot,
     covers: images::CoverClient,
     zotero_turn: zotero::Turn,
+    /// Held across a Preview rescan, so a second waits and then finds the first's work done.
+    preview_turn: tokio::sync::Mutex<()>,
 }
 
 async fn reroot_covers(storage: &Storage, images_dir: &Path) {
@@ -497,6 +499,14 @@ pub struct PreviewPlaceRescan {
 pub struct PreviewBookImport {
     pub places: Vec<PreviewPlaceRescan>,
     pub totals: HighlightImportSummary,
+}
+
+fn add_counts(totals: &mut HighlightImportSummary, place: &HighlightImportSummary) {
+    totals.inserted += place.inserted;
+    totals.updated += place.updated;
+    totals.unchanged += place.unchanged;
+    totals.removed += place.removed;
+    totals.unparsed += place.unparsed;
 }
 
 fn named_file(path: &Path, extensions: &[&str], what: &str) -> Result<()> {
@@ -692,6 +702,7 @@ impl Engine {
             sync: sync::Slot::with_keychain(keychain),
             covers: images::CoverClient::new()?,
             zotero_turn,
+            preview_turn: tokio::sync::Mutex::new(()),
         };
         engine.move_sync_secret_to_keychain().await;
         engine.forget_grant_revoked_at_open().await;
@@ -4595,6 +4606,7 @@ impl Engine {
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
+        let _turn = self.preview_turn.lock().await;
         let mut out = PreviewBookImport::default();
         let reads = pdf_helper::Operation::interactive();
         for copy in self.storage.copies_for_book(book_id).await? {
@@ -4607,12 +4619,7 @@ impl Engine {
                 let rescan =
                     preview::rescan_path_place(&self.storage, copy.id, &place.reference, &reads)
                         .await?;
-                let t = &mut out.totals;
-                t.inserted += rescan.summary.inserted;
-                t.updated += rescan.summary.updated;
-                t.unchanged += rescan.summary.unchanged;
-                t.removed += rescan.summary.removed;
-                t.unparsed += rescan.summary.unparsed;
+                add_counts(&mut out.totals, &rescan.summary);
                 out.places.push(PreviewPlaceRescan {
                     copy_id: copy.id,
                     path: PathBuf::from(&place.reference),
@@ -4624,6 +4631,54 @@ impl Engine {
         let added = out.totals.inserted + out.totals.updated > 0;
         if let Some(said) = self.pulled_into(book_id, added, false).await? {
             out.totals.diagnostics.push(said);
+        }
+        Ok(out)
+    }
+
+    /// [`Engine::import_preview_annotations`] for every book in the library at once, over the PDF
+    /// `path` places of copies that have not ended. One rescan at a time: a second call waits for
+    /// the first and then finds its places unchanged. A place that cannot be read is left out of
+    /// `places` and becomes a `PdfUnreadable` diagnostic in `totals`; only a database error ends
+    /// the call.
+    pub async fn rescan_preview_files(&self) -> Result<PreviewBookImport> {
+        let _turn = self.preview_turn.lock().await;
+        let mut out = PreviewBookImport::default();
+        let reads = pdf_helper::Operation::batch();
+        let mut added_to: Vec<i64> = Vec::new();
+        for (book_id, place) in self.storage.live_path_places().await? {
+            let path = PathBuf::from(&place.reference);
+            if files::format_of(&path) != "pdf" {
+                continue;
+            }
+            let rescan = match preview::rescan_place(&self.storage, book_id, &place, &reads).await {
+                Ok(r) => r,
+                Err(e @ (EngineError::Db(_) | EngineError::Migrate(_))) => return Err(e),
+                Err(e) => {
+                    out.totals.diagnostics.push(Diagnostic::pdf_unreadable(
+                        path,
+                        ErrorClass::from(&e),
+                        e.to_string(),
+                    ));
+                    continue;
+                }
+            };
+            add_counts(&mut out.totals, &rescan.summary);
+            if rescan.summary.inserted + rescan.summary.updated > 0
+                && added_to.last() != Some(&book_id)
+            {
+                added_to.push(book_id);
+            }
+            out.places.push(PreviewPlaceRescan {
+                copy_id: place.copy_id,
+                path,
+                outcome: rescan.outcome,
+                summary: rescan.summary,
+            });
+        }
+        for book_id in added_to {
+            if let Some(said) = self.pulled_into(book_id, true, false).await? {
+                out.totals.diagnostics.push(said);
+            }
         }
         Ok(out)
     }

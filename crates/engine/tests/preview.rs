@@ -2117,3 +2117,192 @@ fn forms_past_the_cap_are_skipped_and_the_page_is_still_read() {
     );
     assert_eq!(got[0].as_ref().map(|t| t.matches('x').count()), Some(40));
 }
+
+async fn pdf_book(e: &bookmole::Engine, dir: &Path, title: &str) -> (i64, std::path::PathBuf) {
+    let book = seed_book(e, title).await;
+    let p = write(
+        dir,
+        &format!("{title}.pdf"),
+        &fixture(&format!("{title} first")),
+    );
+    e.import_preview_file(book, &p).await.unwrap();
+    (book, p)
+}
+
+fn outcomes(r: &bookmole::PreviewBookImport) -> Vec<(String, RescanOutcome)> {
+    r.places
+        .iter()
+        .map(|pl| {
+            let name = pl.path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, pl.outcome)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_library_rescan_reads_only_changed_pdfs_of_copies_not_ended() {
+    let (tmp, e) = engine().await;
+    let s = e.storage();
+    let (a, pa) = pdf_book(&e, tmp.path(), "A").await;
+    let (b, pb) = pdf_book(&e, tmp.path(), "B").await;
+    let (c, pc) = pdf_book(&e, tmp.path(), "C").await;
+    let mut ended = s.copies_for_book(c).await.unwrap().remove(0);
+    ended.have_now = Some(false);
+    e.update_copy(&ended).await.unwrap();
+
+    let r = e.rescan_preview_files().await.unwrap();
+    assert_eq!(
+        outcomes(&r),
+        vec![
+            ("A.pdf".into(), RescanOutcome::Unchanged),
+            ("B.pdf".into(), RescanOutcome::Unchanged),
+        ]
+    );
+    assert_eq!(r.totals, bookmole::HighlightImportSummary::default());
+
+    // Bytes no parser could read, under the mtime already recorded: a rescan that reads files
+    // would report them.
+    let recorded = std::fs::metadata(&pb).unwrap().modified().unwrap();
+    std::fs::write(&pb, b"not a pdf").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&pb)
+        .unwrap()
+        .set_modified(recorded)
+        .unwrap();
+    write(tmp.path(), "A.pdf", &fixture("A second"));
+    bump_mtime(&pa, 100);
+    write(tmp.path(), "C.pdf", &fixture("C second"));
+    bump_mtime(&pc, 100);
+
+    let r = e.rescan_preview_files().await.unwrap();
+    assert_eq!(
+        outcomes(&r),
+        vec![
+            ("A.pdf".into(), RescanOutcome::Reimported),
+            ("B.pdf".into(), RescanOutcome::Unchanged),
+        ]
+    );
+    assert_eq!(counts(&r.totals), (0, 1, 6, 0));
+    assert!(r.totals.diagnostics.is_empty(), "{:?}", r.totals);
+    assert_eq!(counts(&r.places[1].summary), (0, 0, 0, 0));
+    let note_of = |book: i64| async move {
+        s.imported_highlights(book, HighlightOrigin::Preview)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|h| h.origin_note)
+            .collect::<Vec<_>>()
+    };
+    assert!(note_of(a).await.contains(&"A second".to_string()));
+    assert_eq!(
+        s.imported_highlights(b, HighlightOrigin::Preview)
+            .await
+            .unwrap()
+            .len(),
+        7
+    );
+    assert!(
+        note_of(c).await.contains(&"C first".to_string()),
+        "an ended copy's file is not read"
+    );
+
+    let r = e.rescan_preview_files().await.unwrap();
+    assert!(
+        r.places
+            .iter()
+            .all(|pl| pl.outcome == RescanOutcome::Unchanged)
+    );
+    assert_eq!(r.totals, bookmole::HighlightImportSummary::default());
+
+    std::fs::remove_file(&pa).unwrap();
+    let r = e.rescan_preview_files().await.unwrap();
+    assert_eq!(
+        outcomes(&r),
+        vec![
+            ("A.pdf".into(), RescanOutcome::Missing),
+            ("B.pdf".into(), RescanOutcome::Unchanged),
+        ]
+    );
+    let place = &s.copies_for_book(a).await.unwrap()[0].places[0];
+    assert!(place.missing_since.is_some());
+}
+
+#[tokio::test]
+async fn two_library_rescans_at_once_read_a_changed_pdf_once() {
+    let (tmp, e) = engine().await;
+    let (_, pa) = pdf_book(&e, tmp.path(), "A").await;
+    pdf_book(&e, tmp.path(), "B").await;
+    write(tmp.path(), "A.pdf", &fixture("A second"));
+    bump_mtime(&pa, 100);
+
+    let (one, two) = tokio::join!(e.rescan_preview_files(), e.rescan_preview_files());
+    let reimported = [one.unwrap(), two.unwrap()]
+        .iter()
+        .flat_map(|r| r.places.iter())
+        .filter(|pl| pl.outcome == RescanOutcome::Reimported)
+        .count();
+    assert_eq!(reimported, 1);
+}
+
+#[tokio::test]
+async fn a_place_that_cannot_be_read_is_a_diagnostic_and_the_rest_are_scanned() {
+    let (tmp, e) = engine().await;
+    let s = e.storage();
+    let (_, pa) = pdf_book(&e, tmp.path(), "A").await;
+    let (b, _) = pdf_book(&e, tmp.path(), "B").await;
+    write(tmp.path(), "a-file", b"words");
+    let through_a_file = tmp.path().join("a-file").join("C.pdf");
+    let copy = s.copies_for_book(b).await.unwrap()[0].id;
+    s.attach_place(
+        copy,
+        &NewPlace::new(PlaceKind::Path, through_a_file.display().to_string()),
+    )
+    .await
+    .unwrap();
+    write(tmp.path(), "A.pdf", &fixture("A second"));
+    bump_mtime(&pa, 100);
+
+    let r = e.rescan_preview_files().await.unwrap();
+    assert_eq!(
+        outcomes(&r),
+        vec![
+            ("A.pdf".into(), RescanOutcome::Reimported),
+            ("B.pdf".into(), RescanOutcome::Unchanged),
+        ]
+    );
+    assert!(
+        matches!(
+            &r.totals.diagnostics[..],
+            [d] if matches!(&d.kind, DiagnosticKind::PdfUnreadable { path, .. } if *path == through_a_file)
+        ),
+        "{:?}",
+        r.totals.diagnostics
+    );
+}
+
+#[tokio::test]
+async fn a_library_rescan_skips_a_book_in_recently_deleted() {
+    let (tmp, e) = engine().await;
+    let s = e.storage();
+    let (a, pa) = pdf_book(&e, tmp.path(), "A").await;
+    pdf_book(&e, tmp.path(), "B").await;
+    write(tmp.path(), "A.pdf", &fixture("A second"));
+    bump_mtime(&pa, 100);
+    e.remove_book(a).await.unwrap();
+
+    let r = e.rescan_preview_files().await.unwrap();
+    assert_eq!(
+        outcomes(&r),
+        vec![("B.pdf".into(), RescanOutcome::Unchanged)]
+    );
+    let notes: Vec<String> = s
+        .imported_highlights(a, HighlightOrigin::Preview)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|h| h.origin_note)
+        .collect();
+    assert!(notes.contains(&"A first".to_string()), "{notes:?}");
+    assert!(!notes.contains(&"A second".to_string()), "{notes:?}");
+}

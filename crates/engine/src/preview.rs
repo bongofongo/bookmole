@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 
-use crate::copies::PlaceKind;
+use crate::copies::{CopyPlace, PlaceKind};
 use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::highlight_origin::{
@@ -3077,6 +3077,17 @@ pub async fn rescan_path_place(
         .iter()
         .find(|p| p.kind == PlaceKind::Path && p.reference == reference)
         .ok_or_else(|| EngineError::NotFound(format!("path place of copy {copy_id}")))?;
+    rescan_place(storage, copy.book_id, place, reads).await
+}
+
+/// [`rescan_path_place`] for a `path` place already read, of a copy of `book_id`.
+pub(crate) async fn rescan_place(
+    storage: &Storage,
+    book_id: i64,
+    place: &CopyPlace,
+    reads: &Operation,
+) -> Result<PlaceRescan> {
+    let (copy_id, reference) = (place.copy_id, place.reference.as_str());
     let path = Path::new(reference);
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
@@ -3116,7 +3127,7 @@ pub async fn rescan_path_place(
             summary: HighlightImportSummary::default(),
         });
     }
-    let summary = import_pdf_annotations(storage, copy.book_id, Some(copy_id), path, reads).await?;
+    let summary = import_pdf_annotations(storage, book_id, Some(copy_id), path, reads).await?;
     let hash = crate::files::sha256_of(path)?;
     storage
         .refresh_place(PlaceKind::Path, reference, Some(&hash), mtime)

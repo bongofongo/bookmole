@@ -2426,6 +2426,7 @@ impl Api {
             R::ImportPreviewAnnotations { book_id } => {
                 Response::PreviewImport(self.import_preview_annotations(book_id).await?)
             }
+            R::RescanPreviewFiles => Response::PreviewImport(self.rescan_preview_files().await?),
             R::ImportPreviewFile { book_id, path } => {
                 Response::HighlightImport(self.import_preview_file(book_id, &path).await?)
             }
@@ -3254,6 +3255,10 @@ impl Api {
             .into())
     }
 
+    pub async fn rescan_preview_files(&self) -> ApiResult<PreviewImportDto> {
+        Ok(self.engine.rescan_preview_files().await?.into())
+    }
+
     pub async fn import_preview_file(
         &self,
         book_id: i64,
@@ -3644,6 +3649,7 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::BookStanding { .. }
         | R::LibraryCopies
         | R::ImportPreviewAnnotations { .. }
+        | R::RescanPreviewFiles
         | R::ImportPreviewFile { .. }
         | R::ImportAppleBooks { .. }
         | R::LinkAppleBooksAsset { .. }
