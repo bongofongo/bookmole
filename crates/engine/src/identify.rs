@@ -555,11 +555,12 @@ pub(crate) fn titles_agree_as(a: &str, b: &str, drop_subtitle: bool) -> bool {
     }
 }
 
-/// `title` in compatibility form with the diacritics on its Latin letters dropped, so that two
-/// titles differing only in Unicode form or in those read alike ("Café", "Cafe\u{301}", "Cafe";
-/// Vietnamese tones). A mark on any other letter stays: in other scripts it makes another word
-/// (Japanese ガラス/カラス, Russian Война/Воина, Hindi कमला/कमल). Composed again, so that a letter
-/// and its marks, or a Hangul syllable, are weighed as the one letter they are read as.
+/// `title` in compatibility form with the diacritics on its Latin and Greek letters dropped, so
+/// that two titles differing only in Unicode form or in those read alike ("Café", "Cafe\u{301}",
+/// "Cafe"; Vietnamese tones; polytonic, monotonic and capital Greek), and every Greek sigma read
+/// as `σ`, final or capital. A mark on any other letter stays: in other scripts it makes another
+/// word (Japanese ガラス/カラス, Russian Война/Воина, Hindi कमला/कमल). Composed again, so that a
+/// letter and its marks, or a Hangul syllable, are weighed as the one letter they are read as.
 fn without_marks(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let diacritic = |c: char| {
@@ -576,19 +577,21 @@ fn without_marks(title: &str) -> String {
                     0x00C0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F
                 ))
     };
-    let mut on_latin = false;
+    let greek =
+        |c: char| c.is_alphabetic() && matches!(u32::from(c), 0x0370..=0x03FF | 0x1F00..=0x1FFF);
+    let mut on_folded = false;
     let mut out = String::with_capacity(title.len());
     for c in title.nfkd() {
         if diacritic(c) {
-            if !on_latin {
+            if !on_folded {
                 out.push(c);
             }
             continue;
         }
         if !unicode_normalization::char::is_combining_mark(c) {
-            on_latin = latin(c);
+            on_folded = latin(c) || greek(c);
         }
-        out.push(c);
+        out.push(if matches!(c, 'ς' | 'Σ') { 'σ' } else { c });
     }
     out.nfc().collect()
 }
@@ -2034,8 +2037,37 @@ mod tests {
         assert!(!titles_agree("Ad\u{e8}le, Part II", "Adele, Part III"));
     }
 
-    /// Only the diacritics on Latin letters are dropped: a mark on a letter of another script
-    /// makes another word there, so the two titles are two works.
+    /// Polytonic, monotonic and capital Greek forms of one title agree, final sigma and all, as
+    /// Latin titles do across their diacritics; a title differing in a word still does not.
+    #[test]
+    fn greek_titles_agree_across_their_accents_and_case() {
+        let polytonic = "\u{1f49} \u{39a}\u{3b1}\u{3c0}\u{3b5}\u{3c4}\u{1f70}\u{3bd} \
+                         \u{39c}\u{3b9}\u{3c7}\u{3ac}\u{3bb}\u{3b7}\u{3c2}";
+        for other in [
+            // Monotonic.
+            "\u{39f} \u{39a}\u{3b1}\u{3c0}\u{3b5}\u{3c4}\u{3ac}\u{3bd} \
+             \u{39c}\u{3b9}\u{3c7}\u{3ac}\u{3bb}\u{3b7}\u{3c2}",
+            // Capitals, the last a capital sigma.
+            "\u{39f} \u{39a}\u{391}\u{3a0}\u{395}\u{3a4}\u{391}\u{39d} \
+             \u{39c}\u{399}\u{3a7}\u{391}\u{39b}\u{397}\u{3a3}",
+            // Unaccented, written with a medial sigma at the end.
+            "\u{3bf} \u{3ba}\u{3b1}\u{3c0}\u{3b5}\u{3c4}\u{3b1}\u{3bd} \
+             \u{3bc}\u{3b9}\u{3c7}\u{3b1}\u{3bb}\u{3b7}\u{3c3}",
+        ] {
+            for drop_subtitle in [false, true] {
+                assert!(titles_agree_as(polytonic, other, drop_subtitle), "{other}");
+                assert!(titles_agree_as(other, polytonic, drop_subtitle), "{other}");
+            }
+        }
+        // The Odyssey and the Iliad.
+        assert!(!titles_agree(
+            "\u{1f48}\u{3b4}\u{3cd}\u{3c3}\u{3c3}\u{3b5}\u{3b9}\u{3b1}",
+            "\u{1f38}\u{3bb}\u{3b9}\u{3ac}\u{3c2}"
+        ));
+    }
+
+    /// Only the diacritics on Latin and Greek letters are dropped: a mark on a letter of another
+    /// script makes another word there, so the two titles are two works.
     #[test]
     fn marks_off_latin_letters_make_another_word() {
         for (a, b) in [
