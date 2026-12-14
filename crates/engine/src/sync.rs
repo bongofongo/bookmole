@@ -466,7 +466,9 @@ pub(crate) async fn book_gids(
 /// Whether sync was ever installed on this database: whether any of the kernel's tables are
 /// here, of whatever layout, all of them or not. Asked before anything writes to it.
 pub(crate) async fn installed(conn: &mut SqliteConnection) -> Result<bool> {
-    let state = replica()?.installed_state(conn).await.map_err(kernel)?;
+    let state = fongo_sync_sqlite::installed_state(conn)
+        .await
+        .map_err(kernel)?;
     Ok(state != Installed::Absent)
 }
 

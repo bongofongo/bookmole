@@ -224,6 +224,14 @@ impl HttpFailure {
     }
 }
 
+/// Whether `e` came before any byte of the request was written: it could not be built, or no
+/// connection was made for it (the name did not resolve, the port refused, the TLS handshake
+/// failed, or connecting timed out). A request is handed to a connection only once it is made,
+/// so a later failure may follow a partial write, as may the whole request's timeout.
+fn unsent(e: &reqwest::Error) -> bool {
+    e.is_builder() || e.is_connect()
+}
+
 /// Whether a request failed because the server's answer was longer than any it should send: the
 /// server was reached, and answered wrongly.
 pub(super) fn answered_too_much(error: &TransportError) -> bool {
@@ -289,7 +297,11 @@ impl Transport for HttpTransport {
         let fail = |e: reqwest::Error| {
             let failure = HttpFailure::of(&e);
             tracing::debug!(endpoint, %failure, "sync request got no response");
-            TransportError::new(failure)
+            if unsent(&e) {
+                TransportError::unsent(failure)
+            } else {
+                TransportError::new(failure)
+            }
         };
         let response = builder.send().await.map_err(fail)?;
         let status = response.status().as_u16();
@@ -867,6 +879,32 @@ mod tests {
             assert!(!line.contains("127.0.0.1"), "{line}");
         }
         assert!(ours.iter().any(|l| l.contains("batches")), "{lines:?}");
+    }
+
+    /// A request no connection was made for never left, and says so; one the server took and did
+    /// not answer in time may have reached it.
+    #[tokio::test]
+    async fn only_a_request_no_connection_was_made_for_is_unsent() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = Origin::parse(&format!("http://{}", closed.local_addr().unwrap())).unwrap();
+        drop(closed);
+        let refused = HttpTransport::with_timeout(origin, Duration::from_secs(5))
+            .send(read(42))
+            .await
+            .unwrap_err();
+        assert!(refused.is_unsent(), "{refused:?}");
+
+        let slow = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&slow)
+            .await;
+        let timed_out = transport(&slow, Duration::from_millis(100))
+            .send(read(41))
+            .await
+            .unwrap_err();
+        assert!(!timed_out.is_unsent(), "{timed_out:?}");
+        assert_eq!(slow.received_requests().await.unwrap().len(), 1);
     }
 
     /// A request that times out and one with no server to reach; their errors' text.

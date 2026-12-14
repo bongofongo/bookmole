@@ -289,8 +289,8 @@ pub(crate) const FILL_CHUNK: usize = 2_000;
 const FILL_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Works' records written before their books had an id in sync, whose books have one now.
-/// Reads the sync kernel's own `fongo_ids` (`local` is a book's id), as no call of the kernel
-/// gives the ids of many rows at once.
+/// Reads the sync kernel's own `fongo_ids` (`local` is a book's id): `Replica::gids_in` gives
+/// each row its group's id, not its own.
 const FILLABLE_SQL: &str = "SELECT z.rowid FROM zotero_items z
       WHERE z.item_type <> 'annotation' AND instr(z.data, '\"bookmole\"') > 0
         AND json_extract(z.data, '$.bookmole.sync') IS NULL
