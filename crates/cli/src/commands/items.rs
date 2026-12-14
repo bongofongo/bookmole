@@ -3,8 +3,8 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use bookmole::cite::{BibliographyFormat, CiteKey};
 use bookmole::{
-    Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, RecordSaved,
-    RelatedItem,
+    Engine, EngineError, FileImportOptions, FileOutcome, FoundIn, ItemSuggestion, PdfUnread,
+    RecordSaved, RelatedItem,
 };
 
 use super::resolve_one;
@@ -90,6 +90,9 @@ pub async fn import(engine: &Engine, path: &Path, new: bool) -> Result<()> {
     if let Some(e) = &report.store_error {
         eprintln!("not copied into the book store: {e}");
     }
+    if let Some(why) = report.unread {
+        println!("  its text was not read: {}", unread(why));
+    }
     if let Some(at) = report.store_file.as_ref().and_then(|f| f.path.as_ref()) {
         println!("  kept in the book store at {}", at.display());
     }
@@ -125,6 +128,16 @@ pub async fn import(engine: &Engine, path: &Path, new: bool) -> Result<()> {
         println!("  its marks: bookmole highlights {id}");
     }
     Ok(())
+}
+
+fn unread(why: PdfUnread) -> &'static str {
+    match why {
+        PdfUnread::TooLarge => "too large to read on this device",
+        PdfUnread::TooComplex => "too complex to read",
+        PdfUnread::Encrypted => "it is encrypted",
+        PdfUnread::Unreadable => "it is damaged, or not a PDF",
+        PdfUnread::ReaderNotStarted => "the PDF reader did not start; importing it again retries",
+    }
 }
 
 /// `identify`: one retry pass, then what is offered; or take or set aside one offer.

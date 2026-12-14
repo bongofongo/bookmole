@@ -10,7 +10,6 @@ use super::{EXIT_DEADLINE, EXIT_GARBLED};
 
 /// Serves the program on stdin and stdout; the exit code.
 pub(crate) fn serve() -> i32 {
-    super::IN_HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
     // A panic is caught where the file is read; nothing is printed for it.
     std::panic::set_hook(Box::new(|_| {}));
     no_core_dumps();

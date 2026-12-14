@@ -14,6 +14,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::error::{EngineError, Result};
 use crate::identify::FoundIdentifier;
 use crate::koreader::MatchCandidate;
+use crate::pdf_helper::PdfUnread;
 use crate::storage::{BookFile, LinkedBy, Storage};
 
 const COPY_BUF: usize = 64 * 1024;
@@ -62,6 +63,8 @@ pub struct FileIdentity {
     pub identifiers: Vec<FoundIdentifier>,
     /// Titles the file states, strongest first: what a provider's record is checked against.
     pub title_evidence: Vec<String>,
+    /// PDF only: why its text was not read, where it was not.
+    pub unread: Option<PdfUnread>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -101,6 +104,8 @@ pub struct FileImportReport {
     pub identified_by: Option<FoundIdentifier>,
     /// Why the marks of the PDF were not read, where none were: the file is added all the same.
     pub marks_unread: Option<Diagnostic>,
+    /// PDF only: why its text was not read, where it was not.
+    pub unread: Option<PdfUnread>,
 }
 
 /// `<files_dir>/<first two hex>/<sha>.<ext>`.
@@ -262,7 +267,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
     let info = is_epub(&format)
         .then(|| crate::epub::epub_info(path).ok())
         .flatten();
-    let (pdf, evidence) = if format == "pdf" {
+    let (pdf, evidence, unread) = if format == "pdf" {
         let owned = path.to_path_buf();
         pdf_read(tokio::task::spawn_blocking(move || crate::pdf::pdf_identity(&owned)).await)
     } else {
@@ -295,6 +300,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
             candidates: Vec::new(),
             identifiers,
             title_evidence,
+            unread,
         });
     }
 
@@ -347,6 +353,7 @@ pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
         candidates,
         identifiers,
         title_evidence,
+        unread,
     })
 }
 
@@ -357,12 +364,18 @@ type PdfRead = std::result::Result<
 
 /// What reading a pdf's page count, title, identifiers and titles on the blocking pool gave:
 /// nothing where it could not be read.
-fn pdf_read(read: PdfRead) -> (crate::pdf::PdfInfo, crate::pdf::PdfEvidence) {
+fn pdf_read(
+    read: PdfRead,
+) -> (
+    crate::pdf::PdfInfo,
+    crate::pdf::PdfEvidence,
+    Option<PdfUnread>,
+) {
     match read {
-        Ok(Ok(read)) => read,
+        Ok(Ok((info, evidence))) => (info, evidence, None),
         Ok(Err(d)) => {
             tracing::debug!(diagnostic = %d, "a pdf's own details were not read");
-            Default::default()
+            (Default::default(), Default::default(), Some(PdfUnread::of(&d)))
         }
         // The reading catches its own panics, so one here is a crash.
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -518,6 +531,7 @@ fn report_for(
         restored: false,
         identified_by: None,
         marks_unread: None,
+        unread: id.unread,
     }
 }
 
@@ -776,6 +790,7 @@ pub async fn import(
             restored: false,
             identified_by: None,
             marks_unread: None,
+            unread: id.unread,
         });
     }
 

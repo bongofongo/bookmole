@@ -1,6 +1,7 @@
 //! The heap cap: every allocation of the program passes through here, and in the helper alone
 //! it is counted against a cap the helper sets before it reads a file. Past the cap, or when the
-//! system refuses memory, the helper ends at once with an exit code that says which.
+//! system refuses memory, the helper ends at once with an exit code that says which. The cap is
+//! sized from the machine's memory, which is asked of the system here too.
 //!
 //! Counted are the bytes asked for, not pages touched, so the cap holds before the system has
 //! committed anything.
@@ -67,6 +68,23 @@ fn refund(n: usize) {
     if counting() {
         HELD.fetch_sub(isize::try_from(n).unwrap_or(isize::MAX), Relaxed);
     }
+}
+
+/// The machine's memory, where the system says it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn physical_memory() -> Option<u64> {
+    use nix::libc::{_SC_PAGESIZE, _SC_PHYS_PAGES, sysconf};
+    // SAFETY: `sysconf` takes and returns integers only.
+    let (pages, size) = unsafe { (sysconf(_SC_PHYS_PAGES), sysconf(_SC_PAGESIZE)) };
+    u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(size).ok()?)
+}
+
+/// The machine's memory, which this system is not asked.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn physical_memory() -> Option<u64> {
+    None
 }
 
 /// Ends the process without running anything more: no destructor, handler or allocation, and no

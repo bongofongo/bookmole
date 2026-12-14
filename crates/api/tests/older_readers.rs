@@ -240,6 +240,7 @@ fn a_files_identifiers_and_names_a_client_does_not_know_read_safely() {
             value: "10.5555/middlemarch.1871".into(),
             found_in: "xmp".into(),
         }]),
+        unread: None,
     };
     let read: Before = older(&newer);
     assert_eq!(read.sha256, "ab");
@@ -343,6 +344,44 @@ fn what_identified_an_imported_file_is_ignored_by_an_older_reader_and_null_from_
     )
     .unwrap();
     assert!(from_older.identified_by.is_none());
+}
+
+#[test]
+fn why_a_pdf_was_not_read_is_ignored_by_an_older_reader_and_null_from_an_older_build() {
+    use bookmole_api::{FileIdentityDto, FileImportReportDto, PdfUnreadDto};
+    #[derive(Deserialize)]
+    struct Before {
+        created_book: bool,
+    }
+    let newer: FileImportReportDto = serde_json::from_value(serde_json::json!({
+        "outcome": "stored",
+        "book_id": 7,
+        "created_book": true,
+        "sha256": "00",
+        "unread": "too_large",
+    }))
+    .unwrap();
+    assert_eq!(newer.unread, Some(PdfUnreadDto::TooLarge));
+    assert_eq!(serde_json::to_value(&newer).unwrap()["unread"], "too_large");
+    let read: Before = older(&newer);
+    assert!(read.created_book);
+
+    let from_older: FileImportReportDto = serde_json::from_str(
+        r#"{"outcome":"stored","book_id":7,"created_book":true,"sha256":"00"}"#,
+    )
+    .unwrap();
+    assert_eq!(from_older.unread, None);
+
+    let identity: FileIdentityDto = serde_json::from_value(serde_json::json!({
+        "path": "/tmp/middlemarch.pdf",
+        "sha256": "ab",
+        "partial_md5": "cd",
+        "format": "pdf",
+        "size": 4,
+        "unread": "a_reason_from_a_newer_build",
+    }))
+    .unwrap();
+    assert_eq!(identity.unread, Some(PdfUnreadDto::Other));
 }
 
 #[test]

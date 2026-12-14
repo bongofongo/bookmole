@@ -24,9 +24,9 @@ use bookmole::{
     Highlight, ImportReport, InstallReport, KoStatus, LibraryLocation, LinkContext, LinkDirection,
     ListenerMode, ListenerStatus, MatchCandidate, MatchMethod, MergeReport, Moment, MomentKind,
     MonthActivity, MountSync, NewNoteInput, NoteCitations, NoteKind, NoteRecord, OutgoingLink,
-    PairedDevice, Pairing, PluginCondition, PluginStatus, Progress, PullReport, RankedResult,
-    Rating, RatingScale, Reading, ReadingEvent, ReadingFilter, ReadingQuery, ReadingRow,
-    ReadingSort, ReadingState, ReadingYears, RefillReport, SavedAnkiExport, SearchHit,
+    PairedDevice, Pairing, PdfUnread, PluginCondition, PluginStatus, Progress, PullReport,
+    RankedResult, Rating, RatingScale, Reading, ReadingEvent, ReadingFilter, ReadingQuery,
+    ReadingRow, ReadingSort, ReadingState, ReadingYears, RefillReport, SavedAnkiExport, SearchHit,
     SearchOutcome, SearchRequest, SearchSource, Severity, ShapeSource, SkippedEntries, Source,
     StatsImportReport, StatusFilter, TableOfContents, TextOutcome, TocEntry, UninstallReport,
     UnmatchedRow,
@@ -2030,6 +2030,41 @@ impl From<FileMatch> for FileMatchDto {
     }
 }
 
+/// Why a PDF's text was not read: the file is still added, titled from its name.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfUnreadDto {
+    /// Reading it takes more memory than this device gives a reading, or the file is too large.
+    TooLarge,
+    /// Reading it took too long, or stopped the reader some other way.
+    TooComplex,
+    Encrypted,
+    /// It is damaged, or not a PDF.
+    Unreadable,
+    /// The PDF reader did not start. Reading the file again starts it again.
+    ReaderNotStarted,
+    /// A reason a client's build is too old to name.
+    #[serde(other)]
+    Other,
+}
+
+impl From<PdfUnread> for PdfUnreadDto {
+    fn from(u: PdfUnread) -> Self {
+        match u {
+            PdfUnread::TooLarge => PdfUnreadDto::TooLarge,
+            PdfUnread::TooComplex => PdfUnreadDto::TooComplex,
+            PdfUnread::Encrypted => PdfUnreadDto::Encrypted,
+            PdfUnread::Unreadable => PdfUnreadDto::Unreadable,
+            PdfUnread::ReaderNotStarted => PdfUnreadDto::ReaderNotStarted,
+        }
+    }
+}
+
 /// An identifier a file names as its own, and where in the file it was read.
 #[cfg_attr(
     feature = "ts",
@@ -2112,6 +2147,10 @@ pub struct FileIdentityDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub identifiers: Option<Vec<FoundIdentifierDto>>,
+    /// PDF only: why its text was not read. `null` where it was read, and from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub unread: Option<PdfUnreadDto>,
 }
 
 impl From<FileIdentity> for FileIdentityDto {
@@ -2132,6 +2171,7 @@ impl From<FileIdentity> for FileIdentityDto {
             // The file's own titles are checked against a provider's record below the seam; no
             // screen shows them apart from `title`.
             title_evidence: _,
+            unread,
         } = i;
         FileIdentityDto {
             path: path_str(&path),
@@ -2145,6 +2185,7 @@ impl From<FileIdentity> for FileIdentityDto {
             matched_by: matched.map(|(_, m)| m.into()),
             candidates: candidates.into_iter().map(Into::into).collect(),
             identifiers: Some(identifiers.into_iter().map(Into::into).collect()),
+            unread: unread.map(Into::into),
         }
     }
 }
@@ -2184,6 +2225,10 @@ pub struct FileImportReportDto {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub identified_by: Option<FoundIdentifierDto>,
+    /// PDF only: why its text was not read. `null` where it was read, and from older builds.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub unread: Option<PdfUnreadDto>,
 }
 
 impl From<FileImportReport> for FileImportReportDto {
@@ -2201,8 +2246,10 @@ impl From<FileImportReport> for FileImportReportDto {
             restored,
             identified_by,
             marks_unread: _,
+            unread,
         } = r;
         FileImportReportDto {
+            unread: unread.map(Into::into),
             identified_by: identified_by.map(Into::into),
             store_file: store_file.map(Into::into),
             store_error,
