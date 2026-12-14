@@ -3,6 +3,7 @@
 //! reads as it does in-process. Memory is measured from outside, in `/proc`.
 
 /// What a reader is told of a file whose reading ran out of memory.
+#[cfg(target_os = "linux")]
 const TOO_LARGE: &str = "too large to read on this device";
 
 mod sandbox;
@@ -10,10 +11,9 @@ mod sandbox;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bookmole::pdf_helper::{
-    EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, HEAP_CEILING, Limits, Operation, Route, Stop,
-    TestHelper,
-};
+#[cfg(target_os = "linux")]
+use bookmole::pdf_helper::{EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY};
+use bookmole::pdf_helper::{HEAP_CEILING, Limits, Operation, Route, Stop, TestHelper};
 use bookmole::preview::{MAX_FILE_BYTES, SyntheticPage};
 
 const MIB: u64 = 1 << 20;
@@ -106,10 +106,12 @@ fn one_page(contents: &str, extra: Vec<(usize, Vec<u8>)>) -> Vec<u8> {
 
 /// Names of the stream in [`copies_of_one_stream`] past the original: 512 MiB in all, past what
 /// the memory tests let a helper hold and within what the measure lets lopdf load.
+#[cfg(target_os = "linux")]
 const COPIES: usize = 63;
 
 /// A page and one stream of 8 MiB that the table names `copies` times over, each name read
 /// into memory of its own: a file of 8 MiB that asks for `copies` times that.
+#[cfg(target_os = "linux")]
 fn copies_of_one_stream(copies: usize) -> Vec<u8> {
     let mut objects = vec![
         (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
@@ -145,6 +147,7 @@ fn wide_rows(columns: u64) -> Vec<u8> {
 
 /// A page whose contents list, `refs` times, a stream that takes `kb` KiB of empty deflate
 /// blocks to inflate to nothing: slow, in little memory.
+#[cfg(target_os = "linux")]
 fn slow_contents(kb: usize, refs: usize) -> Vec<u8> {
     let mut z = vec![0x78, 0x01];
     for _ in 0..(kb * 1024 / 5).max(1) {
@@ -245,6 +248,7 @@ fn watched<T: Send>(helper: &TestHelper, read: impl FnOnce() -> T + Send) -> (T,
     (out, started.elapsed(), peak)
 }
 
+#[cfg(target_os = "linux")]
 fn this_process() -> u64 {
     status(std::process::id(), "VmHWM:").unwrap_or(0)
 }

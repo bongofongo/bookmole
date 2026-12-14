@@ -219,6 +219,7 @@ fn probe(dir: &Path, folder: Option<File>) -> Vec<super::wire::Attempt> {
         .map_err(Error::from),
         _ => std::fs::read(dir.join("secret")).map(drop),
     };
+    #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
     let mut attempts = vec![
         ("read", read),
         ("write", std::fs::write(dir.join("written"), b"Middlemarch")),

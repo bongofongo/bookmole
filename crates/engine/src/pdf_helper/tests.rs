@@ -1242,6 +1242,7 @@ fn the_programs_own_file_reads_as_a_helper_must_read_it() {
 }
 
 /// An answer of evidence to the request whose id is in `$id`: what the program's own file says.
+#[cfg(target_os = "linux")]
 const TRIAL: &str = r#"printf '{"id":%s,"body":{"Identity":{"Ok":{"info":{"page_count":1,"title":"Middlemarch"},"evidence":{"identifiers":[],"titles":["Middlemarch","A Study of Provincial Life"]}}}}}\n' "$id""#;
 
 #[cfg(target_os = "linux")]

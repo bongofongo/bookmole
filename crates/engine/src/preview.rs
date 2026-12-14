@@ -325,6 +325,7 @@ impl<'a> Pdf<'a> {
         })
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn file(&self) -> &std::fs::File {
         &self.file
     }
