@@ -11,8 +11,8 @@
 //!   its output, memory that is neither run nor shared, waiting, the time and its own clocks,
 //!   random bytes, a signal to itself, and ending. Every other call is refused, those no one
 //!   thought to list among them, and none it lets through takes a path.
-//! - `RLIMIT_NPROC` at 0, on Unix: no process or thread more. It does not bind a helper run as
-//!   root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
+//! - `RLIMIT_NPROC` at 0, on Unix: no process more, and on Linux no thread more. It does not bind
+//!   a helper run as root or with `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN`.
 //!
 //! Without the filter, Landlock and the process limit leave UDP and unix sockets (before ABI 10
 //! and 9); signals to other processes (before ABI 6), sent or asked for by `fcntl`; System V and
@@ -90,12 +90,24 @@ const FEATURES: &[(landlock::ABI, &str)] = &[
     (landlock::ABI::V10, "landlock's UDP rules"),
 ];
 
-/// `RLIMIT_NPROC` counts every process and thread of the user's, so at 0 none more starts.
+/// `RLIMIT_NPROC` counts every process of the user's, and on Linux every thread, so at 0 none more
+/// starts.
 fn no_more_processes() {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     {
         use nix::sys::resource::{Resource, setrlimit};
         let _ = setrlimit(Resource::RLIMIT_NPROC, 0, 0);
+    }
+    // nix omits `RLIMIT_NPROC` for Apple targets, which have it; there it bounds processes only.
+    #[cfg(target_vendor = "apple")]
+    {
+        use nix::libc;
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` is a valid `rlimit` that outlives the call, which only reads it.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) };
     }
 }
 

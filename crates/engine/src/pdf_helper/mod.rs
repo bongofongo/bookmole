@@ -180,7 +180,9 @@ const CRASHED: &str = "the PDF reader crashed on its start-up test";
 const SLOW: &str = "the PDF reader did not answer in time on its start-up test";
 /// What the file a helper is first asked to read says of itself: its title, in `/Info`, and its
 /// page's heading.
+#[cfg(any(target_os = "linux", test))]
 const TRIAL_TITLE: &str = "Middlemarch";
+#[cfg(any(target_os = "linux", test))]
 const TRIAL_HEADING: &str = "A Study of Provincial Life";
 
 /// Set by [`run_helper_if_asked`]: this program answers as a helper when started as one.
