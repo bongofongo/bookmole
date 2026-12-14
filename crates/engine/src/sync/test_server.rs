@@ -97,6 +97,12 @@ struct State {
     allowance: Option<u64>,
     /// The `n`-th request to this endpoint, counted from 1, is lost before it arrives.
     drop_at: Option<(&'static str, usize)>,
+    /// The `n`-th request to this endpoint, counted from 1, fails as one that never left the
+    /// device.
+    unsent_at: Option<(&'static str, usize)>,
+    /// Each read of a library's devices leaves out the device asking (`Some(false)`) or lists it
+    /// removed (`Some(true)`).
+    hides_asker: Option<bool>,
     /// The `n`-th request to this endpoint, counted from 1, is answered with a body that is not
     /// JSON.
     garble_at: Option<(&'static str, usize)>,
@@ -235,6 +241,22 @@ impl TestServer {
             let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
             s.drop_at = Some((endpoint, seen + n));
         });
+    }
+
+    /// The `n`-th request from now on to `endpoint`, counted from 1, fails as one no connection
+    /// was made for, so it never left the device.
+    pub fn never_send_at(&self, endpoint: &'static str, n: usize) {
+        self.with(|s| {
+            let seen = s.endpoints.iter().filter(|e| **e == endpoint).count();
+            s.unsent_at = Some((endpoint, seen + n));
+        });
+    }
+
+    /// Answers each read of a library's devices from now on with a list that leaves out the
+    /// device asking (`Some(false)`) or lists it removed (`Some(true)`), as a server answering
+    /// across a removal would; or as it is (`None`).
+    pub fn hide_asker(&self, removed: Option<bool>) {
+        self.with(|s| s.hides_asker = removed);
     }
 
     /// The `n`-th request from now on to `endpoint`, counted from 1, is answered `200` with a
@@ -655,6 +677,9 @@ impl Transport for TestServer {
             let nth = s.endpoints.iter().filter(|e| **e == name).count();
             if s.drop_at == Some((name, nth)) {
                 return Some(Err(TransportError::new("connection reset")));
+            }
+            if s.unsent_at == Some((name, nth)) {
+                return Some(Err(TransportError::unsent("connection refused")));
             }
             if s.garble_at == Some((name, nth)) {
                 return Some(Ok(Response {
@@ -1303,8 +1328,16 @@ impl State {
                 Ok(json(201, &Devices { devices }))
             }
             (Route::Devices(id), Method::Get) => {
-                self.member(request, id)?;
-                let devices = self.libraries[&id].devices.clone();
+                let asker = self.member(request, id)?.public_key;
+                let mut devices = self.libraries[&id].devices.clone();
+                match self.hides_asker {
+                    Some(false) => devices.retain(|d| d.public_key != asker),
+                    Some(true) => devices
+                        .iter_mut()
+                        .filter(|d| d.public_key == asker)
+                        .for_each(|d| d.removed = true),
+                    None => {}
+                }
                 Ok(json(200, &Devices { devices }))
             }
             (Route::Devices(id), Method::Post) => {

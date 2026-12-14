@@ -634,6 +634,28 @@ async fn stored_credentials_of_a_library_other_keys_hold_are_made_afresh() {
     assert_eq!(server.libraries().len(), 3);
 }
 
+/// Stored credentials whose library exists and reads back a device list in the documented form
+/// that leaves this device out, or lists it removed, go, and the next remake makes a library
+/// afresh.
+#[tokio::test]
+async fn stored_credentials_whose_library_does_not_list_this_device_go() {
+    let server = TestServer::default();
+    let (a, _b) = synced_pair(&server).await;
+    delete_library(&server, &a);
+    for removed in [false, true] {
+        stopped_at(&a, &server, MoveStop::Registered).await;
+        server.hide_asker(Some(removed));
+        let got = remade(&a, &server).await;
+        server.hide_asker(None);
+        assert!(got.is_err(), "{got:?}");
+        assert!(!a.root.join(NEXT_FILE_NAME).exists(), "removed: {removed}");
+    }
+    assert_eq!(server.libraries().len(), 3);
+
+    remake(&a, &server).await;
+    assert_eq!(server.libraries().len(), 4);
+}
+
 /// Credentials stored for a library the server finds lapsed are kept: it may be the one a create
 /// whose answer was lost made, and the lapse ends with a renewal. The next remake makes it.
 #[tokio::test]
@@ -687,6 +709,48 @@ async fn credentials_no_move_takes_up_leave_no_keychain_item() {
     assert_eq!(keychain.names().len(), 2);
     a.engine.leave_sync_library().await.unwrap();
     assert_eq!(keychain.names(), Vec::<String>::new());
+}
+
+/// A remake whose create never left this device leaves its credentials unmarked, so another move
+/// goes ahead and drops them, as it drops credentials no create went out with.
+#[tokio::test]
+async fn a_remake_whose_create_never_left_holds_back_no_other_move() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    delete_library(&server, &a);
+    let code = remake(&b, &server).await;
+    server.never_send_at("create", 1);
+    refused_with(&remade(&a, &server).await, &SyncError::Unreachable);
+    assert!(a.root.join(NEXT_FILE_NAME).exists());
+    assert_eq!(server.libraries().len(), 2);
+
+    follow(&a, &server, &code).await;
+    assert_eq!(library(&a), library(&b));
+    converge(&[&a, &b], &server).await;
+    assert_eq!(rows(&a, TITLES).await, ["Middlemarch"]);
+}
+
+/// A create that may have reached the server keeps its mark, and so does the same credentials'
+/// next create that never left, since the first may have made the library.
+#[tokio::test]
+async fn a_create_that_may_have_left_keeps_its_mark_through_one_that_never_left() {
+    let server = TestServer::default();
+    let (a, b) = synced_pair(&server).await;
+    delete_library(&server, &a);
+    let code = remake(&b, &server).await;
+    server.drop_at("create", 1);
+    refused_with(&remade(&a, &server).await, &SyncError::Unreachable);
+    let stored = next_library(&a).await;
+    server.never_send_at("create", 1);
+    refused_with(&remade(&a, &server).await, &SyncError::Unreachable);
+    assert_eq!(next_library(&a).await, stored);
+    refused_with(
+        &followed(&a, &server, code.as_str()).await,
+        &SyncError::RemakeUnfinished,
+    );
+
+    remake(&a, &server).await;
+    assert_eq!(library(&a), stored);
 }
 
 /// A library this device made anew whose answer was lost stays reachable: another move is

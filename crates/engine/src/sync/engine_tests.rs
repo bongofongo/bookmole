@@ -1612,7 +1612,7 @@ async fn a_sync_collects_in_steps_the_time_of_the_last_says_fit() {
 
 /// A sync's first round gives each apply at most the changes of the first pace, or of one
 /// envelope where that holds more: none has been timed yet. The sender sealed envelopes small
-/// enough for that.
+/// enough for that, past its count only by the rest of one row's write that it carries whole.
 #[tokio::test]
 async fn a_first_round_applies_few_changes_at_a_time() {
     use std::sync::{Arc, Mutex};
@@ -1638,7 +1638,14 @@ async fn a_first_round_applies_few_changes_at_a_time() {
         .map(|t| t.changes)
         .filter(|&n| n > 0)
         .collect();
-    let envelope = super::SEAL as usize;
+    let widest = super::registry()
+        .unwrap()
+        .collections()
+        .iter()
+        .map(|c| c.fields.len())
+        .max()
+        .unwrap();
+    let envelope = super::SEAL as usize + widest;
     assert!(sizes.len() >= 3, "{sizes:?}");
     assert!(
         sizes.iter().all(|&n| n <= PACE_APPLY_FIRST.max(envelope)),

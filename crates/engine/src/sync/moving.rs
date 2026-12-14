@@ -47,10 +47,6 @@ pub(crate) enum MoveStop {
 /// Beside the next identity: the library and device of the credentials a create went out with.
 const CREATE_SENT_FILE_NAME: &str = "sync-identity-next-created";
 
-/// The kernel's words for a device list in the documented form that lacks this device, or lists
-/// it removed; any other malformed list is the server's fault.
-const UNLISTED: &str = "the device list lacks this device, or lists it removed";
-
 fn sent_mark(library: LibraryId, device: fongo_sync_client::protocol::DeviceId) -> String {
     format!("{} {}", library.to_hex(), device.to_hex())
 }
@@ -348,10 +344,16 @@ impl Engine {
             self.drop_next().await?;
         }
         next.write(&identity).await?;
+        let marking = purpose == Purpose::Create && !self.next_create_sent()?;
         if purpose == Purpose::Create {
             self.mark_create_sent(&identity)?;
         }
         let registered = register(transport, &identity, entitlement).await;
+        // Only the mark this attempt set comes off: an earlier create with these credentials may
+        // have reached the server.
+        if marking && matches!(&registered, Err(ClientError::Transport(e)) if e.is_unsent()) {
+            self.forget_create_sent()?;
+        }
         identity.registration = self
             .registration_in(registered, entitlement, transport, &identity.credentials)
             .await?;
@@ -478,7 +480,7 @@ impl Engine {
                     ..
                 },
             ) => match fongo_sync_client::list_devices(transport, credentials, now).await {
-                Err(ClientError::MalformedResponse(UNLISTED)) => (Err(refused), true),
+                Err(ClientError::NotListed { .. }) => (Err(refused), true),
                 Err(read @ ClientError::MalformedResponse(_)) => (Err(read), false),
                 Err(
                     read @ ClientError::Server {

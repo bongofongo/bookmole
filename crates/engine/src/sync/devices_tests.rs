@@ -287,6 +287,31 @@ async fn a_removal_the_server_answers_without_the_device_is_an_error() {
     sync(&b, &server).await;
 }
 
+/// A device list that lacks this device reads as the refusal a server that knew would send: not
+/// a member where it is left out, removed where it is listed removed. Neither is a server fault.
+#[tokio::test]
+async fn a_device_list_without_this_device_reads_as_its_standing() {
+    let server = TestServer::default();
+    server.offer_removal(true);
+    let (a, b) = synced_pair(&server).await;
+    let b_id = this_id(&b, &server).await;
+    let identity = a.engine.syncing().await.unwrap();
+
+    server.hide_asker(Some(false));
+    let left_out = a.engine.sync_devices_via(&identity, &server).await;
+    assert_eq!(refused(left_out), SyncError::NotAMember);
+    assert_eq!(
+        refused(remove(&a, &server, &b_id).await),
+        SyncError::NotAMember
+    );
+    server.hide_asker(Some(true));
+    let listed_removed = a.engine.sync_devices_via(&identity, &server).await;
+    assert_eq!(refused(listed_removed), SyncError::DeviceRemoved);
+
+    server.hide_asker(None);
+    assert!(!named(&devices(&a, &server).await, "Reading chair").removed);
+}
+
 /// A server that cannot remove devices says so, and sends nothing but asking what it offers.
 #[tokio::test]
 async fn a_server_that_cannot_remove_devices_says_so() {
