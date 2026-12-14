@@ -136,7 +136,7 @@ fn unread(why: PdfUnread) -> &'static str {
         PdfUnread::TooComplex => "too complex to read",
         PdfUnread::Encrypted => "it is encrypted",
         PdfUnread::Unreadable => "it is damaged, or not a PDF",
-        PdfUnread::ReaderNotStarted => "the PDF reader did not start; importing it again retries",
+        PdfUnread::ReaderNotStarted => "the PDF reader could not start",
     }
 }
 

@@ -11,6 +11,7 @@ use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::Result;
 use crate::identifiers;
 use crate::identify::{FoundIdentifier, FoundIn};
+use crate::pdf_helper::Operation;
 use crate::preview::{
     self, Budget, Gs, Mat, TextSink, Widths, deref, head, operand, pdf_text, string_of,
 };
@@ -27,14 +28,18 @@ pub struct PdfInfo {
 /// Reads a PDF's page count and `/Info` title from the document as [`preview::load_untrusted`]
 /// loads it, so a file it refuses (too complex, encrypted) is `Err`, as one that does not parse
 /// is. `Ok` with nothing set means it would not say.
-#[tracing::instrument(fields(path = %path.display()))]
-pub fn pdf_info(path: &Path) -> Result<PdfInfo> {
-    crate::pdf_helper::info(path)
+#[tracing::instrument(skip(reads), fields(path = %path.display()))]
+pub fn pdf_info(path: &Path, reads: &Operation) -> Result<PdfInfo> {
+    crate::pdf_helper::info(path, reads)
 }
 
-/// [`pdf_info`] in this process; `Err` says why it was not read.
-pub(crate) fn info_here(path: &Path) -> std::result::Result<PdfInfo, String> {
-    let doc = preview::load_untrusted(path).map_err(|d| d.detail)?;
+/// [`pdf_info`] in this process; `held_limit` as [`preview::load_untrusted`] takes it. `Err` says
+/// why it was not read.
+pub(crate) fn info_here(
+    path: &Path,
+    held_limit: Option<usize>,
+) -> std::result::Result<PdfInfo, String> {
+    let doc = preview::load_untrusted(path, held_limit).map_err(|d| d.detail)?;
     crate::crash::catch(|| info_of_document(&doc)).map_err(|_| "malformed PDF".to_string())
 }
 
@@ -182,13 +187,19 @@ impl PdfEvidence {
 /// Reads what a PDF says about what it is. `Err` is the same [`Diagnostic`] an annotation scan
 /// gives (not a PDF, truncated, encrypted, too large), never a panic. Text that cannot be read
 /// (a font with no map to Unicode, a page over a cap) is no evidence, not an error.
-pub fn pdf_evidence(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
-    crate::pdf_helper::evidence(path)
+pub fn pdf_evidence(
+    path: &Path,
+    reads: &Operation,
+) -> std::result::Result<PdfEvidence, Diagnostic> {
+    crate::pdf_helper::evidence(path, reads)
 }
 
-/// [`pdf_evidence`] in this process.
-pub(crate) fn evidence_here(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
-    let doc = preview::load_untrusted(path)?;
+/// [`pdf_evidence`] in this process; `held_limit` as [`preview::load_untrusted`] takes it.
+pub(crate) fn evidence_here(
+    path: &Path,
+    held_limit: Option<usize>,
+) -> std::result::Result<PdfEvidence, Diagnostic> {
+    let doc = preview::load_untrusted(path, held_limit)?;
     crate::crash::catch(|| evidence_of(&doc)).map_err(|_| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), ErrorClass::Parse, "malformed PDF")
     })
@@ -911,7 +922,7 @@ mod tests {
     #[test]
     fn reads_the_page_count_and_the_title() {
         let (_d, p) = write(&synthetic_pdf(7, Some(b"Long Walk to Freedom")), "a.pdf");
-        let info = pdf_info(&p).unwrap();
+        let info = pdf_info(&p, &Operation::batch()).unwrap();
         assert_eq!(info.page_count, Some(7));
         assert_eq!(info.title.as_deref(), Some("Long Walk to Freedom"));
     }
@@ -919,7 +930,7 @@ mod tests {
     #[test]
     fn a_pdf_with_no_info_dictionary_has_no_title_and_still_has_a_length() {
         let (_d, p) = write(&synthetic_pdf(3, None), "b.pdf");
-        let info = pdf_info(&p).unwrap();
+        let info = pdf_info(&p, &Operation::batch()).unwrap();
         assert_eq!(info.page_count, Some(3));
         assert_eq!(info.title, None);
     }
@@ -927,7 +938,7 @@ mod tests {
     #[test]
     fn a_length_that_could_not_be_read_is_absent_and_never_zero() {
         let (_d, p) = write(&synthetic_pdf(0, None), "empty.pdf");
-        let info = pdf_info(&p).unwrap();
+        let info = pdf_info(&p, &Operation::batch()).unwrap();
         assert_eq!(info.page_count, None, "zero pages must read as absence");
     }
 
@@ -937,7 +948,7 @@ mod tests {
         let s = String::from_utf8(bytes.clone()).unwrap();
         bytes = s.replace("/Root 1 0 R", "").into_bytes();
         let (_d, p) = write(&bytes, "rootless.pdf");
-        match pdf_info(&p) {
+        match pdf_info(&p, &Operation::batch()) {
             Ok(info) => assert_eq!(info.page_count, None),
             Err(EngineError::Pdf(_)) => {}
             Err(e) => panic!("unexpected error: {e}"),
@@ -947,14 +958,20 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_pdf_are_a_typed_error() {
         let (_d, p) = write(b"this is a text file, not a pdf", "c.pdf");
-        assert!(matches!(pdf_info(&p), Err(EngineError::Pdf(_))));
+        assert!(matches!(
+            pdf_info(&p, &Operation::batch()),
+            Err(EngineError::Pdf(_))
+        ));
     }
 
     #[test]
     fn a_truncated_pdf_is_a_typed_error_rather_than_a_panic() {
         let full = synthetic_pdf(5, Some(b"Cut Short"));
         let (_d, p) = write(&full[..full.len() / 2], "d.pdf");
-        assert!(matches!(pdf_info(&p), Err(EngineError::Pdf(_))));
+        assert!(matches!(
+            pdf_info(&p, &Operation::batch()),
+            Err(EngineError::Pdf(_))
+        ));
     }
 
     #[test]
@@ -964,8 +981,8 @@ mod tests {
             "doc.pdf",
         );
         let title = "Middlemarch \u{2014} a Study";
-        assert_eq!(pdf_info(&p).unwrap().title.as_deref(), Some(title));
-        assert_eq!(pdf_evidence(&p).unwrap().titles, vec![title.to_string()]);
+        assert_eq!(pdf_info(&p, &Operation::batch()).unwrap().title.as_deref(), Some(title));
+        assert_eq!(pdf_evidence(&p, &Operation::batch()).unwrap().titles, vec![title.to_string()]);
     }
 
     #[test]
@@ -982,8 +999,8 @@ mod tests {
             utf16("Middle\u{1b}[31mmarch\u{1b}]0;x\u{7}\u{9b}\n a\u{85}\u{0} Study"),
         ] {
             let (_d, p) = write(&synthetic_pdf(1, Some(&raw)), "doc.pdf");
-            let info = pdf_info(&p).unwrap().title.unwrap();
-            let evidence = pdf_evidence(&p).unwrap().titles;
+            let info = pdf_info(&p, &Operation::batch()).unwrap().title.unwrap();
+            let evidence = pdf_evidence(&p, &Operation::batch()).unwrap().titles;
             for title in std::iter::once(&info).chain(&evidence) {
                 assert!(!title.chars().any(char::is_control), "{title:?}");
                 assert!(
@@ -998,12 +1015,12 @@ mod tests {
     fn pages_are_counted_as_the_tree_holds_them_and_not_as_it_says() {
         let s = String::from_utf8(synthetic_pdf(3, None)).unwrap();
         let (_d, p) = write(s.replace("/Count 3", "/Count 7").as_bytes(), "count.pdf");
-        assert_eq!(pdf_info(&p).unwrap().page_count, Some(3));
+        assert_eq!(pdf_info(&p, &Operation::batch()).unwrap().page_count, Some(3));
     }
 
     #[test]
     fn a_missing_file_is_an_error_and_not_a_page_count() {
-        assert!(pdf_info(Path::new("/nonexistent/nope.pdf")).is_err());
+        assert!(pdf_info(Path::new("/nonexistent/nope.pdf"), &Operation::batch()).is_err());
     }
 
     #[test]
@@ -1062,7 +1079,8 @@ mod tests {
         }
 
         for path in files {
-            let info = pdf_info(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let info = pdf_info(&path, &Operation::batch())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             match info.page_count {
                 Some(n) => assert!(n > 0, "{}: a page count of {n}", path.display()),
                 None => println!(
@@ -1081,7 +1099,7 @@ mod tests {
 
     fn evidence(pdf: &SyntheticPdf) -> PdfEvidence {
         let (_d, p) = write(&pdf.build(), "e.pdf");
-        pdf_evidence(&p).expect("readable")
+        pdf_evidence(&p, &Operation::batch()).expect("readable")
     }
 
     fn found(ev: &PdfEvidence) -> Vec<(&'static str, &str, FoundIn)> {
@@ -1328,7 +1346,7 @@ mod tests {
             ("encrypted.pdf", encrypted.into_bytes()),
         ] {
             let (_d, p) = write(&bytes, name);
-            let d = pdf_evidence(&p).expect_err(name);
+            let d = pdf_evidence(&p, &Operation::batch()).expect_err(name);
             match d.kind {
                 DiagnosticKind::PdfEncrypted { .. } => assert_eq!(name, "encrypted.pdf"),
                 DiagnosticKind::PdfUnreadable { .. } => assert_ne!(name, "encrypted.pdf"),
@@ -1377,7 +1395,7 @@ mod tests {
             #[test]
             fn a_reported_length_is_never_zero(pages in 0usize..24) {
                 let (_d, p) = write(&synthetic_pdf(pages, None), "p.pdf");
-                if let Ok(info) = pdf_info(&p) {
+                if let Ok(info) = pdf_info(&p, &Operation::batch()) {
                     prop_assert!(info.page_count.is_none_or(|n| n > 0));
                     if pages > 0 {
                         prop_assert_eq!(info.page_count, Some(pages as i64));

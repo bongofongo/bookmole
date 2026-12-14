@@ -16,6 +16,7 @@ use crate::highlight_origin::{
     ImportedOutcome, PosKind,
 };
 use crate::pdf_content::ContentOps;
+use crate::pdf_helper::Operation;
 use crate::storage::Storage;
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -171,13 +172,19 @@ impl PdfScan {
 }
 
 /// `Err` is a typed [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
-pub fn scan_pdf_annotations(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
-    crate::pdf_helper::marks(path)
+pub fn scan_pdf_annotations(
+    path: &Path,
+    reads: &Operation,
+) -> std::result::Result<PdfScan, Diagnostic> {
+    crate::pdf_helper::marks(path, reads)
 }
 
-/// [`scan_pdf_annotations`] in this process.
-pub(crate) fn marks_here(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
-    let doc = load_untrusted(path)?;
+/// [`scan_pdf_annotations`] in this process; `held_limit` as [`load_untrusted`] takes it.
+pub(crate) fn marks_here(
+    path: &Path,
+    held_limit: Option<usize>,
+) -> std::result::Result<PdfScan, Diagnostic> {
+    let doc = load_untrusted(path, held_limit)?;
     match crate::crash::catch(|| scan_document(&doc)) {
         Ok(scan) => Ok(scan),
         Err(_) => Err(Diagnostic::pdf_unreadable(
@@ -188,32 +195,72 @@ pub(crate) fn marks_here(path: &Path) -> std::result::Result<PdfScan, Diagnostic
     }
 }
 
-/// Why the PDF at `path` cannot be read, from a full parse of it; `None` when it can.
-pub fn pdf_refusal(path: &Path) -> Option<Diagnostic> {
-    crate::pdf_helper::refusal(path)
-}
-
-/// [`pdf_refusal`], read in this process.
-pub(crate) fn refusal_here(path: &Path) -> Option<Diagnostic> {
-    load_untrusted(path).err()
-}
-
-/// What a file larger than [`crate::pdf_helper::FILE_LIMIT`] is refused as.
+/// What a file larger than [`crate::pdf_helper::FILE_LIMIT`], or holding more than
+/// [`MAX_HELD_BYTES`] once loaded, is refused as.
 pub(crate) const FILE_TOO_LARGE: &str = "too large to read";
 
-/// Loads a PDF from bytes nobody vouches for, within this module's size caps. `Err` is a typed
-/// [`Diagnostic`] (not a PDF, truncated, encrypted, too large), never a panic.
-pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagnostic> {
+/// Most a document read in this process may hold once loaded: its streams' bytes and its
+/// objects', near enough. In a helper its heap cap bounds this instead.
+pub const MAX_HELD_BYTES: usize = 256 << 20;
+
+thread_local! {
+    /// What the document loading on this thread holds so far, and the most it may.
+    static HELD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+}
+
+/// Counts what a loading document holds, and keeps no more of it past its limit.
+fn hold(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)> {
+    let (held, limit) = HELD.get();
+    let held = held.saturating_add(weight(object));
+    HELD.set((held, limit));
+    if held > limit {
+        return None;
+    }
+    // lopdf keeps `object` itself for one at the top level of the file, and what is returned for
+    // one inside an object stream, which is never a stream.
+    let kept = match object {
+        Object::Stream(_) => Object::Null,
+        other => other.clone(),
+    };
+    Some((id, kept))
+}
+
+/// Near what `o` holds in memory, in bytes.
+fn weight(o: &Object) -> usize {
+    let entries = |d: &Dictionary| d.iter().map(|(k, v)| k.len() + weight(v)).sum::<usize>();
+    std::mem::size_of::<Object>()
+        + match o {
+            Object::String(s, _) | Object::Name(s) => s.len(),
+            Object::Array(a) => a.iter().map(weight).sum(),
+            Object::Dictionary(d) => entries(d),
+            Object::Stream(s) => s.content.len() + entries(&s.dict),
+            _ => 0,
+        }
+}
+
+/// Loads a PDF from bytes nobody vouches for, within this module's size caps and, given
+/// `held_limit`, holding no more than that once loaded. `Err` is a typed [`Diagnostic`] (not a
+/// PDF, truncated, encrypted, too large), never a panic.
+pub(crate) fn load_untrusted(
+    path: &Path,
+    held_limit: Option<usize>,
+) -> std::result::Result<Document, Diagnostic> {
     let unreadable = |class: ErrorClass, detail: String| {
         Diagnostic::pdf_unreadable(path.to_path_buf(), class, detail)
     };
     let bytes = measured(path)?;
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_STREAM_BYTES),
+        filter: held_limit.map(|_| hold as lopdf::FilterFunc),
         ..Default::default()
     };
+    HELD.set((0, held_limit.unwrap_or(usize::MAX)));
     // lopdf parses untrusted bytes; a panic inside it becomes a diagnostic.
     let loaded = crate::crash::catch(|| Document::load_mem_with_options(&bytes, options));
+    let (held, limit) = HELD.get();
+    if held > limit {
+        return Err(unreadable(ErrorClass::Other, FILE_TOO_LARGE.into()));
+    }
     let doc = match loaded {
         Ok(Ok(doc)) => doc,
         Ok(Err(e)) => {
@@ -233,7 +280,7 @@ pub(crate) fn load_untrusted(path: &Path) -> std::result::Result<Document, Diagn
 
 /// Why [`load_untrusted`] gives no document for a file, where it gives none.
 pub(crate) fn refusal(path: &Path) -> Option<Diagnostic> {
-    load_untrusted(path).err()
+    load_untrusted(path, Some(MAX_HELD_BYTES)).err()
 }
 
 /// A PDF's bytes, read within this module's size caps and measured as lopdf would load them.
@@ -2641,10 +2688,12 @@ pub async fn import_pdf_annotations(
     book_id: i64,
     copy_id: Option<i64>,
     path: &Path,
+    reads: &Operation,
 ) -> Result<HighlightImportSummary> {
     let mut summary = HighlightImportSummary::default();
     let owned: PathBuf = path.to_path_buf();
-    let scan = tokio::task::spawn_blocking(move || scan_pdf_annotations(&owned))
+    let reads = reads.clone();
+    let scan = tokio::task::spawn_blocking(move || scan_pdf_annotations(&owned, &reads))
         .await
         .map_err(|e| EngineError::Other(format!("pdf scan task: {e}")))?;
     let scan = match scan {
@@ -2789,6 +2838,7 @@ pub async fn rescan_path_place(
     storage: &Storage,
     copy_id: i64,
     reference: &str,
+    reads: &Operation,
 ) -> Result<PlaceRescan> {
     let copy = storage
         .get_copy(copy_id)
@@ -2838,7 +2888,7 @@ pub async fn rescan_path_place(
             summary: HighlightImportSummary::default(),
         });
     }
-    let summary = import_pdf_annotations(storage, copy.book_id, Some(copy_id), path).await?;
+    let summary = import_pdf_annotations(storage, copy.book_id, Some(copy_id), path, reads).await?;
     let hash = crate::files::sha256_of(path)?;
     storage
         .refresh_place(PlaceKind::Path, reference, Some(&hash), mtime)
@@ -3176,7 +3226,9 @@ mod tests {
             .await
             .unwrap();
 
-        let r = rescan_path_place(&s, copy, &reference).await.unwrap();
+        let r = rescan_path_place(&s, copy, &reference, &Operation::batch())
+            .await
+            .unwrap();
         assert_eq!(r.outcome, RescanOutcome::Unchanged);
         assert_eq!(r.summary, HighlightImportSummary::default());
         let after = &s.get_copy(copy).await.unwrap().unwrap().places[0];
