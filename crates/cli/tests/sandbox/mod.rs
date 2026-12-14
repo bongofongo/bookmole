@@ -21,11 +21,32 @@ pub fn command(root: &Path) -> Command {
 /// [`command`] for another build of `bookmole`, as a test of two builds against one library
 /// names it.
 pub fn command_of(bin: &Path, root: &Path) -> Command {
+    sandboxed(root, Command::new(bin))
+}
+
+/// `bookmole` under `root` as [`command`] has it, started by `loader`, the system's dynamic
+/// loader, given the binary's file.
+#[allow(dead_code)]
+pub fn command_through(root: &Path, loader: &Path) -> Command {
+    let mut cmd = Command::new(loader);
+    cmd.arg(BIN);
+    sandboxed(root, cmd)
+}
+
+/// `sh -c script`, under `root` as [`command`] has it, for a test whose script starts `bookmole`;
+/// what it is given after the script is `$@`.
+#[allow(dead_code)]
+pub fn command_of_script(root: &Path, script: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh"]);
+    sandboxed(root, cmd)
+}
+
+fn sandboxed(root: &Path, mut cmd: Command) -> Command {
     let home = root.join("home");
     for dir in [&home, &root.join("config"), &root.join("data")] {
         std::fs::create_dir_all(dir).expect("sandbox dirs");
     }
-    let mut cmd = Command::new(bin);
     cmd.current_dir(root)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", root.join("config"))

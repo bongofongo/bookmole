@@ -799,7 +799,9 @@ async fn import_asset(
     let file = match &place_copy {
         Some(_) => None,
         None => match usable_file(asset.path.as_deref()) {
-            Some(p) => crate::files::identify(storage, &p).await.ok(),
+            Some(p) => crate::files::identify(storage, &p, &crate::pdf_helper::Operation::batch())
+                .await
+                .ok(),
             None => None,
         },
     };

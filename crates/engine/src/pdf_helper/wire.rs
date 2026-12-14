@@ -20,8 +20,17 @@ pub(crate) enum Read {
     Evidence,
     /// [`crate::preview::scan_pdf_annotations`].
     Marks,
-    /// [`crate::preview::pdf_refusal`].
-    Refusal,
+}
+
+impl Read {
+    /// How much of a file the reading takes: each reads all the one before it does.
+    pub fn depth(self) -> u8 {
+        match self {
+            Read::Info => 0,
+            Read::Evidence => 1,
+            Read::Marks => 2,
+        }
+    }
 }
 
 /// What the helper holds itself to, sent once before the first request.
@@ -53,7 +62,6 @@ pub(crate) enum Body {
     Info(Result<Info, String>),
     Evidence(Result<Evidence, Refusal>),
     Marks(Result<Scan, Refusal>),
-    Refusal(Option<Refusal>),
 }
 
 impl Body {
@@ -62,7 +70,6 @@ impl Body {
             Body::Info(_) => Read::Info,
             Body::Evidence(_) => Read::Evidence,
             Body::Marks(_) => Read::Marks,
-            Body::Refusal(_) => Read::Refusal,
         }
     }
 }

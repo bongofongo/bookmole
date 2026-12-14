@@ -2078,7 +2078,7 @@ impl Engine {
     }
 
     pub async fn identify_file(&self, path: &Path) -> Result<FileIdentity> {
-        files::identify(&self.storage, path).await
+        files::identify(&self.storage, path, &pdf_helper::Operation::interactive()).await
     }
 
     /// Expands paths into book files: a folder is walked (bounded, skipping hidden entries and linked
@@ -4461,8 +4461,15 @@ impl Engine {
                 .await?;
         }
         if files::format_of(&at) == "pdf" {
-            match preview::import_pdf_annotations(&self.storage, copy.book_id, Some(copy_id), &at)
-                .await
+            let reads = pdf_helper::Operation::batch();
+            match preview::import_pdf_annotations(
+                &self.storage,
+                copy.book_id,
+                Some(copy_id),
+                &at,
+                &reads,
+            )
+            .await
             {
                 Ok(summary) => {
                     for d in &summary.diagnostics {
@@ -4588,6 +4595,7 @@ impl Engine {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
         let mut out = PreviewBookImport::default();
+        let reads = pdf_helper::Operation::interactive();
         for copy in self.storage.copies_for_book(book_id).await? {
             for place in &copy.places {
                 if place.kind != PlaceKind::Path
@@ -4596,7 +4604,8 @@ impl Engine {
                     continue;
                 }
                 let rescan =
-                    preview::rescan_path_place(&self.storage, copy.id, &place.reference).await?;
+                    preview::rescan_path_place(&self.storage, copy.id, &place.reference, &reads)
+                        .await?;
                 let t = &mut out.totals;
                 t.inserted += rescan.summary.inserted;
                 t.updated += rescan.summary.updated;
@@ -4631,7 +4640,9 @@ impl Engine {
         if self.storage.get_book(book_id).await?.is_none() {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
-        let report = files::attach_leaving_annotations(&self.storage, book_id, path).await?;
+        let reads = pdf_helper::Operation::interactive();
+        let report =
+            files::attach_leaving_annotations(&self.storage, book_id, path, &reads).await?;
         if report.book_id != Some(book_id) {
             return Err(EngineError::InvalidInput(format!(
                 "{} is already a copy of another book",
@@ -4650,7 +4661,8 @@ impl Engine {
                 EngineError::Other(format!("{} was added but holds no copy", at.display()))
             })?;
         let mut summary =
-            preview::import_pdf_annotations(&self.storage, book_id, Some(copy.id), &at).await?;
+            preview::import_pdf_annotations(&self.storage, book_id, Some(copy.id), &at, &reads)
+                .await?;
         let added = summary.inserted + summary.updated > 0;
         if let Some(said) = self.pulled_into(book_id, added, false).await? {
             summary.diagnostics.push(said);

@@ -113,7 +113,9 @@ url = { version = "2.5.7", features = ["serde"] }
 # parsing and parallelism, for a page count and a title. What is left still
 # includes an AES/RustCrypto stack (PDF encryption is not feature-gated
 # upstream), which is where the new duplicate-version warnings come from: lopdf
-# is on the `digest` 0.11 line and the engine is on 0.10.
+# is on the `digest` 0.11 line and the engine is on 0.10. Without rayon, lopdf
+# loads a document on the calling thread, which the engine's count of what a
+# document read in-process holds relies on.
 lopdf = { version = "=0.44.0", default-features = false }
 tokio = { version = "1" }
 sqlx = { version = "0.8.6", features = ["sqlite", "runtime-tokio-rustls", "json", "time"] }

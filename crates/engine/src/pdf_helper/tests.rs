@@ -33,6 +33,15 @@ fn pdf_named(dir: &Path, name: &str) -> PathBuf {
 
 /// An answer of evidence to the request whose id is in `$id`.
 const EVIDENCE: &str = r#"printf '{"id":%s,"body":{"Evidence":{"Ok":{"identifiers":[],"titles":["Middlemarch"]}}}}\n' "$id""#;
+/// An answer of metadata to the request whose id is in `$id`.
+const INFO: &str =
+    r#"printf '{"id":%s,"body":{"Info":{"Ok":{"page_count":3,"title":"Middlemarch"}}}}\n' "$id""#;
+/// An answer of no annotations to the request whose id is in `$id`.
+const MARKS: &str = r#"printf '{"id":%s,"body":{"Marks":{"Ok":{"annotations":[],"unparsed":0,"truncated":false}}}}\n' "$id""#;
+
+fn batch() -> Operation {
+    Operation::batch()
+}
 
 /// `program`, and how many times it was started.
 fn counted(
@@ -179,7 +188,7 @@ fn a_helper_that_hangs_on_a_file_is_killed_and_the_file_refused() {
     let pid = Arc::new(Mutex::new(None));
     let started = Instant::now();
     let (read, route) = std::thread::scope(|s| {
-        let reading = s.spawn(|| helper.evidence(&p));
+        let reading = s.spawn(|| helper.evidence(&p, &batch()));
         while !reading.is_finished() {
             if let Some(id) = helper.pid() {
                 *pid.lock().unwrap() = Some(id);
@@ -215,6 +224,12 @@ fn a_helper_that_dies_on_a_file_refuses_it_with_how_it_died() {
     let p = pdf(dir.path());
     for (then, stop, said) in [
         ("kill -TERM $$", Stop::Signal(15), "too complex to read"),
+        // As the system's out-of-memory killer ends it.
+        (
+            "kill -KILL $$",
+            Stop::Signal(9),
+            "too large to read on this device",
+        ),
         (
             "exit 70",
             Stop::Exited(EXIT_HEAP),
@@ -228,10 +243,10 @@ fn a_helper_that_dies_on_a_file_refuses_it_with_how_it_died() {
         ("exit 0", Stop::Exited(0), "too complex to read"),
     ] {
         let helper = TestHelper::new(fake(then), quick());
-        let (read, route) = helper.marks(&p);
+        let (read, route) = helper.marks(&p, &batch());
         assert_eq!(route, Route::Refused(stop), "{then}");
         assert_eq!(read.unwrap_err().detail, said, "{then}");
-        let (read, route) = helper.info(&p);
+        let (read, route) = helper.info(&p, &batch());
         assert_eq!(route, Route::Refused(stop), "{then}");
         let e = read.unwrap_err().to_string();
         assert!(e.ends_with(&format!("middlemarch.pdf: {said}")), "{e}");
@@ -267,7 +282,7 @@ fn a_helper_that_answers_garbage_refuses_the_file() {
         ("head -c 5000 /dev/zero | tr '\\0' x; echo", Stop::TooLong),
     ] {
         let helper = TestHelper::new(fake(then), short);
-        let (read, route) = helper.evidence(&p);
+        let (read, route) = helper.evidence(&p, &batch());
         assert_eq!(route, Route::Refused(stop), "{then}");
         assert_eq!(read.unwrap_err().detail, "too complex to read", "{then}");
     }
@@ -291,10 +306,10 @@ fn after_a_refusal_the_next_file_is_read_by_a_new_helper() {
         },
         quick(),
     );
-    let (_, route) = helper.evidence(&p);
+    let (_, route) = helper.evidence(&p, &batch());
     assert_eq!(route, Route::Refused(Stop::Signal(9)));
     for _ in 0..3 {
-        let (read, route) = helper.evidence(&next);
+        let (read, route) = helper.evidence(&next, &batch());
         assert_eq!(route, Route::Helper);
         assert_eq!(read.unwrap().titles, ["Middlemarch"]);
     }
@@ -305,23 +320,22 @@ fn after_a_refusal_the_next_file_is_read_by_a_new_helper() {
     );
 }
 
-/// The lines a capturing subscriber saw while `f` ran.
+/// The events a capturing subscriber saw while `f` ran, one line each: its level, then its
+/// fields.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<String>>>);
-    struct Collector<'a>(&'a Captured);
-    impl Visit for Collector<'_> {
+    struct Collector(String);
+    impl Visit for Collector {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .0
-                .lock()
-                .unwrap()
-                .push(format!("{}={value:?}", field.name()));
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
         }
     }
     impl<S: tracing::Subscriber> Layer<S> for Captured {
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            event.record(&mut Collector(self));
+            let mut line = Collector(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
         }
     }
     let captured = Captured::default();
@@ -361,7 +375,7 @@ fn a_helper_that_does_not_start_leaves_the_file_unread_and_the_next_read_tries_a
         let (command, starts) = counted(command);
         let helper = TestHelper::new(command, quick());
         let started = Instant::now();
-        let ((read, route), lines) = logged(|| helper.evidence(&p));
+        let ((read, route), lines) = logged(|| helper.evidence(&p, &batch()));
         assert_eq!(route, Route::Unread, "{name}");
         assert_eq!(
             read.unwrap_err().detail,
@@ -369,51 +383,147 @@ fn a_helper_that_does_not_start_leaves_the_file_unread_and_the_next_read_tries_a
             "{name}"
         );
         assert!(started.elapsed() < Duration::from_secs(5), "{name}");
-        assert!(
-            lines.iter().any(|l| l.contains("a PDF is not read")),
-            "{name}: {lines:?}"
-        );
-        // Never read here instead, and the next read starts a helper again.
+        let warned = |lines: &[String]| {
+            lines
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("a PDF is not read"))
+        };
+        assert!(warned(&lines), "{name}: {lines:?}");
+        // Never read here instead, and the next read starts a helper again, saying why only
+        // once.
         let before = starts.load(Ordering::SeqCst);
-        let (read, route) = helper.marks(&p);
+        let ((read, route), lines) = logged(|| helper.marks(&p, &batch()));
         assert_eq!(route, Route::Unread, "{name}");
         assert!(read.is_err(), "{name}");
         assert!(starts.load(Ordering::SeqCst) > before, "{name}");
+        assert!(!warned(&lines), "{name}: {lines:?}");
         assert_eq!(helper.pid(), None, "{name}");
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn a_file_a_helper_stopped_on_is_refused_at_once_until_it_changes() {
+fn a_stop_refuses_a_file_for_the_rest_of_its_operation_and_a_second_for_ten_minutes() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
-    let (command, starts) = counted(fake("exit 70"));
+    // Reads the metadata, and stops on more.
+    let (command, starts) = counted(fake(&format!(
+        "case \"$request\" in *'\"read\":\"info\"'*) {INFO};; *) exit 70;; esac"
+    )));
     let helper = TestHelper::new(command, quick());
     let refused = Route::Refused(Stop::Exited(EXIT_HEAP));
-    assert_eq!(helper.evidence(&p).1, refused);
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
-    // The import's other reads of it, and a reader's, start no helper.
-    let (read, route) = helper.marks(&p);
+    let started = || starts.load(Ordering::SeqCst);
+
+    let import = batch();
+    assert_eq!(helper.evidence(&p, &import).1, refused);
+    assert_eq!(started(), 1);
+    // The rest of the import reads no more of it, and what reads less of it is still read.
+    let (read, route) = helper.marks(&p, &import);
     assert_eq!(route, refused);
     assert_eq!(read.unwrap_err().detail, "too large to read on this device");
-    assert_eq!(helper.info(&p).1, refused);
-    assert_eq!(helper.refusal(&p).1, refused);
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(helper.evidence(&p, &import).1, refused);
+    assert_eq!(started(), 1);
+    assert_eq!(helper.info(&p, &import).1, Route::Helper);
+    assert_eq!(started(), 2);
+
+    // Another operation reads it again, and stops a second time.
+    assert_eq!(helper.evidence(&p, &batch()).1, refused);
+    assert_eq!(started(), 2);
+    // From then on every operation is refused it at once, the reader's too.
+    for reads in [batch(), Operation::interactive()] {
+        assert_eq!(helper.evidence(&p, &reads).1, refused);
+        assert_eq!(helper.marks(&p, &reads).1, refused);
+    }
+    assert_eq!(started(), 2);
+    assert_eq!(helper.info(&p, &batch()).1, Route::Helper);
+
     // Another file is read anew, and so is this one once it changes.
-    assert_eq!(
-        helper.evidence(&pdf_named(dir.path(), "other.pdf")).1,
-        refused
-    );
-    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    let other = pdf_named(dir.path(), "other.pdf");
+    assert!(helper.pid().is_some());
+    assert_eq!(helper.evidence(&other, &batch()).1, refused);
+    assert_eq!(helper.pid(), None, "the helper was asked, and stopped");
+    let before = started();
     std::fs::OpenOptions::new()
         .append(true)
         .open(&p)
         .unwrap()
         .write_all(b"\n")
         .unwrap();
-    assert_eq!(helper.evidence(&p).1, refused);
-    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    assert_eq!(helper.evidence(&p, &batch()).1, refused);
+    assert_eq!(started(), before + 1);
+}
+
+/// Reads on threads begun `apart` from each other, each with its time to an answer.
+fn at_once<'a, T: Send>(
+    apart: Duration,
+    reads: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+) -> Vec<(T, Duration)> {
+    std::thread::scope(|s| {
+        let threads: Vec<_> = reads
+            .into_iter()
+            .enumerate()
+            .map(|(n, read)| {
+                s.spawn(move || {
+                    std::thread::sleep(apart * n as u32);
+                    let asked = Instant::now();
+                    let t = read();
+                    (t, asked.elapsed())
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_of_a_file_another_is_reading_waits_for_that_read_and_takes_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = pdf_named(dir.path(), "slow.pdf");
+    let plain = pdf_named(dir.path(), "plain.pdf");
+    // Stops on evidence after two seconds, and reads metadata at once.
+    let script =
+        format!("case \"$request\" in *'\"read\":\"info\"'*) {INFO};; *) sleep 2; exit 72;; esac");
+    let unhurried = Limits {
+        file_timeout: Duration::from_secs(20),
+        ..quick()
+    };
+    let deadline = Route::Refused(Stop::Exited(EXIT_DEADLINE));
+
+    // In one helper: the second reader of the slow file waits for the first, not behind it, and
+    // a plain file waits for the first only.
+    let (command, starts) = counted(fake(&script));
+    let helper = TestHelper::new(command, unhurried);
+    let read = at_once(
+        Duration::from_millis(300),
+        vec![
+            Box::new(|| helper.evidence(&slow, &batch()).1),
+            Box::new(|| helper.evidence(&slow, &batch()).1),
+            Box::new(|| helper.info(&plain, &batch()).1),
+        ],
+    );
+    assert_eq!(read[0].0, deadline);
+    assert_eq!(read[1].0, deadline);
+    assert!(read[1].1 < Duration::from_millis(3500), "{read:?}");
+    assert_eq!(read[2].0, Route::Helper);
+    assert!(read[2].1 < Duration::from_millis(3500), "{read:?}");
+    assert_eq!(starts.load(Ordering::SeqCst), 2, "one for each first read");
+
+    // Across helpers: a reader of the file an import is reading waits for the import's read,
+    // and starts no helper of its own.
+    let (command, starts) = counted(fake(&script));
+    let helper = TestHelper::new(command, unhurried);
+    let read = at_once(
+        Duration::from_millis(300),
+        vec![
+            Box::new(|| helper.evidence(&slow, &batch()).1),
+            Box::new(|| helper.marks(&slow, &Operation::interactive()).1),
+        ],
+    );
+    assert_eq!(read[0].0, deadline);
+    assert_eq!(read[1].0, deadline);
+    assert!(read[1].1 < Duration::from_millis(3500), "{read:?}");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -430,6 +540,11 @@ fn a_helpers_heap_is_a_quarter_of_the_machines_memory_within_bounds() {
     let limits = Limits::default();
     assert_eq!(limits.heap_bytes, Some(heap_limit()));
     assert_eq!(limits.address_space_bytes, Some(heap_limit() / 2 * 3));
+    // The interactive helper's half, so the two hold at most three eighths of the machine's.
+    let halved = limits.halved();
+    assert_eq!(halved.heap_bytes, Some(heap_limit() / 2));
+    assert_eq!(halved.address_space_bytes, Some(heap_limit() / 2 * 3 / 2));
+    assert_eq!(halved.file_timeout, limits.file_timeout);
 }
 
 #[cfg(unix)]
@@ -440,7 +555,7 @@ fn a_helper_is_sent_the_limits_of_this_machine() {
     let seen = dir.path().join("setup");
     let helper = TestHelper::new(
         sh(format!(
-            "printf '%s\\n' '{}'; read setup; printf '%s' \"$setup\" > '{}'; printf 'ready\\n'; \
+            "printf '%s\\n' '{}'; read setup; printf '%s\\n' \"$setup\" >> '{}'; printf 'ready\\n'; \
              while read request; do \
                id=$(printf '%s' \"$request\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/'); \
                printf 'ack %s\\n' \"$id\"; {EVIDENCE}; \
@@ -450,11 +565,26 @@ fn a_helper_is_sent_the_limits_of_this_machine() {
         )),
         Limits::default(),
     );
-    assert_eq!(helper.evidence(&p).1, Route::Helper);
-    let setup: Setup = serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
-    assert_eq!(setup, Limits::default().setup());
-    assert_eq!(setup.heap_bytes, Some(heap_limit()));
-    assert_eq!(setup.address_space_bytes, Some(heap_limit() / 2 * 3));
+    assert_eq!(helper.evidence(&p, &batch()).1, Route::Helper);
+    assert_eq!(
+        helper.evidence(&p, &Operation::interactive()).1,
+        Route::Helper
+    );
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    let setups: Vec<Setup> = seen
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        setups,
+        [
+            Limits::default().setup(),
+            Limits::default().halved().setup()
+        ]
+    );
+    assert_eq!(setups[0].heap_bytes, Some(heap_limit()));
+    assert_eq!(setups[0].address_space_bytes, Some(heap_limit() / 2 * 3));
+    assert_eq!(setups[1].heap_bytes, Some(heap_limit() / 2));
 }
 
 #[cfg(unix)]
@@ -464,7 +594,7 @@ fn a_helper_that_writes_while_it_has_no_request_is_replaced() {
     let (command, starts) = counted(fake(&format!("{EVIDENCE}; printf 'unasked\\n'")));
     let helper = TestHelper::new(command, quick());
     for (n, name) in ["one.pdf", "two.pdf", "three.pdf"].into_iter().enumerate() {
-        let (read, route) = helper.evidence(&pdf_named(dir.path(), name));
+        let (read, route) = helper.evidence(&pdf_named(dir.path(), name), &batch());
         assert_eq!(route, Route::Helper, "{name}");
         assert_eq!(read.unwrap().titles, ["Middlemarch"], "{name}");
         assert_eq!(starts.load(Ordering::SeqCst), n + 1, "{name}");
@@ -493,7 +623,7 @@ fn an_answer_of_too_many_values_is_refused() {
         ),
         few,
     );
-    let (read, route) = helper.evidence(&p);
+    let (read, route) = helper.evidence(&p, &batch());
     assert_eq!(route, Route::Refused(Stop::TooLong));
     assert_eq!(read.unwrap_err().detail, "too complex to read");
 }
@@ -508,26 +638,28 @@ fn a_question_a_reader_waits_on_is_not_held_up_by_an_import() {
         file_timeout: Duration::from_secs(20),
         ..quick()
     };
+    // Slow over every page's annotations; quick over a file's first pages.
     let helper = TestHelper::new(
         fake(&format!(
-            "case \"$request\" in \
-               *'\"read\":\"refusal\"'*) printf '{{\"id\":%s,\"body\":{{\"Refusal\":null}}}}\\n' \"$id\";; \
-               *) sleep 4; {EVIDENCE};; \
-             esac"
+            "case \"$request\" in *'\"read\":\"marks\"'*) sleep 4; {MARKS};; *) {EVIDENCE};; esac"
         )),
         slow_imports,
     );
     std::thread::scope(|s| {
-        let import = s.spawn(|| helper.evidence(&book));
+        let import = s.spawn(|| helper.marks(&book, &batch()));
         std::thread::sleep(Duration::from_millis(500));
+        let importing = helper.pid().expect("the import's helper runs");
         let asked = Instant::now();
-        let (refusal, route) = helper.refusal(&other);
-        assert_eq!((refusal, route), (None, Route::Helper));
+        let (read, route) = helper.evidence(&other, &Operation::interactive());
+        assert_eq!(route, Route::Helper);
+        assert_eq!(read.unwrap().titles, ["Middlemarch"]);
         assert!(
             asked.elapsed() < Duration::from_secs(3),
             "{:?}",
             asked.elapsed()
         );
+        assert!(helper.interactive_pid().is_some_and(|p| p != importing));
+        assert!(!import.is_finished());
         assert_eq!(import.join().unwrap().1, Route::Helper);
     });
 }
@@ -537,14 +669,14 @@ fn a_program_that_never_asked_reads_here_and_says_so_once() {
     let dir = tempfile::tempdir().unwrap();
     let p = pdf(dir.path());
     let helper = TestHelper::in_process();
-    let ((read, route), lines) = logged(|| helper.evidence(&p));
+    let ((read, route), lines) = logged(|| helper.evidence(&p, &batch()));
     assert_eq!(route, Route::Here);
-    assert_eq!(read.unwrap(), crate::pdf::evidence_here(&p).unwrap());
+    assert_eq!(read.unwrap(), crate::pdf::evidence_here(&p, None).unwrap());
     assert!(
         lines.iter().any(|l| l.contains("run_helper_if_asked")),
         "{lines:?}"
     );
-    let ((_, route), lines) = logged(|| helper.marks(&p));
+    let ((_, route), lines) = logged(|| helper.marks(&p, &batch()));
     assert_eq!(route, Route::Here);
     assert!(
         !lines.iter().any(|l| l.contains("run_helper_if_asked")),
@@ -563,8 +695,127 @@ fn a_reading_here_refuses_a_file_past_the_size_cap() {
         .set_len(FILE_LIMIT + 1)
         .unwrap();
     let helper = TestHelper::in_process();
-    let (read, route) = helper.evidence(&p);
+    let (read, route) = helper.evidence(&p, &batch());
     assert_eq!(route, Route::Here);
     assert_eq!(read.unwrap_err().detail, "too large to read");
-    assert!(helper.refusal(&p).0.is_some());
+    let (read, route) = helper.info(&p, &batch());
+    assert_eq!(route, Route::Here);
+    assert!(read.unwrap_err().to_string().ends_with("too large to read"));
+}
+
+/// A PDF of `objects`, numbered as given, whose table also gives each of `aliases` (number,
+/// of) the place of the object `of`.
+fn table_pdf(objects: &[(usize, Vec<u8>)], aliases: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let mut at = std::collections::BTreeMap::new();
+    for (n, body) in objects {
+        at.insert(*n, out.len());
+        out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    for (n, same) in aliases {
+        at.insert(*n, at[same]);
+    }
+    let size = at.keys().max().map_or(1, |m| m + 1);
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for n in 1..size {
+        match at.get(&n) {
+            Some(o) => out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes()),
+            None => out.extend_from_slice(b"0000000000 65535 f \n"),
+        }
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_document_read_here_that_holds_past_its_limit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("copies.pdf");
+    let mut stream = b"<< /Length 1048576 >>\nstream\n".to_vec();
+    stream.extend_from_slice(&[b' '; 1 << 20]);
+    stream.extend_from_slice(b"\nendstream");
+    let objects = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+        ),
+        (4, stream),
+    ];
+    // One stream named as twenty objects, each a copy of it once loaded.
+    let aliases: Vec<_> = (5..25).map(|n| (n, 4)).collect();
+    std::fs::write(&p, table_pdf(&objects, &aliases)).unwrap();
+    let d = crate::preview::load_untrusted(&p, Some(8 << 20)).unwrap_err();
+    assert_eq!(d.detail, "too large to read");
+    assert_eq!(PdfUnread::of(&d), PdfUnread::TooLarge);
+    assert!(crate::preview::load_untrusted(&p, Some(32 << 20)).is_ok());
+    assert!(crate::preview::load_untrusted(&p, None).is_ok());
+}
+
+#[test]
+fn counting_what_a_document_holds_changes_nothing_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = crate::preview::SyntheticPage {
+        lines: vec![(72.0, 700.0, 1, "Miss Brooke had that kind of beauty".into())],
+        annots: vec![
+            "/Subtype /Highlight /Rect [72 695 300 712] /QuadPoints [72 712 300 712 72 695 300 695]"
+                .into(),
+        ],
+    };
+    let mut doc =
+        lopdf::Document::load_mem(&crate::preview::synthetic_annotated_pdf(&[page])).unwrap();
+    // Most of its objects inside object streams, as most files have them.
+    let mut modern = Vec::new();
+    doc.save_modern(&mut modern).unwrap();
+    for (name, bytes) in [
+        (
+            "plain.pdf",
+            crate::pdf::synthetic_pdf(3, Some(b"Middlemarch")),
+        ),
+        ("modern.pdf", modern),
+    ] {
+        let p = dir.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let counted = crate::preview::load_untrusted(&p, Some(crate::preview::MAX_HELD_BYTES));
+        let loaded = crate::preview::load_untrusted(&p, None).unwrap();
+        assert!(loaded.objects.len() > 3, "{name}");
+        assert!(counted.unwrap().objects == loaded.objects, "{name}");
+        let held = Some(crate::preview::MAX_HELD_BYTES);
+        assert_eq!(
+            crate::pdf::evidence_here(&p, held),
+            crate::pdf::evidence_here(&p, None),
+            "{name}"
+        );
+        let marks = crate::preview::marks_here(&p, None).unwrap();
+        assert_eq!(
+            crate::preview::marks_here(&p, held).unwrap(),
+            marks,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_systems_loader_is_known_by_its_name() {
+    for loader in [
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/ld-musl-x86_64.so.1",
+        "/usr/libexec/ld.so",
+    ] {
+        assert!(is_loader(Path::new(loader)), "{loader}");
+    }
+    for program in [
+        "/usr/bin/bookmole",
+        "/opt/ld-tools/bookmole",
+        "/usr/bin/ldd",
+    ] {
+        assert!(!is_loader(Path::new(program)), "{program}");
+    }
 }

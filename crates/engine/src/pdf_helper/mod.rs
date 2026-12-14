@@ -9,8 +9,9 @@
 //! Every program that links the engine calls [`run_helper_if_asked`] first thing in `main`.
 //! Started as a helper, the call serves and never returns; otherwise it returns, and the program
 //! reads PDFs in helpers from then on. A helper that does not start, or does not answer as one
-//! within [`START_TIMEOUT`], leaves the file unread, with a diagnostic that says so, and the next
-//! read starts another: a file is never read in the program instead.
+//! within [`START_TIMEOUT`], leaves the file unread, with a diagnostic that says so (and the log
+//! says why, once), and the next read starts another: a file is never read in the program
+//! instead.
 //!
 //! What bounds a helper ([`Limits::default`]):
 //! - Heap, on every platform: the helper counts the bytes it asks for and ends itself past
@@ -30,16 +31,39 @@
 //! system's temporary folder, and is sent every path made absolute. These are limits, not a
 //! sandbox: a helper may still do whatever its user may.
 //!
-//! A file a helper stopped on is refused at once while it is unchanged, for [`REFUSAL_MEMORY`],
-//! so the other reads an import makes of it do not wait on a helper each. Whether a file can be
-//! read at all ([`crate::preview::pdf_refusal`]), which a reader waits on, is asked of a helper of
-//! its own, so an import cannot hold it up: two helpers at most.
+//! A program has two helpers. Each [`Operation`] (an import of one file, a file identified) reads
+//! through one: the import helper for imports, folder imports and identifying in the background;
+//! the interactive helper for what a reader waits on (a file identified, a PDF's annotations
+//! imported or previewed from its book), so an import cannot hold a reader up. The interactive
+//! helper has half the import helper's memory, so the two together hold at most three eighths of
+//! the machine's.
+//!
+//! A helper's stop refuses the file for the rest of its operation, to that reading and to any
+//! that reads more of the file: a stop in the scan of every page's annotations leaves the
+//! metadata and the first pages' identifiers, read before it, standing. A second stop on the
+//! unchanged file within [`REFUSAL_MEMORY`] refuses it to every operation until then. A read of a
+//! file that another read, in either helper, is reading waits for that one to end, and takes its
+//! stop as its own; so does a read that waited for its helper while a stop on the file landed.
 //!
 //! PDFs are read in this process only where a program cannot start another (iOS and its siblings,
 //! Android, chosen at compile time) and in a program that never called [`run_helper_if_asked`],
-//! which says so once in the log. There only the reading's own caps bound it: the file's size
-//! ([`FILE_LIMIT`]), and a walk of the page tree that trusts no page count a file states and
-//! follows no chain of parents deeper than a page tree.
+//! which says so once in the log. There only the reading's own caps bound it:
+//! - the file's size ([`FILE_LIMIT`]), which lopdf reads whole into memory;
+//! - what the loaded document holds, its streams' bytes and its objects' near enough
+//!   ([`crate::preview::MAX_HELD_BYTES`]), past which it is refused as too large: a file can name
+//!   one stream as many objects, each a copy;
+//! - what one stream inflates to while loading (64 MiB), and what a reading inflates of a
+//!   document's page contents and fonts across all its pages (192 MiB);
+//! - a walk of the page tree that trusts no page count a file states and follows no chain of
+//!   parents deeper than a page tree.
+//!
+//! What still stands between this and shipping a mobile build:
+//! - lopdf parses every object of a document before any of it can be read, so nothing here
+//!   bounds the time a file takes;
+//! - lopdf passes no object of an encrypted file it can open (an empty password) through the
+//!   filter that counts what a document holds, so such a file is held to its size only;
+//! - a stack overflow in lopdf's recursive parser, bounded only by its own nesting limit, ends
+//!   the program, as no unwinding catches it.
 
 mod alloc;
 mod child;
@@ -49,7 +73,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::diagnostic::{Diagnostic, DiagnosticKind, ErrorClass};
@@ -70,7 +94,7 @@ const SPAWNS: bool = cfg!(not(any(
 /// The only argument of a program started as a helper.
 pub const HELPER_ARG: &str = "--bookmole-pdf-helper";
 /// Changes whenever the lines between a program and its helper change.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// Least heap a helper is allowed: its cap where the machine's memory is not known.
 pub const HEAP_FLOOR: u64 = 1 << 30;
@@ -93,9 +117,10 @@ pub const MAX_ANSWER_BYTES: usize = 64 << 20;
 pub const MAX_ANSWER_VALUES: usize = 1 << 20;
 /// Longest line a helper reads from the program.
 const MAX_REQUEST_BYTES: usize = 64 << 10;
-/// How long a file a helper stopped on is refused at once, while it is unchanged.
+/// How long a program remembers a helper's stop on a file, while the file is unchanged: a second
+/// stop on it within this refuses it to every operation for this long.
 pub const REFUSAL_MEMORY: Duration = Duration::from_secs(600);
-/// Most files a program remembers a helper stopping on.
+/// Most stops a program, or one operation, remembers.
 const REMEMBERED: usize = 64;
 
 /// A helper's exit code: it held more than its heap cap.
@@ -107,12 +132,18 @@ pub const EXIT_DEADLINE: i32 = 72;
 /// A helper's exit code: the program sent what it cannot read.
 pub const EXIT_GARBLED: i32 = 73;
 
+/// The signal the system's out-of-memory killer sends. The program kills a helper only when it
+/// takes too long, which is [`Stop::TimedOut`].
+const SIGKILL: i32 = 9;
+
 const TOO_COMPLEX: &str = "too complex to read";
 const TOO_LARGE: &str = "too large to read on this device";
 const NOT_STARTED: &str = "not read: the PDF reader did not start";
 
 /// Set by [`run_helper_if_asked`]: this program answers as a helper when started as one.
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// Set by [`run_helper_if_asked`]: the name this program was started by, made absolute.
+static STARTED_AS: OnceLock<PathBuf> = OnceLock::new();
 
 /// The heap cap a helper is given on this machine: [`heap_limit_for`] its memory.
 pub fn heap_limit() -> u64 {
@@ -136,6 +167,11 @@ pub fn run_helper_if_asked() {
     let mut args = std::env::args_os();
     if args.len() == 2 && args.nth(1).is_some_and(|a| a == HELPER_ARG) {
         std::process::exit(child::serve());
+    }
+    if let Some(name) = std::env::args_os().next()
+        && let Ok(name) = std::path::absolute(name)
+    {
+        let _ = STARTED_AS.set(name);
     }
     ARMED.store(true, Relaxed);
 }
@@ -188,6 +224,15 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// These limits with half the memory: the interactive helper's.
+    fn halved(self) -> Limits {
+        Limits {
+            heap_bytes: self.heap_bytes.map(|b| b / 2),
+            address_space_bytes: self.address_space_bytes.map(|b| b / 2),
+            ..self
+        }
+    }
+
     fn setup(&self) -> Setup {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Setup {
@@ -205,8 +250,9 @@ impl Limits {
 pub enum Route {
     /// In a helper, which answered.
     Helper,
-    /// In a helper, which stopped on it, now or within [`REFUSAL_MEMORY`] while the file is
-    /// unchanged: the file is refused.
+    /// In a helper, which stopped on it: now, earlier in the same operation, in a read of it
+    /// this one waited on, or twice within [`REFUSAL_MEMORY`] while the file is unchanged. The
+    /// file is refused.
     Refused(Stop),
     /// Nowhere: no helper started, or none answered as one.
     Unread,
@@ -219,7 +265,8 @@ pub enum Route {
 pub enum Stop {
     /// It exited with this code: one of the `EXIT_` codes where a limit of its own ended it.
     Exited(i32),
-    /// Unix: a signal ended it, `SIGXCPU` for its CPU limit and `SIGABRT` for a stack overflow.
+    /// Unix: a signal ended it, `SIGXCPU` for its CPU limit, `SIGABRT` for a stack overflow and
+    /// `SIGKILL` from the system's out-of-memory killer.
     Signal(i32),
     /// It ended without saying how.
     Ended,
@@ -248,7 +295,9 @@ impl Stop {
 /// What a reader is told of a file that was not read: by its helper's stop, or no helper.
 fn unread(route: Route) -> &'static str {
     match route {
-        Route::Refused(Stop::Exited(EXIT_HEAP | EXIT_SYSTEM_MEMORY)) => TOO_LARGE,
+        Route::Refused(Stop::Exited(EXIT_HEAP | EXIT_SYSTEM_MEMORY) | Stop::Signal(SIGKILL)) => {
+            TOO_LARGE
+        }
         Route::Refused(_) => TOO_COMPLEX,
         Route::Unread | Route::Helper | Route::Here => NOT_STARTED,
     }
@@ -269,7 +318,7 @@ pub enum PdfUnread {
     Encrypted,
     /// It is damaged, or not a PDF.
     Unreadable,
-    /// The PDF reader did not start. The next read starts it again.
+    /// The PDF reader could not start.
     ReaderNotStarted,
 }
 
@@ -288,28 +337,81 @@ impl PdfUnread {
     }
 }
 
+/// Which helper an operation's reads go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Interactive,
+    Batch,
+}
+
+/// The reads of PDFs one operation makes (an import of a file, a file identified): which helper
+/// makes them, and the stops on files it met, which refuse those files for the rest of it.
+#[derive(Debug, Clone)]
+pub struct Operation {
+    lane: Lane,
+    stops: Arc<Mutex<Vec<Stopped>>>,
+}
+
+impl Operation {
+    /// An operation a reader waits on: a file identified, a PDF's annotations imported or
+    /// previewed from its book.
+    pub fn interactive() -> Operation {
+        Operation::new(Lane::Interactive)
+    }
+
+    /// An import, of a file or a folder of them, or identifying in the background.
+    pub fn batch() -> Operation {
+        Operation::new(Lane::Batch)
+    }
+
+    fn new(lane: Lane) -> Operation {
+        Operation {
+            lane,
+            stops: Arc::default(),
+        }
+    }
+
+    fn refused(&self, file: &FileKey, read: Read) -> Option<Stop> {
+        lock(&self.stops)
+            .iter()
+            .rev()
+            .find(|s| s.refuses(file, read))
+            .map(|s| s.stop)
+    }
+
+    fn note(&self, file: &FileKey, read: Read, stop: Stop) {
+        let mut stops = lock(&self.stops);
+        if stops.len() >= REMEMBERED {
+            stops.remove(0);
+        }
+        stops.push(Stopped {
+            file: file.clone(),
+            read,
+            stop,
+            at: Instant::now(),
+        });
+    }
+}
+
 /// [`crate::pdf::pdf_info`], read in a helper.
-pub(crate) fn info(path: &Path) -> Result<PdfInfo> {
-    global().batch.info(path).0
+pub(crate) fn info(path: &Path, reads: &Operation) -> Result<PdfInfo> {
+    global().of(reads).info(path, reads).0
 }
 
 /// [`crate::pdf::pdf_evidence`], read in a helper.
-pub(crate) fn evidence(path: &Path) -> std::result::Result<PdfEvidence, Diagnostic> {
-    global().batch.evidence(path).0
+pub(crate) fn evidence(
+    path: &Path,
+    reads: &Operation,
+) -> std::result::Result<PdfEvidence, Diagnostic> {
+    global().of(reads).evidence(path, reads).0
 }
 
 /// [`crate::preview::scan_pdf_annotations`], read in a helper.
-pub(crate) fn marks(path: &Path) -> std::result::Result<PdfScan, Diagnostic> {
-    global().batch.marks(path).0
+pub(crate) fn marks(path: &Path, reads: &Operation) -> std::result::Result<PdfScan, Diagnostic> {
+    global().of(reads).marks(path, reads).0
 }
 
-/// [`crate::preview::pdf_refusal`], read in the helper kept for what a reader waits on.
-pub(crate) fn refusal(path: &Path) -> Option<Diagnostic> {
-    global().interactive.refusal(path).0
-}
-
-/// A program's two helpers: one for imports and one for what a reader waits on, which knows the
-/// files the other stopped on.
+/// A program's two helpers, which know each other's stops and reads under way.
 struct Helpers {
     batch: Helper,
     interactive: Helper,
@@ -320,7 +422,14 @@ impl Helpers {
         let shared = Arc::new(Mutex::new(Shared::default()));
         Helpers {
             batch: Helper::new(Arc::clone(&launch), limits, armed, Arc::clone(&shared)),
-            interactive: Helper::new(launch, limits, armed, shared),
+            interactive: Helper::new(launch, limits.halved(), armed, shared),
+        }
+    }
+
+    fn of(&self, reads: &Operation) -> &Helper {
+        match reads.lane {
+            Lane::Batch => &self.batch,
+            Lane::Interactive => &self.interactive,
         }
     }
 }
@@ -335,18 +444,37 @@ fn global() -> &'static Helpers {
 }
 
 /// This program, as the file it was started from: on Linux the very file, even where an update
-/// has since replaced it at its path.
-fn this_program() -> Option<Command> {
+/// has since replaced it at its path. `Err` says why it cannot be started.
+fn this_program() -> std::result::Result<Command, &'static str> {
     #[cfg(target_os = "linux")]
-    if Path::new("/proc/self/exe").exists() {
+    if let Ok(exe) = std::fs::read_link("/proc/self/exe") {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new("/proc/self/exe");
-        if let Some(name) = std::env::args_os().next() {
+        if is_loader(&exe) {
+            // Started as `ld.so program`: the running file is the loader, which loads the program
+            // named first.
+            let program = STARTED_AS.get().filter(|p| p.is_file()).ok_or(
+                "the program was started through the system's loader, by a name that is not its \
+                 file",
+            )?;
+            command.arg(program);
+        } else if let Some(name) = std::env::args_os().next() {
             command.arg0(name);
         }
-        return Some(command);
+        return Ok(command);
     }
-    std::env::current_exe().ok().map(Command::new)
+    std::env::current_exe()
+        .map(Command::new)
+        .map_err(|_| "this program's file is unknown")
+}
+
+/// Whether `exe` is the system's dynamic loader, as `/proc/self/exe` is in a program started
+/// through it.
+#[cfg(any(target_os = "linux", test))]
+fn is_loader(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "ld.so" || (n.starts_with("ld-") && n.contains(".so")))
 }
 
 /// Where a helper works: the system's temporary folder, or the root where that is missing. Nothing
@@ -361,7 +489,7 @@ fn working_folder() -> PathBuf {
     }
 }
 
-type Launch = Arc<dyn Fn() -> Option<Command> + Send + Sync>;
+type Launch = Arc<dyn Fn() -> std::result::Result<Command, &'static str> + Send + Sync>;
 
 pub(crate) struct Helper {
     launch: Launch,
@@ -381,19 +509,32 @@ struct State {
 /// What a program's helpers share.
 #[derive(Default)]
 struct Shared {
-    /// Files a helper stopped on, oldest first.
-    refused: Vec<Remembered>,
+    /// Helpers' stops within [`REFUSAL_MEMORY`], oldest first.
+    stops: Vec<Stopped>,
+    /// Reads under way, in either helper.
+    flights: Vec<Arc<Flight>>,
     said_unarmed: bool,
+    said_not_started: bool,
 }
 
-struct Remembered {
+/// A helper's stop on a file.
+#[derive(Debug, Clone)]
+struct Stopped {
     file: FileKey,
-    at: Instant,
+    read: Read,
     stop: Stop,
+    at: Instant,
+}
+
+impl Stopped {
+    /// Whether this stop is one on `read` of `file` too: it read no more of the file.
+    fn refuses(&self, file: &FileKey, read: Read) -> bool {
+        self.file == *file && self.read.depth() <= read.depth()
+    }
 }
 
 /// A file as it was read: at another length or time of change it is another file.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileKey {
     path: PathBuf,
     len: u64,
@@ -412,24 +553,81 @@ impl FileKey {
 }
 
 impl Shared {
-    fn refused(&mut self, file: &FileKey) -> Option<Stop> {
-        self.refused.retain(|r| r.at.elapsed() < REFUSAL_MEMORY);
-        self.refused
-            .iter()
-            .find(|r| r.file == *file)
-            .map(|r| r.stop)
+    /// The stop that refuses `read` of `file` to every operation: the second on it.
+    fn refused(&mut self, file: &FileKey, read: Read) -> Option<Stop> {
+        self.stops.retain(|s| s.at.elapsed() < REFUSAL_MEMORY);
+        let mut on_it = self.stops.iter().filter(|s| s.refuses(file, read));
+        on_it.next()?;
+        on_it.next_back().map(|s| s.stop)
     }
 
-    fn remember(&mut self, file: FileKey, stop: Stop) {
-        self.refused.retain(|r| r.file != file);
-        if self.refused.len() >= REMEMBERED {
-            self.refused.remove(0);
+    /// A stop on `read` of `file` that landed at `since` or after.
+    fn stopped_since(&self, file: &FileKey, read: Read, since: Instant) -> Option<&Stopped> {
+        self.stops
+            .iter()
+            .rev()
+            .find(|s| s.at >= since && s.refuses(file, read))
+    }
+
+    fn remember(&mut self, stopped: Stopped) {
+        self.stops.retain(|s| s.at.elapsed() < REFUSAL_MEMORY);
+        if self.stops.len() >= REMEMBERED {
+            self.stops.remove(0);
         }
-        self.refused.push(Remembered {
-            file,
-            at: Instant::now(),
-            stop,
-        });
+        self.stops.push(stopped);
+    }
+}
+
+/// A read of a file under way, which other reads of it wait on.
+struct Flight {
+    file: FileKey,
+    read: Read,
+    /// Set when it ends: with how its helper stopped, if it did.
+    landed: Mutex<Option<Option<Stop>>>,
+    done: Condvar,
+}
+
+impl Flight {
+    fn wait(&self) -> Option<Stop> {
+        let mut landed = lock(&self.landed);
+        loop {
+            if let Some(stop) = *landed {
+                return stop;
+            }
+            landed = self
+                .done
+                .wait(landed)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// This read's [`Flight`], landed when it is dropped: with [`Departed::stop`], which also
+/// refuses the file to the read's operation and is remembered.
+struct Departed<'a> {
+    flight: Arc<Flight>,
+    shared: &'a Mutex<Shared>,
+    reads: &'a Operation,
+    stop: Option<Stop>,
+}
+
+impl Drop for Departed<'_> {
+    fn drop(&mut self) {
+        let mut shared = lock(self.shared);
+        shared.flights.retain(|f| !Arc::ptr_eq(f, &self.flight));
+        if let Some(stop) = self.stop {
+            let (file, read) = (&self.flight.file, self.flight.read);
+            self.reads.note(file, read, stop);
+            shared.remember(Stopped {
+                file: file.clone(),
+                read,
+                stop,
+                at: Instant::now(),
+            });
+        }
+        drop(shared);
+        *lock(&self.flight.landed) = Some(self.stop);
+        self.flight.done.notify_all();
     }
 }
 
@@ -462,58 +660,58 @@ impl Helper {
         }
     }
 
-    fn info(&self, path: &Path) -> (Result<PdfInfo>, Route) {
-        let (read, route) = self.read(path, Read::Info, |b| match b {
+    fn info(&self, path: &Path, reads: &Operation) -> (Result<PdfInfo>, Route) {
+        let (read, route) = self.read(path, reads, Read::Info, |b| match b {
             Body::Info(r) => Some(r.map(Into::into)),
             _ => None,
         });
         let read = match read {
             Some(r) => r,
-            None if route == Route::Here => crate::pdf::info_here(path),
+            None if route == Route::Here => {
+                crate::pdf::info_here(path, Some(crate::preview::MAX_HELD_BYTES))
+            }
             None => Err(unread(route).into()),
         };
         let read = read.map_err(|e| EngineError::Pdf(format!("{}: {e}", path.display())));
         (read, route)
     }
 
-    fn evidence(&self, path: &Path) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
-        let (read, route) = self.read(path, Read::Evidence, |b| match b {
+    fn evidence(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
+        let (read, route) = self.read(path, reads, Read::Evidence, |b| match b {
             Body::Evidence(Ok(e)) => e.evidence().map(Ok),
             Body::Evidence(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
         });
         let read = match read {
             Some(r) => r,
-            None if route == Route::Here => crate::pdf::evidence_here(path),
+            None if route == Route::Here => {
+                crate::pdf::evidence_here(path, Some(crate::preview::MAX_HELD_BYTES))
+            }
             None => Err(unread_diagnostic(path, route)),
         };
         (read, route)
     }
 
-    fn marks(&self, path: &Path) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
-        let (read, route) = self.read(path, Read::Marks, |b| match b {
+    fn marks(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
+        let (read, route) = self.read(path, reads, Read::Marks, |b| match b {
             Body::Marks(Ok(s)) => s.scan().map(Ok),
             Body::Marks(Err(r)) => r.diagnostic(path).map(Err),
             _ => None,
         });
         let read = match read {
             Some(r) => r,
-            None if route == Route::Here => crate::preview::marks_here(path),
+            None if route == Route::Here => {
+                crate::preview::marks_here(path, Some(crate::preview::MAX_HELD_BYTES))
+            }
             None => Err(unread_diagnostic(path, route)),
-        };
-        (read, route)
-    }
-
-    fn refusal(&self, path: &Path) -> (Option<Diagnostic>, Route) {
-        let (read, route) = self.read(path, Read::Refusal, |b| match b {
-            Body::Refusal(None) => Some(None),
-            Body::Refusal(Some(r)) => r.diagnostic(path).map(Some),
-            _ => None,
-        });
-        let read = match read {
-            Some(r) => r,
-            None if route == Route::Here => crate::preview::refusal_here(path),
-            None => Some(unread_diagnostic(path, route)),
         };
         (read, route)
     }
@@ -523,6 +721,7 @@ impl Helper {
     fn read<T>(
         &self,
         path: &Path,
+        reads: &Operation,
         read: Read,
         take: impl Fn(Body) -> Option<T>,
     ) -> (Option<T>, Route) {
@@ -539,10 +738,21 @@ impl Helper {
         }
         let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let file = FileKey::of(&full);
-        if let Some(stop) = file.as_ref().and_then(|f| lock(&self.shared).refused(f)) {
+        let asked = Instant::now();
+        if let Some(stop) = file
+            .as_ref()
+            .and_then(|f| self.wait_for_others(f, reads, read))
+        {
             return (None, Route::Refused(stop));
         }
         let mut state = lock(&self.state);
+        let mut departed = match &file {
+            Some(file) => match self.depart(file, reads, read, asked) {
+                Ok(departed) => Some(departed),
+                Err(stop) => return (None, Route::Refused(stop)),
+            },
+            None => None,
+        };
         // Twice: a helper kept from an earlier file may have ended while idle.
         for _ in 0..2 {
             let kept = state.running.take().and_then(|r| {
@@ -558,7 +768,7 @@ impl Helper {
                 None => match self.start() {
                     Ok(r) => r,
                     Err(why) => {
-                        tracing::warn!(why, "a PDF is not read: the PDF helper did not start");
+                        self.not_started(why);
                         return (None, Route::Unread);
                     }
                 },
@@ -567,6 +777,7 @@ impl Helper {
             match running.ask(state.last_id, &full, read, &self.limits, &take) {
                 Asked::Answered(t) => {
                     state.running = Some(running);
+                    lock(&self.shared).said_not_started = false;
                     return (Some(t), Route::Helper);
                 }
                 Asked::NotTaken => {
@@ -582,19 +793,84 @@ impl Helper {
                         }
                     };
                     tracing::info!(?stop, "the PDF helper stopped on a file, which is refused");
-                    if let Some(file) = file {
-                        lock(&self.shared).remember(file, stop);
+                    if let Some(departed) = &mut departed {
+                        departed.stop = Some(stop);
                     }
                     return (None, Route::Refused(stop));
                 }
             }
         }
-        tracing::warn!("a PDF is not read: the PDF helper does not take requests");
+        self.not_started("it does not take requests");
         (None, Route::Unread)
     }
 
+    /// Says why no helper read a file: at warn once, until one answers again.
+    fn not_started(&self, why: &'static str) {
+        let mut shared = lock(&self.shared);
+        if shared.said_not_started {
+            tracing::debug!(why, "a PDF is not read: the PDF helper did not start");
+        } else {
+            shared.said_not_started = true;
+            tracing::warn!(why, "a PDF is not read: the PDF helper did not start");
+        }
+    }
+
+    /// Waits for each read of `file` under way that reads no more of it than `read` does, in
+    /// either helper; `Some` is a stop that refuses this read.
+    fn wait_for_others(&self, file: &FileKey, reads: &Operation, read: Read) -> Option<Stop> {
+        loop {
+            let flight = {
+                let mut shared = lock(&self.shared);
+                if let Some(stop) = reads
+                    .refused(file, read)
+                    .or_else(|| shared.refused(file, read))
+                {
+                    return Some(stop);
+                }
+                shared
+                    .flights
+                    .iter()
+                    .find(|f| f.file == *file && f.read.depth() <= read.depth())
+                    .cloned()?
+            };
+            if let Some(stop) = flight.wait() {
+                reads.note(file, flight.read, stop);
+                return Some(stop);
+            }
+        }
+    }
+
+    /// This read under way, for others to wait on; `Err` is a stop on the file that landed while
+    /// it waited for its helper, since `asked`.
+    fn depart<'a>(
+        &'a self,
+        file: &FileKey,
+        reads: &'a Operation,
+        read: Read,
+        asked: Instant,
+    ) -> std::result::Result<Departed<'a>, Stop> {
+        let mut shared = lock(&self.shared);
+        if let Some(s) = shared.stopped_since(file, read, asked) {
+            reads.note(file, s.read, s.stop);
+            return Err(s.stop);
+        }
+        let flight = Arc::new(Flight {
+            file: file.clone(),
+            read,
+            landed: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        shared.flights.push(Arc::clone(&flight));
+        Ok(Departed {
+            flight,
+            shared: &self.shared,
+            reads,
+            stop: None,
+        })
+    }
+
     fn start(&self) -> std::result::Result<Running, &'static str> {
-        let mut command = (self.launch)().ok_or("this program's file is unknown")?;
+        let mut command = (self.launch)()?;
         // None of the program's environment, where keys and tokens are, and a working folder in
         // which a path the file names finds nothing of the program's.
         command
@@ -658,7 +934,7 @@ impl Helper {
     }
 
     /// Ends a helper; with `ended`, one that has closed its output, so it is given a moment to
-    /// say how before it is killed.
+    /// exit before it is killed. `Some` is how it exited by itself.
     fn end(&self, mut running: Running, ended: bool) -> Option<ExitStatus> {
         self.pid.store(0, Relaxed);
         running.finish(ended)
@@ -800,7 +1076,8 @@ impl Running {
             }
         }
         let _ = self.process.kill();
-        self.process.wait().ok()
+        let _ = self.process.wait();
+        None
     }
 }
 
@@ -817,10 +1094,11 @@ pub struct TestHelper(Helpers);
 
 #[cfg(any(test, feature = "internals"))]
 impl TestHelper {
-    /// `command` names the program; the helper's argument and pipes are added to it.
+    /// `command` names the program; the helper's argument and pipes are added to it. `limits`
+    /// are the import helper's; the interactive helper has half their memory.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static, limits: Limits) -> Self {
         TestHelper(Helpers::new(
-            Arc::new(move || Some(command())),
+            Arc::new(move || Ok(command())),
             limits,
             || true,
         ))
@@ -828,29 +1106,41 @@ impl TestHelper {
 
     /// Reads in this process, as a program that never called [`run_helper_if_asked`] does.
     pub fn in_process() -> Self {
-        TestHelper(Helpers::new(Arc::new(|| None), Limits::default(), || false))
+        TestHelper(Helpers::new(
+            Arc::new(|| Err("no program")),
+            Limits::default(),
+            || false,
+        ))
     }
 
-    pub fn info(&self, path: &Path) -> (Result<PdfInfo>, Route) {
-        self.0.batch.info(path)
+    pub fn info(&self, path: &Path, reads: &Operation) -> (Result<PdfInfo>, Route) {
+        self.0.of(reads).info(path, reads)
     }
 
-    pub fn evidence(&self, path: &Path) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
-        self.0.batch.evidence(path)
+    pub fn evidence(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (std::result::Result<PdfEvidence, Diagnostic>, Route) {
+        self.0.of(reads).evidence(path, reads)
     }
 
-    pub fn marks(&self, path: &Path) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
-        self.0.batch.marks(path)
-    }
-
-    /// Read in the helper kept for what a reader waits on.
-    pub fn refusal(&self, path: &Path) -> (Option<Diagnostic>, Route) {
-        self.0.interactive.refusal(path)
+    pub fn marks(
+        &self,
+        path: &Path,
+        reads: &Operation,
+    ) -> (std::result::Result<PdfScan, Diagnostic>, Route) {
+        self.0.of(reads).marks(path, reads)
     }
 
     /// The process of the import helper running now, if one is.
     pub fn pid(&self) -> Option<u32> {
         Some(self.0.batch.pid.load(Relaxed)).filter(|p| *p != 0)
+    }
+
+    /// The process of the interactive helper running now, if one is.
+    pub fn interactive_pid(&self) -> Option<u32> {
+        Some(self.0.interactive.pid.load(Relaxed)).filter(|p| *p != 0)
     }
 }
 

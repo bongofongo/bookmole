@@ -14,7 +14,7 @@ use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::error::{EngineError, Result};
 use crate::identify::FoundIdentifier;
 use crate::koreader::MatchCandidate;
-use crate::pdf_helper::PdfUnread;
+use crate::pdf_helper::{Operation, PdfUnread};
 use crate::storage::{BookFile, LinkedBy, Storage};
 
 const COPY_BUF: usize = 64 * 1024;
@@ -248,9 +248,39 @@ fn copy_and_hash_to(src: &Path, mut writer: std::fs::File) -> Result<(String, i6
     Ok((hex(&hasher.finalize()), size))
 }
 
+async fn pdf_info_of(path: &Path, reads: &Operation) -> crate::pdf::PdfInfo {
+    let owned = path.to_path_buf();
+    let reads = reads.clone();
+    match tokio::task::spawn_blocking(move || crate::pdf::pdf_info(&owned, &reads)).await {
+        Ok(read) => read.unwrap_or_default(),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => crate::pdf::PdfInfo::default(),
+    }
+}
+
+/// `Err` says why nothing was read, where the reading said.
+async fn pdf_evidence_of(
+    path: &Path,
+    reads: &Operation,
+) -> std::result::Result<crate::pdf::PdfEvidence, Option<PdfUnread>> {
+    let owned = path.to_path_buf();
+    let reads = reads.clone();
+    match tokio::task::spawn_blocking(move || crate::pdf::pdf_evidence(&owned, &reads)).await {
+        Ok(Ok(ev)) => Ok(ev),
+        Ok(Err(d)) => {
+            tracing::debug!(diagnostic = %d, "a pdf's own identifiers were not read");
+            Err(Some(PdfUnread::of(&d)))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "reading a pdf's own identifiers stopped");
+            Err(None)
+        }
+    }
+}
+
 /// Read-only: copies nothing and writes no row. Rungs are tried in descending certainty; the first
-/// answer wins.
-pub async fn identify(storage: &Storage, path: &Path) -> Result<FileIdentity> {
+/// answer wins. A PDF is read in `reads`, its metadata before what its first pages say.
+pub async fn identify(storage: &Storage, path: &Path, reads: &Operation) -> Result<FileIdentity> {
     if !path.is_file() {
         return Err(EngineError::InvalidInput(format!(
             "{} is not a file",
@@ -440,8 +470,9 @@ pub async fn attach(
     book_id: i64,
     path: &Path,
 ) -> Result<FileImportReport> {
-    let id = identify(storage, path).await?;
-    attach_identified(storage, book_id, &id, false, Annotations::Read).await
+    let reads = Operation::batch();
+    let id = identify(storage, path, &reads).await?;
+    attach_identified(storage, book_id, &id, false, Annotations::Read(&reads)).await
 }
 
 /// `attach` without reading a PDF's annotations, for the caller that reads them itself; reading
@@ -450,14 +481,15 @@ pub(crate) async fn attach_leaving_annotations(
     storage: &Storage,
     book_id: i64,
     path: &Path,
+    reads: &Operation,
 ) -> Result<FileImportReport> {
-    let id = identify(storage, path).await?;
+    let id = identify(storage, path, reads).await?;
     attach_identified(storage, book_id, &id, false, Annotations::Leave).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Annotations {
-    Read,
+#[derive(Debug, Clone, Copy)]
+enum Annotations<'a> {
+    Read(&'a Operation),
     Leave,
 }
 
@@ -470,11 +502,14 @@ async fn read_pdf_annotations(
     book_id: i64,
     copy_id: i64,
     id: &FileIdentity,
+    reads: &Operation,
 ) -> Option<Diagnostic> {
     if id.format != "pdf" {
         return None;
     }
-    match crate::preview::import_pdf_annotations(storage, book_id, Some(copy_id), &id.path).await {
+    match crate::preview::import_pdf_annotations(storage, book_id, Some(copy_id), &id.path, reads)
+        .await
+    {
         Ok(summary) => {
             for d in &summary.diagnostics {
                 tracing::warn!(diagnostic = %d, "a pdf's annotations were not all read on import");
@@ -540,7 +575,7 @@ fn report_for(
 async fn known_place(
     storage: &Storage,
     id: &FileIdentity,
-    annotations: Annotations,
+    annotations: Annotations<'_>,
 ) -> Result<Option<FileImportReport>> {
     let at = std::path::absolute(&id.path).unwrap_or_else(|_| id.path.clone());
     let reference = at.display().to_string();
@@ -566,8 +601,8 @@ async fn known_place(
     // New bytes at a known place: the refresh recorded the new mtime, so the rescan would skip; read
     // the changes here.
     let mut unread = None;
-    if !unchanged && annotations == Annotations::Read {
-        unread = read_pdf_annotations(storage, copy.book_id, copy.id, id).await;
+    if !unchanged && let Annotations::Read(reads) = annotations {
+        unread = read_pdf_annotations(storage, copy.book_id, copy.id, id, reads).await;
     }
     let mut report = report_for(
         if unchanged {
@@ -590,7 +625,7 @@ async fn attach_identified(
     book_id: i64,
     id: &FileIdentity,
     created_book: bool,
-    annotations: Annotations,
+    annotations: Annotations<'_>,
 ) -> Result<FileImportReport> {
     if let Some(known) = known_place(storage, id, annotations).await? {
         return Ok(known);
@@ -646,8 +681,8 @@ async fn attach_identified(
     place.last_mtime = mtime_of(&id.path);
     storage.attach_place(copy_id, &place).await?;
     let mut unread = None;
-    if annotations == Annotations::Read {
-        unread = read_pdf_annotations(storage, book_id, copy_id, id).await;
+    if let Annotations::Read(reads) = annotations {
+        unread = read_pdf_annotations(storage, book_id, copy_id, id, reads).await;
     }
 
     // `link_device_book`, never `set_device_link`: importing is scan-shaped and must not relabel a link
@@ -765,16 +800,18 @@ pub async fn import(
             path,
         )));
     }
-    let id = identify(storage, path).await?;
+    let reads = Operation::batch();
+    let id = identify(storage, path, &reads).await?;
+    let annotations = Annotations::Read(&reads);
 
-    if let Some(known) = known_place(storage, &id, Annotations::Read).await? {
+    if let Some(known) = known_place(storage, &id, annotations).await? {
         return Ok(known);
     }
     if let Some(c) = storage.copy_for_hash(&id.sha256).await? {
-        return attach_identified(storage, c.book_id, &id, false, Annotations::Read).await;
+        return attach_identified(storage, c.book_id, &id, false, annotations).await;
     }
     if let Some((book_id, _)) = id.matched {
-        return attach_identified(storage, book_id, &id, false, Annotations::Read).await;
+        return attach_identified(storage, book_id, &id, false, annotations).await;
     }
     if !id.candidates.is_empty() && !opts.new {
         return Ok(FileImportReport {
@@ -822,7 +859,7 @@ pub async fn import(
             let (onto, made) = match landing {
                 Landing::Apart(_) | Landing::Titled(_) => {
                     answers.hold_apart(&found);
-                    return finish(engine, &id, &answers, None).await;
+                    return finish(engine, &id, &answers, None, &reads).await;
                 }
                 Landing::On(home) => (Some(home), false),
                 Landing::Nowhere if is_epub(&id.format) => {
@@ -853,9 +890,18 @@ pub async fn import(
                 }
             }
         }
-        None => return finish(engine, &id, &answers, None).await,
+        None => return finish(engine, &id, &answers, None, &reads).await,
     };
-    let mut report = settled(engine, &id, &answers, taken.as_deref(), book_id, created).await?;
+    let mut report = settled(
+        engine,
+        &id,
+        &answers,
+        taken.as_deref(),
+        book_id,
+        created,
+        &reads,
+    )
+    .await?;
     report.identified_by = identified_by;
     Ok(report)
 }
@@ -866,9 +912,10 @@ async fn finish(
     id: &FileIdentity,
     answers: &crate::identify::Answers,
     taken: Option<&str>,
+    reads: &Operation,
 ) -> Result<FileImportReport> {
     let book_id = create_book_for(engine, id).await?;
-    settled(engine, id, answers, taken, book_id, true).await
+    settled(engine, id, answers, taken, book_id, true, reads).await
 }
 
 async fn settled(
@@ -878,12 +925,19 @@ async fn settled(
     taken: Option<&str>,
     book_id: i64,
     created: bool,
+    reads: &Operation,
 ) -> Result<FileImportReport> {
     if is_epub(&id.format) {
         engine.fill_epub_kind(book_id).await?;
     }
-    let report =
-        attach_identified(&engine.storage, book_id, id, created, Annotations::Read).await?;
+    let report = attach_identified(
+        &engine.storage,
+        book_id,
+        id,
+        created,
+        Annotations::Read(reads),
+    )
+    .await?;
     engine
         .settle(book_id, answers, taken, &id.title_evidence)
         .await?;

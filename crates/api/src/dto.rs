@@ -2046,7 +2046,7 @@ pub enum PdfUnreadDto {
     Encrypted,
     /// It is damaged, or not a PDF.
     Unreadable,
-    /// The PDF reader did not start. Reading the file again starts it again.
+    /// The PDF reader could not start.
     ReaderNotStarted,
     /// A reason a client's build is too old to name.
     #[serde(other)]

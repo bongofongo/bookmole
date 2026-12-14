@@ -7,6 +7,8 @@ mod common;
 
 use std::path::Path;
 
+use bookmole::pdf_helper::Operation;
+
 #[test]
 fn real_pdfs_say_what_they_are() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/real");
@@ -27,7 +29,7 @@ fn real_pdfs_say_what_they_are() {
     }
     for path in files {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        match bookmole::pdf::pdf_evidence(&path) {
+        match bookmole::pdf::pdf_evidence(&path, &Operation::batch()) {
             Ok(ev) => {
                 let ids: Vec<String> = ev
                     .identifiers
@@ -42,7 +44,7 @@ fn real_pdfs_say_what_they_are() {
             }
             Err(d) => println!("{name}: no evidence ({d})"),
         }
-        match bookmole::preview::scan_pdf_annotations(&path) {
+        match bookmole::preview::scan_pdf_annotations(&path, &Operation::batch()) {
             Ok(scan) => {
                 let rows = bookmole::preview::highlights_of(&scan, None);
                 let unavailable = rows.iter().filter(|h| h.text_unavailable).count();

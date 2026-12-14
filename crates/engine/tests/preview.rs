@@ -4,6 +4,8 @@
 mod common;
 use std::path::Path;
 
+use bookmole::pdf_helper::Operation;
+
 use bookmole::preview::{
     AnnotKind, PdfAnnotation, PdfScan, RescanOutcome, SyntheticPage, highlights_of,
     import_pdf_annotations, rescan_path_place, scan_pdf_annotations, synthetic_annotated_pdf,
@@ -79,7 +81,9 @@ async fn one_of_each_annotation_becomes_a_preview_highlight() {
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("remember this"));
 
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(
         (sum.inserted, sum.updated, sum.unchanged, sum.unparsed),
         (7, 0, 0, 0)
@@ -123,7 +127,10 @@ async fn one_of_each_annotation_becomes_a_preview_highlight() {
         assert_eq!(r.page, Some(1));
     }
 
-    let built = highlights_of(&scan_pdf_annotations(&p).unwrap(), None);
+    let built = highlights_of(
+        &scan_pdf_annotations(&p, &Operation::batch()).unwrap(),
+        None,
+    );
     let b = |nm: &str| {
         built
             .iter()
@@ -164,7 +171,7 @@ async fn labels_by_page(catalog: &str, pages: usize) -> Vec<Option<String>> {
     let book = seed_book(&e, "Middlemarch").await;
     let bytes = synthetic_annotated_pdf_in_catalog(&one_mark_on_each_of(pages), catalog);
     let p = write(tmp.path(), "labelled.pdf", &bytes);
-    import_pdf_annotations(e.storage(), book, None, &p)
+    import_pdf_annotations(e.storage(), book, None, &p, &Operation::batch())
         .await
         .unwrap();
     let rows = e
@@ -247,13 +254,17 @@ async fn a_re_import_refreshes_the_page_label() {
     let book = seed_book(&e, "Middlemarch").await;
     let pages = one_mark_on_each_of(1);
     let p = write(tmp.path(), "a.pdf", &synthetic_annotated_pdf(&pages));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     let labelled = synthetic_annotated_pdf_in_catalog(
         &pages,
         "/PageLabels << /Nums [0 << /S /D /St 301 >>] >>",
     );
     write(tmp.path(), "a.pdf", &labelled);
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.updated, sum.unchanged), (0, 1, 0));
     let rows = s
         .imported_highlights(book, HighlightOrigin::Preview)
@@ -261,7 +272,9 @@ async fn a_re_import_refreshes_the_page_label() {
         .unwrap();
     assert_eq!(rows[0].page_label.as_deref(), Some("301"));
     assert_eq!(rows[0].page, Some(1));
-    let again = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let again = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((again.inserted, again.updated, again.unchanged), (0, 0, 1));
 }
 
@@ -271,7 +284,9 @@ async fn words_that_cannot_be_read_keep_the_highlight() {
     let s = e.storage();
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("n"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     let rows = s
         .imported_highlights(book, HighlightOrigin::Preview)
         .await
@@ -295,8 +310,12 @@ async fn a_second_identical_import_is_all_unchanged() {
     let s = e.storage();
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("n"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
-    let again = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
+    let again = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(
         (
             again.inserted,
@@ -321,7 +340,9 @@ async fn an_edited_note_updates_and_the_annotation_is_untouched() {
     let s = e.storage();
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("before"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     let rows = s
         .imported_highlights(book, HighlightOrigin::Preview)
         .await
@@ -336,7 +357,9 @@ async fn an_edited_note_updates_and_the_annotation_is_untouched() {
         .unwrap();
 
     write(tmp.path(), "a.pdf", &fixture("after"));
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.updated, sum.unchanged), (0, 1, 6));
     let r = s.get_highlight(sticky).await.unwrap().unwrap();
     assert_eq!(r.origin_note.as_deref(), Some("after"));
@@ -358,9 +381,13 @@ async fn without_a_name_identity_is_page_kind_and_rounded_rect() {
         }])
     };
     let p = write(tmp.path(), "a.pdf", &mk(0.0, "one"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     write(tmp.path(), "a.pdf", &mk(0.2, "two"));
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.updated), (0, 1));
     let rows = s
         .imported_highlights(book, HighlightOrigin::Preview)
@@ -381,10 +408,12 @@ async fn identical_unnamed_annotations_are_two_highlights() {
         annots: vec![a.clone(), a],
     }]);
     let p = write(tmp.path(), "a.pdf", &bytes);
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(sum.inserted, 2);
     assert_eq!(
-        import_pdf_annotations(s, book, None, &p)
+        import_pdf_annotations(s, book, None, &p, &Operation::batch())
             .await
             .unwrap()
             .unchanged,
@@ -434,7 +463,9 @@ async fn rescan_skips_an_unchanged_mtime_and_keeps_one_copy_on_changed_bytes() {
         .last_hash
         .clone();
 
-    let r = rescan_path_place(s, copy, &reference).await.unwrap();
+    let r = rescan_path_place(s, copy, &reference, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(r.outcome, RescanOutcome::Unchanged);
     assert!(
         s.imported_highlights(book, HighlightOrigin::Preview)
@@ -445,7 +476,9 @@ async fn rescan_skips_an_unchanged_mtime_and_keeps_one_copy_on_changed_bytes() {
 
     write(tmp.path(), "a.pdf", &fixture("after"));
     bump_mtime(&p, 100);
-    let r = rescan_path_place(s, copy, &reference).await.unwrap();
+    let r = rescan_path_place(s, copy, &reference, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(r.outcome, RescanOutcome::Reimported);
     assert_eq!(r.summary.inserted, 7);
 
@@ -463,7 +496,9 @@ async fn rescan_skips_an_unchanged_mtime_and_keeps_one_copy_on_changed_bytes() {
         .unwrap();
     assert!(rows.iter().all(|r| r.copy_id == Some(copy)));
 
-    let r = rescan_path_place(s, copy, &reference).await.unwrap();
+    let r = rescan_path_place(s, copy, &reference, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(r.outcome, RescanOutcome::Unchanged);
 }
 
@@ -476,7 +511,9 @@ async fn a_missing_file_marks_the_place_and_leaves_the_copy() {
     let (copy, reference) = copy_with_path(&e, book, &p).await;
     std::fs::remove_file(&p).unwrap();
 
-    let r = rescan_path_place(s, copy, &reference).await.unwrap();
+    let r = rescan_path_place(s, copy, &reference, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(r.outcome, RescanOutcome::Missing);
     let c = s.get_copy(copy).await.unwrap().unwrap();
     assert!(c.places[0].missing_since.is_some());
@@ -484,7 +521,9 @@ async fn a_missing_file_marks_the_place_and_leaves_the_copy() {
 
     write(tmp.path(), "a.pdf", &fixture("n"));
     bump_mtime(&p, 100);
-    let r = rescan_path_place(s, copy, &reference).await.unwrap();
+    let r = rescan_path_place(s, copy, &reference, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(r.outcome, RescanOutcome::Reimported);
     assert!(
         s.get_copy(copy).await.unwrap().unwrap().places[0]
@@ -500,7 +539,7 @@ async fn a_removed_annotation_is_removed_unless_it_carries_ours() {
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("n"));
     let (copy, _) = copy_with_path(&e, book, &p).await;
-    import_pdf_annotations(s, book, Some(copy), &p)
+    import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
         .await
         .unwrap();
     let rows = s
@@ -524,7 +563,7 @@ async fn a_removed_annotation_is_removed_unless_it_carries_ours() {
         "a.pdf",
         &synthetic_annotated_pdf(&[one, page_two()]),
     );
-    let sum = import_pdf_annotations(s, book, Some(copy), &p)
+    let sum = import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(sum.removed, 3);
@@ -548,13 +587,17 @@ async fn no_copy_means_nothing_is_removed() {
     let s = e.storage();
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("n"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     write(
         tmp.path(),
         "a.pdf",
         &synthetic_annotated_pdf(&[SyntheticPage::default()]),
     );
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!(sum.removed, 0);
     assert_eq!(
         s.imported_highlights(book, HighlightOrigin::Preview)
@@ -574,7 +617,7 @@ async fn a_file_with_no_annotations_is_an_empty_import() {
         annots: vec![],
     }]);
     let p = write(tmp.path(), "a.pdf", &bytes);
-    let sum = import_pdf_annotations(e.storage(), book, None, &p)
+    let sum = import_pdf_annotations(e.storage(), book, None, &p, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(
@@ -597,7 +640,7 @@ async fn hostile_files_degrade_to_a_diagnostic_and_remove_nothing() {
     let book = seed_book(&e, "A").await;
     let good = write(tmp.path(), "good.pdf", &fixture("n"));
     let (copy, _) = copy_with_path(&e, book, &good).await;
-    import_pdf_annotations(s, book, Some(copy), &good)
+    import_pdf_annotations(s, book, Some(copy), &good, &Operation::batch())
         .await
         .unwrap();
 
@@ -620,7 +663,7 @@ async fn hostile_files_degrade_to_a_diagnostic_and_remove_nothing() {
     ];
     for (name, bytes) in cases {
         let p = write(tmp.path(), name, &bytes);
-        let sum = import_pdf_annotations(s, book, Some(copy), &p)
+        let sum = import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
             .await
             .unwrap();
         assert_eq!(
@@ -644,9 +687,15 @@ async fn hostile_files_degrade_to_a_diagnostic_and_remove_nothing() {
             ));
         }
     }
-    let sum = import_pdf_annotations(s, book, Some(copy), &tmp.path().join("nope.pdf"))
-        .await
-        .unwrap();
+    let sum = import_pdf_annotations(
+        s,
+        book,
+        Some(copy),
+        &tmp.path().join("nope.pdf"),
+        &Operation::batch(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         sum.diagnostics[0].kind,
         DiagnosticKind::PdfUnreadable { .. }
@@ -697,10 +746,10 @@ async fn two_copies_annotated_at_the_same_place_are_two_highlights() {
     let (ca, _) = copy_with_path(&e, book, &pa).await;
     let (cb, _) = copy_with_path(&e, book, &pb).await;
 
-    let a = import_pdf_annotations(s, book, Some(ca), &pa)
+    let a = import_pdf_annotations(s, book, Some(ca), &pa, &Operation::batch())
         .await
         .unwrap();
-    let b = import_pdf_annotations(s, book, Some(cb), &pb)
+    let b = import_pdf_annotations(s, book, Some(cb), &pb, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(counts(&a), (2, 0, 0, 0));
@@ -728,7 +777,7 @@ async fn two_copies_annotated_at_the_same_place_are_two_highlights() {
         "b.pdf",
         &synthetic_annotated_pdf(&[twin("edited in b")]),
     );
-    let b = import_pdf_annotations(s, book, Some(cb), &pb)
+    let b = import_pdf_annotations(s, book, Some(cb), &pb, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(counts(&b), (0, 2, 0, 0));
@@ -744,7 +793,7 @@ async fn two_copies_annotated_at_the_same_place_are_two_highlights() {
             .iter()
             .all(|r| r.origin_note.as_deref() == Some("edited in b"))
     );
-    let a = import_pdf_annotations(s, book, Some(ca), &pa)
+    let a = import_pdf_annotations(s, book, Some(ca), &pa, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(counts(&a), (0, 0, 2, 0));
@@ -754,7 +803,7 @@ async fn two_copies_annotated_at_the_same_place_are_two_highlights() {
         "b.pdf",
         &synthetic_annotated_pdf(&[SyntheticPage::default()]),
     );
-    let b = import_pdf_annotations(s, book, Some(cb), &pb)
+    let b = import_pdf_annotations(s, book, Some(cb), &pb, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(counts(&b), (0, 0, 0, 2));
@@ -779,16 +828,18 @@ async fn a_merged_copy_re_imports_both_files_without_duplicating_or_removing() {
     );
     let (ca, _) = copy_with_path(&e, book, &pa).await;
     let (cb, _) = copy_with_path(&e, book, &pb).await;
-    import_pdf_annotations(s, book, Some(ca), &pa)
+    import_pdf_annotations(s, book, Some(ca), &pa, &Operation::batch())
         .await
         .unwrap();
-    import_pdf_annotations(s, book, Some(cb), &pb)
+    import_pdf_annotations(s, book, Some(cb), &pb, &Operation::batch())
         .await
         .unwrap();
 
     s.merge_copies(ca, cb).await.unwrap();
     for p in [&pb, &pa] {
-        let sum = import_pdf_annotations(s, book, Some(ca), p).await.unwrap();
+        let sum = import_pdf_annotations(s, book, Some(ca), p, &Operation::batch())
+            .await
+            .unwrap();
         assert_eq!(counts(&sum), (0, 0, 2, 0), "{}", p.display());
     }
     let all = || {
@@ -808,7 +859,7 @@ async fn a_merged_copy_re_imports_both_files_without_duplicating_or_removing() {
         "a.pdf",
         &synthetic_annotated_pdf(&[SyntheticPage::default()]),
     );
-    let sum = import_pdf_annotations(s, book, Some(ca), &pa)
+    let sum = import_pdf_annotations(s, book, Some(ca), &pa, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(sum.removed, 0);
@@ -821,9 +872,11 @@ async fn a_first_import_with_no_copy_is_claimed_by_the_copy() {
     let s = e.storage();
     let book = seed_book(&e, "A").await;
     let p = write(tmp.path(), "a.pdf", &fixture("n"));
-    import_pdf_annotations(s, book, None, &p).await.unwrap();
+    import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     let (copy, _) = copy_with_path(&e, book, &p).await;
-    let sum = import_pdf_annotations(s, book, Some(copy), &p)
+    let sum = import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
         .await
         .unwrap();
     assert_eq!(counts(&sum), (0, 0, 7, 0));
@@ -858,7 +911,9 @@ async fn a_run_past_the_glyph_cap_leaves_its_page_text_unavailable() {
         &synthetic_annotated_pdf(&[hostile, page_one("n")]),
     );
     let started = std::time::Instant::now();
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     assert_eq!(sum.inserted, 1 + 5);
     let rows = s
@@ -925,10 +980,15 @@ async fn non_finite_and_far_off_coordinates_never_reach_a_place() {
         ],
     };
     let p = write(tmp.path(), "a.pdf", &synthetic_annotated_pdf(&[page]));
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.unparsed), (3, 1));
 
-    let built = highlights_of(&scan_pdf_annotations(&p).unwrap(), None);
+    let built = highlights_of(
+        &scan_pdf_annotations(&p, &Operation::batch()).unwrap(),
+        None,
+    );
     assert_eq!(built.len(), 3);
     built.iter().for_each(assert_finite_place);
     let b = |nm: &str| {
@@ -1006,12 +1066,14 @@ async fn a_file_past_the_quad_budget_stops_there_and_counts_the_rest() {
         annots: vec![annot; 200],
     };
     let p = write(tmp.path(), "many.pdf", &synthetic_annotated_pdf(&[page]));
-    let scan = scan_pdf_annotations(&p).unwrap();
+    let scan = scan_pdf_annotations(&p, &Operation::batch()).unwrap();
     assert_eq!((scan.annotations.len(), scan.unparsed), (195, 5));
     let total: usize = scan.annotations.iter().map(|a| a.quads.len()).sum();
     assert!(total <= 50_000);
 
-    let sum = import_pdf_annotations(s, book, None, &p).await.unwrap();
+    let sum = import_pdf_annotations(s, book, None, &p, &Operation::batch())
+        .await
+        .unwrap();
     assert_eq!((sum.inserted, sum.unparsed), (195, 5));
 }
 
@@ -1034,7 +1096,7 @@ async fn rows_from_a_full_scan_survive_a_later_capped_scan() {
         &synthetic_annotated_pdf(&[page(vec![marked.clone()])]),
     );
     let (copy, _) = copy_with_path(&e, book, &p).await;
-    let first = import_pdf_annotations(s, book, Some(copy), &p)
+    let first = import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
         .await
         .unwrap();
     assert_eq!((first.inserted, first.unparsed), (1, 0));
@@ -1054,10 +1116,10 @@ async fn rows_from_a_full_scan_survive_a_later_capped_scan() {
         "many.pdf",
         &synthetic_annotated_pdf(&[page(annots)]),
     );
-    let scan = scan_pdf_annotations(&p).unwrap();
+    let scan = scan_pdf_annotations(&p, &Operation::batch()).unwrap();
     assert!(!scan.is_complete());
 
-    let second = import_pdf_annotations(s, book, Some(copy), &p)
+    let second = import_pdf_annotations(s, book, Some(copy), &p, &Operation::batch())
         .await
         .unwrap();
     assert_eq!((second.inserted, second.unparsed), (195, 2));

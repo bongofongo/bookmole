@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bookmole::pdf_helper::{
-    EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, HEAP_CEILING, Limits, Route, Stop, TestHelper,
+    EXIT_DEADLINE, EXIT_HEAP, EXIT_SYSTEM_MEMORY, HEAP_CEILING, Limits, Operation, Route, Stop,
+    TestHelper,
 };
 use bookmole::preview::SyntheticPage;
 
@@ -323,21 +324,17 @@ fn every_pdf_reads_the_same_in_a_helper_as_in_this_process() {
     let helper = helper(root.path(), Limits::default());
     let here = TestHelper::in_process();
     for p in &paths {
-        let (a, route) = helper.info(p);
+        let (a, route) = helper.info(p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{}", p.display());
-        let (b, _) = here.info(p);
+        let (b, _) = here.info(p, &Operation::batch());
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", p.display());
-        let (a, route) = helper.evidence(p);
+        let (a, route) = helper.evidence(p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{}", p.display());
-        let (b, _) = here.evidence(p);
+        let (b, _) = here.evidence(p, &Operation::batch());
         assert_eq!(a, b, "{}", p.display());
-        let (a, route) = helper.marks(p);
+        let (a, route) = helper.marks(p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{}", p.display());
-        let (b, _) = here.marks(p);
-        assert_eq!(a, b, "{}", p.display());
-        let (a, route) = helper.refusal(p);
-        assert_eq!(route, Route::Helper, "{}", p.display());
-        let (b, _) = here.refusal(p);
+        let (b, _) = here.marks(p, &Operation::batch());
         assert_eq!(a, b, "{}", p.display());
     }
 }
@@ -364,16 +361,16 @@ fn a_helper_starts_with_none_of_the_programs_environment_in_the_temporary_folder
         data = quoted(&root.path().join("data")),
         bin = quoted(Path::new(sandbox::BIN)),
     );
+    let at = root.path().to_path_buf();
     let helper = TestHelper::new(
         move || {
-            let mut sh = std::process::Command::new("sh");
-            sh.args(["-c", &script, "sh"])
-                .env(SENTINEL, "set by the program");
+            let mut sh = sandbox::command_of_script(&at, &script);
+            sh.env(SENTINEL, "set by the program");
             sh
         },
         Limits::default(),
     );
-    let (read, route) = helper.info(&plain(root.path()));
+    let (read, route) = helper.info(&plain(root.path()), &Operation::batch());
     assert_eq!(route, Route::Helper);
     assert_eq!(read.unwrap().title.as_deref(), Some("Middlemarch"));
     let seen = std::fs::read_to_string(&seen).unwrap();
@@ -399,13 +396,16 @@ fn a_pdf_named_relative_to_the_program_is_read_by_its_helper() {
     let root = tempfile::tempdir().unwrap();
     let helper = helper(root.path(), Limits::default());
     let here = TestHelper::in_process();
-    let (read, route) = helper.info(relative);
+    let (read, route) = helper.info(relative, &Operation::batch());
     assert_eq!(route, Route::Helper);
-    assert_eq!(format!("{read:?}"), format!("{:?}", here.info(relative).0));
+    assert_eq!(
+        format!("{read:?}"),
+        format!("{:?}", here.info(relative, &Operation::batch()).0)
+    );
     assert!(read.unwrap().title.is_some());
-    let (read, route) = helper.evidence(relative);
+    let (read, route) = helper.evidence(relative, &Operation::batch());
     assert_eq!(route, Route::Helper);
-    assert_eq!(read, here.evidence(relative).0);
+    assert_eq!(read, here.evidence(relative, &Operation::batch()).0);
     assert!(read.is_ok());
 }
 
@@ -424,7 +424,7 @@ fn a_pdf_past_the_heap_cap_ends_the_helper_alone_and_the_next_is_read() {
     let helper = helper(root.path(), limits);
     let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(256));
     let before = this_process();
-    let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb));
+    let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb, &Operation::batch()));
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)), "{took:?}");
     assert_eq!(read.unwrap_err().detail, TOO_LARGE);
     assert!(peak.resident > 0, "the helper was never seen");
@@ -438,7 +438,7 @@ fn a_pdf_past_the_heap_cap_ends_the_helper_alone_and_the_next_is_read() {
         "this process grew past the cap"
     );
     let p = plain(root.path());
-    let (read, route) = helper.evidence(&p);
+    let (read, route) = helper.evidence(&p, &Operation::batch());
     assert_eq!(route, Route::Helper);
     assert_eq!(read.unwrap().titles, ["Middlemarch"]);
 }
@@ -457,7 +457,7 @@ fn a_pdf_past_the_address_space_ends_the_helper() {
     };
     let helper = helper(root.path(), limits);
     let bomb = write(root.path(), "copies.pdf", &copies_of_one_stream(256));
-    let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb));
+    let ((read, route), took, peak) = watched(&helper, || helper.marks(&bomb, &Operation::batch()));
     assert_eq!(
         route,
         Route::Refused(Stop::Exited(EXIT_SYSTEM_MEMORY)),
@@ -477,18 +477,22 @@ fn the_default_limits_refuse_a_file_that_asks_for_more_memory_than_they_allow() 
     let helper = helper(root.path(), Limits::default());
     // Past the heap any machine gives a helper.
     let wide = write(root.path(), "wide.pdf", &wide_rows(2 * HEAP_CEILING));
+    let import = Operation::batch();
     let started = Instant::now();
-    let (read, route) = helper.evidence(&wide);
+    let (read, route) = helper.evidence(&wide, &import);
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
     assert_eq!(read.unwrap_err().detail, TOO_LARGE);
     assert!(started.elapsed() < Duration::from_secs(20));
-    // Its other reads are refused at once, though its metadata alone would read.
+    // The rest of the import reads no more of it at once, and still reads its metadata.
     let started = Instant::now();
-    let (read, route) = helper.info(&wide);
+    let (read, route) = helper.marks(&wide, &import);
     assert_eq!(route, Route::Refused(Stop::Exited(EXIT_HEAP)));
     assert!(read.is_err());
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(helper.pid(), None);
+    let (read, route) = helper.info(&wide, &import);
+    assert_eq!(route, Route::Helper);
+    assert_eq!(read.unwrap().page_count, Some(1));
 }
 
 #[cfg(target_os = "linux")]
@@ -523,13 +527,13 @@ fn a_slow_pdf_is_ended_by_each_clock_on_its_own() {
     ] {
         let helper = helper(root.path(), limits);
         let started = Instant::now();
-        let (read, route) = helper.marks(&slow);
+        let (read, route) = helper.marks(&slow, &Operation::batch());
         let took = started.elapsed();
         assert_eq!(route, Route::Refused(stop), "{took:?}");
         assert_eq!(read.unwrap_err().detail, "too complex to read");
         assert!(took >= second, "{stop:?} after {took:?}");
         assert!(took < 15 * second, "{stop:?} after {took:?}");
-        let (read, route) = helper.marks(&plain(root.path()));
+        let (read, route) = helper.marks(&plain(root.path()), &Operation::batch());
         assert_eq!(route, Route::Helper);
         assert!(read.is_ok());
     }
@@ -548,11 +552,11 @@ fn a_page_whose_parents_go_deeper_than_a_page_tree_reads_without_its_fonts() {
         ..Limits::default()
     };
     let helper = helper(root.path(), limits);
-    let (read, route) = helper.marks(&deep);
+    let (read, route) = helper.marks(&deep, &Operation::batch());
     assert_eq!(route, Route::Helper);
     let read = read.unwrap();
     assert_eq!(read.annotations.len(), 1);
-    let (here, route) = TestHelper::in_process().marks(&deep);
+    let (here, route) = TestHelper::in_process().marks(&deep, &Operation::batch());
     assert_eq!(route, Route::Here);
     assert_eq!(here.unwrap(), read);
 }
@@ -607,26 +611,25 @@ fn real_pdfs_read_the_same_in_a_helper() {
     let here = TestHelper::in_process();
     for p in &files {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let ((evidence, route), took, peak) = watched(&helper, || helper.evidence(p));
+        let ((evidence, route), took, peak) =
+            watched(&helper, || helper.evidence(p, &Operation::batch()));
         assert_eq!(route, Route::Helper, "{name}");
-        assert_eq!(evidence, here.evidence(p).0, "{name}");
-        let ((marks, route), marks_took, marks_peak) = watched(&helper, || helper.marks(p));
+        assert_eq!(evidence, here.evidence(p, &Operation::batch()).0, "{name}");
+        let ((marks, route), marks_took, marks_peak) =
+            watched(&helper, || helper.marks(p, &Operation::batch()));
         assert_eq!(route, Route::Helper, "{name}");
         assert_eq!(
             format!("{marks:?}"),
-            format!("{:?}", here.marks(p).0),
+            format!("{:?}", here.marks(p, &Operation::batch()).0),
             "{name}"
         );
-        let (info, route) = helper.info(p);
+        let (info, route) = helper.info(p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{name}");
         assert_eq!(
             format!("{info:?}"),
-            format!("{:?}", here.info(p).0),
+            format!("{:?}", here.info(p, &Operation::batch()).0),
             "{name}"
         );
-        let (refusal, route) = helper.refusal(p);
-        assert_eq!(route, Route::Helper, "{name}");
-        assert_eq!(refusal, here.refusal(p).0, "{name}");
         println!(
             "{name}: evidence {took:?}, marks {marks_took:?}; the helper held at most {} MiB \
              resident, {} MiB of address space",
@@ -655,12 +658,12 @@ fn real_books_are_read_whole_in_a_helper() {
             skipped(&format!("{name} is not there"));
             continue;
         };
-        let (info, route) = helper.info(&p);
+        let (info, route) = helper.info(&p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{name}");
         let info = info.unwrap();
         assert_eq!(info.page_count, Some(pages), "{name}");
         assert_eq!(info.title.as_deref(), title, "{name}");
-        let (evidence, route) = helper.evidence(&p);
+        let (evidence, route) = helper.evidence(&p, &Operation::batch());
         assert_eq!(route, Route::Helper, "{name}");
         let evidence = evidence.unwrap();
         if let Some(title) = title {
@@ -669,8 +672,9 @@ fn real_books_are_read_whole_in_a_helper() {
                 "{name}: {evidence:?}"
             );
         }
-        let (refusal, route) = helper.refusal(&p);
-        assert_eq!((refusal, route), (None, Route::Helper), "{name}");
+        let (marks, route) = helper.marks(&p, &Operation::batch());
+        assert_eq!(route, Route::Helper, "{name}");
+        assert!(marks.is_ok(), "{name}: {marks:?}");
     }
 }
 
@@ -712,18 +716,49 @@ fn a_pdf_stating_a_trillion_pages_reads_the_pages_it_holds() {
     let p = write(root.path(), "pages.pdf", &stated_pages(1_000_000_000_000));
     let helper = helper(root.path(), Limits::default());
     let here = TestHelper::in_process();
-    let (read, route) = helper.evidence(&p);
+    let (read, route) = helper.evidence(&p, &Operation::batch());
     assert_eq!(route, Route::Helper);
-    assert_eq!(read.unwrap(), here.evidence(&p).0.unwrap());
-    let (read, route) = helper.marks(&p);
+    assert_eq!(
+        read.unwrap(),
+        here.evidence(&p, &Operation::batch()).0.unwrap()
+    );
+    let (read, route) = helper.marks(&p, &Operation::batch());
     assert_eq!(route, Route::Helper);
-    assert_eq!(read.unwrap(), here.marks(&p).0.unwrap());
+    assert_eq!(
+        read.unwrap(),
+        here.marks(&p, &Operation::batch()).0.unwrap()
+    );
 }
 
-/// `bookmole import` of `file` in a library with every provider off, watching the program and
-/// its helper from outside; what it printed and the most the program itself held.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn a_program_started_through_the_systems_loader_still_reads_pdfs() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "untitled.pdf",
+        &bookmole::pdf::synthetic_pdf(3, Some(b"Middlemarch")),
+    );
+    let data = quiet_library(root.path());
+    let out = sandbox::command_through(root.path(), Path::new("/lib64/ld-linux-x86-64.so.2"))
+        .args([
+            "--data-dir",
+            data.to_str().unwrap(),
+            "import",
+            "untitled.pdf",
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    // Titled from the file's own metadata, which only a helper reads.
+    assert!(said.contains("Middlemarch"), "{said}");
+    assert!(!said.contains("not read"), "{said}");
+}
+
+/// A library under `root` that asks no provider anything; its data folder.
 #[cfg(target_os = "linux")]
-fn import(root: &Path, file: &str) -> (std::process::Output, u64) {
+fn quiet_library(root: &Path) -> PathBuf {
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -734,6 +769,14 @@ fn import(root: &Path, file: &str) -> (std::process::Output, u64) {
             engine.set_search_provider_enabled(p, false).await.unwrap();
         }
     });
+    data
+}
+
+/// `bookmole import` of `file` in a library with every provider off, watching the program and
+/// its helper from outside; what it printed and the most the program itself held.
+#[cfg(target_os = "linux")]
+fn import(root: &Path, file: &str) -> (std::process::Output, u64) {
+    let data = quiet_library(root);
     let mut child = sandbox::command(root)
         .args(["--data-dir", data.to_str().unwrap(), "import", file])
         .stdout(std::process::Stdio::piped())
