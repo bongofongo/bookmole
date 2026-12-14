@@ -77,6 +77,8 @@ struct Library {
     total_off_by: i64,
     /// Requests answered before another installation answers in this one's place.
     replaced_after: Option<usize>,
+    /// When each request was served, and how long answering it took here.
+    served_at: Vec<(Instant, Duration)>,
 }
 
 impl Zotero {
@@ -298,6 +300,15 @@ fn stamp(at: i64) -> String {
 
 impl Respond for Zotero {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        let begun = Instant::now();
+        let answer = self.answer(request);
+        self.lib().served_at.push((begun, begun.elapsed()));
+        answer
+    }
+}
+
+impl Zotero {
+    fn answer(&self, request: &Request) -> ResponseTemplate {
         let query: BTreeMap<String, String> = request.url.query_pairs().into_owned().collect();
         let mut lib = self.lib();
         let served = lib.requests.len();
@@ -2712,4 +2723,172 @@ async fn an_installation_answering_in_another_s_place_stops_the_read() {
         ["Miss Brooke", "had that kind of beauty"]
     );
     assert_eq!(live_books(&engine).await, 1);
+}
+
+/// The share of this process's time on a processor so far, from `/proc` where there is one.
+fn cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+    Some(ticks / 100.0)
+}
+
+/// The time SQLite spent on each kind of statement, as sqlx reports it: `(statements, seconds)` by
+/// the statement's first words.
+#[derive(Clone, Default)]
+struct SqlTime(Arc<Mutex<BTreeMap<String, (usize, f64)>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SqlTime {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Seen(Option<f64>, String);
+        impl tracing::field::Visit for Seen {
+            fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+                if field.name() == "elapsed_secs" {
+                    self.0 = Some(value);
+                }
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "db.statement"
+                    || (field.name() == "summary" && self.1.is_empty())
+                {
+                    self.1 = value
+                        .split_whitespace()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if (field.name() == "db.statement" || field.name() == "summary")
+                    && self.1.is_empty()
+                {
+                    let text = format!("{value:?}");
+                    self.1 = text
+                        .split_whitespace()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+            }
+        }
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut seen = Seen::default();
+        event.record(&mut seen);
+        if let Some(secs) = seen.0 {
+            if secs > 0.5 {
+                println!("  a statement of {secs:.2} s: {}", seen.1);
+            }
+            let mut all = self.0.lock().unwrap();
+            let entry = all.entry(seen.1).or_default();
+            entry.0 += 1;
+            entry.1 += secs;
+        }
+    }
+}
+
+/// Measures, in a release build, a first read of `ZOTERO_PROBE_WORKS` works (each a paper, its
+/// PDF and two highlights; 500 and 2,500 by default), on disk, while another writer saves a list
+/// every 100 ms: the read's time, where it went (before the first request, answering requests
+/// here, between them, after the last), the time on a processor, and the writer's waits.
+/// `cargo test --release -p bookmole --test zotero -- --ignored --nocapture first_reads_timed`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand in a release build"]
+async fn first_reads_timed() {
+    let sql = SqlTime::default();
+    if std::env::var("ZOTERO_PROBE_SQL").is_ok() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let filter = tracing_subscriber::filter::Targets::new()
+            .with_target("sqlx::query", tracing::Level::DEBUG);
+        // Each worker thread of the runtime emits: a default set on this one would miss them.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a measurement installs the subscriber it reads"
+        )]
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::Layer::with_filter(sql.clone(), filter)),
+        )
+        .unwrap();
+    }
+    let sizes: Vec<usize> = std::env::var("ZOTERO_PROBE_WORKS")
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|_| vec![500, 2_500]);
+    for works_n in sizes {
+        let opened = Instant::now();
+        let (_tmp, engine) = engine_on_disk().await;
+        let open = opened.elapsed();
+        let (server, zotero) = Zotero::start().await;
+        zotero.sign_in(42);
+        zotero.put(works(works_n));
+        let opts = options(&server);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let cpu = cpu_seconds();
+        let begun = Instant::now();
+        let reading = async {
+            let r = engine.read_zotero(&opts).await.unwrap();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        };
+        let writing = async {
+            let mut waits = Vec::new();
+            let mut i = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let at = Instant::now();
+                engine
+                    .create_list(&format!("List {i}"), None)
+                    .await
+                    .unwrap();
+                waits.push(at.elapsed());
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            waits
+        };
+        let (report, mut waits) = tokio::join!(reading, writing);
+        let wall = begun.elapsed();
+        let cpu = cpu.zip(cpu_seconds()).map(|(a, b)| b - a);
+        assert!(report.complete, "{report:?}");
+        let served = zotero.lib().served_at.clone();
+        let answering: Duration = served.iter().map(|s| s.1).sum();
+        let first = served.first().map(|s| s.0.duration_since(begun));
+        let last = served.last().map(|s| s.0 + s.1);
+        let after = last.map(|l| (begun + wall).duration_since(l));
+        let mut gaps: Vec<(Duration, usize)> = served
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| (w[1].0.duration_since(w[0].0 + w[0].1), i + 1))
+            .collect();
+        gaps.sort_unstable_by(|a, b| b.cmp(a));
+        waits.sort_unstable();
+        let pct = |p: usize| waits.get((waits.len() * p / 100).min(waits.len().saturating_sub(1)));
+        println!(
+            "{} items ({works_n} works): open {open:?}; read {wall:?}, cpu {cpu:?} s; \
+             {} requests, answering here {answering:?}; before the first {first:?}, after the \
+             last {after:?}; largest gaps between requests {:?}; writer: {} saves, median {:?}, \
+             p95 {:?}, longest {:?}; highlights {}",
+            works_n * 4,
+            served.len(),
+            &gaps[..gaps.len().min(5)],
+            waits.len(),
+            pct(50),
+            pct(95),
+            waits.last(),
+            report.highlights.inserted,
+        );
+        let mut kinds: Vec<(String, (usize, f64))> = std::mem::take(&mut *sql.0.lock().unwrap())
+            .into_iter()
+            .collect();
+        if !kinds.is_empty() {
+            let total: f64 = kinds.iter().map(|k| k.1.1).sum();
+            let count: usize = kinds.iter().map(|k| k.1.0).sum();
+            kinds.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            println!("  SQL: {count} statements, {total:.2} s; the costliest kinds:");
+            for (kind, (n, secs)) in kinds.iter().take(12) {
+                println!("    {secs:8.3} s {n:8} x  {kind}");
+            }
+        }
+    }
 }
