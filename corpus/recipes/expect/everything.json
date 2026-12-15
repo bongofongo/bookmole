@@ -2,7 +2,7 @@
   "runner_version": 1,
   "recipe": "everything",
   "counts": {
-    "books": 177,
+    "books": 178,
     "books_with_cover": 49,
     "flashcards": 97,
     "highlights": 1214,
@@ -49,6 +49,7 @@
     "Alice's Adventures in Wonderland",
     "Alice's Adventures in Wonderland",
     "An Archive in Lagos",
+    "An Atlas in the Fens",
     "An Atlas of Unfinished Cities",
     "An Island in Trieste",
     "An Orchard in Lisbon",
