@@ -47,7 +47,7 @@ jobs:
       # stopped resolving — the action ran, reported "no tool specified", and
       # installed nothing, so every run since died on `no such command: fuzz`
       # after paying for a nightly toolchain and a cache restore.
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-fuzz
 
