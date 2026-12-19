@@ -47,6 +47,7 @@ mod note_kinds;
 mod notebook;
 pub mod notes;
 pub mod partial_md5;
+pub mod passage;
 pub mod pdf;
 mod pdf_content;
 pub mod pdf_helper;
@@ -56,6 +57,7 @@ pub mod preview;
 pub mod progress;
 pub mod providers;
 pub mod query;
+pub mod refs;
 mod removal;
 pub mod search;
 pub mod sort;
@@ -4239,6 +4241,102 @@ impl Engine {
             return Err(EngineError::NotFound(format!("book id {book_id}")));
         }
         self.storage.highlight_positions(book_id).await
+    }
+
+    /// The reference shown for a row, or `None` when nothing has asked for one. A row that is
+    /// not here is `NotFound`.
+    pub async fn ref_of(&self, kind: refs::RefKind, id: i64) -> Result<Option<refs::Ref>> {
+        if !self.storage.ref_owner_exists(kind, id).await? {
+            return Err(EngineError::NotFound(format!("{kind} id {id}")));
+        }
+        self.storage.ref_of(kind, id).await
+    }
+
+    /// The reference shown for a row, made now if it has none; the only call that makes one.
+    pub async fn ensure_ref(&self, kind: refs::RefKind, id: i64) -> Result<refs::Ref> {
+        self.storage.ensure_ref(kind, id).await
+    }
+
+    /// What a bare reference or a `bookmole://` URI names here. Text that is neither is
+    /// `InvalidInput`; one this library holds no row for resolves with no id.
+    pub async fn resolve_ref(&self, text: &str) -> Result<refs::ResolvedRef> {
+        use refs::{RefText, ResolvedKind, ResolvedRef, Uri};
+        let parsed = RefText::parse(text).ok_or_else(|| {
+            EngineError::InvalidInput("not a reference or bookmole:// URI".into())
+        })?;
+        let (kind, reference, fragment) = match parsed {
+            RefText::Bare(r) => (None, r, None),
+            RefText::Uri(Uri::Entity(u)) => (Some(u.kind), u.reference, u.fragment),
+            RefText::Uri(Uri::Other { kind, .. }) => {
+                return Ok(ResolvedRef {
+                    kind: Some(ResolvedKind::Other(kind)),
+                    id: None,
+                    fragment: None,
+                });
+            }
+        };
+        let found = self.storage.resolve_ref(kind, reference).await?;
+        Ok(ResolvedRef {
+            kind: found.map(|(k, _)| k).or(kind).map(ResolvedKind::Known),
+            id: found.map(|(_, id)| id),
+            fragment,
+        })
+    }
+
+    /// One passage whole. An unknown id is `NotFound`.
+    pub async fn passage(&self, id: i64) -> Result<passage::Passage> {
+        let Some(p) = self.storage.stored_passage(id).await? else {
+            return Err(EngineError::NotFound(format!("passage id {id}")));
+        };
+        let reference = self.storage.ref_of(refs::RefKind::Passage, id).await?;
+        let book = self.storage.get_book(p.book_id).await?;
+        let pos_kind = p.pos_kind.as_deref().map(PosKind::from_stored);
+        let anchor =
+            anchor::Anchor::from_row(pos_kind.as_ref(), p.pos0.as_deref(), p.pos1.as_deref());
+        Ok(passage::Passage {
+            id: p.id,
+            reference,
+            book,
+            text: p.text,
+            page: p.page,
+            page_label: p.page_label,
+            chapter: p.chapter,
+            anchor,
+            mark: p.mark.and_then(|m| m.parse().ok()),
+            origin: p.origin,
+            colour: p.colour,
+            annotation: p.annotation,
+            origin_note: p.origin_note,
+            marked_at: p.marked_at,
+        })
+    }
+
+    /// The passage a reference or `bookmole://passage/` URI names. Text that is neither, or a
+    /// URI of another kind, is `InvalidInput`; one naming no passage here is `NotFound`.
+    pub async fn passage_by_ref(&self, text: &str) -> Result<passage::Passage> {
+        use refs::{RefKind, RefText, Uri};
+        let reference = match RefText::parse(text) {
+            Some(RefText::Bare(r)) => r,
+            Some(RefText::Uri(Uri::Entity(u))) if u.kind == RefKind::Passage => u.reference,
+            Some(RefText::Uri(_)) => {
+                return Err(EngineError::InvalidInput(
+                    "the URI names something other than a passage".into(),
+                ));
+            }
+            None => {
+                return Err(EngineError::InvalidInput(
+                    "not a reference or bookmole:// URI".into(),
+                ));
+            }
+        };
+        match self
+            .storage
+            .resolve_ref(Some(RefKind::Passage), reference)
+            .await?
+        {
+            Some((_, id)) => self.passage(id).await,
+            None => Err(EngineError::NotFound(format!("passage {reference}"))),
+        }
     }
 
     pub async fn highlight_origins(&self, book_id: i64) -> Result<Vec<HighlightOriginFact>> {

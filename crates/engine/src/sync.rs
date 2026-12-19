@@ -319,6 +319,27 @@ pub(crate) fn registry() -> Result<Registry> {
         .field("source")
         .field("created_at")
         .together(&["position", "locator"]),
+        // Permanent references: each goes with the row it names, through folds of that row too.
+        Collection::natural("item_refs", "item_refs", &["ref"])
+            .field("ref")
+            .owner("book_id", "books")
+            .field("created_at"),
+        Collection::natural("passage_refs", "passage_refs", &["ref"])
+            .field("ref")
+            .owner("highlight_id", "highlights")
+            .field("created_at"),
+        Collection::natural("note_refs", "note_refs", &["ref"])
+            .field("ref")
+            .owner("note_id", "notes")
+            .field("created_at"),
+        Collection::natural("list_refs", "list_refs", &["ref"])
+            .field("ref")
+            .owner("list_id", "book_lists")
+            .field("created_at"),
+        Collection::natural("folded_refs", "folded_refs", &["ref"])
+            .field("ref")
+            .field("into_ref")
+            .field("created_at"),
     ])
     .map_err(kernel)
 }
@@ -1260,6 +1281,8 @@ mod note_kind_tests;
 mod notice_tests;
 #[cfg(test)]
 mod part_scenario_tests;
+#[cfg(test)]
+mod ref_tests;
 #[cfg(test)]
 mod relation_tests;
 #[cfg(test)]

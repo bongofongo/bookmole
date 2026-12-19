@@ -2069,6 +2069,7 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
 }
 
 const OPEN_VOCABULARIES: i64 = 58;
+const REFS: i64 = 59;
 
 /// A library of `books` items as the schema stood before `0058`: per item a copy with a place, a
 /// reading, ten highlights (in its copy and reading), a note anchored on the first, citing it,
@@ -2423,7 +2424,7 @@ async fn file_migrated_below(
 }
 
 /// The migrations of this update, in order.
-const UPDATE: [i64; 1] = [OPEN_VOCABULARIES];
+const UPDATE: [i64; 2] = [OPEN_VOCABULARIES, REFS];
 
 /// The upgrade over a large library, timed: what a reader waits for when the update opens it.
 #[tokio::test]
@@ -2442,7 +2443,11 @@ async fn the_upgrade_takes_a_large_library_whole() {
         "the update over 10,000 items and 100,000 highlights: {:?}",
         started.elapsed()
     );
-    assert_eq!(counts(every_row(&mut conn).await), before);
+    let after: Vec<(String, usize)> = counts(every_row(&mut conn).await)
+        .into_iter()
+        .filter(|(t, _)| !t.ends_with("_refs"))
+        .collect();
+    assert_eq!(after, before);
     let highlights: i64 = sqlx::query_scalar("SELECT count(*) FROM highlights")
         .fetch_one(&mut conn)
         .await
