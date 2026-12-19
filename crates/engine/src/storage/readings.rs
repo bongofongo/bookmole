@@ -940,7 +940,7 @@ impl Storage {
             .await?;
         }
         super::duplicates::carry_marks(&mut tx, DuplicateKind::Readings, goes, stays).await?;
-        super::fold_away(&mut tx, "readings", stays, goes).await?;
+        super::fold_away(&mut tx, "readings", stays, goes, &[]).await?;
         let (
             started,
             finished,

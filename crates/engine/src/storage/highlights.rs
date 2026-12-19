@@ -66,16 +66,16 @@ fn identity_hash_of_bytes(ko_datetime: &[u8], pos0: &[u8], text: &[u8]) -> Strin
     format!("{IDENTITY_PREFIX}{:x}", hasher.finalize())
 }
 
-/// KOReader and user highlights still on the earlier formula; `?1` is `IDENTITY_PREFIX`. A NULL
-/// origin is a row `insert_highlight` wrote for a source naming no origin, on that formula too.
+/// KOReader and user highlights still on the earlier formula, which wrote 64 lower-case hex
+/// digits; a hash in any other form is a later build's, and stays as it is. A NULL origin is a
+/// row `insert_highlight` wrote for a source naming no origin, on that formula too.
 const ON_OLD_FORMULA: &str = "(origin IS NULL OR origin IN ('koreader', 'user'))
-     AND substr(identity_hash, 1, length(?1)) <> ?1";
+     AND length(identity_hash) = 64 AND identity_hash NOT GLOB '*[^0-9a-f]*'";
 
 pub(super) async fn rehash_pending(db: impl sqlx::SqliteExecutor<'_>) -> Result<bool> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM highlights WHERE {ON_OLD_FORMULA})"
     ))
-    .bind(IDENTITY_PREFIX)
     .fetch_one(db)
     .await?)
 }
@@ -89,7 +89,7 @@ pub(super) const REHASH_BATCH: i64 = 500;
 /// `merge_books` folds a duplicate. The older row (lower id) stays, whichever already holds the new
 /// hash: a holder with a higher id was written while an earlier rehash failed, and keeping it would
 /// replace the original's id, `created_at`, copy and reading.
-pub(super) async fn rehash_old_identities(
+pub(crate) async fn rehash_old_identities(
     conn: &mut SqliteConnection,
     batch: i64,
 ) -> Result<usize> {
@@ -107,10 +107,9 @@ pub(super) async fn rehash_old_identities(
         let sql = format!(
             "SELECT id, book_id, CAST(ko_datetime AS BLOB) AS ko_datetime,
                     CAST(pos0 AS BLOB) AS pos0, CAST(text AS BLOB) AS text
-               FROM highlights WHERE {ON_OLD_FORMULA} AND id > ?3 ORDER BY id LIMIT ?2"
+               FROM highlights WHERE {ON_OLD_FORMULA} AND id > ?2 ORDER BY id LIMIT ?1"
         );
         let rows = sqlx::query(&sql)
-            .bind(IDENTITY_PREFIX)
             .bind(batch)
             .bind(after)
             .fetch_all(&mut *tx)
@@ -154,10 +153,27 @@ pub(super) async fn rehash_old_identities(
     }
 }
 
-/// Folds a duplicate into the highlight that keeps the identity. Everything hanging off `dup` moves
-/// first: flashcards and citations would cascade away, note anchors and card passages would null,
-/// and no annotation the reader wrote is lost (`fold_annotations`).
+/// Folds a duplicate into the highlight that keeps the identity, deleting it once
+/// [`move_highlight_dependents`] has moved what hangs off it.
 pub(super) async fn fold_highlight(conn: &mut SqliteConnection, dup: i64, keep: i64) -> Result<()> {
+    move_highlight_dependents(conn, dup, keep).await?;
+    sqlx::query("DELETE FROM highlights WHERE id = ?")
+        .bind(dup)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Moves everything hanging off `dup` to `keep`, as a fold of the two must before `dup` goes:
+/// flashcards, citations and references would cascade away, note anchors and card passages would
+/// null, and no annotation the reader wrote is lost (`fold_annotations`). What `dup` still holds
+/// after (a citation `keep` already has, the alternatives copied to `keep`) is what its delete
+/// would remove, and is removed.
+pub(super) async fn move_highlight_dependents(
+    conn: &mut SqliteConnection,
+    dup: i64,
+    keep: i64,
+) -> Result<()> {
     for sql in [
         "UPDATE notes SET highlight_id = ?1 WHERE highlight_id = ?2",
         "UPDATE flashcards SET highlight_id = ?1 WHERE highlight_id = ?2",
@@ -172,10 +188,13 @@ pub(super) async fn fold_highlight(conn: &mut SqliteConnection, dup: i64, keep: 
             .await?;
     }
     fold_annotations(conn, dup, keep).await?;
-    sqlx::query("DELETE FROM highlights WHERE id = ?")
-        .bind(dup)
-        .execute(&mut *conn)
-        .await?;
+    super::refs::move_refs(conn, crate::refs::RefKind::Passage, dup, keep).await?;
+    for sql in [
+        "DELETE FROM citations WHERE highlight_id = ?",
+        "DELETE FROM annotation_alternatives WHERE highlight_id = ?",
+    ] {
+        sqlx::query(sql).bind(dup).execute(&mut *conn).await?;
+    }
     Ok(())
 }
 
@@ -1410,7 +1429,7 @@ mod tests {
             "INSERT INTO highlights (book_id, text, pos0, ko_datetime, source, origin,
                                      identity_hash, created_at)
              VALUES (?, CAST(x'4d6964646c656d61726368ff' AS TEXT), '/p[1]',
-                     '2025-01-01 00:00:00', 'koreader', 'koreader', 'deadbeef', 0)",
+                     '2025-01-01 00:00:00', 'koreader', 'koreader', printf('%064x', 1), 0)",
         )
         .bind(book)
         .execute(s.pool())
@@ -1421,6 +1440,19 @@ mod tests {
         let s = Storage::connect(&url).await.expect("the library opens");
         let want = identity_hash_of_bytes(b"2025-01-01 00:00:00", b"/p[1]", b"Middlemarch\xff");
         assert_eq!(hashes(&s).await[0].1, want);
+    }
+
+    /// A hash in a form a later build writes is not the earlier formula, and stays as it is.
+    #[tokio::test]
+    async fn a_hash_of_a_later_formula_is_left_as_it_is() {
+        let (_dir, url, s, book) = file_library().await;
+        let h = hl("a phrase worth keeping");
+        let later = format!("v3:{}", "0".repeat(64));
+        raw_row(&s, book, &h, "koreader", &later).await;
+        s.pool().close().await;
+
+        let s = Storage::connect(&url).await.unwrap();
+        assert_eq!(hashes(&s).await[0].1, later);
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ mod duplicates;
 mod field_provenance;
 mod flashcards;
 mod fts;
-mod highlights;
+pub(crate) mod highlights;
 mod history;
 pub(crate) mod identifiers;
 mod imported_highlights;
@@ -34,6 +34,7 @@ mod ratings;
 mod reader_values;
 mod reading_events;
 mod readings;
+pub(crate) mod refs;
 mod removals;
 pub(crate) mod same_items;
 mod search_cache;
@@ -47,6 +48,8 @@ mod cancel_tests;
 #[cfg(test)]
 mod save_by_id_tests;
 pub(crate) mod synced;
+#[cfg(test)]
+mod upgrade_tests;
 #[cfg(test)]
 mod waits_tests;
 
@@ -841,7 +844,8 @@ impl Survivors {
 pub(crate) type Rank = (i64, bool, Option<fongo_sync_sqlite::core::Gid>, i64);
 
 /// Ends a fold of the row `goes` of `table` into `stays`, once everything that names `goes` has
-/// been moved to `stays`. In a library that syncs, the two are declared one record, so every
+/// been moved to `stays`, but rows of the tables in `leave`, which sync finds one with their twins
+/// under `stays` by an identity. In a library that syncs, the two are declared one record, so every
 /// device folds them, what another device adds under `goes` before it hears of this included;
 /// the row `goes` is removed here without a delete being sent. Otherwise, wherever the sync
 /// kernel refuses (two books with different ISBNs, a row it holds back or does not show), and
@@ -852,8 +856,11 @@ pub(crate) async fn fold_away(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
-    if crate::sync::installed(&mut *conn).await? && declare_same(conn, table, stays, goes).await? {
+    if crate::sync::installed(&mut *conn).await?
+        && declare_same(conn, table, stays, goes, leave).await?
+    {
         return Ok(true);
     }
     sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
@@ -871,9 +878,10 @@ pub(crate) async fn fold_away_unless_refused(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<Option<bool>> {
     if crate::sync::installed(&mut *conn).await? {
-        return Ok(declare_same(conn, table, stays, goes)
+        return Ok(declare_same(conn, table, stays, goes, leave)
             .await?
             .then_some(true));
     }
@@ -891,11 +899,12 @@ async fn declare_same(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
     sqlx::query("SAVEPOINT bookmole_declare")
         .execute(&mut *conn)
         .await?;
-    let declared = declare_in(conn, table, stays, goes).await;
+    let declared = declare_in(conn, table, stays, goes, leave).await;
     if !matches!(declared, Ok(true)) {
         let rolled_back = sqlx::query("ROLLBACK TO bookmole_declare")
             .execute(&mut *conn)
@@ -917,9 +926,9 @@ async fn declare_in(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
-    // What the delete would have done to rows still naming `goes`; the kernel would otherwise
-    // move them to `stays`, where a unique index may hold them back.
+    // As the delete would, or the kernel moves them to `stays`, where a unique index holds them.
     let children: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT m.name, f.\"from\", f.on_delete
            FROM sqlite_master m, pragma_foreign_key_list(m.name) f
@@ -929,6 +938,9 @@ async fn declare_in(
     .fetch_all(&mut *conn)
     .await?;
     for (child, column, on_delete) in children {
+        if leave.contains(&child.as_str()) {
+            continue;
+        }
         let sql = match on_delete.as_str() {
             "CASCADE" => format!("DELETE FROM {child} WHERE {column} = ?"),
             "SET NULL" => format!("UPDATE {child} SET {column} = NULL WHERE {column} = ?"),
@@ -1152,7 +1164,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO highlights (book_id, text, source, origin, identity_hash, created_at)
              VALUES (?1, 'Who can quit young lives after being long in company with them?',
-                     'koreader', 'koreader', 'an earlier formula', 0)",
+                     'koreader', 'koreader', printf('%064x', 1), 0)",
         )
         .bind(book)
         .execute(&mut conn)

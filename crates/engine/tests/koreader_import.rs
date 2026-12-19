@@ -1740,8 +1740,7 @@ async fn a_late_rehash_keeps_the_original_rows_and_every_annotation() {
         .imported[0]
         .book_id;
 
-    // Any hash without the current prefix reads as the earlier formula.
-    sqlx::query("UPDATE highlights SET identity_hash = 'earlier-' || id, created_at = id")
+    sqlx::query("UPDATE highlights SET identity_hash = printf('%064x', id), created_at = id")
         .execute(&pool)
         .await
         .unwrap();

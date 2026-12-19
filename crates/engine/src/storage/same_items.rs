@@ -582,6 +582,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_references_of_joined_items_name_the_one_that_remains() {
+        use crate::refs::RefKind;
+        for s in [
+            Storage::connect("sqlite::memory:").await.unwrap(),
+            synced().await,
+        ] {
+            let first = paper(&s, "Middlemarch", None, "10.5555/same").await;
+            let second = paper(&s, "Middlemarch, again", None, "10.5555/same").await;
+            let refs = [
+                s.ensure_ref(RefKind::Item, first).await.unwrap(),
+                s.ensure_ref(RefKind::Item, second).await.unwrap(),
+            ];
+            assert_eq!(pass(&s).await.joined, 1);
+            for r in refs {
+                assert_eq!(
+                    s.resolve_ref(Some(RefKind::Item), r).await.unwrap(),
+                    Some((RefKind::Item, first))
+                );
+            }
+        }
+    }
+
     /// Where any two of the books sharing an identifier carry ISBNs of different books, none of
     /// them is joined, not even the one without an ISBN.
     #[tokio::test]
