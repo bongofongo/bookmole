@@ -23,6 +23,9 @@ pub struct SidecarFacts {
     pub ko_percent: Option<f64>,
     /// Kept as text so a status we do not model round-trips unchanged.
     pub ko_status: Option<String>,
+    /// The sidecar reading that made these facts ([`crate::koreader::READING`]); 0 for facts
+    /// cached before readings were counted.
+    pub parsed_by: i64,
 }
 
 impl Storage {
@@ -30,7 +33,7 @@ impl Storage {
     pub async fn sidecar_facts(&self, path: &str) -> Result<Option<SidecarFacts>> {
         let row = sqlx::query(
             "SELECT size, mtime, partial_md5, entry_count, entry_digest, title, authors,
-                    ko_percent, ko_status
+                    ko_percent, ko_status, parsed_by
              FROM sidecar_seen WHERE path = ?",
         )
         .bind(path)
@@ -47,6 +50,7 @@ impl Storage {
                 authors: r.try_get("authors")?,
                 ko_percent: r.try_get("ko_percent")?,
                 ko_status: r.try_get("ko_status")?,
+                parsed_by: r.try_get("parsed_by")?,
             })
         })
         .transpose()
@@ -63,8 +67,8 @@ impl Storage {
         sqlx::query(
             r#"INSERT INTO sidecar_seen
                  (path, size, mtime, partial_md5, entry_count, entry_digest, title, authors,
-                  ko_percent, ko_status, last_seen)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  ko_percent, ko_status, parsed_by, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(path) DO UPDATE SET
                    size         = excluded.size,
                    mtime        = excluded.mtime,
@@ -75,6 +79,7 @@ impl Storage {
                    authors     = excluded.authors,
                    ko_percent  = excluded.ko_percent,
                    ko_status   = excluded.ko_status,
+                   parsed_by   = excluded.parsed_by,
                    last_seen   = excluded.last_seen"#,
         )
         .bind(path)
@@ -87,6 +92,7 @@ impl Storage {
         .bind(f.authors.as_ref())
         .bind(f.ko_percent)
         .bind(f.ko_status.as_ref())
+        .bind(f.parsed_by)
         .bind(seen_at)
         .execute(self.pool())
         .await?;
@@ -135,6 +141,7 @@ mod tests {
             authors: Some("George Eliot".into()),
             ko_percent: Some(0.5),
             ko_status: Some("reading".into()),
+            parsed_by: crate::koreader::READING,
         }
     }
 

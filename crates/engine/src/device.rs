@@ -274,7 +274,7 @@ async fn scan_one(
     let fresh = storage
         .sidecar_facts(&key)
         .await?
-        .filter(|f| f.size == size && f.mtime == mtime);
+        .filter(|f| f.size == size && f.mtime == mtime && f.parsed_by == koreader::READING);
 
     let mut parsed: Option<KoSidecar> = None;
     let facts = match fresh {
@@ -450,6 +450,7 @@ fn facts_of(sc: &KoSidecar, size: i64, mtime: i64) -> SidecarFacts {
             .as_ref()
             .and_then(|s| s.status.as_ref())
             .map(|s| s.to_string()),
+        parsed_by: koreader::READING,
     }
 }
 

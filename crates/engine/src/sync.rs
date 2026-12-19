@@ -1249,6 +1249,8 @@ mod koreader_tests;
 #[cfg(test)]
 mod move_tests;
 #[cfg(test)]
+mod newer_words_tests;
+#[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]
 mod note_file_tests;

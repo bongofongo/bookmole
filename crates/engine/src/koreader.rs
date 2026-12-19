@@ -144,6 +144,11 @@ pub(crate) fn eval_table(lua: &Lua, src: &str, what: &str) -> Result<mlua::Table
     }
 }
 
+/// The version of [`parse_sidecar`], kept with what a device scan caches of a sidecar so a row an
+/// earlier reading cached is read again. Raise it whenever what a parse yields from the same file
+/// changes.
+pub(crate) const READING: i64 = 1;
+
 pub fn parse_sidecar(src: &str) -> Result<KoSidecar> {
     let lua = sandboxed_lua()?;
     let root = eval_table(&lua, src, "sidecar")?;

@@ -38,7 +38,7 @@ use bookmole::{
     SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule, SyncStanding, SyncState,
     SyncStatus, SyncTitled,
 };
-use bookmole::{HighlightOrigin, PosKind};
+use bookmole::{CopyForm, HighlightOrigin, PosKind, Tenure};
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -6122,16 +6122,6 @@ impl From<bookmole::ShelfSuggestion> for ShelfSuggestionDto {
 
 wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    CopyFormDto <=> bookmole::CopyForm { File, Print, App }
-}
-
-wire_enum! {
-    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    TenureDto <=> bookmole::Tenure { Own, Borrowed, Rented, Subscription, Unrecorded }
-}
-
-wire_enum! {
-    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     PlaceKindDto <=> bookmole::PlaceKind { Calibre, Reader, Path, Store, AppleBooks }
 }
 
@@ -6356,6 +6346,20 @@ open_wire_enum! {
     }
 }
 
+open_wire_enum! {
+    /// What a copy is. A word this build does not know is read as `other` and written back only
+    /// as it was stored.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    CopyFormDto <=> CopyForm { File, Print, App }
+}
+
+open_wire_enum! {
+    /// How a copy is held. A word this build does not know is read as `other` and written back
+    /// only as it was stored.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    TenureDto <=> Tenure { Own, Borrowed, Rented, Subscription, Unrecorded }
+}
+
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -6434,7 +6438,7 @@ impl From<bookmole::BookStanding> for BookStandingDto {
     derive(ts_rs::TS),
     ts(export, export_to = "bindings.ts")
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct LibraryCopyRowDto {
     pub book_id: i64,
