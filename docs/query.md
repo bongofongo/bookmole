@@ -115,7 +115,7 @@ Removed items are left out unless the query names `removed`.
 | `removed` | | date | removed then; `removed:..` finds every removed item |
 | `copy` | | `file`, `print`, `app` or `none` | of which you have a copy in this form now; `none` is no copy you have now (a copy you no longer have does not count) |
 | `has` | | `cover`, `notes`, `passages` or `file` | that have one |
-| `ref` | | a reference | by permanent reference (not available yet) |
+| `ref` | | a reference | named by this permanent reference: `ref:3f…`, or `ref:bookmole://item/3f…` |
 | `passage` | `passages` | a passages query | with a passage the sub-query finds |
 | `note` | `notes` | a notes query | with a note the sub-query finds |
 
@@ -146,13 +146,13 @@ removed item that a query names `removed` to find is found by its passages too, 
 
 | Field | Aliases | Value | Finds passages |
 |---|---|---|---|
-| `item` | `book` | an items query | in an item the sub-query finds |
+| `item` | `book` | an items query, or a reference | in an item the sub-query finds, or the item this reference names |
 | `colour` | `color` | one word | marked in this colour: `colour:yellow` |
 | `origin` | | one word | marked in this app: `koreader`, `apple-books`, `kindle`, `kindle-app`, `preview`, `user` |
 | `marked` | | date | marked then |
 | `page` | | number | on this page |
 | `has` | | `note`, `annotation` or `citation` | with a note from the app that marked it, an annotation of yours, or a note citing it |
-| `ref` | | a reference | by permanent reference (not available yet) |
+| `ref` | | a reference | named by this permanent reference, bare or as `bookmole://passage/…` |
 | `cited-by` | | a notes query | cited by a note the sub-query finds |
 
 Examples:
@@ -180,14 +180,14 @@ any other, so `item:(mill)` finds no note about a removed *The Mill on the Floss
 |---|---|---|---|
 | `kind` | | one word | of this kind: `kind:question` |
 | `title` | | text | whose title contains it |
-| `item` | `book` | an items query | about an item the sub-query finds |
+| `item` | `book` | an items query, or a reference | about an item the sub-query finds, or the item this reference names |
 | `links-to` | | a notes query, or a title | that link to a note the sub-query finds, or to a note of this title (whether it exists yet or not) |
 | `links-from` | | a notes query, or a title | linked to from a note the sub-query finds, or from the note of this title |
 | `cites` | | a passages query | citing a passage the sub-query finds |
 | `created` | | date | created then |
 | `changed` | | date | last changed then |
 | `has` | | `links`, `backlinks` or `parts` | that link somewhere, are linked to, or have more than one part |
-| `ref` | | a reference | by permanent reference (not available yet) |
+| `ref` | | a reference | named by this permanent reference, bare or as `bookmole://note/…` |
 
 Examples:
 
@@ -248,10 +248,19 @@ fields of its scope, its values must have their field's shape, a `word` must be 
 `and` or `or` must hold something. Values are taken as they are and quoted when printed, so a
 value can never become an operator.
 
+## References
+
+A permanent reference names one item, passage, note or list on every device and for good. It is
+26 letters and digits, and a link carries it as `bookmole://<kind>/<reference>`.
+`bookmole ref <item|passage|note|list> <id>` (or `EnsureRef` in the API) prints one, making it
+the first time; nothing is given one until something asks. `ref:` takes the reference bare or
+as a link of the scope's own kind, and `item:` takes one naming an item. Case does not matter,
+and `i`, `l` and `o` are read as `1`, `1` and `0`. A reference this library holds nothing for
+finds nothing; it may name something not yet synced here. Like any other field, `ref:` among
+items finds a removed item only alongside `removed`.
+
 ## Not available yet
 
 These are part of the language and are read, but are refused with "… is not available yet":
 
-- `ref:` in every scope, finding something by its permanent reference;
-- `item:<ref>`, naming an item by reference rather than by a sub-query;
 - in `links-to` and `links-from`, a reference (`bookmole://…`) or a heading or block after `#`.

@@ -13,6 +13,7 @@ use super::ast::{Cmp, DateExpr, Match, Node, NodeKind, Query, Scope, Span, Term,
 use super::dates::bounds;
 use super::error::{QueryError, QueryErrorKind};
 use super::fields::{self, Shape};
+use crate::refs::{Ref, RefKind, RefText, Uri};
 use crate::storage::{fts_phrase, fts_query};
 
 /// One value bound to `?N`, numbered in the order compiled.
@@ -44,6 +45,26 @@ pub(crate) fn origin_sql(a: &str) -> String {
         "COALESCE({a}.origin, CASE WHEN {a}.source IN \
          ('koreader', 'preview', 'apple_books', 'kindle', 'kindle_app', 'user') \
          THEN {a}.source ELSE 'koreader' END)"
+    )
+}
+
+/// A bare reference, or a `bookmole://` URI of `kind` (any fragment aside).
+fn reference_of(text: &str, kind: RefKind) -> Option<Ref> {
+    match RefText::parse(text)? {
+        RefText::Bare(r) => Some(r),
+        RefText::Uri(Uri::Entity(u)) if u.kind == kind => Some(u.reference),
+        RefText::Uri(_) => None,
+    }
+}
+
+fn neither_query_nor_reference(t: &Term, text: &str) -> QueryError {
+    QueryError::at(
+        QueryErrorKind::BadValue {
+            field: t.field.clone(),
+            value: text.to_string(),
+            expected: "an items query in parentheses, or a reference".into(),
+        },
+        t.value_span,
     )
 }
 
@@ -258,6 +279,29 @@ impl Compiler {
         )
     }
 
+    /// `{a}.{column}` is the row a reference of `kind` names.
+    fn named_by(&mut self, a: &str, column: &str, kind: RefKind, reference: Ref) -> String {
+        let p = self.bind(Bind::Text(reference.to_string()));
+        format!(
+            "{a}.{column} IN {}",
+            crate::storage::refs::naming_sql(kind, &p)
+        )
+    }
+
+    /// `ref:` in `scope`: the row a reference of that scope's kind names.
+    fn by_reference(&mut self, scope: Scope, a: &str, value: &Value) -> Option<String> {
+        let kind = match scope {
+            Scope::Items => RefKind::Item,
+            Scope::Passages => RefKind::Passage,
+            Scope::Notes => RefKind::Note,
+        };
+        let Value::Text(text) = value else {
+            return None;
+        };
+        let reference = reference_of(text, kind)?;
+        Some(self.named_by(a, "id", kind, reference))
+    }
+
     fn term(&mut self, scope: Scope, a: &str, t: &Term) -> Result<String, QueryError> {
         let def = fields::canonical(scope, &t.field).ok_or_else(|| {
             QueryError::at(
@@ -283,7 +327,7 @@ impl Compiler {
             )
         };
         if def.shape == Shape::Ref {
-            return Err(Self::not_yet("Finding by reference (`ref:`)", t.value_span));
+            return self.by_reference(scope, a, &t.value).ok_or_else(wrong);
         }
         let d = self.depth;
         match (&t.value, scope, t.field.as_str()) {
@@ -299,10 +343,11 @@ impl Compiler {
                 "{a}.book_id IN ({})",
                 self.sub(Scope::Items, q, "{}.id", false)?
             )),
-            (Value::Text(_), Scope::Passages | Scope::Notes, "item") => Err(Self::not_yet(
-                "Naming an item by reference (`item:<ref>`)",
-                t.value_span,
-            )),
+            (Value::Text(text), Scope::Passages | Scope::Notes, "item") => {
+                reference_of(text, RefKind::Item)
+                    .map(|r| self.named_by(a, "book_id", RefKind::Item, r))
+                    .ok_or_else(|| neither_query_nor_reference(t, text))
+            }
             (Value::Query(q), Scope::Passages, "cited-by") => Ok(format!(
                 "{a}.id IN (SELECT c{d}.highlight_id FROM citations c{d} WHERE c{d}.note_id IN ({}))",
                 self.sub(Scope::Notes, q, "{}.id", false)?
