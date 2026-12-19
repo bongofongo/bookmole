@@ -228,10 +228,9 @@ async fn queries_over_a_large_library() {
     measure(&e, cases).await;
 }
 
-/// Indexes this measurement weighs; none is in a migration.
+/// Indexes this measurement weighs; none is in a migration (`idx_highlights_marked` is, since
+/// 0052).
 const CANDIDATE_INDEXES: &[&str] = &[
-    "CREATE INDEX idx_highlights_marked ON highlights \
-     ((COALESCE(CAST(strftime('%s', ko_datetime) AS INTEGER), created_at)), id)",
     "CREATE INDEX idx_notes_last_modified ON notes (last_modified, id)",
     "CREATE INDEX idx_notes_created ON notes (created_at, id)",
 ];
