@@ -6,14 +6,15 @@ use super::{Storage, now_unix};
 use crate::error::{EngineError, Result};
 use crate::refs::{Ref, RefKind};
 
-/// The smallest of the references naming `id`, the one every device shows.
+/// The smallest of the references made for `id` itself, the one every device shows. One it holds
+/// from a row folded into it is left out: that row may have been folded elsewhere too.
 pub(crate) async fn ref_in(
     conn: &mut SqliteConnection,
     kind: RefKind,
     id: i64,
 ) -> Result<Option<Ref>> {
     let text: Option<String> = sqlx::query_scalar(&format!(
-        "SELECT ref FROM {} WHERE {} = ? ORDER BY ref LIMIT 1",
+        "SELECT ref FROM {} r WHERE {} = ? {OWN} ORDER BY ref LIMIT 1",
         kind.table(),
         kind.owner_column()
     ))
@@ -23,17 +24,17 @@ pub(crate) async fn ref_in(
     Ok(text.as_deref().and_then(Ref::parse))
 }
 
-/// The row's sync id where sync is installed and has given it one, so that two devices making
-/// a reference for one synced row make the same one; random otherwise.
+/// Keeps the references a row holds that no fold has recorded as another row's name.
+const OWN: &str = "AND NOT EXISTS (SELECT 1 FROM folded_refs f WHERE f.ref = r.ref)";
+
+/// The row's sync id where sync has given it one, so that two devices making a reference for
+/// one synced row make the same one; random otherwise.
 async fn minted(conn: &mut SqliteConnection, kind: RefKind, id: i64) -> Result<Ref> {
-    if crate::sync::installed(&mut *conn).await? {
-        let replica = crate::sync::replica()?;
-        match replica.gid_of(&mut *conn, kind.owner_table(), id).await {
-            Ok(Some(gid)) => return Ok(Ref(gid.0)),
-            Ok(None) => {}
-            // A reference stands without the sync id; a random one is as good.
-            Err(error) => tracing::debug!(%error, "no sync id for a new reference"),
-        }
+    match crate::sync::ids::gid_of(&mut *conn, kind.owner_table(), id).await {
+        Ok(Some(gid)) => return Ok(Ref(gid.0)),
+        Ok(None) => {}
+        // A reference stands without the sync id; a random one is as good.
+        Err(error) => tracing::debug!(%error, "no sync id for a new reference"),
     }
     Ref::random()
 }
@@ -49,15 +50,17 @@ async fn exists(conn: &mut SqliteConnection, kind: RefKind, id: i64) -> Result<b
     Ok(found.is_some())
 }
 
-/// Moves the references of `goes` to `stays`, as a fold of the two rows must before `goes` is
-/// removed, or they would go with it, and records the fold for a reference made elsewhere to
-/// `goes` before that device hears of it.
+/// Moves the references of `goes` to `stays`, as a fold of the two must before `goes` is
+/// removed, and records every name `goes` has as folded into `stays`: each reference it holds
+/// and each sync id of its group. A device may have named `goes` by any of them, and a move here
+/// loses to another device's removal of `stays`.
 pub(crate) async fn move_refs(
     conn: &mut SqliteConnection,
     kind: RefKind,
     goes: i64,
     stays: i64,
 ) -> Result<()> {
+    let names = names_of(conn, kind, goes).await?;
     sqlx::query(&format!(
         "UPDATE {table} SET {owner} = ?1 WHERE {owner} = ?2",
         table = kind.table(),
@@ -67,53 +70,89 @@ pub(crate) async fn move_refs(
     .bind(goes)
     .execute(&mut *conn)
     .await?;
-    record_fold(conn, kind, goes, stays).await
-}
-
-/// Every device makes the reference of a synced row from its sync id, so a fold of one records
-/// that reference with one of the row kept ([`naming_sql`] follows it). A row without a sync id
-/// is known nowhere else, and its references have moved.
-async fn record_fold(
-    conn: &mut SqliteConnection,
-    kind: RefKind,
-    goes: i64,
-    stays: i64,
-) -> Result<()> {
-    if !crate::sync::installed(&mut *conn).await? {
+    if names.is_empty() {
         return Ok(());
     }
-    let replica = crate::sync::replica()?;
-    let Some(gid) = replica
-        .gid_of(&mut *conn, kind.owner_table(), goes)
-        .await
-        .map_err(crate::sync::kernel)?
-    else {
-        return Ok(());
-    };
-    let gone = Ref(gid.0).to_string();
-    let other: Option<String> = sqlx::query_scalar(&format!(
-        "SELECT ref FROM {} WHERE {} = ? AND ref <> ? ORDER BY ref LIMIT 1",
+    let into = into_ref(conn, kind, stays, &names).await?;
+    for name in names.iter().filter(|n| **n != into) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO folded_refs (ref, into_ref, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(name)
+        .bind(&into)
+        .bind(now_unix())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn names_of(conn: &mut SqliteConnection, kind: RefKind, id: i64) -> Result<Vec<String>> {
+    let mut names: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT ref FROM {} WHERE {} = ?",
+        kind.table(),
+        kind.owner_column()
+    ))
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Boxed: inlined, its future deepens every caller's past the compiler's limit.
+    for gid in Box::pin(crate::sync::ids::gids_of(conn, kind.owner_table(), id)).await? {
+        names.push(Ref(gid.0).to_string());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// The reference a fold into `stays` points at: its own sync id, held as its reference, so the
+/// chain ends at a row here and goes on wherever another device folds `stays` in turn. A row
+/// without one is known nowhere else, and a reference it holds will do.
+async fn into_ref(
+    conn: &mut SqliteConnection,
+    kind: RefKind,
+    stays: i64,
+    names: &[String],
+) -> Result<String> {
+    if let Some(gid) = crate::sync::ids::gid_of(&mut *conn, kind.owner_table(), stays).await? {
+        let own = Ref(gid.0).to_string();
+        sqlx::query(&format!(
+            "INSERT OR IGNORE INTO {} (ref, {}, created_at) VALUES (?, ?, ?)",
+            kind.table(),
+            kind.owner_column()
+        ))
+        .bind(&own)
+        .bind(stays)
+        .bind(now_unix())
+        .execute(&mut *conn)
+        .await?;
+        if held_by(conn, kind, &own).await? == Some(stays) {
+            return Ok(own);
+        }
+    }
+    let held: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT ref FROM {} r WHERE {} = ? {OWN} ORDER BY ref",
         kind.table(),
         kind.owner_column()
     ))
     .bind(stays)
-    .bind(&gone)
+    .fetch_all(&mut *conn)
+    .await?;
+    match held.into_iter().find(|r| !names.contains(r)) {
+        Some(r) => Ok(r),
+        None => Ok(made_in(conn, kind, stays).await?.to_string()),
+    }
+}
+
+async fn held_by(conn: &mut SqliteConnection, kind: RefKind, r: &str) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT {} FROM {} WHERE ref = ?",
+        kind.owner_column(),
+        kind.table()
+    ))
+    .bind(r)
     .fetch_optional(&mut *conn)
-    .await?;
-    let into = match other {
-        Some(r) => r,
-        None => made_in(conn, kind, stays).await?.to_string(),
-    };
-    sqlx::query(
-        "INSERT INTO folded_refs (ref, into_ref, created_at) VALUES (?, ?, ?)
-         ON CONFLICT(ref) DO UPDATE SET into_ref = excluded.into_ref",
-    )
-    .bind(&gone)
-    .bind(&into)
-    .bind(now_unix())
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await?)
 }
 
 /// Stores a new reference for `id`; a sync id a folded row's reference holds is not this one's.
@@ -143,21 +182,24 @@ async fn made_in(conn: &mut SqliteConnection, kind: RefKind, id: i64) -> Result<
 }
 
 /// The row of `kind` that the reference bound at `param` names, as a subquery: the owner of the
-/// first reference along it and the references it was folded into that a row holds.
+/// nearest reference a row holds along the folds from it, the smallest of equally near ones, so
+/// every device holding the same folds and rows names the same row.
 pub(crate) fn naming_sql(kind: RefKind, param: &str) -> String {
     format!(
-        "(WITH RECURSIVE chain(ref, n) AS (
-              SELECT {param}, 0
-              UNION SELECT f.into_ref, c.n + 1 FROM folded_refs f JOIN chain c ON f.ref = c.ref
-               WHERE c.n < {MAX_FOLDS})
-          SELECT r.{owner} FROM chain c JOIN {table} r ON r.ref = c.ref ORDER BY c.n LIMIT 1)",
+        "(WITH RECURSIVE chain(ref, n) AS ({chain})
+          SELECT r.{owner} FROM chain c JOIN {table} r ON r.ref = c.ref
+           ORDER BY c.n, c.ref LIMIT 1)",
+        chain = CHAIN.replace("?1", param),
         owner = kind.owner_column(),
         table = kind.table(),
     )
 }
 
-/// Folds followed from one reference; past it, a chain is a cycle.
-const MAX_FOLDS: i64 = 64;
+/// The references reached from the one bound at `?1` along the folds, each with how many folds
+/// away it is; past 64, a chain is a cycle.
+const CHAIN: &str = "SELECT ?1, 0
+     UNION SELECT f.into_ref, c.n + 1 FROM folded_refs f JOIN chain c ON f.ref = c.ref
+      WHERE c.n < 64";
 
 impl Storage {
     /// The reference shown for a row, or `None` when nothing has asked for one yet.

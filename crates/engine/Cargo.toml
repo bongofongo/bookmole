@@ -97,7 +97,10 @@ tempfile = "3"
 # `libsqlite3-sys` 0.30.1 that sqlx does, so the workspace patch below vendors
 # one SQLite for both. Pinned by commit: the kernel is not on crates.io.
 # Moving this pin: check `src/storage/zotero.rs` again. It reads `gid` and `local` of the kernel's
-# `fongo_ids` as a minted row's id in sync and its local id.
+# `fongo_ids` as a minted row's id in sync and its local id. And `src/sync/ids.rs`: it reads `gone`
+# of `fongo_dirty` to tell a row that took a removed row's local id, and `fongo_alias` and
+# `fongo_shadow` (by its `fongo_shadow_value` and `fongo_shadow_entity` indexes) to list the ids
+# of one row's group.
 fongo-sync-sqlite = { git = "https://github.com/bongofongo/fongo-sync", rev = "bd41f690b4fe5f3c68fa6b806e3200d076695866" }
 # The kernel's client: creating and joining a library, and a sync round with the server over a
 # transport the engine supplies. Same repository and commit as the adapter above; MIT OR

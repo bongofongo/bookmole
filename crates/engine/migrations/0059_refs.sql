@@ -14,7 +14,9 @@
 --   another takes its references with it; a deleted row's go with it.
 -- * `created_at`: unix seconds when the reference was made.
 --
--- No row exists until something asks: nothing is back-filled.
+-- No row exists until something asks for a reference, or until a row is folded
+-- into another in a library that syncs: the row kept then holds a reference
+-- that equals its sync id, for the fold to point at. Nothing is back-filled.
 -- ---------------------------------------------------------------------------
 CREATE TABLE item_refs (
     ref        TEXT NOT NULL PRIMARY KEY,
@@ -46,17 +48,20 @@ CREATE INDEX idx_list_refs_list ON list_refs(list_id);
 
 -- ---------------------------------------------------------------------------
 -- A reference to a row folded away: synced, and owned by nothing, so it
--- outlives the row and reaches every device in any order.
+-- outlives the row and reaches every device in any order. Rows are only ever
+-- added: two devices folding one row into different rows leave both.
 --
--- * `ref`: the sync id of the row folded away, in the form of a reference: the
---   reference any device makes for that row.
--- * `into_ref`: a reference of the row it was folded into. A reference no
---   `*_refs` row holds names what its `into_ref` names, and so on along the
---   chain.
+-- * `ref`: a name of the row folded away, in the form of a reference: one it
+--   held, or a sync id of its group, which is what any device makes for it.
+-- * `into_ref`: the sync id of the row it was folded into, held as that row's
+--   reference, or one of its references where it has no sync id. A reference
+--   no `*_refs` row holds names what its `into_ref`s name, the nearest along
+--   the folds first and the smallest held reference among equally near ones.
 -- * `created_at`: unix seconds of the fold.
 -- ---------------------------------------------------------------------------
 CREATE TABLE folded_refs (
-    ref        TEXT NOT NULL PRIMARY KEY,
+    ref        TEXT NOT NULL,
     into_ref   TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (ref, into_ref)
+) WITHOUT ROWID;
