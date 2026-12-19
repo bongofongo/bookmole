@@ -520,6 +520,7 @@ async fn every_documented_field_finds_what_it_says() {
     let covered = check(&lib, cases).await;
     for scope in Scope::ALL {
         for f in field_names(scope) {
+            // Covered by `a_reference_finds_what_it_names`: a reference is made at run time.
             if f == "ref" {
                 continue;
             }
@@ -535,11 +536,6 @@ async fn every_documented_field_finds_what_it_says() {
 async fn what_is_not_available_yet_says_so() {
     let lib = library().await;
     for (scope, text) in [
-        (Scope::Items, "ref:abcdefghjkmnpqrstvwxyz012"),
-        (Scope::Passages, "ref:abcdefghjkmnpqrstvwxyz012"),
-        (Scope::Notes, "ref:abcdefghjkmnpqrstvwxyz012"),
-        (Scope::Passages, "item:abcdefghjkmnpqrstvwxyz012"),
-        (Scope::Notes, "item:abcdefghjkmnpqrstvwxyz012"),
         (Scope::Notes, r#"links-to:"Nowhere#Heading""#),
         (
             Scope::Notes,
@@ -550,6 +546,103 @@ async fn what_is_not_available_yet_says_so() {
             matches!(
                 lib.refused(scope, text).await,
                 QueryErrorKind::NotYetAvailable { .. }
+            ),
+            "{text}"
+        );
+    }
+}
+
+/// `ref:` finds what a reference names in every scope, bare or as a URI of that scope's kind,
+/// and `item:<ref>` names an item by reference; a reference naming nothing finds nothing.
+#[tokio::test]
+async fn a_reference_finds_what_it_names() {
+    use crate::refs::{EntityUri, Ref, RefKind};
+    let lib = library().await;
+    let s = lib.e.storage();
+    let item = s.ensure_ref(RefKind::Item, 1).await.unwrap();
+    let passage = s.ensure_ref(RefKind::Passage, 2).await.unwrap();
+    let note = s.ensure_ref(RefKind::Note, lib.n[0]).await.unwrap();
+    let uri = |k, r| EntityUri::new(k, r).to_string();
+    let nowhere = Ref([0; 16]).to_string();
+
+    assert_eq!(lib.found(Scope::Items, &format!("ref:{item}")).await, [1]);
+    assert_eq!(
+        lib.found(Scope::Items, &format!("ref:{}", uri(RefKind::Item, item)))
+            .await,
+        [1]
+    );
+    assert_eq!(
+        lib.found(Scope::Passages, &format!("ref:{passage}")).await,
+        [2]
+    );
+    assert_eq!(
+        lib.found(Scope::Notes, &format!("ref:{}", uri(RefKind::Note, note)))
+            .await,
+        [lib.n[0]]
+    );
+    assert!(
+        lib.found(Scope::Items, &format!("ref:{nowhere}"))
+            .await
+            .is_empty()
+    );
+    // A reference to a passage is not one to an item.
+    assert!(
+        lib.found(Scope::Items, &format!("ref:{passage}"))
+            .await
+            .is_empty()
+    );
+
+    assert_eq!(
+        lib.found(Scope::Passages, &format!("item:{item}")).await,
+        [1, 2, 6]
+    );
+    assert_eq!(
+        lib.found(
+            Scope::Passages,
+            &format!("item:{} colour:yellow", uri(RefKind::Item, item))
+        )
+        .await,
+        [1]
+    );
+    // Notes about Middlemarch: "On egoism".
+    assert_eq!(
+        lib.found(Scope::Notes, &format!("item:{item}")).await,
+        [lib.n[0]]
+    );
+
+    // References to rows folded away, two folds deep, find the row kept.
+    let (gone, gone_before) = (Ref([1; 16]).to_string(), Ref([2; 16]).to_string());
+    sqlx::query(
+        "INSERT INTO folded_refs (ref, into_ref, created_at) VALUES (?1, ?2, 0), (?3, ?1, 0)",
+    )
+    .bind(&gone)
+    .bind(item.to_string())
+    .bind(&gone_before)
+    .execute(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        lib.found(Scope::Items, &format!("ref:{gone_before}")).await,
+        [1]
+    );
+    assert_eq!(
+        lib.found(Scope::Passages, &format!("item:{gone}")).await,
+        [1, 2, 6]
+    );
+
+    for (scope, text) in [
+        (Scope::Items, "ref:middlemarch".to_string()),
+        (
+            Scope::Items,
+            format!("ref:{}", uri(RefKind::Passage, passage)),
+        ),
+        (Scope::Passages, "item:middlemarch".to_string()),
+        (Scope::Notes, format!("item:{}", uri(RefKind::Note, note))),
+    ] {
+        assert!(
+            matches!(
+                lib.refused(scope, &text).await,
+                QueryErrorKind::BadValue { .. }
             ),
             "{text}"
         );
@@ -1000,26 +1093,23 @@ async fn checking_text_finds_what_running_it_would_refuse() {
         "the range given for `created` ends before it starts"
     );
 
-    let e = refused(Scope::Items, "grief ref:abcdefghjkmnpqrstvwxyz012");
-    assert!(matches!(e.kind, QueryErrorKind::NotYetAvailable { .. }));
-    assert_eq!(e.span, Some(super::Span::new(10, 35)));
+    let e = refused(Scope::Items, "grief ref:middlemarch");
+    assert!(matches!(e.kind, QueryErrorKind::BadValue { .. }));
+    assert_eq!(e.span, Some(super::Span::new(10, 21)));
     assert_eq!(
         e.to_string(),
-        "Finding by reference (`ref:`) is not available yet"
+        "`ref:middlemarch` does not work: ref takes a reference"
     );
-    for (scope, text) in [
-        (Scope::Passages, "item:middlemarch"),
-        (Scope::Notes, r#"links-to:"Nowhere#Heading""#),
-        (Scope::Items, "note:(item:middlemarch)"),
-    ] {
-        assert!(
-            matches!(
-                refused(scope, text).kind,
-                QueryErrorKind::NotYetAvailable { .. }
-            ),
-            "{text}"
-        );
-    }
+    let e = refused(Scope::Passages, "item:middlemarch");
+    assert_eq!(
+        e.to_string(),
+        "`item:middlemarch` does not work: item takes an items query in parentheses, or a \
+         reference"
+    );
+    assert!(matches!(
+        refused(Scope::Notes, r#"links-to:"Nowhere#Heading""#).kind,
+        QueryErrorKind::NotYetAvailable { .. }
+    ));
 
     let e = refused(Scope::Items, "added:9999");
     assert!(matches!(e.kind, QueryErrorKind::BadValue { .. }));

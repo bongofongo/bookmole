@@ -6615,7 +6615,14 @@ async fn parse_query_runs_every_check_a_run_would() {
             },
             (5, 15),
         ),
-        ("ref:abc", QueryErrorKindDto::NotYetAvailable, (4, 7)),
+        (
+            "ref:abc",
+            QueryErrorKindDto::BadValue {
+                field: "ref".into(),
+                value: "abc".into(),
+            },
+            (4, 7),
+        ),
         (
             "added:9999",
             QueryErrorKindDto::BadValue {
