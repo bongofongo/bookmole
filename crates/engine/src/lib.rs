@@ -2,6 +2,7 @@
 //! Does no terminal I/O; frontends drive it through [`Engine`].
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+pub mod anchor;
 pub mod apple_books;
 mod based;
 pub mod book;
