@@ -14,6 +14,7 @@ pub mod note;
 pub mod query;
 pub mod rating;
 pub mod reflect;
+pub mod refs;
 pub mod search;
 pub mod sort_keys;
 pub mod sync;

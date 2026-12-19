@@ -1779,6 +1779,37 @@ pub enum Request {
         scope: QueryScopeDto,
         text: String,
     },
+    /// The `bookmole://<kind>/<ref>` URI shown for an item, passage, note or list, or `null`
+    /// when nothing has asked for one; never makes one. No such row is `NotFound`. Answered with
+    /// `MaybeText`.
+    RefOf {
+        kind: RefKindDto,
+        id: i64,
+    },
+    /// The URI shown for a row, made now if it has none; the only request that makes one. It
+    /// names the row on every device and for good. No such row is `NotFound`. Answered with
+    /// `Text`.
+    EnsureRef {
+        kind: RefKindDto,
+        id: i64,
+    },
+    /// What a bare reference or a `bookmole://` URI names here. Text that is neither is
+    /// `InvalidInput`; one naming nothing here (yet) resolves with `exists` false. Answered with
+    /// `ResolvedRef`.
+    ResolveRef {
+        text: String,
+    },
+    /// One passage whole: its item, where it sits, and its reference if it has one. No such
+    /// passage is `NotFound`. Answered with `Passage`.
+    Passage {
+        id: i64,
+    },
+    /// The passage a bare reference or `bookmole://passage/` URI names. Text that is neither, or
+    /// names another kind, is `InvalidInput`; one naming no passage here is `NotFound`. Answered
+    /// with `Passage`.
+    PassageByRef {
+        text: String,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1993,6 +2024,9 @@ pub enum Response {
     Quotes(QuotesDto),
     QueryPage(QueryPageDto),
     ParsedQuery(ParsedQueryDto),
+    MaybeText(Option<String>),
+    ResolvedRef(ResolvedRefDto),
+    Passage(PassageDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

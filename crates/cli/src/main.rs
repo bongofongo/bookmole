@@ -309,6 +309,26 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print a permanent bookmole:// link to an item, passage, note or list, making it the
+    /// first time; it names the same thing on every device and for good
+    Ref {
+        /// What it names
+        #[arg(value_enum)]
+        kind: commands::refs::Kind,
+        /// Its id; an item may also be an ISBN or a title fragment
+        id: String,
+        /// Print the kind, id, reference and link as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one passage: by id, reference, or bookmole://passage/ link
+    Passage {
+        /// The passage's id, reference, or link
+        passage: String,
+        /// Print the passage as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
     /// List notes, or full-text search them
     Notes {
         /// Restrict to a book (id, ISBN, or title fragment)
@@ -941,6 +961,10 @@ async fn run() -> Result<()> {
                 },
             )
             .await?
+        }
+        Cmd::Ref { kind, id, json } => commands::refs::make(&engine, kind, &id, json).await?,
+        Cmd::Passage { passage, json } => {
+            commands::refs::show_passage(&engine, &passage, json).await?
         }
         Cmd::Notes { book, search } => {
             commands::note::list_or_search(&engine, book.as_deref(), search.as_deref(), cli.quiet)

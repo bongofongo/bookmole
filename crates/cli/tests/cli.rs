@@ -216,10 +216,12 @@ fn the_subcommand_set_is_what_we_decided() {
         "note",
         "notes",
         "part",
+        "passage",
         "progress",
         "query",
         "quotes",
         "rating",
+        "ref",
         "reflect",
         "removed",
         "repl",
@@ -809,6 +811,34 @@ fn an_imported_highlight_is_findable_from_the_command_line() {
         .has("no notes match");
     cli.run(&["find", "passage", "--highlights"])
         .has(">>passage<<");
+}
+
+#[test]
+fn a_reference_made_from_the_command_line_opens_its_passage() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    let made = cli.run(&["ref", "passage", "1", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&made.stdout).expect("json");
+    let uri = json["uri"].as_str().unwrap().to_string();
+    assert!(uri.starts_with("bookmole://passage/"), "{uri}");
+    cli.run(&["ref", "passage", "1"]).has(&uri);
+
+    let shown = cli.run(&["passage", &uri, "--json"]);
+    let passage: serde_json::Value = serde_json::from_str(&shown.stdout).expect("json");
+    assert_eq!(passage["id"], 1);
+    assert_eq!(passage["ref"].as_str(), Some(uri.as_str()));
+    cli.run(&["passage", json["ref"].as_str().unwrap()])
+        .has("#1 ");
+
+    let wrong = cli.try_run(&["passage", "middlemarch"]);
+    assert!(!wrong.ok);
+    wrong.has("is not a passage id, reference or bookmole://passage/ link");
+    let missing = cli.try_run(&["passage", "9999"]);
+    assert!(!missing.ok);
+    missing.has("no passage here is `9999`");
 }
 
 #[test]

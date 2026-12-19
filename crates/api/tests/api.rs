@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use bookmole::{Engine, EngineConfig};
 use bookmole_api::{
-    Api, ApiError, ApiErrorDetail, BibliographyFormatDto, BookDto, BookFilterDto, BookQueryDto,
-    CopyFormDto, DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, GraphEdgeKindDto,
-    GraphScopeDto, LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto, NewNoteDto,
-    NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto, QueryNodeDto,
-    QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto, ReadingStateDto,
-    Request, Response, SearchHitDto, SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
+    AnchorDto, Api, ApiError, ApiErrorDetail, BibliographyFormatDto, BookDto, BookFilterDto,
+    BookQueryDto, CopyFormDto, DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, FragmentDto,
+    GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto,
+    NewNoteDto, NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto,
+    QueryNodeDto, QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto,
+    ReadingStateDto, RefKindDto, Request, ResolvedRefDto, Response, SearchHitDto, SearchSourceDto,
+    ShapeSourceDto, StatusFilterDto, TenureDto,
 };
 
 /// The `TempDir` is returned so the vault outlives the test body.
@@ -6276,6 +6277,152 @@ async fn a_book_is_found_by_its_citation_key() {
         None,
         "a book that is not there has no key"
     );
+}
+
+/// A passage read whole, by id and by reference; a reference made only when asked, then the
+/// same every time, resolving to what it names.
+#[tokio::test]
+async fn a_passage_is_read_whole_and_named_by_its_reference() {
+    let (api, tmp) = api().await;
+    use bookmole::preview::{SyntheticPage, synthetic_annotated_pdf_with};
+    let bytes = synthetic_annotated_pdf_with(
+        &[SyntheticPage {
+            lines: vec![(
+                72.0,
+                700.0,
+                1,
+                "Dorothea found the town provincial and kind".to_string(),
+            )],
+            annots: vec![
+                "/Subtype /Highlight /Rect [72 697 144 712] \
+                 /QuadPoints [72 712 144 712 72 697 144 697] /NM (nm-1)"
+                    .to_string(),
+            ],
+        }],
+        &[("Title", "Middlemarch")],
+        None,
+    );
+    let path = tmp.path().join("marked.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let book = api.import_file(&path, true).await.unwrap().book_id.unwrap();
+    let id = api.list_highlights(book).await.unwrap()[0].id;
+
+    let read = |r: Response| match r {
+        Response::Passage(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let passage = read(ok(api.dispatch(Request::Passage { id }).await));
+    assert_eq!(passage.reference, None, "reading never makes one");
+    assert_eq!(passage.book.as_ref().map(|b| b.id), Some(book));
+    match passage.anchor {
+        Some(AnchorDto::Pdf {
+            page,
+            ref frame,
+            ref rects,
+            ..
+        }) => {
+            assert_eq!((page, frame.as_str(), rects.len()), (1, "pdf", 1));
+            assert_eq!(rects[0], [72.0, 697.0, 144.0, 712.0]);
+        }
+        ref other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        passage.mark,
+        Some(bookmole_api::HighlightMarkDto::Highlight)
+    );
+    let json = serde_json::to_value(&passage).unwrap();
+    assert_eq!(json["anchor"]["form"], "pdf");
+    assert!(json.get("ref").is_some());
+
+    let kind = RefKindDto::Passage;
+    assert_eq!(
+        ok(api.dispatch(Request::RefOf { kind, id }).await),
+        Response::MaybeText(None)
+    );
+    let Response::Text(uri) = ok(api.dispatch(Request::EnsureRef { kind, id }).await) else {
+        panic!()
+    };
+    assert!(uri.starts_with("bookmole://passage/"), "{uri}");
+    assert_eq!(
+        ok(api.dispatch(Request::EnsureRef { kind, id }).await),
+        Response::Text(uri.clone())
+    );
+    assert_eq!(
+        ok(api.dispatch(Request::RefOf { kind, id }).await),
+        Response::MaybeText(Some(uri.clone()))
+    );
+    let bare = uri.rsplit('/').next().unwrap().to_ascii_uppercase();
+    for text in [uri.clone(), bare.clone()] {
+        let found = read(ok(api.dispatch(Request::PassageByRef { text }).await));
+        assert_eq!(
+            (found.id, found.reference.as_deref()),
+            (id, Some(uri.as_str()))
+        );
+    }
+    let resolved = ok(api
+        .dispatch(Request::ResolveRef {
+            text: format!("{uri}#^why"),
+        })
+        .await);
+    assert_eq!(
+        resolved,
+        Response::ResolvedRef(ResolvedRefDto {
+            kind: Some("passage".into()),
+            id: Some(id),
+            fragment: Some(FragmentDto::Block("why".into())),
+            exists: true,
+        })
+    );
+    let elsewhere = ok(api
+        .dispatch(Request::ResolveRef {
+            text: "bookmole://shelf/anything".into(),
+        })
+        .await);
+    assert_eq!(
+        elsewhere,
+        Response::ResolvedRef(ResolvedRefDto {
+            kind: Some("shelf".into()),
+            id: None,
+            fragment: None,
+            exists: false,
+        })
+    );
+}
+
+/// What a passage request cannot find or cannot read, it says which.
+#[tokio::test]
+async fn a_passage_request_names_what_is_wrong() {
+    let (api, _tmp) = api().await;
+    for (request, code) in [
+        (Request::Passage { id: 9999 }, ErrorCode::NotFound),
+        (
+            Request::EnsureRef {
+                kind: RefKindDto::Note,
+                id: 9999,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Request::PassageByRef {
+                text: "not a reference".into(),
+            },
+            ErrorCode::InvalidInput,
+        ),
+        (
+            Request::PassageByRef {
+                text: "bookmole://item/00000000000000000000000000".into(),
+            },
+            ErrorCode::InvalidInput,
+        ),
+        (
+            Request::PassageByRef {
+                text: "00000000000000000000000000".into(),
+            },
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(api.dispatch(request).await.unwrap_err().code, code);
+    }
 }
 
 fn query_request(scope: QueryScopeDto, text: &str, limit: i64) -> Request {
