@@ -2070,6 +2070,7 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
 
 const OPEN_VOCABULARIES: i64 = 58;
 const REFS: i64 = 59;
+const MARKED_INDEX: i64 = 60;
 
 /// A library of `books` items as the schema stood before `0058`: per item a copy with a place, a
 /// reading, ten highlights (in its copy and reading), a note anchored on the first, citing it,
@@ -2424,7 +2425,7 @@ async fn file_migrated_below(
 }
 
 /// The migrations of this update, in order.
-const UPDATE: [i64; 2] = [OPEN_VOCABULARIES, REFS];
+const UPDATE: [i64; 3] = [OPEN_VOCABULARIES, REFS, MARKED_INDEX];
 
 /// The upgrade over a large library, timed: what a reader waits for when the update opens it.
 #[tokio::test]
@@ -2454,4 +2455,66 @@ async fn the_upgrade_takes_a_large_library_whole() {
         .unwrap();
     assert_eq!(highlights, 100_000);
     sound(&mut conn).await;
+}
+
+/// `0060` indexes every stamp a library holds, `now` from an earlier build among them: the index
+/// is built, used, and orders a stamp that is no date by when its row was stored.
+#[tokio::test]
+async fn the_marked_index_is_built_over_stamps_that_are_no_date() {
+    let mut conn = migrated_below(MARKED_INDEX).await;
+    sqlx::query(
+        "INSERT INTO books (id, title, created_at, last_modified) VALUES (1, 'Middlemarch', 0, 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (id, stamp, stored) in [
+        (1, Some("2024-03-01 10:00:00"), 1_500_000_000),
+        (2, Some("now"), 1_400_000_004),
+        (3, Some("NOW"), 1_400_000_003),
+        (4, Some(""), 1_400_000_002),
+        (5, Some("garbage"), 1_400_000_001),
+        (6, None, 1_400_000_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO highlights (id, book_id, text, source, ko_datetime, identity_hash,
+                                     created_at)
+             VALUES (?1, 1, 'passage ' || ?1, 'koreader', ?2, 'h' || ?1, ?3)",
+        )
+        .bind(id)
+        .bind(stamp)
+        .bind(stored)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    apply(&mut conn, MARKED_INDEX).await;
+    let marked = "COALESCE(CASE WHEN ko_datetime GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                  THEN CAST(strftime('%s', ko_datetime) AS INTEGER) END, created_at)";
+    let order = format!("SELECT id FROM highlights ORDER BY {marked} DESC, id DESC");
+    let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {order}"))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get::<String, _>("detail").unwrap())
+        .collect();
+    assert!(
+        plan.iter().any(|l| l.contains("idx_highlights_marked"))
+            && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+        "{plan:#?}"
+    );
+    let ids: Vec<i64> = sqlx::query_scalar(&order)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, source, ko_datetime, identity_hash,
+                                         created_at)
+                 VALUES (1, 'later', 'koreader', 'now', 'h7', 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("a stamp that is no date is still written once the index is there");
 }

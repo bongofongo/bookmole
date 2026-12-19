@@ -29,9 +29,13 @@ pub(crate) fn year_sql(a: &str) -> String {
 }
 
 /// When a passage was marked: the source's own stamp, else when it was stored. The same
-/// expression the reading history dates passages by.
+/// expression the reading history dates passages by. Only a date-shaped stamp reaches `strftime`:
+/// it reads `'now'` as the present, which an index refuses and which would date a passage today.
 pub(crate) fn marked_sql(a: &str) -> String {
-    format!("COALESCE(CAST(strftime('%s', {a}.ko_datetime) AS INTEGER), {a}.created_at)")
+    format!(
+        "COALESCE(CASE WHEN {a}.ko_datetime GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' \
+         THEN CAST(strftime('%s', {a}.ko_datetime) AS INTEGER) END, {a}.created_at)"
+    )
 }
 
 /// A passage's origin as stored, or as `row_to_highlight` reads the legacy `source` word.

@@ -20,6 +20,8 @@ mod run;
 #[cfg(test)]
 mod db_tests;
 #[cfg(test)]
+mod marked_index_tests;
+#[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,6 @@
-//! Words a newer build writes into synced columns arrive by sync: the row is stored, listed and
-//! kept, never held back by a check of this build's.
+//! Words a newer build writes into synced columns arrive by sync, and so does a stamp an earlier
+//! build kept as it read it: the row is stored, listed and kept, never held back by a check or an
+//! index of this build's.
 
 use super::engine_tests::{Device, add_book, converge, create, device, join};
 use super::test_server::TestServer;
@@ -58,4 +59,37 @@ async fn a_newer_builds_highlight_and_copy_arrive_and_are_kept() {
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].form, Some(CopyForm::Unknown("audio".into())));
     assert_eq!(copies[0].tenure, Tenure::Unknown("library_loan".into()));
+}
+
+#[tokio::test]
+async fn an_earlier_builds_stamp_that_is_no_date_arrives_and_is_kept() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let book = add_book(&a, "Middlemarch").await;
+    // A stands in for a build before the index, which stored the stamp as it read it.
+    sqlx::query("DROP INDEX idx_highlights_marked")
+        .execute(a.engine.storage().pool())
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO highlights (book_id, text, page, source, ko_datetime, identity_hash,
+                                 created_at, origin)
+         VALUES ({book}, 'Who can quit young lives after being long in company with them?',
+                 838, 'koreader', 'now', 'earlier-1', 1, 'koreader')"
+    ))
+    .execute(a.engine.storage().pool())
+    .await
+    .unwrap();
+    converge(&[&a, &b], &server).await;
+
+    let there: i64 = sqlx::query_scalar("SELECT id FROM books WHERE title = 'Middlemarch'")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(b.engine.list_highlights(there).await.unwrap().len(), 1);
+    let stamp: Option<String> = sqlx::query_scalar("SELECT ko_datetime FROM highlights")
+        .fetch_one(b.engine.storage().pool())
+        .await
+        .unwrap();
+    assert_eq!(stamp.as_deref(), Some("now"));
 }
