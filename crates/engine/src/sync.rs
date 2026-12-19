@@ -336,7 +336,7 @@ pub(crate) fn registry() -> Result<Registry> {
             .field("ref")
             .owner("list_id", "book_lists")
             .field("created_at"),
-        Collection::natural("folded_refs", "folded_refs", &["ref"])
+        Collection::natural("folded_refs", "folded_refs", &["ref", "into_ref"])
             .field("ref")
             .field("into_ref")
             .field("created_at"),
@@ -1215,6 +1215,7 @@ mod files;
 mod hosted;
 pub(crate) mod http;
 pub(crate) mod identity;
+pub(crate) mod ids;
 pub(crate) mod keychain;
 mod moving;
 mod notices;
