@@ -2839,6 +2839,11 @@ impl Api {
                 .await?,
             ),
             R::ParseQuery { scope, text } => Response::ParsedQuery(self.parse_query(scope, &text)),
+            R::RefOf { kind, id } => Response::MaybeText(self.ref_of(kind, id).await?),
+            R::EnsureRef { kind, id } => Response::Text(self.ensure_ref(kind, id).await?),
+            R::ResolveRef { text } => Response::ResolvedRef(self.resolve_ref(&text).await?),
+            R::Passage { id } => Response::Passage(self.passage(id).await?),
+            R::PassageByRef { text } => Response::Passage(self.passage_by_ref(&text).await?),
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
@@ -2847,6 +2852,33 @@ impl Api {
 impl Api {
     pub(crate) async fn query(&self, args: QueryArgs) -> ApiResult<QueryPageDto> {
         Ok(self.engine.query(&args.into()).await?.into())
+    }
+
+    pub async fn ref_of(&self, kind: RefKindDto, id: i64) -> ApiResult<Option<String>> {
+        let kind = kind.into();
+        Ok(self
+            .engine
+            .ref_of(kind, id)
+            .await?
+            .map(|r| bookmole::refs::EntityUri::new(kind, r).to_string()))
+    }
+
+    pub async fn ensure_ref(&self, kind: RefKindDto, id: i64) -> ApiResult<String> {
+        let kind = kind.into();
+        let r = self.engine.ensure_ref(kind, id).await?;
+        Ok(bookmole::refs::EntityUri::new(kind, r).to_string())
+    }
+
+    pub async fn resolve_ref(&self, text: &str) -> ApiResult<ResolvedRefDto> {
+        Ok(self.engine.resolve_ref(text).await?.into())
+    }
+
+    pub async fn passage(&self, id: i64) -> ApiResult<PassageDto> {
+        Ok(self.engine.passage(id).await?.into())
+    }
+
+    pub async fn passage_by_ref(&self, text: &str) -> ApiResult<PassageDto> {
+        Ok(self.engine.passage_by_ref(text).await?.into())
     }
 
     pub fn parse_query(&self, scope: QueryScopeDto, text: &str) -> ParsedQueryDto {
@@ -3821,7 +3853,12 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::OpenLiteratureNote { .. }
         | R::LiteratureNoteFor { .. }
         | R::Query { .. }
-        | R::ParseQuery { .. } => 8,
+        | R::ParseQuery { .. }
+        | R::RefOf { .. }
+        | R::EnsureRef { .. }
+        | R::ResolveRef { .. }
+        | R::Passage { .. }
+        | R::PassageByRef { .. } => 8,
     }
 }
 

@@ -10451,3 +10451,274 @@ impl From<bookmole::HighlightPosition> for HighlightPositionDto {
         }
     }
 }
+
+/// What a permanent reference names.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefKindDto {
+    Item,
+    Passage,
+    Note,
+    List,
+}
+
+impl From<RefKindDto> for bookmole::refs::RefKind {
+    fn from(k: RefKindDto) -> Self {
+        match k {
+            RefKindDto::Item => bookmole::refs::RefKind::Item,
+            RefKindDto::Passage => bookmole::refs::RefKind::Passage,
+            RefKindDto::Note => bookmole::refs::RefKind::Note,
+            RefKindDto::List => bookmole::refs::RefKind::List,
+        }
+    }
+}
+
+/// A place inside a note, from a URI's `#...`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum FragmentDto {
+    /// `#Heading`: the heading's text, decoded.
+    Heading(String),
+    /// `#^block-id`: the block id, without the caret.
+    Block(String),
+}
+
+impl From<bookmole::refs::Fragment> for FragmentDto {
+    fn from(f: bookmole::refs::Fragment) -> Self {
+        match f {
+            bookmole::refs::Fragment::Heading(h) => FragmentDto::Heading(h),
+            bookmole::refs::Fragment::Block(b) => FragmentDto::Block(b),
+        }
+    }
+}
+
+/// What a reference or `bookmole://` URI names in this library.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRefDto {
+    /// `item`, `passage`, `note`, `list`, or a kind a newer build names. `null` for a bare
+    /// reference this library holds nothing for.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The row it names here; `null` when there is none (yet: it may not have synced).
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub fragment: Option<FragmentDto>,
+    pub exists: bool,
+}
+
+impl From<bookmole::refs::ResolvedRef> for ResolvedRefDto {
+    fn from(r: bookmole::refs::ResolvedRef) -> Self {
+        let exists = r.exists();
+        let bookmole::refs::ResolvedRef { kind, id, fragment } = r;
+        ResolvedRefDto {
+            kind: kind.map(|k| k.as_str().to_owned()),
+            id,
+            fragment: fragment.map(Into::into),
+            exists,
+        }
+    }
+}
+
+/// Where a passage sits in its file, by the unit of its position; see `docs/anchors.md`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum AnchorDto {
+    /// KOReader's xpointers of the first and last character.
+    KoreaderXpointer {
+        start: String,
+        #[serde(default)]
+        end: Option<String>,
+    },
+    /// KOReader's first and last point in a document it pages (PDF, DjVu): the page from 1, and
+    /// the point in the page's own units from the top left of the page as drawn. `turn` is as
+    /// KOReader wrote it, where it wrote one other than 0; see `docs/anchors.md`.
+    KoreaderPage {
+        start: PagePointDto,
+        #[serde(default)]
+        end: Option<PagePointDto>,
+    },
+    EpubCfi {
+        cfi: String,
+    },
+    KindleLocation {
+        start: i64,
+        #[serde(default)]
+        end: Option<i64>,
+    },
+    /// Rectangles on a PDF page, each `[x0, y0, x1, y1]`. In `frame` `pdf` they are points in
+    /// the file's own space, `y` upward; in `page`, fractions of the page as shown (after its
+    /// crop and rotation) from its top-left corner.
+    Pdf {
+        page: i64,
+        frame: String,
+        rects: Vec<[f64; 4]>,
+    },
+    /// A position this build cannot read: its unit, if any, and the columns as stored.
+    Unknown {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        pos0: Option<String>,
+        #[serde(default)]
+        pos1: Option<String>,
+    },
+}
+
+/// A point on a page KOReader pages.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PagePointDto {
+    pub page: i64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub turn: Option<i64>,
+}
+
+impl From<bookmole::anchor::PagePoint> for PagePointDto {
+    fn from(p: bookmole::anchor::PagePoint) -> Self {
+        PagePointDto {
+            page: i64::from(p.page),
+            x: p.x,
+            y: p.y,
+            turn: p.turn,
+        }
+    }
+}
+
+impl From<bookmole::anchor::Anchor> for AnchorDto {
+    fn from(a: bookmole::anchor::Anchor) -> Self {
+        use bookmole::anchor::Anchor as A;
+        match a {
+            A::KoreaderXpointer { start, end } => AnchorDto::KoreaderXpointer { start, end },
+            A::EpubCfi { cfi } => AnchorDto::EpubCfi { cfi },
+            A::KindleLocation { start, end } => AnchorDto::KindleLocation {
+                start: i64::try_from(start).unwrap_or(i64::MAX),
+                end: end.map(|e| i64::try_from(e).unwrap_or(i64::MAX)),
+            },
+            A::KoreaderPage { start, end } => AnchorDto::KoreaderPage {
+                start: start.into(),
+                end: end.map(Into::into),
+            },
+            A::Pdf { page, frame, rects } => AnchorDto::Pdf {
+                page: i64::from(page),
+                frame: frame.as_str().to_owned(),
+                rects: rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+            },
+            A::Unknown { kind, pos0, pos1 } => AnchorDto::Unknown { kind, pos0, pos1 },
+        }
+    }
+}
+
+/// One passage whole. `text`, `annotation` and `origin_note` are the reader's own: never log
+/// them.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassageDto {
+    pub id: i64,
+    /// Its `bookmole://passage/...` URI, when something has asked for one (`EnsureRef`); reading
+    /// a passage never makes one.
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+    /// `null` only for a passage whose item was removed while it was read.
+    #[serde(default)]
+    pub book: Option<BookFaceDto>,
+    pub text: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    /// The page as the document numbers it (`xiv`, `1234`), which a citation gives; `page` is
+    /// the page's position in the file. Absent where the source gave no label.
+    #[serde(default)]
+    pub page_label: Option<String>,
+    #[serde(default)]
+    pub chapter: Option<String>,
+    /// `null` for a passage with no position, and in a client's build for a form it does not
+    /// know.
+    #[serde(default, deserialize_with = "known_or_none")]
+    pub anchor: Option<AnchorDto>,
+    /// What kind of mark it is; absent where the source did not say, or names a kind a client's
+    /// build is too old to read.
+    #[serde(default, deserialize_with = "known_or_none")]
+    pub mark: Option<HighlightMarkDto>,
+    /// The app that made it, as stored: `koreader`, `apple_books`, `preview`, `kindle`,
+    /// `kindle_app`, `zotero`, `user`, or a word a newer build wrote.
+    pub origin: String,
+    /// As the source named it; `null` where it named none.
+    #[serde(default)]
+    pub colour: Option<String>,
+    #[serde(default)]
+    pub annotation: Option<String>,
+    /// The note the source carried with it.
+    #[serde(default)]
+    pub origin_note: Option<String>,
+    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage.
+    pub marked_at: i64,
+}
+
+impl From<bookmole::passage::Passage> for PassageDto {
+    fn from(p: bookmole::passage::Passage) -> Self {
+        let bookmole::passage::Passage {
+            id,
+            reference,
+            book,
+            text,
+            page,
+            page_label,
+            chapter,
+            anchor,
+            mark,
+            origin,
+            colour,
+            annotation,
+            origin_note,
+            marked_at,
+        } = p;
+        PassageDto {
+            id,
+            reference: reference.map(|r| {
+                bookmole::refs::EntityUri::new(bookmole::refs::RefKind::Passage, r).to_string()
+            }),
+            book: book.map(Into::into),
+            text,
+            page,
+            page_label,
+            chapter,
+            anchor: anchor.map(Into::into),
+            mark: mark.map(Into::into),
+            origin,
+            colour,
+            annotation,
+            origin_note,
+            marked_at,
+        }
+    }
+}

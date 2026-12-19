@@ -300,3 +300,8 @@ OpenLiteratureNote book_id
 LiteratureNoteFor book_id
 Query scope query sort limit cursor today utc_offset_minutes
 ParseQuery scope text
+RefOf kind id
+EnsureRef kind id
+ResolveRef text
+Passage id
+PassageByRef text
