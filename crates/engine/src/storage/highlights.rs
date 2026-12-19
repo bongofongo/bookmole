@@ -282,10 +282,11 @@ pub struct HighlightPosition {
     pub highlight_id: i64,
     pub page: Option<i64>,
     pub pos_kind: Option<PosKind>,
-    /// The start: an xpointer, a CFI, a location; for `pdf_rect` `p{page}:{tag}:{numbers}`, the
-    /// marked quads or rectangle in PDF points; for `koreader_page` `{page}:{x},{y}`, the point
-    /// the selection began at, from the page's top left, followed by `@{turn}` where KOReader
-    /// wrote a turn other than 0, which says which way up the point was measured.
+    /// The start, read whole by [`crate::anchor::Anchor`]: an xpointer, a CFI, a location; for
+    /// `pdf_rect` `p{page}:{tag}:{numbers}`, the marked quads or rectangle in PDF points; for
+    /// `koreader_page` `{page}:{x},{y}`, the point the selection began at, from the page's top
+    /// left, followed by `@{turn}` where KOReader wrote a turn other than 0, which says which way
+    /// up the point was measured.
     pub pos0: Option<String>,
 }
 
