@@ -102,7 +102,8 @@ macro_rules! open_string_enum {
 
 pub(crate) use open_string_enum;
 
-string_enum! {
+open_string_enum! {
+    /// What a copy is. Synced: a newer build may write a form this one does not know.
     CopyForm {
         File => "file",
         Print => "print",
@@ -110,7 +111,8 @@ string_enum! {
     }
 }
 
-string_enum! {
+open_string_enum! {
+    /// How a copy is held. Synced: a newer build may write a word this one does not know.
     Tenure {
         Own => "own",
         Borrowed => "borrowed",
@@ -259,7 +261,7 @@ pub struct BookStanding {
     pub read_without_copy: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct CopyStanding {
     pub book_id: i64,
@@ -446,7 +448,7 @@ mod props {
             f in 0..CopyForm::ALL.len(), t in 0..Tenure::ALL.len(),
             p in 0..PlaceKind::ALL.len(), l in 0..LearnedFrom::ALL.len(),
         ) {
-            let (f, t, p, l) = (CopyForm::ALL[f], Tenure::ALL[t], PlaceKind::ALL[p], LearnedFrom::ALL[l]);
+            let (f, t, p, l) = (CopyForm::ALL[f].clone(), Tenure::ALL[t].clone(), PlaceKind::ALL[p], LearnedFrom::ALL[l]);
             prop_assert_eq!(f.as_str().parse::<CopyForm>().unwrap(), f);
             prop_assert_eq!(t.to_string().parse::<Tenure>().unwrap(), t);
             prop_assert_eq!(p.as_str().parse::<PlaceKind>().unwrap(), p);

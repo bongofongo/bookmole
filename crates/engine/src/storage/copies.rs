@@ -60,8 +60,8 @@ fn row_to_copy(row: &SqliteRow) -> Result<Copy> {
     Ok(Copy {
         id: row.try_get("id")?,
         book_id: row.try_get("book_id")?,
-        form: form.map(|f| f.parse::<CopyForm>()).transpose()?,
-        tenure: tenure.parse()?,
+        form: form.as_deref().map(CopyForm::from_stored),
+        tenure: Tenure::from_stored(&tenure),
         have_now: have.map(|h| h != 0),
         from_whom: row.try_get("from_whom")?,
         app: row.try_get("app")?,
@@ -159,9 +159,9 @@ async fn fold_copies(
         (None, b) => b.clone(),
     };
     let tenure = if k.tenure == Tenure::Unrecorded {
-        d.tenure
+        d.tenure.clone()
     } else {
-        k.tenure
+        k.tenure.clone()
     };
     let (learned_from, created_at): (String, i64) =
         sqlx::query_as("SELECT learned_from, created_at FROM copies WHERE id = ?")
@@ -178,7 +178,7 @@ async fn fold_copies(
                 unreadable = ?, note = ?, updated_at = ?, learned_from = ?, created_at = ?
           WHERE id = ?",
     )
-    .bind(k.form.or(d.form).map(|f| f.as_str()))
+    .bind(k.form.or(d.form).as_ref().map(CopyForm::as_str))
     .bind(tenure.as_str())
     .bind(k.have_now.or(d.have_now))
     .bind(k.from_whom.or(d.from_whom))
@@ -307,13 +307,30 @@ impl Storage {
     /// Writes the user-editable fields (not `id`, `book_id`, `learned_from`, `created_at` or places);
     /// false if absent.
     pub async fn update_copy(&self, copy: &Copy) -> Result<bool> {
+        if !copy.tenure.is_known() || copy.form.as_ref().is_some_and(|f| !f.is_known()) {
+            let stored: Option<(Option<String>, String)> =
+                sqlx::query_as("SELECT form, tenure FROM copies WHERE id = ?")
+                    .bind(copy.id)
+                    .fetch_optional(self.pool())
+                    .await?;
+            let Some((form, tenure)) = stored else {
+                return Ok(false);
+            };
+            // A word this build does not know is written back only as it was stored.
+            if form.as_deref() != copy.form.as_ref().map(CopyForm::as_str)
+                && copy.form.as_ref().is_some_and(|f| !f.is_known())
+                || tenure != copy.tenure.as_str() && !copy.tenure.is_known()
+            {
+                return Err(unknown_word(copy.form.as_ref(), &copy.tenure));
+            }
+        }
         let done = sqlx::query(
             "UPDATE copies SET form = ?, tenure = ?, have_now = ?, from_whom = ?, app = ?,
                     location = ?, started_at = ?, due_at = ?, ended_at = ?, lent_to = ?,
                     unreadable = ?, note = ?, updated_at = ?
               WHERE id = ?",
         )
-        .bind(copy.form.map(|f| f.as_str()))
+        .bind(copy.form.as_ref().map(CopyForm::as_str))
         .bind(copy.tenure.as_str())
         .bind(copy.have_now)
         .bind(text(&copy.from_whom))
@@ -678,7 +695,7 @@ impl Storage {
         let mut out: Vec<CopyStanding> = Vec::new();
         for row in &rows {
             let book_id: i64 = row.try_get("book_id")?;
-            let tenure: Tenure = row.try_get::<String, _>("tenure")?.parse()?;
+            let tenure = Tenure::from_stored(&row.try_get::<String, _>("tenure")?);
             let held = row.try_get::<Option<i64>, _>("have_now")? != Some(0);
             if out.last().is_none_or(|s| s.book_id != book_id) {
                 out.push(CopyStanding {
@@ -687,14 +704,14 @@ impl Storage {
                     had: true,
                     borrowed: false,
                     copy_not_recorded: false,
-                    tenure,
+                    tenure: tenure.clone(),
                 });
             }
             let s = out.last_mut().expect("pushed above");
             if held {
                 // The tenure shown is the first copy still had, else the oldest copy.
                 if !s.have_now {
-                    s.tenure = tenure;
+                    s.tenure = tenure.clone();
                 }
                 s.have_now = true;
                 s.had = false;
@@ -715,7 +732,19 @@ impl Storage {
     }
 }
 
+/// A copy written with a form or tenure this build does not know.
+fn unknown_word(form: Option<&CopyForm>, tenure: &Tenure) -> EngineError {
+    let word = match form.filter(|f| !f.is_known()) {
+        Some(f) => format!("copy form {:?}", f.as_str()),
+        None => format!("tenure {:?}", tenure.as_str()),
+    };
+    EngineError::InvalidInput(format!("unknown {word}"))
+}
+
 pub(super) async fn insert_copy(conn: &mut SqliteConnection, new: &NewCopy) -> Result<i64> {
+    if !new.tenure.is_known() || new.form.as_ref().is_some_and(|f| !f.is_known()) {
+        return Err(unknown_word(new.form.as_ref(), &new.tenure));
+    }
     let now = now_unix();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO copies (book_id, form, tenure, have_now, from_whom, app, location,
@@ -724,7 +753,7 @@ pub(super) async fn insert_copy(conn: &mut SqliteConnection, new: &NewCopy) -> R
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(new.book_id)
-    .bind(new.form.map(|f| f.as_str()))
+    .bind(new.form.as_ref().map(CopyForm::as_str))
     .bind(new.tenure.as_str())
     .bind(new.have_now)
     .bind(text(&new.from_whom))
