@@ -450,7 +450,7 @@ fn pos_kind_of(origin: Option<&HighlightOrigin>, pos0: Option<&str>) -> Option<P
 impl Storage {
     /// Some(id) only when newly inserted; the conflict clause stays `DO NOTHING` so counts stay exact.
     pub async fn insert_highlight(&self, book_id: i64, h: &NewHighlight) -> Result<Option<i64>> {
-        self.insert_highlight_in(book_id, h, None).await
+        self.insert_highlight_in(book_id, h, None, None).await
     }
 
     pub(crate) async fn insert_highlight_in(
@@ -458,6 +458,7 @@ impl Storage {
         book_id: i64,
         h: &NewHighlight,
         copy_id: Option<i64>,
+        mark: Option<HighlightMark>,
     ) -> Result<Option<i64>> {
         // A `source` naming no origin is stored with none rather than guessed to be KOReader's.
         let origin = h.source.parse::<HighlightOrigin>().ok();
@@ -466,8 +467,8 @@ impl Storage {
             r#"INSERT INTO highlights
                 (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
                  last_seen_origin_note, source, identity_hash, created_at,
-                 origin, copy_id, pos_kind, ko_datetime_updated)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin, copy_id, pos_kind, ko_datetime_updated, mark)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(book_id, identity_hash) DO NOTHING
                RETURNING id"#,
         )
@@ -489,6 +490,7 @@ impl Storage {
         .bind(copy_id)
         .bind(pos_kind.as_ref().map(PosKind::as_str))
         .bind(h.ko_datetime_updated.as_ref())
+        .bind(mark.map(|m| m.as_str()))
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(|r| r.try_get("id")).transpose()?)

@@ -1051,7 +1051,10 @@ async fn write_highlight(
         stats.skipped += 1;
         return Ok(());
     }
-    match storage.insert_highlight_in(book_id, h, copy_id).await? {
+    match storage
+        .insert_highlight_in(book_id, h, copy_id, mark)
+        .await?
+    {
         None => {
             if let Some(copy_id) = copy_id {
                 storage.stamp_highlight_copy(book_id, h, copy_id).await?;
@@ -1064,7 +1067,6 @@ async fn write_highlight(
             }
         }
         Some(highlight_id) => {
-            storage.set_device_mark(book_id, h, mark).await?;
             stats.inserted += 1;
             if let Some(word) = single_word(&h.text) {
                 let context = h.note.as_deref().or(h.chapter.as_deref());
