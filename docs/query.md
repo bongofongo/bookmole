@@ -96,7 +96,7 @@ Removed items are left out unless the query names `removed`.
 
 | Field | Aliases | Value | Finds items |
 |---|---|---|---|
-| `kind` | | one word | of this kind: `kind:book`, `kind:paper` |
+| `kind` | | one word | of this kind, as the item shows it (the kind you gave it, else the one its sources give): `kind:book`, `kind:paper` |
 | `title` | | text | whose title contains it |
 | `author` | `authors` | text | with an author whose name contains it |
 | `tag` | `tags` | text | with this tag, whole and case-blind |
@@ -107,6 +107,8 @@ Removed items are left out unless the query names `removed`.
 | `isbn` | | an ISBN | with this ISBN, written as 10 or 13 digits, with or without hyphens |
 | `doi` | | a DOI | with this DOI: `doi:10.1000/182`, or a doi.org link |
 | `arxiv` | | an arXiv id | with this arXiv id: `arxiv:2401.00001` |
+| `zotero` | | a Zotero item | linked to this Zotero item: `zotero:users/42/items/ABCD2345`, or a `zotero://select/…` or zotero.org link in quotes |
+| `citekey` | `citation-key` | text | cited by this key, case-blind: `citekey:eliot1871` |
 | `list` | | text | on the list of this name, whole and case-blind |
 | `state` | | `reading`, `finished`, `put-down` or `unread` | whose current reading is in this state; `unread` is never opened |
 | `started` | | date | with a reading started then |
@@ -118,6 +120,8 @@ Removed items are left out unless the query names `removed`.
 | `ref` | | a reference | named by this permanent reference: `ref:3f…`, or `ref:bookmole://item/3f…` |
 | `passage` | `passages` | a passages query | with a passage the sub-query finds |
 | `note` | `notes` | a notes query | with a note the sub-query finds |
+| `part-of` | | an items query, or a reference | that are a part of an item the sub-query finds, or of the item this reference names |
+| `has-part` | | an items query, or a reference | that have a part the sub-query finds, or the item this reference names as a part |
 | `links-from` | | a notes query, a title, or a note's reference | linked to (by `bookmole://item/…`) from a note the sub-query finds, or from the note of this title or reference |
 
 Examples:
@@ -149,9 +153,11 @@ removed item that a query names `removed` to find is found by its passages too, 
 |---|---|---|---|
 | `item` | `book` | an items query, or a reference | in an item the sub-query finds, or the item this reference names |
 | `colour` | `color` | one word | marked in this colour: `colour:yellow` |
-| `origin` | | one word | marked in this app: `koreader`, `apple-books`, `kindle`, `kindle-app`, `preview`, `user` |
+| `origin` | | one word | marked in this app: `koreader`, `apple-books`, `kindle`, `kindle-app`, `preview`, `zotero`, `user` |
 | `marked` | | date | marked then |
 | `page` | | number | on this page |
+| `label` | `page-label` | text | on the page the document numbers so, whole and case-blind: `label:xiv` |
+| `mark` | | `highlight`, `underline`, `strikeout`, `note` or `text` | marked this way, where the app that marked it said |
 | `has` | | `note`, `annotation` or `citation` | with a note from the app that marked it, an annotation of yours, or a note citing it |
 | `ref` | | a reference | named by this permanent reference, bare or as `bookmole://passage/…` |
 | `cited-by` | | a notes query | cited by a note the sub-query finds |

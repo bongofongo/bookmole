@@ -301,6 +301,7 @@ pub(crate) fn expected(shape: Shape) -> String {
         Shape::Isbn => "an ISBN".into(),
         Shape::Doi => "a DOI like 10.1000/182".into(),
         Shape::Arxiv => "an arXiv id like 2401.00001".into(),
+        Shape::Zotero => "a Zotero item like users/42/items/ABCD2345".into(),
         Shape::Number => {
             "a whole number, a range like 1850..1880, or a comparison like >1850".into()
         }
@@ -364,6 +365,10 @@ fn text_value(def: &FieldDef, raw: &str, span: Span) -> Result<Value, QueryError
         },
         Shape::Arxiv => match normalise_arxiv(raw) {
             Some(id) => Value::Text(id),
+            None => return refuse(),
+        },
+        Shape::Zotero => match crate::identifiers::normalise_zotero(raw) {
+            Some(item) => Value::Text(item),
             None => return refuse(),
         },
         Shape::Number => match matched(raw, |s| s.parse::<i64>().ok()) {

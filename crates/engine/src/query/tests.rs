@@ -147,6 +147,9 @@ impl Gen {
             }
             Shape::Doi => Value::Text((*self.pick(&["10.1000/182", "10.1038/nature12373"])).into()),
             Shape::Arxiv => Value::Text((*self.pick(&["2401.00001", "hep-th/9901001"])).into()),
+            Shape::Zotero => Value::Text(
+                (*self.pick(&["users/42/items/ABCD2345", "library/items/ZXCV0987"])).into(),
+            ),
             Shape::Number => Value::Number(self.matched(Gen::int)),
             Shape::Date => Value::Date(self.matched(Gen::date)),
         }

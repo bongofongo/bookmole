@@ -234,8 +234,23 @@ async fn library() -> Lib {
             .into(),
         format!(
             "INSERT INTO item_identifiers (book_id, scheme, value, source, created_at) VALUES
-             (3, 'doi', '{doi}', 'user', 0), (3, 'arxiv', '1706.03762', 'user', 0)"
+             (3, 'doi', '{doi}', 'user', 0), (3, 'arxiv', '1706.03762', 'user', 0),
+             (2, 'zotero', 'users/42/items/ABCD2345', 'zotero', 0)"
         ),
+        // The reader's kind over the sources': Daniel Deronda a poem, Ozymandias none.
+        "INSERT INTO item_reader_values (book_id, field, value, set_at) VALUES
+         (5, 'kind', 'poem', 1), (6, 'kind', '', 1), (1, 'citation-key', 'Eliot1871', 1)"
+            .into(),
+        "INSERT INTO item_fields (book_id, field, value, source, fetched_at) VALUES
+         (2, 'citation-key', 'eliot1861', 'crossref', 0),
+         (1, 'citation-key', 'middlemarch', 'crossref', 0)"
+            .into(),
+        // Silas Marner a part of Middlemarch by the reader; 100% Pure_Fun by a provider the
+        // reader took back.
+        "INSERT INTO item_relations (book_id, relation, other_id, position, source, created_at)
+         VALUES (2, 'part-of', 1, 1, 'user', 0), (7, 'part-of', 1, 2, 'crossref', 0),
+                (7, 'not-part-of', 1, NULL, 'user', 0)"
+            .into(),
         "INSERT INTO copies (book_id, form, tenure, have_now, learned_from, created_at,
                              updated_at) VALUES
          (1, 'print', 'own', NULL, 'user', 0, 0), (2, 'file', 'own', 1, 'user', 0, 0),
@@ -262,6 +277,8 @@ async fn library() -> Lib {
             t("2026-12-03"),
             t("2023-01-01"),
         ),
+        "UPDATE highlights SET page_label = 'xiv', mark = 'underline' WHERE id = 1".into(),
+        "UPDATE highlights SET mark = 'highlight' WHERE id = 2".into(),
     ] {
         exec(&e, &sql).await;
     }
@@ -437,6 +454,27 @@ async fn every_documented_field_finds_what_it_says() {
         (Items, "kind:paper", &[3]),
         (Items, "kind:BOOK", &[1, 2]),
         (Items, "-kind:book", &[3, 5, 6, 7]),
+        (Items, "kind:poem", &[5]),
+        (Items, "-kind:poem", &[1, 2, 3, 6, 7]),
+        (Items, "zotero:users/42/items/abcd2345", &[2]),
+        (
+            Items,
+            r#"zotero:"zotero://select/users/42/items/ABCD2345""#,
+            &[2],
+        ),
+        (Items, "zotero:library/items/ABCD2345", &[]),
+        (Items, "citekey:eliot1871", &[1]),
+        (Items, "citation-key:@ELIOT1861", &[2]),
+        (Items, "citekey:middlemarch", &[]),
+        (Items, "part-of:(middlemarch)", &[2]),
+        (Items, "has-part:(title:silas)", &[1]),
+        (Items, "has-part:(title:pure)", &[]),
+        (
+            Items,
+            "part-of:bookmole://item/11111111111111111111111111",
+            &[2],
+        ),
+        (Items, "-part-of:(middlemarch)", &[1, 3, 5, 6, 7]),
         (Items, "title:march", &[1]),
         (Items, "author:eliot", &[1, 2, 5]),
         (Items, "authors:Vaswani", &[3]),
@@ -471,7 +509,7 @@ async fn every_documented_field_finds_what_it_says() {
         (Items, "removed:2026-11", &[4]),
         (Items, "removed:..", &[4]),
         (Items, "-removed:..", &[1, 2, 3, 5, 6, 7]),
-        (Items, "removed:.. OR kind:poem", &[4, 6]),
+        (Items, "removed:.. OR kind:poem", &[4, 5]),
         (Items, "copy:print", &[1]),
         (Items, "copy:file", &[2]),
         (Items, "copy:app", &[]),
@@ -545,6 +583,11 @@ async fn every_documented_field_finds_what_it_says() {
         (Notes, "has:parts", &[c]),
         (Notes, "mythologies", &[c]),
         (Notes, "dorothea OR question", &[e, v]),
+        (Passages, "label:XIV", &[1]),
+        (Passages, "page-label:xv", &[]),
+        (Passages, "mark:underline", &[1]),
+        (Passages, "mark:highlight", &[2]),
+        (Passages, "-mark:highlight", &[1, 3, 5, 6]),
     ];
     let covered = check(&lib, cases).await;
     for scope in Scope::ALL {

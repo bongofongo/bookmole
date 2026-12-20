@@ -192,6 +192,10 @@ async fn queries_over_a_large_library() {
             "list:\"list 3\" OR doi:10.1000/5",
             Some(QuerySort::Year),
         ),
+        (Scope::Items, "kind:book", None),
+        (Scope::Items, "citekey:eliot1871", None),
+        (Scope::Items, "zotero:users/42/items/ABCD2345", None),
+        (Scope::Items, "part-of:(title:middlemarch)", None),
         (Scope::Passages, "", None),
         (Scope::Passages, "", Some(QuerySort::Item)),
         (Scope::Passages, "item:(author:eliot) marked:30d", None),
@@ -199,6 +203,7 @@ async fn queries_over_a_large_library() {
         (Scope::Passages, "grief", None),
         (Scope::Passages, "moral -grief", Some(QuerySort::Marked)),
         (Scope::Passages, "colour:yellow page:100..200", None),
+        (Scope::Passages, "mark:underline label:xiv", None),
         (Scope::Passages, "cited-by:(kind:question)", None),
         (
             Scope::Passages,

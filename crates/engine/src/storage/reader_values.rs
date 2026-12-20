@@ -40,7 +40,7 @@ pub(crate) fn kind_sql(book: &str) -> String {
 /// SQL: `(book_id, field, value, source, fetched_at)` for every detail an item shows, its value
 /// never empty: the reader's (source `user`, `fetched_at` in seconds), else a provider's. A
 /// provider row whose source is `user` was the reader's before the reader's layer.
-pub(super) const SHOWN_DETAILS: &str = "
+pub(crate) const SHOWN_DETAILS: &str = "
     SELECT r.book_id, r.field, r.value, 'user' AS source, r.set_at / 1000 AS fetched_at
       FROM item_reader_values r
      WHERE r.field != 'kind' AND r.value != ''
