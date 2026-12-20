@@ -92,6 +92,10 @@ async fn note(e: &Engine, book: Option<i64>, title: &str, body: &str) -> i64 {
     .id
 }
 
+/// The references the fixture gives its second passage and first item, which "Loose ends" links to.
+const PASSAGE_TWO: &str = "22222222222222222222222222";
+const ITEM_ONE: &str = "11111111111111111111111111";
+
 /// The library every field test reads. Ids are fixed so each test names what it expects.
 pub(super) struct Lib {
     _tmp: tempfile::TempDir,
@@ -276,11 +280,27 @@ async fn library() -> Lib {
         "Dorothea and [[Casaubon]]. See [[On vocation]].",
     )
     .await;
+    exec(
+        &e,
+        &format!(
+            "INSERT INTO passage_refs (ref, highlight_id, created_at) VALUES ('{PASSAGE_TWO}', 2, 0)"
+        ),
+    )
+    .await;
+    exec(
+        &e,
+        &format!("INSERT INTO item_refs (ref, book_id, created_at) VALUES ('{ITEM_ONE}', 1, 0)"),
+    )
+    .await;
     let loose = note(
         &e,
         None,
         "Loose ends",
-        "Nothing written yet: [[Nowhere#Heading]]",
+        &format!(
+            "Nothing written yet: [[Nowhere#Heading]]\n\n\
+             [the growing good](bookmole://passage/{PASSAGE_TWO}) of \
+             [Middlemarch](bookmole://item/{ITEM_ONE})"
+        ),
     )
     .await;
     e.cite(egoism, 1).await.unwrap();
@@ -411,6 +431,8 @@ async fn every_documented_field_finds_what_it_says() {
         LOOSE as i64,
     );
     let cases: &[(Scope, &str, &[i64])] = &[
+        (Items, "links-from:(kind:session)", &[1]),
+        (Items, "links-from:(kind:question)", &[]),
         (Items, "", &[1, 2, 3, 5, 6, 7]),
         (Items, "kind:paper", &[3]),
         (Items, "kind:BOOK", &[1, 2]),
@@ -489,6 +511,9 @@ async fn every_documented_field_finds_what_it_says() {
         (Passages, "has:citation", &[1, 3]),
         (Passages, "cited-by:(title:egoism)", &[1]),
         (Passages, "cited-by:(kind:question)", &[3]),
+        (Passages, "links-from:(kind:session)", &[2]),
+        (Passages, r#"links-from:"loose ends""#, &[2]),
+        (Passages, "links-from:(title:egoism)", &[]),
         (Passages, "moral stupidity", &[1]),
         (Passages, r#""good of the world""#, &[2]),
         (Passages, r#""world of good""#, &[]),
@@ -505,6 +530,10 @@ async fn every_documented_field_finds_what_it_says() {
         (Notes, "links-to:Casaubon", &[e]),
         (Notes, "links-to:nowhere", &[l]),
         (Notes, "links-from:(title:egoism)", &[v, c]),
+        (Notes, "links-to:Nowhere#Heading", &[l]),
+        (Notes, "links-to:nowhere#heading", &[l]),
+        (Notes, "links-to:Nowhere#Elsewhere", &[]),
+        (Notes, "links-to:Nowhere#^Heading", &[]),
         (Notes, r#"links-from:"On egoism""#, &[v, c]),
         (Notes, "cites:(page:211)", &[e]),
         (Notes, "cites:()", &[e, v]),
@@ -532,23 +561,169 @@ async fn every_documented_field_finds_what_it_says() {
     }
 }
 
+/// `links-to` names a passage, an item or a note by reference, bare or as a URI with a fragment,
+/// and finds a link written with any reference of the row; `links-from` names a note by one.
 #[tokio::test]
-async fn what_is_not_available_yet_says_so() {
+async fn a_link_is_found_by_what_it_names() {
+    use crate::refs::{EntityUri, Ref, RefKind};
     let lib = library().await;
-    for (scope, text) in [
-        (Scope::Notes, r#"links-to:"Nowhere#Heading""#),
-        (
-            Scope::Notes,
-            "links-from:bookmole://note/abcdefghjkmnpqrstvwxyz012",
+    let s = lib.e.storage();
+    let casaubon = s.ensure_ref(RefKind::Note, lib.n[CASAUBON]).await.unwrap();
+    let alias = Ref([9; 16]);
+    exec(
+        &lib.e,
+        &format!(
+            "INSERT INTO note_refs (ref, note_id, created_at) VALUES ('{alias}', {}, 0)",
+            lib.n[CASAUBON]
         ),
+    )
+    .await;
+    let by_uri = note(
+        &lib.e,
+        None,
+        "Keys",
+        &format!(
+            "[the key](bookmole://note/{alias}#The%20key) and [[On vocation#^q1]]\n\n\
+             [[#Below]]\n\n# Below"
+        ),
+    )
+    .await;
+    let uri = |k, r| EntityUri::new(k, r).to_string();
+    let item = Ref::parse(ITEM_ONE).unwrap();
+    let passage = Ref::parse(PASSAGE_TWO).unwrap();
+    let nowhere = Ref([0; 16]);
+    let loose = lib.n[LOOSE];
+    let egoism = lib.n[EGOISM];
+    for (text, want) in [
+        (format!("links-to:{passage}"), vec![loose]),
+        (
+            format!("links-to:{}", uri(RefKind::Passage, passage)),
+            vec![loose],
+        ),
+        (
+            format!("links-to:{}", uri(RefKind::Item, item)),
+            vec![loose],
+        ),
+        (format!("links-to:{}", uri(RefKind::Note, passage)), vec![]),
+        (format!("links-to:{nowhere}"), vec![]),
+        // A link written with one reference of a note is found by another.
+        (format!("links-to:{casaubon}"), {
+            let mut v = vec![egoism, by_uri];
+            v.sort_unstable();
+            v
+        }),
+        (
+            format!("links-to:\"{}#The key\"", uri(RefKind::Note, casaubon)),
+            vec![by_uri],
+        ),
+        (
+            format!("links-to:{}#^nothing", uri(RefKind::Note, casaubon)),
+            vec![],
+        ),
+        ("links-to:\"On vocation#^q1\"".to_string(), vec![by_uri]),
+        ("links-to:(title:casaubon)".to_string(), {
+            let mut v = vec![egoism, by_uri];
+            v.sort_unstable();
+            v
+        }),
+        ("links-to:(title:keys)".to_string(), vec![by_uri]),
+        // A title means the notes with it, however a link reaches them.
+        ("links-to:casaubon".to_string(), {
+            let mut v = vec![egoism, by_uri];
+            v.sort_unstable();
+            v
+        }),
+        ("links-to:\"Casaubon#The key\"".to_string(), vec![by_uri]),
+        ("links-to:keys".to_string(), vec![by_uri]),
+        ("links-to:\"Keys#Below\"".to_string(), vec![by_uri]),
+        ("links-to:\"Keys#Above\"".to_string(), vec![]),
+        (
+            format!("links-from:{}", uri(RefKind::Note, casaubon)),
+            vec![],
+        ),
+        ("links-from:keys".to_string(), {
+            let mut v = vec![by_uri, lib.n[CASAUBON], lib.n[VOCATION]];
+            v.sort_unstable();
+            v
+        }),
+        ("has:backlinks".to_string(), {
+            let mut v = vec![lib.n[VOCATION], lib.n[CASAUBON]];
+            v.sort_unstable();
+            v
+        }),
+    ] {
+        assert_eq!(lib.found(Scope::Notes, &text).await, want, "{text}");
+    }
+    let keys_ref = s.ensure_ref(RefKind::Note, by_uri).await.unwrap();
+    assert_eq!(
+        lib.found(Scope::Notes, &format!("links-from:{keys_ref}"))
+            .await,
+        lib.found(Scope::Notes, "links-from:keys").await
+    );
+    for text in [
+        "links-to:bookmole://shelf/x".to_string(),
+        "links-to:bookmole://note/x".to_string(),
+        "links-to:Casaubon#".to_string(),
+        "links-from:Casaubon#Heading".to_string(),
+        format!("links-from:{}", uri(RefKind::Passage, passage)),
     ] {
         assert!(
             matches!(
-                lib.refused(scope, text).await,
-                QueryErrorKind::NotYetAvailable { .. }
+                lib.refused(Scope::Notes, &text).await,
+                QueryErrorKind::BadValue { .. }
             ),
             "{text}"
         );
+    }
+}
+
+/// `bookmole://note/<note>#^p-<passage>` is a link to the passage, and reaches the note too.
+#[tokio::test]
+async fn a_passage_in_a_note_uri_is_found_as_the_passage_and_the_note() {
+    use crate::refs::{EntityUri, Ref, RefKind};
+    let lib = library().await;
+    let casaubon = lib
+        .e
+        .storage()
+        .ensure_ref(RefKind::Note, lib.n[CASAUBON])
+        .await
+        .unwrap();
+    let passage = Ref::parse(PASSAGE_TWO).unwrap();
+    let uri = |k, r| EntityUri::new(k, r).to_string();
+    let quotes = note(
+        &lib.e,
+        None,
+        "Quotes",
+        &format!(
+            "[growing good]({}#^p-{passage})",
+            uri(RefKind::Note, casaubon)
+        ),
+    )
+    .await;
+    for (scope, text, want) in [
+        (
+            Scope::Notes,
+            format!("links-to:{passage}"),
+            vec![lib.n[LOOSE], quotes],
+        ),
+        (
+            Scope::Notes,
+            format!("links-to:{casaubon}#^p-{passage}"),
+            vec![quotes],
+        ),
+        (Scope::Notes, "links-to:Casaubon".to_string(), {
+            let mut v = vec![lib.n[EGOISM], quotes];
+            v.sort_unstable();
+            v
+        }),
+        (
+            Scope::Notes,
+            "links-from:Quotes".to_string(),
+            vec![lib.n[CASAUBON]],
+        ),
+        (Scope::Passages, "links-from:Quotes".to_string(), vec![2]),
+    ] {
+        assert_eq!(lib.found(scope, &text).await, want, "{text}");
     }
 }
 
@@ -1107,8 +1282,8 @@ async fn checking_text_finds_what_running_it_would_refuse() {
          reference"
     );
     assert!(matches!(
-        refused(Scope::Notes, r#"links-to:"Nowhere#Heading""#).kind,
-        QueryErrorKind::NotYetAvailable { .. }
+        refused(Scope::Notes, "links-from:Nowhere#Heading").kind,
+        QueryErrorKind::BadValue { .. }
     ));
 
     let e = refused(Scope::Items, "added:9999");
