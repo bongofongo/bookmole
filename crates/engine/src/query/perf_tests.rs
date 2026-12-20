@@ -133,8 +133,8 @@ async fn seed(e: &Engine) {
         "INSERT INTO notes_fts (rowid, title, body)
          SELECT n.id, n.title, b.body FROM notes n JOIN note_bodies b ON b.note_id = n.id"
             .into(),
-        "INSERT OR IGNORE INTO note_links (from_note, to_note, target_title)
-         SELECT id, 1 + (id * 13) % 5000, 'Note ' || (1 + (id * 13) % 5000) FROM notes"
+        "INSERT OR IGNORE INTO note_links (from_note, ordinal, form, to_note, target_title)
+         SELECT id, 0, 'wikilink', 1 + (id * 13) % 5000, 'Note ' || (1 + (id * 13) % 5000) FROM notes"
             .into(),
         "INSERT OR IGNORE INTO citations (note_id, highlight_id, created_at)
          SELECT id, 1 + (id * 17) % 100000, 0 FROM notes"

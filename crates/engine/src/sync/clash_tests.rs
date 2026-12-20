@@ -535,7 +535,6 @@ async fn notes_made_everywhere(n: usize, kinds: &[&str], made: fn(&str, i64) -> 
                         kind,
                     },
                     "A fine book.",
-                    &[],
                 )
                 .await
                 .unwrap();
@@ -1393,7 +1392,6 @@ async fn rows_that_become_one_by_identity_do_not_clash() {
                         kind: "review",
                     },
                     "A fine book.",
-                    &[],
                 )
                 .await
                 .unwrap();

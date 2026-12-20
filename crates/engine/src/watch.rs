@@ -819,6 +819,7 @@ mod vault_tests {
     use super::*;
     use crate::NoteScope;
     use crate::notes::{NewNoteInput, create_note};
+    use crate::refs::RefKind;
 
     /// Real time, not `start_paused`: settles await SQLite on another thread, and an idle paused
     /// runtime auto-advances its clock.
@@ -913,7 +914,6 @@ mod vault_tests {
                     kind: "note",
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();
@@ -1189,6 +1189,67 @@ mod vault_tests {
         let out = v.storage.outgoing_links(id).await.unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].to.as_ref().map(|n| n.id), Some(target));
+    }
+
+    #[tokio::test]
+    async fn links_added_moved_and_removed_in_a_text_editor_are_read_again() {
+        let v = Vault::new().await;
+        let (vocation, _) = v.titled(Some("Vocation"), "On choosing.").await;
+        let passage = "01HZY5K6V3G4Q8W2N7J9X0RBTA";
+        let body =
+            format!("See [[Vocation#Lydgate]] and [the passage](bookmole://passage/{passage}).\n");
+        let (id, path) = v.titled(Some("Lydgate's choice"), &body).await;
+        let (tx, mut watcher) = v.watcher();
+        let shown = |id| {
+            let storage = v.storage.clone();
+            async move {
+                storage
+                    .note_links_out(id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|l| (l.form.as_str().to_string(), l.note_id, l.span))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let first = shown(id).await;
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first[0].1, Some(vocation));
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let (header, _) = crate::notes::frontmatter_and_body(&content);
+        let moved = format!(
+            "A line before.\n\n![the passage](bookmole://passage/{passage}) then [[Vocation#Lydgate]].\n"
+        );
+        std::fs::write(&path, format!("{header}{moved}")).unwrap();
+        tx.send(VaultStir(path.clone())).await.unwrap();
+        tokio::time::timeout(EVENTUALLY, watcher.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let after = shown(id).await;
+        let embed = moved.find("![the").unwrap();
+        let wikilink = moved.find("[[Vocation").unwrap();
+        assert_eq!(after[0].0, "embed");
+        assert_eq!(after[0].2.as_ref().map(|s| s.start), Some(embed));
+        assert_eq!(after[1].0, "wikilink");
+        assert_eq!(after[1].2.as_ref().map(|s| s.start), Some(wikilink));
+        assert_eq!(after[1].1, Some(vocation));
+
+        std::fs::write(&path, format!("{header}No links now.\n")).unwrap();
+        tx.send(VaultStir(path.clone())).await.unwrap();
+        tokio::time::timeout(EVENTUALLY, watcher.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(shown(id).await.is_empty());
+        assert!(
+            v.storage
+                .backlinks_to(RefKind::Note, vocation)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// The row is the note's kind: a `kind:` typed into the header is not taken in, and a body

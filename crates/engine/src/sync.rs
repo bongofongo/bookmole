@@ -156,7 +156,9 @@ pub(crate) fn registry() -> Result<Registry> {
             .identity(&["file_path"])
             .local_default("last_modified", LocalDefault::Sql("unixepoch()".into()))
             .local_dependent("note_links", "from_note")
-            .local_dependent("note_links", "to_note"),
+            .local_dependent("note_links", "to_note")
+            .local_dependent("note_blocks", "note_id")
+            .local_dependent("note_links_due", "note_id"),
         Collection::natural("note_bodies", "note_bodies", &["note_id"])
             .owner("note_id", "notes")
             .field_reporting_conflicts("body"),
@@ -1347,6 +1349,8 @@ mod kept_notice_tests;
 #[cfg(test)]
 mod koreader_tests;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod move_tests;
 #[cfg(test)]
 mod newer_words_tests;
@@ -1769,7 +1773,6 @@ mod tests {
                     kind: "review",
                 },
                 "Her full nature spent itself in channels which had no great name on the earth.",
-                &[],
             )
             .await
             .unwrap();

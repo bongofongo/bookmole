@@ -39,5 +39,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "note_links"
+path = "fuzz_targets/note_links.rs"
+test = false
+doc = false
+bench = false
+
 # An empty table here is what detaches this crate from the parent workspace.
 [workspace]

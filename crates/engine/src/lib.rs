@@ -38,6 +38,7 @@ pub mod kinds;
 pub mod ko_statistics;
 pub mod koreader;
 pub mod library;
+pub mod links;
 pub mod lists;
 /// The one answer to "is this the book I already have"; internal, frontends use import paths.
 pub(crate) mod matching;
@@ -3261,6 +3262,23 @@ impl Engine {
 
     pub async fn backlinks(&self, note_id: i64) -> Result<Vec<NoteRecord>> {
         self.storage.backlinks(note_id).await
+    }
+
+    /// Every link a note's body holds, in body order: wikilinks, embeds and `bookmole://` links,
+    /// each with its fragment, where it sits, and what it reaches here. A link to something not
+    /// here (yet) is listed unresolved, and resolves once it arrives. `NotFound` for no such note.
+    pub async fn note_links_out(&self, note_id: i64) -> Result<Vec<storage::BodyLink>> {
+        self.storage.note_links_out(note_id).await
+    }
+
+    /// Every link that reaches an item, passage, note or list, with the note it is written in,
+    /// newest note first. `NotFound` for no such row.
+    pub async fn backlinks_to(
+        &self,
+        kind: refs::RefKind,
+        id: i64,
+    ) -> Result<Vec<storage::Backlink>> {
+        self.storage.backlinks_to(kind, id).await
     }
 
     /// Every link of a note in both directions, with the other note's book and, for incoming, the

@@ -123,7 +123,8 @@ time of the last write. A write that changes only those tells nothing, and they 
 `fields`. A write that changes nothing at all tells nothing either.
 
 A few tables are never told of: which source gave each field of an item (the item's own change is
-told), sync's records of what was folded together or removed for good (the things folded or
+told), the index of links and block ids read from note bodies (the note's own change is told),
+sync's records of what was folded together or removed for good (the things folded or
 removed are told), and Bookmole's own records of work it has done, such as the readers paired with
 this library. Every table is either told of or named as never told of, with a reason; a test fails
 when a new table is neither.

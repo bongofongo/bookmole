@@ -238,14 +238,7 @@ impl Engine {
                 now: Box::new(StoredNow::NoteBody(BasedBody::of(&notes::note_body(&now)))),
             });
         }
-        reindex_note_in(
-            &mut *tx,
-            note.id,
-            &note.title,
-            body,
-            &notes::extract_wikilinks(body),
-        )
-        .await?;
+        reindex_note_in(&mut *tx, note.id, &note.title, body).await?;
         record_note_file_in(
             &mut *tx,
             &note.file_path,

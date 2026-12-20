@@ -335,7 +335,7 @@ impl Storage {
                         rb.created_at AS reached_created_at,
                         min(max(r.created_at, t.created_at)) AS at
                    FROM notes r
-                   JOIN note_links l ON l.from_note = r.id
+                   JOIN note_links l ON l.from_note = r.id AND l.target_title IS NOT NULL
                    JOIN notes t ON t.id = l.to_note
                    JOIN books rb ON rb.id = t.book_id
                   WHERE r.kind = 'reflection'
@@ -476,7 +476,6 @@ mod tests {
                     location: None,
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();

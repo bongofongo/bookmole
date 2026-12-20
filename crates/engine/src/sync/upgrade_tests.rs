@@ -101,7 +101,6 @@ async fn fill(d: &Device, title: &str, isbn: &str, passage: &str, word: &str) {
                 kind: "review",
             },
             &format!("{title}, read again."),
-            &[],
         )
         .await
         .unwrap();
