@@ -193,6 +193,7 @@ fn the_subcommand_set_is_what_we_decided() {
     let expected = [
         "activity",
         "add",
+        "backlinks",
         "bib",
         "calibre",
         "cards",
@@ -812,6 +813,77 @@ fn an_imported_highlight_is_findable_from_the_command_line() {
         .has("no notes match");
     cli.run(&["find", "passage", "--highlights"])
         .has(">>passage<<");
+}
+
+#[test]
+fn a_passage_link_is_listed_from_both_ends() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let uri = cli.run(&["ref", "passage", "1"]).stdout.trim().to_string();
+    let body = format!("It ends on [the passage]({uri}).");
+    cli.run(&["note", &body, "--title", "Finale"]);
+
+    cli.run(&["links", "Finale"])
+        .has("links out:")
+        .has("passage #1");
+    let out = cli.run(&["links", "Finale", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(json["out"][0]["form"], "uri");
+    assert_eq!(json["out"][0]["target_kind"], "passage");
+    assert_eq!(json["out"][0]["resolved"]["id"], 1);
+
+    cli.run(&["backlinks", "passage", &uri])
+        .has("passage #1")
+        .has("linked from:")
+        .has("“Finale”");
+    let back = cli.run(&["backlinks", "passage", "1", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&back.stdout).expect("json");
+    assert_eq!(rows[0]["note"]["title"], "Finale");
+    assert_eq!(rows[0]["link"]["span"]["start"], "It ends on ".len());
+
+    cli.run(&["backlinks", "item", "1"])
+        .has("nothing links here yet");
+    let wrong = cli.try_run(&["backlinks", "note", &uri]);
+    assert!(!wrong.ok);
+    wrong.has("names a passage, not a note");
+}
+
+/// A query string on a link is not part of its reference; a note's link to a passage block
+/// shows the note and the passage; a reference that does not read says so, with its kind.
+#[test]
+fn a_link_shows_what_it_reaches_whatever_form_it_takes() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    cli.run(&["note", "Who can quit young lives?", "--title", "Prelude"]);
+    let passage = cli.run(&["ref", "passage", "1"]).stdout.trim().to_string();
+    let note = cli.run(&["ref", "note", "1"]).stdout.trim().to_string();
+    let passage_ref = passage.trim_start_matches("bookmole://passage/");
+    let body = format!(
+        "[a]({passage}?from=x#Opening) and [b]({note}#^p-{passage_ref}) \
+         and [c](bookmole://passage/middlemarch)."
+    );
+    cli.run(&["note", &body, "--title", "Finale"]);
+
+    let shown = cli.run(&["links", "Finale"]);
+    shown
+        .has("passage #1")
+        .has("“Prelude”")
+        .has("bookmole://passage/middlemarch  (not a reference this version can read)");
+    let out = cli.run(&["links", "Finale", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(json["out"][0]["target_ref"], passage_ref);
+    assert_eq!(json["out"][0]["resolved"]["id"], 1);
+    assert_eq!(json["out"][1]["target_kind"], "passage");
+    assert_eq!(
+        json["out"][1]["note_ref"],
+        note.trim_start_matches("bookmole://note/")
+    );
+    assert_eq!(json["out"][1]["to_note_id"], 1);
+    cli.run(&["backlinks", "note", "1"]).has("“Finale”");
 }
 
 #[test]
