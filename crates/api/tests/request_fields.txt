@@ -305,3 +305,6 @@ EnsureRef kind id
 ResolveRef text
 Passage id
 PassageByRef text
+EventsAfter cursor limit
+EventCursorNow
+WaitForEvents cursor timeout_ms

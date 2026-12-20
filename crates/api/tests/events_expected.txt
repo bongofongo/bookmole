@@ -1,0 +1,388 @@
+SaveBook
+  item_added item#1 books.added
+AddCopy
+  copy_changed copy#1 copies.added
+EnsureRef
+  ref_changed item#1 item_refs.added
+SaveSearchResult
+  item_added item#2 books.added
+SetBookFields
+  item_changed item#1 books.changed [series]
+EnrichBook
+  item_changed item#1 books.changed [publisher page_count]
+SetItemField
+  item_changed item#2 item_reader_values.added
+SetItemKind
+  item_changed item#2 item_reader_values.added
+ClearItemField
+  item_changed item#2 item_reader_values.changed [value set_at]
+ResetItemField
+  item_changed item#2 item_reader_values.changed [value set_at]
+ClearItemKind
+  item_changed item#2 item_reader_values.changed [value set_at]
+ResetItemKind
+  item_changed item#2 item_reader_values.changed [value set_at]
+SetItemPartOf
+  item_changed item#2 item_relations.added
+  item_changed item#1 item_relations.added
+RemoveItemPartOf
+  item_changed item#2 item_relations.removed
+  item_changed item#1 item_relations.removed
+  item_changed item#2 item_relations.added
+  item_changed item#1 item_relations.added
+LinkItemIdentifier
+  identifier_changed item#2 item_identifiers.added
+SaveIdentified
+  item_added item#3 books.added
+  copy_changed copy#2 copies.added
+  item_changed item#3 item_fields.added
+  identifier_changed item#3 item_identifiers.added
+SetBookCover
+  item_changed item#1 books.changed [cover_path reader_cover]
+ClearBookCover
+  item_changed item#1 books.changed [reader_cover]
+  item_changed item#1 books.changed [cover_path]
+UpdateProgress (opens a reading)
+  reading_started reading#1 readings.added
+  reading_changed reading#1 readings.changed [current_page]
+  item_changed item#1 reading_events.added
+SetPageCount
+  item_changed item#1 books.changed [page_count]
+PutDownReading
+  reading_put_down reading#1 readings.changed [status put_down_at]
+PickUpReading
+  reading_picked_up reading#1 readings.changed [status put_down_at]
+FinishReading
+  reading_finished reading#1 readings.changed [finished_at status]
+Reread
+  reading_started reading#2 readings.added
+UpdateProgress (finished)
+  reading_finished reading#2 readings.changed [finished_at status current_page]
+  item_changed item#1 reading_events.changed [reading_id]
+RefillReadingEvents
+  item_changed item#1 reading_events.added
+AddCopy (another)
+  copy_changed copy#3 copies.added
+UpdateCopy
+  copy_changed copy#3 copies.changed [tenure from_whom]
+EndCopy
+  copy_changed copy#3 copies.changed [have_now]
+ResumeCopy
+  copy_changed copy#3 copies.changed [have_now]
+MarkNotDuplicates
+  other not_duplicate#1 not_duplicates.added
+UnmarkNotDuplicates
+  other not_duplicate#1 not_duplicates.removed
+MergeCopies
+  copy_changed copy#3 copies.removed
+  copy_changed copy#1 copies.changed [have_now from_whom]
+AddCopy (a third)
+  copy_changed copy#3 copies.added
+KeepCopyHere (no file here) (refused)
+  (none)
+DeleteCopy
+  copy_changed copy#3 copies.removed
+MergeReadings
+  item_changed item#1 reading_events.changed [reading_id]
+  reading_removed reading#2 readings.removed
+RemoveBook
+  item_removed item#2 books.changed [removed_at removal_token]
+  item_changed item#2 book_removals.added
+  item_changed item#2 book_removals.changed [since]
+RestoreBook
+  item_restored item#2 books.changed [removed_at]
+  item_changed item#2 book_removals.removed
+RemoveForGood
+  item_changed item#2 book_removals.changed [now_asked]
+  item_removed item#2 books.removed
+  item_changed item#1 item_relations.removed
+DeleteBook
+  item_removed item#4 books.changed [removed_at removal_token]
+  item_changed item#4 book_removals.added
+  item_changed item#4 book_removals.changed [since]
+  item_changed item#4 book_removals.changed [now_asked]
+  item_removed item#4 books.removed
+MergeBooks
+  copy_changed copy#3 copies.changed [book_id]
+  item_removed item#5 books.removed
+CreateHighlight
+  passage_added passage#1 highlights.added
+SetAnnotation
+  passage_changed passage#1 highlights.changed [annotation]
+SetAnnotationFrom
+  passage_changed passage#1 highlights.changed [annotation]
+PromoteAnnotationAlternative
+  annotation_alternative_changed passage#1 annotation_alternatives.added
+  passage_changed passage#1 highlights.changed [annotation]
+  annotation_alternative_changed passage#1 annotation_alternatives.removed
+RemoveAnnotationAlternative
+  annotation_alternative_changed passage#1 annotation_alternatives.removed
+SetCardPassage
+  reading_changed reading#2 readings.changed [card_highlight_id]
+CreateNote
+  note_created note#1 notes.added
+  note_changed note#1 note_bodies.added
+UpdateNoteBody
+  note_changed note#1 note_bodies.changed [body]
+UpdateNoteBodyFrom
+  note_changed note#1 note_bodies.changed [body]
+ContinueNote
+  note_changed note#1 note_bodies.changed [body]
+UpdateNotePart
+  note_changed note#1 note_bodies.changed [body]
+UpdateNotePartFrom
+  note_changed note#1 note_bodies.changed [body]
+LinkMention
+  note_changed note#1 note_bodies.changed [body]
+SetNoteKind
+  note_changed note#1 notes.changed [kind]
+Cite
+  note_changed note#1 citations.added
+Uncite
+  note_changed note#1 citations.removed
+RefreshNoteFromDisk
+  note_changed note#2 note_bodies.changed [body]
+OpenLiteratureNote
+  note_created note#3 notes.added
+  note_changed note#3 note_bodies.added
+OpenReflection
+  note_created note#4 notes.added
+  note_changed note#4 note_bodies.added
+OpenReview
+  note_created note#5 notes.added
+  note_changed note#5 note_bodies.added
+PutRatingScale
+  other rating_scale#1 rating_scales.changed [is_default]
+  other rating_scale#3 rating_scales.added
+MapRating
+  other rating_scale#3 rating_map.added
+SetRating
+  note_changed note#5 review_ratings.added
+ClearReviewRating
+  note_changed note#5 review_ratings.removed
+DeleteNote
+  note_removed note#2 notes.removed
+CreateFlashcard
+  flashcard_changed flashcard#1 flashcards.added
+ExportFlashcards
+  flashcard_changed flashcard#1 flashcards.changed [exported]
+ExportAnki
+  (none)
+SaveAnkiExport
+  (none)
+CreateList
+  list_changed list#1 book_lists.added
+UpdateList
+  list_changed list#1 book_lists.changed [name description]
+AddToList
+  list_changed list#1 book_list_entries.added
+MoveInList
+  list_changed list#1 book_list_entries.changed [position]
+  list_changed list#1 book_list_entries.changed [position]
+SetListNote
+  list_changed list#1 book_list_entries.changed [note]
+RemoveFromList
+  list_changed list#1 book_list_entries.removed
+AddCandidateToList
+  item_added item#8 books.added
+  list_changed list#1 book_list_entries.added
+AddSearchResultToList
+  item_added item#9 books.added
+  list_changed list#1 book_list_entries.added
+DeleteList
+  list_changed list#1 book_lists.removed
+ImportKoreader (counted)
+  1 x copy_changed copy copies.added
+  1 x copy_changed copy copy_places.added
+  1 x flashcard_changed flashcard flashcards.added
+  1 x item_changed item device_books.added
+  2 x passage_added passage highlights.added
+PullBookFromSidecar (counted)
+  1 x item_added item books.added
+  1 x passage_added passage highlights.added
+  1 x passage_changed passage highlights.changed
+  1 x reading_changed reading readings.changed
+  1 x reading_finished reading readings.changed
+  1 x reading_started reading readings.added
+LinkSidecar (counted)
+  1 x item_changed item device_books.added
+ImportEpub (counted)
+  1 x copy_changed copy copies.added
+  1 x copy_changed copy copy_places.added
+  1 x item_added item books.added
+  1 x item_changed item books.changed
+  1 x item_changed item device_books.added
+ImportFile (counted)
+  1 x copy_changed copy copies.added
+  1 x copy_changed copy copy_places.added
+  1 x item_added item books.added
+  1 x item_changed item books.changed
+  1 x item_changed item device_books.added
+AddFileToBook
+  copy_changed copy#9 copies.added
+  copy_changed copy#9 copy_places.added
+  item_changed item#14 device_books.added
+KeepCopyHere
+  item_changed item#14 book_files.added
+  copy_changed copy#8 copy_places.added
+RemoveFile
+  item_changed item#14 book_files.removed
+  copy_changed copy#8 copy_places.removed
+ImportGoodreads (counted)
+  32 x copy_changed copy copies.added
+  40 x identifier_changed item external_ids.added
+  34 x item_added item books.added
+  30 x note_changed note note_bodies.added
+  10 x note_changed note note_bodies.changed
+  25 x note_changed note review_ratings.added
+  2 x note_changed note review_ratings.changed
+  30 x note_created note notes.added
+  32 x reading_finished reading readings.added
+  5 x reading_started reading readings.added
+  44 x tag_changed item book_tags.added
+ImportKindleClippings (counted)
+  2 x passage_added passage highlights.added
+ImportKindleNotebook (counted)
+  6 x passage_added passage highlights.added
+SyncMount (counted)
+  1 x copy_changed copy copies.added
+  1 x copy_changed copy copy_places.added
+  1 x flashcard_changed flashcard flashcards.added
+  1 x item_added item books.added
+  1 x item_changed item device_books.added
+  2 x passage_added passage highlights.added
+SyncDevice (counted)
+  1 x copy_changed copy copies.added
+  1 x copy_changed copy copy_places.added
+  1 x item_added item books.added
+  1 x item_changed item device_books.added
+  4 x passage_added passage highlights.added
+ImportDeviceStatistics (no statistics on the reader)
+  (none)
+InstallPlugin
+  (none)
+UninstallPlugin
+  (none)
+StopListening (not listening)
+  (none)
+RenameDevice
+  (none)
+ForgetDevice
+  (none)
+ImportPreviewFile
+  copy_changed copy#44 copies.added
+  copy_changed copy#44 copy_places.added
+  item_changed item#51 device_books.added
+  item_changed item#51 books.changed [page_count]
+ImportPreviewAnnotations (unchanged)
+  (none)
+RescanPreviewFiles (unchanged)
+  (none)
+AcceptItemSuggestion
+  item_changed item#51 books.changed [title publisher]
+  item_changed item#51 item_suggestions.removed
+DismissItemSuggestion
+  item_changed item#51 item_suggestions.changed [dismissed_at]
+KeepShelf (counted)
+  8 x list_changed list book_list_entries.added
+  1 x list_changed list book_lists.added
+DismissShelf
+  other shelf#goodreads:1 dismissed_shelves.added
+LinkGoodreadsRow
+  identifier_changed item#15 external_ids.changed [book_id]
+  identifier_changed item#52 external_ids.changed [book_id]
+AttachKindleTitle (counted)
+  4 x passage_added passage highlights.added
+IdentifyPending (counted)
+  1 x item_changed item books.changed
+SetSetting
+  (none)
+AcknowledgeMoment
+  (none)
+DismissRemovalNotice
+  (none)
+DismissNoteFileNotice
+  (none)
+MarkSyncNoticesSeen
+  (none)
+MarkAllSyncNoticesSeen
+  (none)
+SetGoogleApiKey
+  (none)
+RemoveLeftBookFile
+  (none)
+SetStoreLocation
+  (none)
+SetFileHome
+  (none)
+AddStoredFile
+  other stored_file#1 store_files.added
+  other stored_file#1 store_file_places.added
+  other stored_file#1 store_file_places.changed [rel_path path_key folder_key pending_path pending_key]
+VerifyStoredFiles
+  (none)
+TidyStoredFiles
+  (none)
+RemoveFileOfNoBook
+  other stored_file#1 store_file_places.removed
+RelocateCopyFile
+  copy_changed copy#45 copy_places.added
+  copy_changed copy#45 copy_places.removed
+LinkCalibreBook
+  identifier_changed item#55 external_ids.added
+LinkAppleBooksAsset
+  copy_changed copy#46 copies.added
+  copy_changed copy#46 copy_places.added
+CopyFromCalibre
+  other stored_file#3 store_files.added
+  other stored_file#3 store_file_places.added
+  other stored_file#3 store_file_places.changed [rel_path path_key folder_key pending_path pending_key]
+CreateSyncLibrary
+  other device#(its id) device_names.added
+JoinSyncLibrary
+  other device#(its id) device_names.added
+SyncNow (sends)
+  (none)
+SyncNow (receives)
+  item_added item#1 books.added remote
+  other device#(its id) device_names.added remote
+  sync_applied sync#- sync.applied remote
+SetAutomaticSync
+  (none)
+SyncIfDue (not due)
+  (none)
+RenameSyncDevice
+  other device#(its id) device_names.changed [name]
+FetchStoredFile
+  other stored_file#1 store_file_places.added
+  other stored_file#1 store_file_places.changed [rel_path path_key folder_key pending_path pending_key]
+DropStoredFileCopy
+  other stored_file#1 store_file_places.removed
+RemakeSyncLibrary
+  other device#(its id) device_names.added
+FollowSyncLibrary
+  other device#(its id) device_names.added
+RemoveSyncDevice
+  (none)
+RejoinSyncLibrary
+  (none)
+LeaveSyncLibrary
+  other device#(its id) device_names.removed
+  other device#(its id) device_names.removed
+  other device#(its id) device_names.removed
+CreateSyncLibraryWithEntitlement
+  other device#(its id) device_names.added
+PresentSyncEntitlement
+  (none)
+StartHostedLink
+  (none)
+PollHostedLink (confirmed)
+  other device#(its id) device_names.added
+RenewHostedLibrary
+  (none)
+StartHostedRemake
+  (none)
+PollHostedLink (made anew)
+  other device#(its id) device_names.added
+AbandonHostedLink
+  (none)

@@ -4,6 +4,7 @@
 
 pub mod dto;
 pub mod error;
+pub mod event_dto;
 pub mod protocol;
 pub mod query_dto;
 
@@ -24,6 +25,7 @@ pub use bookmole::data_dir::{DATA_DIR_ENV, DataDirError, LIBRARY_FOLDER_NAME};
 pub use bookmole::{end_helpers, run_helper_if_asked};
 pub use dto::*;
 pub use error::{ApiError, ApiErrorDetail, ApiResult, ErrorCode};
+pub use event_dto::*;
 pub use protocol::{API_VERSION, CRATE_VERSION, Call, Outcome, Reply, Request, Response};
 pub use query_dto::*;
 
@@ -2844,12 +2846,49 @@ impl Api {
             R::ResolveRef { text } => Response::ResolvedRef(self.resolve_ref(&text).await?),
             R::Passage { id } => Response::Passage(self.passage(id).await?),
             R::PassageByRef { text } => Response::Passage(self.passage_by_ref(&text).await?),
+            R::EventsAfter { cursor, limit } => {
+                Response::Events(self.events_after(cursor.as_deref(), limit).await?)
+            }
+            R::EventCursorNow => Response::Text(self.event_cursor_now().await?),
+            R::WaitForEvents { cursor, timeout_ms } => {
+                Response::Events(self.wait_for_events(cursor.as_deref(), timeout_ms).await?)
+            }
             _ => unreachable!("dispatch_part sends each request to the part that answers it"),
         })
     }
 }
 
+/// The longest `WaitForEvents` waits, in milliseconds.
+pub const WAIT_FOR_EVENTS_MAX_MS: i64 = 60_000;
+
 impl Api {
+    pub async fn events_after(&self, cursor: Option<&str>, limit: i64) -> ApiResult<EventPageDto> {
+        let limit = usize::try_from(limit).unwrap_or(0);
+        Ok(self.engine.events_after(cursor, limit).await?.into())
+    }
+
+    pub async fn event_cursor_now(&self) -> ApiResult<String> {
+        Ok(self.engine.event_cursor_now().await?)
+    }
+
+    /// Waits at most [`WAIT_FOR_EVENTS_MAX_MS`]; a negative timeout does not wait.
+    pub async fn wait_for_events(
+        &self,
+        cursor: Option<&str>,
+        timeout_ms: i64,
+    ) -> ApiResult<EventPageDto> {
+        let ms = u64::try_from(timeout_ms.clamp(0, WAIT_FOR_EVENTS_MAX_MS)).unwrap_or(0);
+        Ok(self
+            .engine
+            .wait_for_events(
+                cursor,
+                bookmole::EVENTS_PAGE_MAX,
+                std::time::Duration::from_millis(ms),
+            )
+            .await?
+            .into())
+    }
+
     pub(crate) async fn query(&self, args: QueryArgs) -> ApiResult<QueryPageDto> {
         Ok(self.engine.query(&args.into()).await?.into())
     }
@@ -3858,7 +3897,10 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::EnsureRef { .. }
         | R::ResolveRef { .. }
         | R::Passage { .. }
-        | R::PassageByRef { .. } => 8,
+        | R::PassageByRef { .. }
+        | R::EventsAfter { .. }
+        | R::EventCursorNow
+        | R::WaitForEvents { .. } => 8,
     }
 }
 
