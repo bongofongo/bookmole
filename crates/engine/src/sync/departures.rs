@@ -320,6 +320,14 @@ async fn unseen_work(
         .await?;
         let mut mine = Vec::new();
         for id in ids {
+            // A row on the local id of one removed since the last sync is new, written here.
+            if super::ids::took_a_removed_id(&mut *conn, table, id)
+                .await
+                .map_err(app)?
+            {
+                mine.push(id);
+                continue;
+            }
             match replica.gid_of(&mut *conn, table, id).await? {
                 // Never collected: written here since the last sync.
                 None => mine.push(id),
@@ -622,5 +630,51 @@ mod tests {
                 "legacy: {legacy}"
             );
         }
+    }
+
+    /// A passage written on the local id of one removed since the last collect is work this
+    /// device wrote, though the kernel still names it by the removed one's id until it collects.
+    #[tokio::test]
+    async fn a_passage_on_a_freed_local_id_is_unseen_work() {
+        use crate::sync::removed_for_good_tests::{book_on, furnished, library, passage, scalar};
+
+        let (server, devices) = library(2).await;
+        furnished(&server, &devices).await;
+        let c = &devices[1];
+        let book = book_on(c).await.unwrap();
+        let replica = crate::sync::replica().unwrap();
+        let seen = scalar(c, "SELECT max(id) FROM highlights").await;
+        let mut conn = c.engine.storage().pool().acquire().await.unwrap();
+        let removed = replica
+            .gid_of(&mut conn, "highlights", seen)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        sqlx::query("DELETE FROM highlights WHERE id = ?")
+            .bind(seen)
+            .execute(c.engine.storage().pool())
+            .await
+            .unwrap();
+        let late = c
+            .engine
+            .storage()
+            .insert_highlight(book, &passage("Her full nature spent itself in channels."))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(late, seen, "the new passage takes the freed local id");
+
+        let mut conn = c.engine.storage().pool().acquire().await.unwrap();
+        assert_eq!(
+            replica.gid_of(&mut conn, "highlights", late).await.unwrap(),
+            Some(removed),
+            "the kernel names the new passage by the removed one's id until it collects"
+        );
+        let named = HashMap::from([("highlights".to_string(), HashSet::from([removed]))]);
+        let unseen = unseen_work(&mut conn, &replica, book, &named)
+            .await
+            .unwrap();
+        assert_eq!(unseen["highlights"], [late]);
     }
 }

@@ -11,6 +11,7 @@
 //! [`Replica::gid_of`]: fongo_sync_sqlite::Replica::gid_of
 //! [`Replica::group_of`]: fongo_sync_sqlite::Replica::group_of
 
+use fongo_sync_sqlite::Replica;
 use fongo_sync_sqlite::core::Gid;
 use sqlx::SqliteConnection;
 
@@ -27,14 +28,33 @@ pub(crate) async fn gid_of(
     if !installed(&mut *conn).await? {
         return Ok(None);
     }
-    let Some(gid) = replica()?
+    gid_of_with(conn, &replica()?, collection, local_id).await
+}
+
+/// [`gid_of`] through `replica`, in a library that syncs.
+pub(crate) async fn gid_of_with(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    collection: &str,
+    local_id: i64,
+) -> Result<Option<Gid>> {
+    let Some(gid) = replica
         .gid_of(&mut *conn, collection, local_id)
         .await
         .map_err(kernel)?
     else {
         return Ok(None);
     };
-    // A minted key marked gone and written again is a new entity to the next collect.
+    Ok((!took_a_removed_id(conn, collection, local_id).await?).then_some(gid))
+}
+
+/// Whether the row with minted key `local_id` was written on the local id of a row removed since
+/// the last collect: a new entity to the next collect, whatever id the kernel still gives it.
+pub(crate) async fn took_a_removed_id(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    local_id: i64,
+) -> Result<bool> {
     let remade: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM fongo_dirty WHERE collection = ? AND key = ? AND gone > 0",
     )
@@ -42,7 +62,7 @@ pub(crate) async fn gid_of(
     .bind(format!("[{local_id}]"))
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(remade.is_none().then_some(gid))
+    Ok(remade.is_some())
 }
 
 /// Every id the row's entity is held under, [`gid_of`]'s first; none where it has none.

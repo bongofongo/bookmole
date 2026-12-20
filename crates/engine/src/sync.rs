@@ -402,10 +402,8 @@ pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Opt
     if !installed(&mut *conn).await? {
         return Ok(None);
     }
-    Ok(replica()?
-        .gid_of(conn, "books", id)
-        .await
-        .map_err(kernel)?
+    Ok(ids::gid_of_with(conn, &replica()?, "books", id)
+        .await?
         .map(|g| g.to_hex()))
 }
 
@@ -457,10 +455,7 @@ pub(crate) async fn highlight_carries(
     if !installed(&mut *conn).await? {
         return Ok(true);
     }
-    let carried = replica()?
-        .gid_of(conn, "highlights", id)
-        .await
-        .map_err(kernel)?;
+    let carried = ids::gid_of_with(conn, &replica()?, "highlights", id).await?;
     Ok(carried.is_some_and(|g| g.to_hex().eq_ignore_ascii_case(gid)))
 }
 
@@ -475,11 +470,7 @@ pub(crate) async fn book_gids(
     }
     let replica = replica()?;
     for &id in ids {
-        if let Some(gid) = replica
-            .gid_of(&mut *conn, "books", id)
-            .await
-            .map_err(kernel)?
-        {
+        if let Some(gid) = ids::gid_of_with(&mut *conn, &replica, "books", id).await? {
             out.insert(id, gid.to_hex());
         }
     }
