@@ -118,6 +118,7 @@ Removed items are left out unless the query names `removed`.
 | `ref` | | a reference | named by this permanent reference: `ref:3f…`, or `ref:bookmole://item/3f…` |
 | `passage` | `passages` | a passages query | with a passage the sub-query finds |
 | `note` | `notes` | a notes query | with a note the sub-query finds |
+| `links-from` | | a notes query, a title, or a note's reference | linked to (by `bookmole://item/…`) from a note the sub-query finds, or from the note of this title or reference |
 
 Examples:
 
@@ -154,6 +155,7 @@ removed item that a query names `removed` to find is found by its passages too, 
 | `has` | | `note`, `annotation` or `citation` | with a note from the app that marked it, an annotation of yours, or a note citing it |
 | `ref` | | a reference | named by this permanent reference, bare or as `bookmole://passage/…` |
 | `cited-by` | | a notes query | cited by a note the sub-query finds |
+| `links-from` | | a notes query, a title, or a note's reference | linked to from a note the sub-query finds, or from the note of this title or reference: by `bookmole://passage/…`, by `[[Title#^p-…]]`, or by `bookmole://note/…#^p-…` |
 
 Examples:
 
@@ -162,6 +164,7 @@ item:(middlemarch) colour:yellow
 "unhistoric acts"
 item:(author:eliot) marked:2024 -has:annotation
 cited-by:(kind:question)
+links-from:"Finale"                the passages the note “Finale” links to
 ```
 
 Sorts: `relevance`, `marked` (the default without free text: newest first), `item` (by title, then
@@ -181,12 +184,12 @@ any other, so `item:(mill)` finds no note about a removed *The Mill on the Floss
 | `kind` | | one word | of this kind: `kind:question` |
 | `title` | | text | whose title contains it |
 | `item` | `book` | an items query, or a reference | about an item the sub-query finds, or the item this reference names |
-| `links-to` | | a notes query, or a title | that link to a note the sub-query finds, or to a note of this title (whether it exists yet or not) |
-| `links-from` | | a notes query, or a title | linked to from a note the sub-query finds, or from the note of this title |
+| `links-to` | | a notes query, a title, or a reference | that link to a note the sub-query finds; to the notes with this title, by the title, by a reference to them, or (from the note itself) by `[[#Heading]]`, or, with no note of that title yet, by the title alone; or to what this reference names, bare or as `bookmole://<kind>/…`. A title or reference may end in `#Heading` or `#^block` to find only links to that place |
+| `links-from` | | a notes query, a title, or a note's reference | linked to from a note the sub-query finds, or from the note of this title or reference |
 | `cites` | | a passages query | citing a passage the sub-query finds |
 | `created` | | date | created then |
 | `changed` | | date | last changed then |
-| `has` | | `links`, `backlinks` or `parts` | that link somewhere, are linked to, or have more than one part |
+| `has` | | `links`, `backlinks` or `parts` | that hold a link of any kind, are linked to from another note (by title or reference), or have more than one part |
 | `ref` | | a reference | named by this permanent reference, bare or as `bookmole://note/…` |
 
 Examples:
@@ -194,6 +197,8 @@ Examples:
 ```
 item:(middlemarch) kind:question
 links-to:"Casaubon"
+links-to:"Casaubon#Key to all mythologies"
+links-to:bookmole://passage/3f…    notes that link to this passage
 links-from:(item:(author:eliot)) -has:backlinks
 cites:(colour:yellow) changed:1y
 ```
@@ -259,8 +264,4 @@ and `i`, `l` and `o` are read as `1`, `1` and `0`. A reference this library hold
 finds nothing; it may name something not yet synced here. Like any other field, `ref:` among
 items finds a removed item only alongside `removed`.
 
-## Not available yet
-
-These are part of the language and are read, but are refused with "… is not available yet":
-
-- in `links-to` and `links-from`, a reference (`bookmole://…`) or a heading or block after `#`.
+Links in notes, and the forms Bookmole reads, are described in [links.md](links.md).
