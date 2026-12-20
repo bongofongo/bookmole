@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::*;
 use crate::error::ApiError;
+use crate::event_dto::*;
 use crate::query_dto::*;
 
 /// Bumped when an existing request's fields or meaning change, or a request is removed. A new
@@ -1810,6 +1811,26 @@ pub enum Request {
     PassageByRef {
         text: String,
     },
+    /// Up to `limit` (1 to 1,000) events after `cursor`, oldest first, or from the oldest kept
+    /// when `cursor` is absent. A cursor whose events are no longer all kept, or that another
+    /// library gave, is `cursor_expired`, whose detail names the oldest cursor kept. Answered
+    /// with `Events`; `docs/events.md` describes the feed.
+    EventsAfter {
+        #[serde(default)]
+        cursor: Option<String>,
+        limit: i64,
+    },
+    /// The cursor after the newest event, to read only what is written from now on. Answered
+    /// with `Text`.
+    EventCursorNow,
+    /// `EventsAfter` with a page of up to 1,000, waiting up to `timeout_ms` (at most 60,000) for
+    /// the first event when there is none yet; an empty page means none came. Answered with
+    /// `Events`.
+    WaitForEvents {
+        #[serde(default)]
+        cursor: Option<String>,
+        timeout_ms: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2027,6 +2048,7 @@ pub enum Response {
     MaybeText(Option<String>),
     ResolvedRef(ResolvedRefDto),
     Passage(PassageDto),
+    Events(EventPageDto),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.
