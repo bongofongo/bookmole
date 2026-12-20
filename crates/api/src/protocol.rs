@@ -1827,6 +1827,21 @@ pub enum Request {
         cursor: Option<String>,
         timeout_ms: i64,
     },
+    /// Every link note `note_id`'s body holds, in body order: wikilinks, embeds and `bookmole://`
+    /// links, each with its fragment, where it sits in the body, and what it reaches here, or
+    /// nothing while what it names is not here (yet). No such note is `NotFound`. Answered with
+    /// `BodyLinks`.
+    NoteLinksOut {
+        note_id: i64,
+    },
+    /// Every link that reaches an item, passage, note or list, with the note it is written in:
+    /// newest note first, then in body order. A note is reached by its title, by any of its
+    /// references, or by `[[#Heading]]` in itself; anything else by any of its references. No
+    /// such row is `NotFound`. Answered with `Backlinks`.
+    BacklinksTo {
+        kind: RefKindDto,
+        id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -2045,6 +2060,8 @@ pub enum Response {
     ResolvedRef(ResolvedRefDto),
     Passage(PassageDto),
     Events(EventPageDto),
+    BodyLinks(Vec<BodyLinkDto>),
+    Backlinks(Vec<BacklinkDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

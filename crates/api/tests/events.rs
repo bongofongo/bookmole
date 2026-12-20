@@ -167,6 +167,8 @@ const READ_ONLY: &[&str] = &[
     "ResolveRef",
     "Passage",
     "PassageByRef",
+    "NoteLinksOut",
+    "BacklinksTo",
     "EventsAfter",
     "EventCursorNow",
     "WaitForEvents",

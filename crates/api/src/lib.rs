@@ -2846,6 +2846,8 @@ impl Api {
             R::ResolveRef { text } => Response::ResolvedRef(self.resolve_ref(&text).await?),
             R::Passage { id } => Response::Passage(self.passage(id).await?),
             R::PassageByRef { text } => Response::Passage(self.passage_by_ref(&text).await?),
+            R::NoteLinksOut { note_id } => Response::BodyLinks(self.note_links_out(note_id).await?),
+            R::BacklinksTo { kind, id } => Response::Backlinks(self.backlinks_to(kind, id).await?),
             R::EventsAfter { cursor, limit } => {
                 Response::Events(self.events_after(cursor.as_deref(), limit).await?)
             }
@@ -2918,6 +2920,14 @@ impl Api {
 
     pub async fn passage_by_ref(&self, text: &str) -> ApiResult<PassageDto> {
         Ok(self.engine.passage_by_ref(text).await?.into())
+    }
+
+    pub async fn note_links_out(&self, note_id: i64) -> ApiResult<Vec<BodyLinkDto>> {
+        Ok(map(self.engine.note_links_out(note_id).await?))
+    }
+
+    pub async fn backlinks_to(&self, kind: RefKindDto, id: i64) -> ApiResult<Vec<BacklinkDto>> {
+        Ok(map(self.engine.backlinks_to(kind.into(), id).await?))
     }
 
     pub fn parse_query(&self, scope: QueryScopeDto, text: &str) -> ParsedQueryDto {
@@ -3900,7 +3910,9 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::PassageByRef { .. }
         | R::EventsAfter { .. }
         | R::EventCursorNow
-        | R::WaitForEvents { .. } => 8,
+        | R::WaitForEvents { .. }
+        | R::NoteLinksOut { .. }
+        | R::BacklinksTo { .. } => 8,
     }
 }
 

@@ -308,3 +308,5 @@ PassageByRef text
 EventsAfter cursor limit
 EventCursorNow
 WaitForEvents cursor timeout_ms
+NoteLinksOut note_id
+BacklinksTo kind id
