@@ -90,3 +90,14 @@ fn sandboxed(root: &Path, mut cmd: Command) -> Command {
         .stdin(Stdio::null());
     cmd
 }
+
+/// Sends a child started here the signal Ctrl-C sends; `kill` opens no library.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn interrupt(child: &std::process::Child) {
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "kill -INT {}", child.id());
+}

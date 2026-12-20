@@ -202,6 +202,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "covers",
         "enrich",
         "epub",
+        "events",
         "files",
         "find",
         "goodreads",
@@ -1981,4 +1982,93 @@ fn a_query_runs_from_the_command_line_and_points_at_its_mistakes() {
     let later = cli.try_run(&["query", "added:2999..7d"]);
     assert!(!later.ok);
     later.has("  added:2999..7d\n        ^^^^^^^^");
+}
+
+/// Ctrl-C while following prints the cursor to carry on from, after what was printed.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_follow_says_where_to_carry_on() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let mut child = cli
+        .command()
+        .args(["--data-dir", cli.data_dir().to_str().unwrap()])
+        .args(["events", "--follow"])
+        .current_dir(cli.data_dir())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("next:") {
+        line.clear();
+        assert!(
+            stderr.read_line(&mut line).unwrap() > 0,
+            "ended before a page"
+        );
+    }
+    let next = line
+        .split("--after ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap()
+        .to_owned();
+    sandbox::interrupt(&child);
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(
+        rest.contains(&format!(
+            "stopped — `bookmole events --after {next} --follow`"
+        )),
+        "{rest}"
+    );
+}
+
+#[test]
+fn events_print_what_changed_and_the_cursor_carries_on_from_there() {
+    let cli = Cli::new();
+    cli.run(&["events"])
+        .has("no events yet")
+        .has("bookmole events --follow");
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    let all = cli.run(&["events"]);
+    assert!(all.stdout.contains("item added"), "{}", all.stdout);
+    assert!(all.stdout.contains("passage added"), "{}", all.stdout);
+    assert!(!all.stderr.contains("item added"), "data goes to stdout");
+    let next = all
+        .stderr
+        .split("bookmole events --after ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no next cursor:\n{}", all.stderr))
+        .to_owned();
+    cli.run(&["events", "--after", &next])
+        .has("nothing new")
+        .has(&format!("bookmole events --after {next} --follow"));
+
+    let json = cli.run(&["events", "--json", "--limit", "1"]);
+    let page: serde_json::Value = serde_json::from_str(json.stdout.trim()).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["kind"], "item_added");
+    assert!(
+        json.stderr.contains("bookmole events --after"),
+        "{}",
+        json.stderr
+    );
+
+    let (epoch, _) = next.split_once('.').unwrap();
+    let expired = cli.try_run(&["events", "--after", &format!("{epoch}.99999999")]);
+    assert!(!expired.ok);
+    expired.has("no longer kept").has("bookmole events --after");
+    let bad = cli.try_run(&["events", "--limit", "0"]);
+    assert!(!bad.ok);
+    bad.has("--limit takes 1 to 1000");
 }

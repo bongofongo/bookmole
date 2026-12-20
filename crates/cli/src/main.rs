@@ -80,6 +80,16 @@ marked, item, page; notes take relevance, changed, created, title.
 
 The whole language, every field and its values: docs/query.md in the source.";
 
+const EVENTS_HELP: &str = "\
+Examples:
+  bookmole events
+  bookmole events --after 3f2a9c0d1e4b5a67.120.2611714437 --follow
+  bookmole events --follow --json
+
+Events are kept for 30 days, and the newest 1,000 longer. The cursor to carry on from is
+printed to stderr after each page, and when --follow is interrupted. The kinds and what each
+carries: docs/events.md in the source.";
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Search OpenLibrary + Google Books (fielded, merged, ranked)
@@ -326,6 +336,22 @@ enum Cmd {
         /// The passage's id, reference, or link
         passage: String,
         /// Print the passage as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// What changed in the library, oldest first, from a cursor on
+    #[command(after_help = EVENTS_HELP)]
+    Events {
+        /// Start after this cursor (from a previous run); without it, from the oldest event kept
+        #[arg(long)]
+        after: Option<String>,
+        /// Keep waiting and print events as they are written, until interrupted
+        #[arg(long)]
+        follow: bool,
+        /// Events per page, 1 to 1000
+        #[arg(long, default_value_t = commands::events::DEFAULT_LIMIT)]
+        limit: usize,
+        /// Print each page as one line of JSON on stdout
         #[arg(long)]
         json: bool,
     },
@@ -965,6 +991,24 @@ async fn run() -> Result<()> {
         Cmd::Ref { kind, id, json } => commands::refs::make(&engine, kind, &id, json).await?,
         Cmd::Passage { passage, json } => {
             commands::refs::show_passage(&engine, &passage, json).await?
+        }
+        Cmd::Events {
+            after,
+            follow,
+            limit,
+            json,
+        } => {
+            commands::events::run(
+                &engine,
+                commands::events::Args {
+                    after,
+                    follow,
+                    limit,
+                    json,
+                    quiet: cli.quiet,
+                },
+            )
+            .await?
         }
         Cmd::Notes { book, search } => {
             commands::note::list_or_search(&engine, book.as_deref(), search.as_deref()).await?

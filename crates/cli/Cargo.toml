@@ -25,7 +25,7 @@ rpassword.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 # The $EDITOR draft, and the subprocess tests' sandbox. Already a dependency of
 # the engine, so no new crate enters the tree.
 tempfile = "3"
