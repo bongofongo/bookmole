@@ -963,10 +963,9 @@ impl Survivors {
                 .fetch_one(&mut *conn)
                 .await?;
         let gid = match &self.replica {
-            Some(replica) => replica
-                .gid_of(&mut *conn, collection, id)
-                .await
-                .map_err(crate::sync::kernel)?,
+            Some(replica) => {
+                crate::sync::ids::gid_of_with(&mut *conn, replica, collection, id).await?
+            }
             None => None,
         };
         Ok((created, gid.is_none(), gid, id))

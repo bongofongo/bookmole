@@ -164,7 +164,7 @@ async fn gid_of(
     collection: &str,
     id: i64,
 ) -> Result<Option<Gid>> {
-    replica.gid_of(conn, collection, id).await.map_err(kernel)
+    crate::sync::ids::gid_of_with(conn, replica, collection, id).await
 }
 
 /// An open reading held back from a book that has an open reading here.
