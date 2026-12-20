@@ -2071,6 +2071,8 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
 const OPEN_VOCABULARIES: i64 = 58;
 const REFS: i64 = 59;
 const MARKED_INDEX: i64 = 60;
+const EVENTS: i64 = 61;
+const NOTE_LINKS: i64 = 62;
 
 /// A library of `books` items as the schema stood before `0058`: per item a copy with a place, a
 /// reading, ten highlights (in its copy and reading), a note anchored on the first, citing it,
@@ -2425,7 +2427,7 @@ async fn file_migrated_below(
 }
 
 /// The migrations of this update, in order.
-const UPDATE: [i64; 3] = [OPEN_VOCABULARIES, REFS, MARKED_INDEX];
+const UPDATE: [i64; 5] = [OPEN_VOCABULARIES, REFS, MARKED_INDEX, EVENTS, NOTE_LINKS];
 
 /// The upgrade over a large library, timed: what a reader waits for when the update opens it.
 #[tokio::test]
@@ -2444,9 +2446,10 @@ async fn the_upgrade_takes_a_large_library_whole() {
         "the update over 10,000 items and 100,000 highlights: {:?}",
         started.elapsed()
     );
+    let had: std::collections::BTreeSet<&String> = before.iter().map(|(t, _)| t).collect();
     let after: Vec<(String, usize)> = counts(every_row(&mut conn).await)
         .into_iter()
-        .filter(|(t, _)| !t.ends_with("_refs"))
+        .filter(|(t, _)| had.contains(t))
         .collect();
     assert_eq!(after, before);
     let highlights: i64 = sqlx::query_scalar("SELECT count(*) FROM highlights")
@@ -2454,6 +2457,14 @@ async fn the_upgrade_takes_a_large_library_whole() {
         .await
         .unwrap();
     assert_eq!(highlights, 100_000);
+    for index in ["highlights_fts", "notes_fts"] {
+        sqlx::query(&format!(
+            "INSERT INTO {index} ({index}) VALUES ('integrity-check')"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("{index}: {e}"));
+    }
     sound(&mut conn).await;
 }
 
