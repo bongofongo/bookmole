@@ -22,6 +22,7 @@ pub mod edition;
 pub mod enrich;
 pub mod epub;
 pub mod error;
+pub mod events;
 pub mod files;
 pub mod flashcards;
 pub mod folders;
@@ -114,6 +115,7 @@ pub use enrich::{
 };
 pub use epub::{TableOfContents, TocEntry};
 pub use error::{EngineError, Result};
+pub use events::{EVENTS_PAGE_MAX, Event, EventChange, EventKind, EventPage, EventStream};
 pub use files::{
     FileIdentity, FileImportReport, FileMatch, FileOutcome, ImportOptions as FileImportOptions,
     KeptCopy,

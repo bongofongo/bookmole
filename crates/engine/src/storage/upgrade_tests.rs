@@ -174,7 +174,14 @@ async fn a_synced_library_keeps_its_capture_through_the_update() {
     let after = [
         triggers_on(&mut conn, "highlights").await,
         triggers_on(&mut conn, "copies").await,
-    ];
+    ]
+    .map(|names| {
+        // The event log's triggers are new with the update; they are tested in storage::events.
+        names
+            .into_iter()
+            .filter(|t| !t.starts_with("bookmole_ev_"))
+            .collect::<Vec<_>>()
+    });
     assert_eq!(after, before);
     assert_eq!(replica.collect(&mut conn).await.unwrap(), 0);
 
@@ -304,4 +311,32 @@ async fn an_earlier_build_keeps_references_it_has_no_table_for() {
         s.resolve_ref(Some(RefKind::Passage), r).await.unwrap(),
         Some((RefKind::Passage, there))
     );
+}
+
+/// An update is told once, as `upgraded` from the schema the library had; a new library and a
+/// second open tell none.
+#[tokio::test]
+async fn an_update_is_told_once_in_the_event_log() {
+    let upgrades = async |s: &Storage| -> Vec<(String, String)> {
+        sqlx::query_as("SELECT entity, facet FROM events WHERE change = 'upgraded'")
+            .fetch_all(s.pool())
+            .await
+            .unwrap()
+    };
+    let old = older(1, newest()).await;
+    old.conn.close().await.unwrap();
+    let s = Storage::connect(&old.url).await.unwrap();
+    let told = [(
+        "library".to_owned(),
+        format!(r#"{{"from":{},"to":{}}}"#, newest() - 1, newest()),
+    )];
+    assert_eq!(upgrades(&s).await, told);
+    s.pool().close().await;
+    let s = Storage::connect(&old.url).await.unwrap();
+    assert_eq!(upgrades(&s).await, told);
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("app.db").display());
+    let new = Storage::connect(&url).await.unwrap();
+    assert_eq!(upgrades(&new).await, []);
 }

@@ -43,6 +43,11 @@ pub(crate) async fn read(pool: &SqlitePool) -> sqlx::Result<Transaction<'static,
     pool.begin().await
 }
 
+/// [`read`] on a connection already held.
+pub(crate) async fn read_on(conn: &mut SqliteConnection) -> sqlx::Result<Transaction<'_, Sqlite>> {
+    conn.begin().await
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;

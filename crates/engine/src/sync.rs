@@ -882,6 +882,67 @@ async fn apply_and_repair(
     vault: Option<&Path>,
     now: i64,
 ) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
+    as_remote(conn, async |conn| {
+        apply_and_repair_marked(conn, replica, changes, give_way, vault, now).await
+    })
+    .await
+}
+
+/// Runs `step` with every write it makes told in the event log as another device's, and closes
+/// what it wrote with one `applied` event. All of it is in the caller's transaction, so a
+/// rollback takes the events and the mark with the writes. Where the step ended the transaction,
+/// the close is marked uncertain and the step fails, to be tried again.
+async fn as_remote<T>(
+    conn: &mut SqliteConnection,
+    step: impl AsyncFnOnce(&mut SqliteConnection) -> std::result::Result<T, ClientError>,
+) -> std::result::Result<T, ClientError> {
+    use crate::storage::events;
+
+    let before = events::last_seq(conn).await.map_err(application)?;
+    events::mark_remote(conn, true).await.map_err(application)?;
+    let done = step(&mut *conn).await;
+    if let Some(before) = before
+        && !events::marked_remote(conn).await.unwrap_or(false)
+    {
+        let _ = events::mark_applied(conn, before, true).await;
+        return Err(done.err().unwrap_or(ClientError::TransactionEnded));
+    }
+    if done.is_err() {
+        let _ = events::mark_remote(conn, false).await;
+        return done;
+    }
+    if let Some(before) = before {
+        events::mark_applied(conn, before, false)
+            .await
+            .map_err(application)?;
+    }
+    events::mark_remote(conn, false)
+        .await
+        .map_err(application)?;
+    done
+}
+
+/// Fails once the transaction a step runs in has ended, which took the remote mark with it, so
+/// the step writes nothing more that would commit on its own.
+async fn still_marked(conn: &mut SqliteConnection) -> std::result::Result<(), ClientError> {
+    if crate::storage::events::marked_remote(conn)
+        .await
+        .map_err(application)?
+    {
+        Ok(())
+    } else {
+        Err(ClientError::TransactionEnded)
+    }
+}
+
+async fn apply_and_repair_marked(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    changes: &[Change],
+    give_way: bool,
+    vault: Option<&Path>,
+    now: i64,
+) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
     let before = crate::storage::removals_before_apply(conn)
@@ -889,6 +950,7 @@ async fn apply_and_repair(
         .map_err(application)?;
     let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
+    still_marked(conn).await?;
     let mut touched = applied.touched.clone();
     let mut joined = same_items::Joined::default();
     if give_way {
@@ -991,6 +1053,20 @@ pub(crate) enum Step {
 /// apply: a step can write rows besides collecting them, a merge of entities found to be one
 /// or a row held back before that it can write at last.
 pub(crate) async fn step_and_repair(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    step: Step,
+    rows: usize,
+    vault: Option<&Path>,
+    now: i64,
+) -> std::result::Result<(Collected, Timing, Arrived), ClientError> {
+    as_remote(conn, async |conn| {
+        step_and_repair_marked(conn, replica, step, rows, vault, now).await
+    })
+    .await
+}
+
+async fn step_and_repair_marked(
     conn: &mut SqliteConnection,
     replica: &Replica,
     step: Step,
@@ -1258,6 +1334,8 @@ mod cover_tests;
 mod devices_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod event_tests;
 #[cfg(test)]
 mod file_tests;
 #[cfg(test)]

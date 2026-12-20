@@ -216,6 +216,11 @@ pub enum ErrorCode {
     /// cannot be answered yet, or the request around it is wrong (sort, cursor, limit, today,
     /// offset). `detail` is `query`: what is wrong and where.
     InvalidQuery,
+    /// `EventsAfter`, `WaitForEvents`: the events after the cursor are no longer all kept (the
+    /// log keeps 30 days, and the newest 1,000 longer), or the cursor is another library's.
+    /// `detail` is `event_cursor`, naming the oldest cursor kept; read from it, or from
+    /// `EventCursorNow` to skip what was missed.
+    CursorExpired,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -255,6 +260,8 @@ pub enum ApiErrorDetail {
     Annotation { annotation: Option<String> },
     /// `invalid_query`: why the query was refused, and where in its text.
     Query { error: Box<crate::QueryErrorDto> },
+    /// `cursor_expired`: the oldest cursor the event log reads from.
+    EventCursor { oldest: String },
     /// A detail this build does not know.
     #[serde(other)]
     Unknown,
@@ -296,6 +303,9 @@ impl From<EngineError> for ApiError {
             }),
             EngineError::Query(q) => Some(ApiErrorDetail::Query {
                 error: Box::new(q.clone().into()),
+            }),
+            EngineError::CursorExpired { oldest } => Some(ApiErrorDetail::EventCursor {
+                oldest: oldest.clone(),
             }),
             _ => None,
         };
@@ -346,6 +356,8 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::NoteKindRefused(bookmole::KindRefusal::Unknown(_)) => ErrorCode::InvalidInput,
         EngineError::NoteKindRefused(_) => ErrorCode::NoteKindRefused,
         EngineError::Query(_) => ErrorCode::InvalidQuery,
+        EngineError::CursorExpired { .. } => ErrorCode::CursorExpired,
+        EngineError::EventLog(_) => ErrorCode::Database,
     }
 }
 

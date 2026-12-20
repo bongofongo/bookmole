@@ -31,7 +31,7 @@ impl Storage {
                 begun: None,
             });
         }
-        let pool = SqlitePoolOptions::new()
+        let pool = super::telling_commits(SqlitePoolOptions::new(), &self.commits)
             .max_connections(1)
             // Closing the connection rolls the chunk back.
             .max_lifetime(None)
@@ -42,6 +42,8 @@ impl Storage {
             storage: Storage {
                 pool,
                 pinned: true,
+                commits: self.commits.clone(),
+                watcher: self.watcher.clone(),
                 #[cfg(test)]
                 clock_ahead: self.clock_ahead.clone(),
                 imports: self.imports.clone(),

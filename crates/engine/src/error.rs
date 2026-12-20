@@ -111,6 +111,18 @@ pub enum EngineError {
     /// A query that cannot be read or run; the kind says why and the span where.
     #[error(transparent)]
     Query(#[from] crate::query::QueryError),
+    /// An event cursor whose events are no longer all kept, or that another library gave.
+    /// `oldest` is the earliest cursor this library's log reads from.
+    #[error(
+        "the events after that cursor are no longer kept, or it is another library's; \
+         the oldest cursor kept is {oldest}"
+    )]
+    CursorExpired { oldest: String },
+    #[error(
+        "the library's log of changes cannot be kept, so it is not opened: {0}; \
+         try again, and if it goes on, check that the disk has room"
+    )]
+    EventLog(String),
     #[error("{0}")]
     Other(String),
 }
