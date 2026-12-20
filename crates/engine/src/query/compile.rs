@@ -14,7 +14,7 @@ use super::dates::bounds;
 use super::error::{QueryError, QueryErrorKind};
 use super::fields::{self, Shape};
 use crate::refs::{Fragment, Ref, RefKind, RefText, Uri};
-use crate::storage::{fts_phrase, fts_query};
+use crate::storage::{SHOWN_DETAILS, fts_phrase, fts_query, kind_sql};
 
 /// One value bound to `?N`, numbered in the order compiled.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +43,7 @@ pub(crate) fn marked_sql(a: &str) -> String {
 pub(crate) fn origin_sql(a: &str) -> String {
     format!(
         "COALESCE({a}.origin, CASE WHEN {a}.source IN \
-         ('koreader', 'preview', 'apple_books', 'kindle', 'kindle_app', 'user') \
+         ('koreader', 'preview', 'apple_books', 'kindle', 'kindle_app', 'zotero', 'user') \
          THEN {a}.source ELSE 'koreader' END)"
     )
 }
@@ -154,6 +154,23 @@ fn state_sql(a: &str, r: &str) -> String {
           ORDER BY ({r}.finished_at IS NULL) DESC, \
                    COALESCE({r}.started_at, {r}.created_at) DESC, {r}.id DESC LIMIT 1)"
     )
+}
+
+/// The row `t` of `item_relations` ties its item into its whole: a `part-of` of the reader's, or
+/// of a provider the reader has not taken back.
+fn tie_stands(t: &str, u: &str) -> String {
+    format!(
+        "{t}.relation = 'part-of' AND ({t}.source = 'user' OR NOT EXISTS (\
+           SELECT 1 FROM item_relations {u} WHERE {u}.book_id = {t}.book_id \
+              AND {u}.other_id = {t}.other_id AND {u}.relation = 'not-part-of' \
+              AND {u}.source = 'user'))"
+    )
+}
+
+/// What `part-of` or `has-part` ties an item to.
+enum Tied<'a> {
+    Query(&'a Query),
+    Text(&'a str),
 }
 
 /// A copy the reader has: `have_now` is three-valued and only an explicit 0 says it is gone.
@@ -537,6 +554,42 @@ impl Compiler {
         Ok(format!("{a}.id IN ({})", selects.join(" UNION ")))
     }
 
+    /// `part-of` or `has-part`: items tied to the items a sub-query finds or a reference names.
+    fn tie(&mut self, a: &str, t: &Term, d: usize, to: Tied<'_>) -> Result<String, QueryError> {
+        // The columns of `item_relations` for this item, then for the other.
+        let (ours, theirs) = if t.field == "part-of" {
+            ("book_id", "other_id")
+        } else {
+            ("other_id", "book_id")
+        };
+        let other = match to {
+            Tied::Query(q) => format!(
+                "t{d}.{theirs} IN ({})",
+                self.sub(Scope::Items, q, "{}.id", false)?
+            ),
+            Tied::Text(text) => {
+                let reference = reference_of(text, RefKind::Item)
+                    .ok_or_else(|| neither_query_nor_reference(t, text))?;
+                self.named_by(&format!("t{d}"), theirs, RefKind::Item, reference)
+            }
+        };
+        let stands = tie_stands(&format!("t{d}"), &format!("u{d}"));
+        Ok(format!(
+            "{a}.id IN (SELECT t{d}.{ours} FROM item_relations t{d} WHERE {stands} AND {other})"
+        ))
+    }
+
+    fn citekey(&mut self, a: &str, v: &str, d: usize) -> String {
+        let Some(key) = crate::citekey::normalise(v) else {
+            return "0".into();
+        };
+        let p = self.bind(Bind::Text(key));
+        format!(
+            "{a}.id IN (SELECT k{d}.book_id FROM ({SHOWN_DETAILS}) k{d} \
+             WHERE k{d}.field = 'citation-key' AND k{d}.value = {p} COLLATE NOCASE)"
+        )
+    }
+
     fn term(&mut self, scope: Scope, a: &str, t: &Term) -> Result<String, QueryError> {
         let def = fields::canonical(scope, &t.field).ok_or_else(|| {
             QueryError::at(
@@ -582,6 +635,12 @@ impl Compiler {
                 reference_of(text, RefKind::Item)
                     .map(|r| self.named_by(a, "book_id", RefKind::Item, r))
                     .ok_or_else(|| neither_query_nor_reference(t, text))
+            }
+            (Value::Query(q), Scope::Items, "part-of" | "has-part") => {
+                self.tie(a, t, d, Tied::Query(q))
+            }
+            (Value::Text(text), Scope::Items, "part-of" | "has-part") => {
+                self.tie(a, t, d, Tied::Text(text))
             }
             (Value::Query(q), Scope::Passages, "cited-by") => Ok(format!(
                 "{a}.id IN (SELECT c{d}.highlight_id FROM citations c{d} WHERE c{d}.note_id IN ({}))",
@@ -658,11 +717,13 @@ impl Compiler {
             let p = c.bind(Bind::Text(format!("%{}%", like_escape(v))));
             format!("{col} LIKE {p} ESCAPE '\\'")
         };
+        let equals = |c: &mut Compiler, col: String| {
+            let p = c.bind(Bind::Text(v.to_string()));
+            format!("{col} = {p}")
+        };
         Ok(match (scope, field) {
-            (Scope::Items, "kind") | (Scope::Notes, "kind") => {
-                let p = self.bind(Bind::Text(v.to_string()));
-                format!("{a}.kind = {p}")
-            }
+            (Scope::Items, "kind") => equals(self, kind_sql(a)),
+            (Scope::Notes, "kind") => equals(self, format!("{a}.kind")),
             (Scope::Items, "title") | (Scope::Notes, "title") => like(self, format!("{a}.title")),
             (Scope::Items, "author") => {
                 // Within one name: a needle must not match the list's JSON punctuation.
@@ -703,7 +764,8 @@ impl Compiler {
                     format!("({})", parts.join(" OR "))
                 }
             }
-            (Scope::Items, scheme @ ("doi" | "arxiv")) => {
+            (Scope::Items, "citekey") => self.citekey(a, v, d),
+            (Scope::Items, scheme @ ("doi" | "arxiv" | "zotero")) => {
                 let p = self.bind(Bind::Text(v.to_string()));
                 format!(
                     "{a}.id IN (SELECT i{d}.book_id FROM item_identifiers i{d} \
@@ -749,10 +811,12 @@ impl Compiler {
                 "passages" => format!("{a}.id IN (SELECT book_id FROM highlights)"),
                 _ => format!("{a}.id IN (SELECT book_id FROM book_files)"),
             },
-            (Scope::Passages, "colour") => {
-                let p = self.bind(Bind::Text(v.to_string()));
-                format!("{a}.color = {p} COLLATE NOCASE")
+            (Scope::Passages, "colour") => equals(self, format!("{a}.color")) + " COLLATE NOCASE",
+            (Scope::Passages, "label") => {
+                let p = self.bind(Bind::Text(v.trim().to_string()));
+                format!("{a}.page_label = {p} COLLATE NOCASE")
             }
+            (Scope::Passages, "mark") => equals(self, format!("{a}.mark")),
             (Scope::Passages, "origin") => {
                 let p = self.bind(Bind::Text(v.to_string()));
                 format!("replace({}, '_', '-') = {p}", origin_sql(a))

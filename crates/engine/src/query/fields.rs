@@ -17,6 +17,8 @@ pub(crate) enum Shape {
     Isbn,
     Doi,
     Arxiv,
+    /// A Zotero item, as Zotero's links name it.
+    Zotero,
     Number,
     Date,
     /// A sub-query in parentheses, in this scope.
@@ -40,6 +42,7 @@ pub(crate) const COPY_FORMS: &[&str] = &["file", "print", "app", "none"];
 pub(crate) const ITEM_HAS: &[&str] = &["cover", "notes", "passages", "file"];
 pub(crate) const PASSAGE_HAS: &[&str] = &["note", "annotation", "citation"];
 pub(crate) const NOTE_HAS: &[&str] = &["links", "backlinks", "parts"];
+pub(crate) const MARKS: &[&str] = &["highlight", "underline", "strikeout", "note", "text"];
 
 const fn field(
     scope: Scope,
@@ -69,6 +72,8 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     field(Items, "isbn", &[], Shape::Isbn),
     field(Items, "doi", &[], Shape::Doi),
     field(Items, "arxiv", &[], Shape::Arxiv),
+    field(Items, "zotero", &[], Shape::Zotero),
+    field(Items, "citekey", &["citation-key"], Shape::Text),
     field(Items, "list", &[], Shape::Text),
     field(Items, "state", &[], Shape::Word(STATES)),
     field(Items, "started", &[], Shape::Date),
@@ -80,12 +85,16 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     field(Items, "ref", &[], Shape::Ref),
     field(Items, "passage", &["passages"], Shape::Sub(Passages)),
     field(Items, "note", &["notes"], Shape::Sub(Notes)),
+    field(Items, "part-of", &[], Shape::SubOrText(Items)),
+    field(Items, "has-part", &[], Shape::SubOrText(Items)),
     field(Items, "links-from", &[], Shape::SubOrText(Notes)),
     field(Passages, "item", &["book"], Shape::SubOrText(Items)),
     field(Passages, "colour", &["color"], Shape::FreeWord),
     field(Passages, "origin", &[], Shape::Origin),
     field(Passages, "marked", &[], Shape::Date),
     field(Passages, "page", &[], Shape::Number),
+    field(Passages, "label", &["page-label"], Shape::Text),
+    field(Passages, "mark", &[], Shape::Word(MARKS)),
     field(Passages, "has", &[], Shape::Word(PASSAGE_HAS)),
     field(Passages, "ref", &[], Shape::Ref),
     field(Passages, "cited-by", &[], Shape::Sub(Notes)),
