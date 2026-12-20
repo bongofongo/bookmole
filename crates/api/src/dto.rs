@@ -10737,3 +10737,183 @@ impl From<bookmole::passage::Passage> for PassageDto {
         }
     }
 }
+
+/// How a link is written in a note: `[[...]]`, `![[...]]` or `![...](bookmole://...)`,
+/// `[...](bookmole://...)`, or a word a newer build stored.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkFormDto {
+    Wikilink,
+    Embed,
+    Uri,
+    /// A word this build does not know, as it was stored.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl From<bookmole::links::LinkForm> for LinkFormDto {
+    fn from(f: bookmole::links::LinkForm) -> Self {
+        use bookmole::links::LinkForm as F;
+        match f {
+            F::Wikilink => LinkFormDto::Wikilink,
+            F::Embed => LinkFormDto::Embed,
+            F::Uri => LinkFormDto::Uri,
+            F::Other(word) => LinkFormDto::Other(word),
+        }
+    }
+}
+
+/// Bytes of a note's body, from `start` up to `end`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteSpanDto {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl From<std::ops::Range<usize>> for ByteSpanDto {
+    fn from(r: std::ops::Range<usize>) -> Self {
+        ByteSpanDto {
+            start: i64::try_from(r.start).unwrap_or(i64::MAX),
+            end: i64::try_from(r.end).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// What a link reaches in this library.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTargetDto {
+    pub kind: RefKindDto,
+    pub id: i64,
+}
+
+impl From<bookmole::refs::RefKind> for RefKindDto {
+    fn from(k: bookmole::refs::RefKind) -> Self {
+        match k {
+            bookmole::refs::RefKind::Item => RefKindDto::Item,
+            bookmole::refs::RefKind::Passage => RefKindDto::Passage,
+            bookmole::refs::RefKind::Note => RefKindDto::Note,
+            bookmole::refs::RefKind::List => RefKindDto::List,
+        }
+    }
+}
+
+/// One link in a note's body. `docs/links.md` describes the forms.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyLinkDto {
+    /// The note it is written in.
+    pub from_note_id: i64,
+    /// Its place among that note's links, from 0, in body order.
+    pub ordinal: i64,
+    pub form: LinkFormDto,
+    /// The note title a wikilink names, as written. `null` for a `bookmole://` link, and for
+    /// `[[#Heading]]`, which names a place in its own note.
+    #[serde(default)]
+    pub target_title: Option<String>,
+    /// What a `bookmole://` link names: `item`, `passage`, `note`, `list` or a kind a newer
+    /// build names; for `[[Title#^p-<ref>]]` and `bookmole://note/<note>#^p-<ref>`, `passage`.
+    #[serde(default)]
+    pub target_kind: Option<String>,
+    /// The reference it names, canonical where it reads as one, else as written.
+    #[serde(default)]
+    pub target_ref: Option<String>,
+    /// For `bookmole://note/<note>#^p-<ref>`, the note's reference as written; the passage is
+    /// `target_ref`.
+    #[serde(default)]
+    pub note_ref: Option<String>,
+    #[serde(default)]
+    pub fragment: Option<FragmentDto>,
+    /// Where it sits in its note's body; `null` only while a library upgraded from an earlier
+    /// version has not read the note's links again.
+    #[serde(default)]
+    pub span: Option<ByteSpanDto>,
+    /// The note it reaches: by title, by a note reference, or its own note for `[[#Heading]]`.
+    #[serde(default)]
+    pub to_note_id: Option<i64>,
+    /// What it names, resolved here: for a wikilink the note, for a `bookmole://` link (or a
+    /// passage block) what the reference names. `null` while that is not here (yet).
+    #[serde(default)]
+    pub resolved: Option<LinkTargetDto>,
+    /// For a `#^block` fragment, where that block sits in the body of the note reached.
+    #[serde(default)]
+    pub block_span: Option<ByteSpanDto>,
+}
+
+impl From<bookmole::storage::BodyLink> for BodyLinkDto {
+    fn from(l: bookmole::storage::BodyLink) -> Self {
+        let bookmole::storage::BodyLink {
+            from_note,
+            ordinal,
+            form,
+            title,
+            target,
+            note_ref,
+            fragment,
+            span,
+            note_id,
+            resolved,
+            block_span,
+        } = l;
+        let (target_kind, target_ref) = match target {
+            Some(t) => (Some(t.kind), Some(t.reference)),
+            None => (None, None),
+        };
+        BodyLinkDto {
+            from_note_id: from_note,
+            ordinal,
+            form: form.into(),
+            target_title: title,
+            target_kind,
+            target_ref,
+            note_ref,
+            fragment: fragment.map(Into::into),
+            span: span.map(Into::into),
+            to_note_id: note_id,
+            resolved: resolved.map(|(kind, id)| LinkTargetDto {
+                kind: kind.into(),
+                id,
+            }),
+            block_span: block_span.map(Into::into),
+        }
+    }
+}
+
+/// A link that reaches something, and the note it is written in.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacklinkDto {
+    pub note: NoteDto,
+    pub link: BodyLinkDto,
+}
+
+impl From<bookmole::storage::Backlink> for BacklinkDto {
+    fn from(b: bookmole::storage::Backlink) -> Self {
+        BacklinkDto {
+            note: b.note.into(),
+            link: b.link.into(),
+        }
+    }
+}

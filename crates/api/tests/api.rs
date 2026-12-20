@@ -6,8 +6,8 @@ use bookmole::{Engine, EngineConfig};
 use bookmole_api::{
     AnchorDto, Api, ApiError, ApiErrorDetail, BibliographyFormatDto, BookDto, BookFilterDto,
     BookQueryDto, CopyFormDto, DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, FragmentDto,
-    GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto,
-    NewNoteDto, NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto,
+    GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, LinkFormDto, ListSortDto, MomentKindDto,
+    NewCopyDto, NewNoteDto, NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto,
     QueryNodeDto, QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto,
     ReadingStateDto, RefKindDto, Request, ResolvedRefDto, Response, SearchHitDto, SearchSourceDto,
     ShapeSourceDto, StatusFilterDto, TenureDto,
@@ -2112,6 +2112,79 @@ async fn resurface_passage_crosses_the_seam_like_the_note() {
     assert!(matches!(parsed, Request::ResurfacePassage { .. }));
     let bad = api.resurface_passage("10/11/2026").await.unwrap_err();
     assert_eq!(bad.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn links_out_and_backlinks_cross_the_seam_with_fragments_and_spans() {
+    let (api, _tmp) = api().await;
+    let book_id = seed(&api).await;
+    let item = api.ensure_ref(RefKindDto::Item, book_id).await.unwrap();
+    let target = api
+        .create_note(NewNoteDto {
+            title: Some("Symphony".into()),
+            body: "## Act one\n\nA line. ^b1\n".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let body = format!("See [[Symphony#Act one]], [[Symphony#^b1|it]] and ![the book]({item}).");
+    let source = api
+        .create_note(NewNoteDto {
+            title: Some("Travelling".into()),
+            body: body.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let out = api.note_links_out(source.id).await.unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(
+        out[0].fragment,
+        Some(FragmentDto::Heading("Act one".into()))
+    );
+    assert_eq!(out[0].to_note_id, Some(target.id));
+    let span = out[0].span.as_ref().unwrap();
+    assert_eq!(
+        &body[span.start as usize..span.end as usize],
+        "[[Symphony#Act one]]"
+    );
+    assert_eq!(out[1].fragment, Some(FragmentDto::Block("b1".into())));
+    assert!(out[1].block_span.is_some());
+    assert_eq!(out[2].form, LinkFormDto::Embed);
+    assert_eq!(out[2].target_kind.as_deref(), Some("item"));
+    assert_eq!(out[2].resolved.as_ref().map(|r| r.id), Some(book_id));
+    match ok(api
+        .dispatch(Request::NoteLinksOut { note_id: source.id })
+        .await)
+    {
+        Response::BodyLinks(rows) => assert_eq!(rows, out),
+        other => panic!("expected body links, got {other:?}"),
+    }
+
+    let back = api.backlinks_to(RefKindDto::Item, book_id).await.unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].note.id, source.id);
+    assert_eq!(back[0].link, out[2]);
+    match ok(api
+        .dispatch(Request::BacklinksTo {
+            kind: RefKindDto::Note,
+            id: target.id,
+        })
+        .await)
+    {
+        Response::Backlinks(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected backlinks, got {other:?}"),
+    }
+    let json = serde_json::to_value(&out[2]).unwrap();
+    assert_eq!(json["form"], "embed");
+    assert_eq!(
+        api.backlinks_to(RefKindDto::List, 999)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
 }
 
 #[tokio::test]
