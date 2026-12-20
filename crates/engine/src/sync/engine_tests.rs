@@ -275,7 +275,6 @@ async fn three_engines_share_what_each_writes_and_derive_the_same_from_it() {
                 kind: "review",
             },
             "Her full nature spent itself in channels which had no great name on the earth.",
-            &[],
         )
         .await
         .unwrap();
@@ -1070,7 +1069,6 @@ async fn a_device_cannot_write_a_note_path_others_would_refuse() {
                     kind: "note",
                 },
                 "",
-                &[],
             )
             .await;
         assert!(
@@ -1171,7 +1169,6 @@ async fn notes_that_are_one_file_have_one_owner_arriving_in(order: [usize; 3]) {
                     kind: "note",
                 },
                 "",
-                &[],
             )
             .await,
         Err(EngineError::InvalidInput(_))
@@ -1289,7 +1286,6 @@ async fn two_notes_whose_paths_the_key_tells_apart_but_the_disk_does_not_share_n
                     kind: "note",
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();
@@ -3582,7 +3578,6 @@ async fn a_note_edited_on_both(server: &TestServer) -> (Device, Device) {
                 kind: "note",
             },
             "Who that cares much to know the history of man",
-            &[],
         )
         .await
         .unwrap();
@@ -3898,7 +3893,6 @@ pub(super) async fn add_note(d: &Device, book: Option<i64>, file_path: &str, bod
                 kind: "note",
             },
             body,
-            &[],
         )
         .await
         .unwrap()

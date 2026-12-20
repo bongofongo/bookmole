@@ -434,10 +434,7 @@ impl Engine {
         let content = std::fs::read_to_string(&file)?;
         let body = body.trim_end();
         std::fs::write(&file, notes::with_body(&content, body))?;
-        let links = notes::extract_wikilinks(body);
-        self.storage
-            .reindex_note(note.id, &note.title, body, &links)
-            .await
+        self.storage.reindex_note(note.id, &note.title, body).await
     }
 
     /// Notes mentioning this one's title without linking it, in index rank, at most `limit`.

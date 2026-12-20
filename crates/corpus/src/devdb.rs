@@ -165,9 +165,11 @@ pub fn generate(
             format!("On {}", display_title(&notes[0].title))
         };
         sql.push_str(&format!(
-            "INSERT INTO note_links (from_note, to_note, target_title) VALUES ({note_id}, {}, {});\n",
+            "INSERT INTO note_links (from_note, ordinal, form, to_note, target_title, span_start, span_end) \
+             VALUES ({note_id}, 0, 'wikilink', {}, {}, {});\n",
             if dangling { "NULL".into() } else { "1".to_string() },
-            q(&target)
+            q(&target),
+            link_span(&body, &target)
         ));
     }
 
@@ -409,12 +411,14 @@ fn notes_final(
             n.id,
             q(&n.body)
         ));
-        for (to, target) in &n.links {
+        for (ordinal, (to, target)) in n.links.iter().enumerate() {
             links.push_str(&format!(
-                "INSERT INTO note_links (from_note, to_note, target_title) VALUES ({}, {}, {});\n",
+                "INSERT INTO note_links (from_note, ordinal, form, to_note, target_title, span_start, span_end) \
+                 VALUES ({}, {ordinal}, 'wikilink', {}, {}, {});\n",
                 n.id,
                 opt(*to),
-                q(target)
+                q(target),
+                link_span(&n.body, target)
             ));
         }
     }
@@ -1363,6 +1367,14 @@ fn hsv_rgb(h: f64, s: f64, v: f64) -> (u8, u8, u8) {
     let m = v - c;
     let f = |n: f64| ((n + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     (f(r), f(g), f(b))
+}
+
+/// `span_start, span_end` of the first `[[target]]` in `body`, as SQL values.
+fn link_span(body: &str, target: &str) -> String {
+    match body.find(&format!("[[{target}]]")) {
+        Some(at) => format!("{at}, {}", at + target.len() + 4),
+        None => "NULL, NULL".into(),
+    }
 }
 
 fn q(s: &str) -> String {

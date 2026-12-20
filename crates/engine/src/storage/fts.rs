@@ -506,7 +506,6 @@ mod tests {
                 kind: "note",
             },
             "What grief does to a family over four generations.",
-            &[],
         )
         .await
         .unwrap();
@@ -538,7 +537,6 @@ mod tests {
                 kind: "note",
             },
             "What grief does to a family.",
-            &[],
         )
         .await
         .unwrap();
@@ -788,7 +786,6 @@ mod tests {
                         kind: "note",
                     },
                     &body,
-                    &[],
                 )
                 .await
                 .unwrap();
@@ -807,7 +804,6 @@ mod tests {
                 kind: "note",
             },
             "grief, unattached to any book",
-            &[],
         )
         .await
         .unwrap();
@@ -870,7 +866,6 @@ mod tests {
                     kind: "note",
                 },
                 "What grief does to a family.",
-                &[],
             )
             .await
             .unwrap();

@@ -4772,7 +4772,6 @@ mod tests {
                 kind: "note",
             },
             "a body",
-            &[],
         )
         .await
         .unwrap();

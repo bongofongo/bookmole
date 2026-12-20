@@ -22,6 +22,7 @@ mod item_relations;
 mod lists;
 mod moments;
 mod note_files;
+mod note_links;
 pub(crate) use note_files::record_note_file_in;
 pub(crate) use notes::{KindTaken, reindex_note_in, take_kind_in};
 pub(crate) use reader_values::providers_kind_sql;
@@ -93,6 +94,7 @@ pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub(crate) use note_files::{Looked, NoteFileRecord, NoteToWrite, note_bodies_contested};
 pub use note_files::{NoteFileNotice, NoteFileNoticeKind};
+pub use note_links::{Backlink, BodyLink};
 pub use note_rows::{LinkEdge, NoteRowFacts, NoteRowFilter, NoteStamp};
 pub use notes::{
     NewNoteMeta, NoteCitations, NoteFile, NoteRecord, NoteScope, OutgoingLink, RESURFACE_REST_DAYS,
@@ -237,6 +239,10 @@ impl Storage {
             let to = schema_version(&mut conn).await?;
             let upgraded = from.zip(to).filter(|(from, to)| from < to);
             open_events(&mut conn, upgraded).await?;
+            // What is left stays queued for the next open; the links carried over serve meanwhile.
+            if let Err(error) = note_links::reindex_due(&mut conn).await {
+                tracing::warn!(%error, "could not read every note's links again");
+            }
             #[cfg(test)]
             if in_memory && !synced {
                 migrated::keep(&mut conn).await?;

@@ -112,6 +112,14 @@ pub(crate) const SILENT: &[(&str, &str)] = &[
         "links read from note bodies: the body is told",
     ),
     (
+        "note_blocks",
+        "block ids read from note bodies: the body is told",
+    ),
+    (
+        "note_links_due",
+        "notes whose links are still to be read again after an upgrade",
+    ),
+    (
         "paired_devices",
         "readers paired for wireless sync: a setting of this device",
     ),

@@ -352,7 +352,6 @@ async fn write_note(s: &Storage, path: &str) -> i64 {
             kind: "note",
         },
         "She was not a saint.",
-        &[],
     )
     .await
     .unwrap()

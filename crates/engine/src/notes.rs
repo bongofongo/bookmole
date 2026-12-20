@@ -175,14 +175,22 @@ fn wikilink_re() -> &'static Regex {
     })
 }
 
-/// Every wikilink in `body` as (byte range of the `[[…]]` token, trimmed target); not deduped.
+/// Every wikilink naming a note by title in `body`, embeds included, as (byte range of the
+/// `[[…]]` token, trimmed target); not deduped. Code is not read.
 pub fn wikilink_spans(body: &str) -> Vec<(std::ops::Range<usize>, &str)> {
-    wikilink_re()
-        .captures_iter(body)
-        .filter_map(|cap| {
-            let whole = cap.get(0)?;
-            let target = cap.get(1)?.as_str().trim();
-            (!target.is_empty()).then_some((whole.range(), target))
+    crate::links::scan(body)
+        .links
+        .into_iter()
+        .filter_map(|link| {
+            let start = match link.form {
+                crate::links::LinkForm::Embed => link.span.start + 1,
+                _ => link.span.start,
+            };
+            let token = &body[start..link.span.end];
+            let title = link.title?;
+            // The title is borrowed from the body, where it sits trimmed after the `[[`.
+            let at = start + 2 + token[2..].find(title.as_str())?;
+            Some((start..link.span.end, &body[at..at + title.len()]))
         })
         .collect()
 }
@@ -1024,7 +1032,6 @@ pub async fn create_note(
                 kind: input.kind.as_str(),
             },
             written_body,
-            &links,
         )
         .await;
     let id = match inserted {
@@ -1162,8 +1169,7 @@ pub(crate) async fn reindex_from_body(
     if indexed.as_deref().map(str::trim_end) == Some(body.trim_end()) {
         return Ok(false);
     }
-    let links = extract_wikilinks(body);
-    storage.reindex_note(note_id, title, body, &links).await?;
+    storage.reindex_note(note_id, title, body).await?;
     Ok(true)
 }
 
@@ -1511,7 +1517,6 @@ mod tests {
                     kind: "note",
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();

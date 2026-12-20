@@ -494,7 +494,6 @@ mod tests {
                 kind: "review",
             },
             "body",
-            &[],
         )
         .await
         .unwrap()

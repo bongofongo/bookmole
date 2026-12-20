@@ -164,10 +164,12 @@ impl Storage {
             .collect()
     }
 
-    /// In body order within each source (`note_links.rowid`).
+    /// Each title a note links to once, in body order within each source.
     pub(crate) async fn all_link_edges(&self) -> Result<Vec<LinkEdge>> {
         let rows = sqlx::query(
-            "SELECT from_note, to_note, target_title FROM note_links ORDER BY from_note, rowid",
+            "SELECT from_note, to_note, target_title FROM note_links
+              WHERE target_title IS NOT NULL
+              GROUP BY from_note, target_title ORDER BY from_note, min(ordinal)",
         )
         .fetch_all(self.pool())
         .await?;
@@ -205,9 +207,13 @@ impl Storage {
         let columns = qualified(NOTE_COLUMNS, "t");
         let sql = format!(
             "SELECT l.from_note AS from_id, l.target_title AS target_title, {columns}
-             FROM note_links l LEFT JOIN notes t ON t.id = l.to_note
-             WHERE l.from_note IN (SELECT value FROM json_each(?))
-             ORDER BY l.from_note, l.rowid"
+             FROM (SELECT from_note, target_title, to_note, min(ordinal) AS ordinal
+                     FROM note_links
+                    WHERE from_note IN (SELECT value FROM json_each(?))
+                      AND target_title IS NOT NULL
+                    GROUP BY from_note, target_title) l
+             LEFT JOIN notes t ON t.id = l.to_note
+             ORDER BY l.from_note, l.ordinal"
         );
         let rows = sqlx::query(&sql)
             .bind(json_ids(note_ids))
@@ -242,8 +248,9 @@ impl Storage {
         let columns = qualified(NOTE_COLUMNS, "n");
         let sql = format!(
             "SELECT l.target_title AS target_title, {columns}
-             FROM note_links l JOIN notes n ON n.id = l.from_note
-             WHERE l.to_note IS NULL AND l.target_title = ? COLLATE NOCASE
+             FROM (SELECT DISTINCT from_note, target_title FROM note_links
+                    WHERE to_note IS NULL AND target_title = ? COLLATE NOCASE) l
+             JOIN notes n ON n.id = l.from_note
              ORDER BY COALESCE(n.last_modified, n.created_at) DESC, n.id DESC"
         );
         let rows = sqlx::query(&sql)
@@ -281,8 +288,9 @@ impl Storage {
 
     pub(crate) async fn linked_note_ids(&self, note_id: i64) -> Result<Vec<i64>> {
         let rows = sqlx::query(
-            "SELECT from_note AS id FROM note_links WHERE to_note = ?1
-             UNION SELECT to_note FROM note_links WHERE from_note = ?1 AND to_note IS NOT NULL",
+            "SELECT from_note AS id FROM note_links WHERE to_note = ?1 AND target_title IS NOT NULL
+             UNION SELECT to_note FROM note_links
+              WHERE from_note = ?1 AND to_note IS NOT NULL AND target_title IS NOT NULL",
         )
         .bind(note_id)
         .fetch_all(self.pool())

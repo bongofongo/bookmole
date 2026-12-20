@@ -79,3 +79,25 @@ fn every_epub_seed_is_survivable() {
         let _ = bookmole::epub::epub_info(&path);
     }
 }
+
+#[test]
+fn every_note_links_seed_scans() {
+    let seeds = seeds("note_links");
+    assert!(
+        !seeds.is_empty(),
+        "no seeds found — fuzz/seeds/note_links/ should be committed"
+    );
+    for path in &seeds {
+        let Ok(body) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let found = bookmole::links::scan(&body);
+        for link in &found.links {
+            assert!(
+                body.get(link.span.clone()).is_some(),
+                "{}: {link:?}",
+                path.display()
+            );
+        }
+    }
+}

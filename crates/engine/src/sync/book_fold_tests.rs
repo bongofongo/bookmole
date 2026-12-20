@@ -78,7 +78,6 @@ async fn furnish(s: &Storage, book: i64, mark: &str, hour: i64) {
             kind: "reflection",
         },
         "Esther, and what she gives up.",
-        &[],
     )
     .await
     .unwrap();

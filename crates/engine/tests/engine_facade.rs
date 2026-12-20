@@ -405,6 +405,75 @@ async fn a_cold_edit_is_found_by_the_sweep_and_becomes_searchable() {
 }
 
 #[tokio::test]
+async fn links_edited_while_bookmole_was_closed_are_read_by_the_sweep_and_by_a_refresh() {
+    use bookmole::refs::{EntityUri, RefKind};
+
+    let (_tmp, engine) = engine().await;
+    let book_id = seed_book(&engine, "Middlemarch").await;
+    let s = engine.storage();
+    let hid = s
+        .insert_highlight(
+            book_id,
+            &highlight("the growing good of the world", "2026-01-15 09:00:00"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let passage = EntityUri::new(
+        RefKind::Passage,
+        engine.ensure_ref(RefKind::Passage, hid).await.unwrap(),
+    )
+    .to_string();
+    let created = engine
+        .create_note(NewNoteInput {
+            title: Some("Finale".into()),
+            body: "Nothing linked yet.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let backlinks = || async {
+        engine
+            .backlinks_to(RefKind::Passage, hid)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.note.id, b.link.span))
+            .collect::<Vec<_>>()
+    };
+    assert!(backlinks().await.is_empty());
+
+    let raw = std::fs::read_to_string(&created.file).unwrap();
+    let body = format!("It ends on [the growing good]({passage}).");
+    std::fs::write(&created.file, raw.replace("Nothing linked yet.", &body)).unwrap();
+    days_later(&created.file);
+    assert_eq!(engine.reconcile_vault().await.unwrap().reindexed, 1);
+    let found = backlinks().await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, created.id);
+    let start = found[0].1.clone().unwrap().start;
+
+    let raw = std::fs::read_to_string(&created.file).unwrap();
+    std::fs::write(&created.file, raw.replace("It ends", "Moved: it ends")).unwrap();
+    let note = engine.get_note(created.id).await.unwrap().unwrap();
+    engine.refresh_note_from_disk(&note).await.unwrap();
+    let found = backlinks().await;
+    assert_eq!(
+        found[0].1.clone().unwrap().start,
+        start + "Moved: i".len() - 1
+    );
+
+    let raw = std::fs::read_to_string(&created.file).unwrap();
+    std::fs::write(
+        &created.file,
+        raw.replace(&body.replace("It", "Moved: it"), ""),
+    )
+    .unwrap();
+    engine.refresh_note_from_disk(&note).await.unwrap();
+    assert!(backlinks().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_second_sweep_over_an_unchanged_vault_writes_nothing() {
     let (_tmp, engine) = engine().await;
     let saved = engine.save_book(&book("Middlemarch")).await.unwrap();

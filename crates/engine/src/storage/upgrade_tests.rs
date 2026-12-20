@@ -340,3 +340,202 @@ async fn an_update_is_told_once_in_the_event_log() {
     let new = Storage::connect(&url).await.unwrap();
     assert_eq!(upgrades(&new).await, []);
 }
+
+/// A note as an earlier build stored it, with its body kept and indexed or not.
+async fn old_note(
+    conn: &mut SqliteConnection,
+    id: i64,
+    title: &str,
+    body: Option<&str>,
+    indexed: bool,
+) {
+    sqlx::query(
+        "INSERT INTO notes (id, file_path, title, kind, created_at, last_modified)
+         VALUES (?1, ?2 || '.md', ?2, 'note', ?1, ?1)",
+    )
+    .bind(id)
+    .bind(title)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    if let Some(body) = body {
+        sqlx::query("INSERT INTO note_bodies (note_id, body) VALUES (?, ?)")
+            .bind(id)
+            .bind(body)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    if indexed {
+        sqlx::query("INSERT INTO notes_fts (rowid, title, body) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(title)
+            .bind(body.unwrap_or(""))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+}
+
+/// The update reads every indexed note's links again from the body stored for it, once: a note
+/// with no stored body keeps the links it had, and each reader answers as it did.
+#[tokio::test]
+async fn links_are_read_again_once_from_stored_bodies() {
+    const NOTE_LINKS: i64 = 62;
+    const PASSAGE_REF: &str = "01hzy5k6v3g4q8w2n7j9x0rbta";
+    let mut old = older(1, NOTE_LINKS).await;
+    let highlight: i64 = sqlx::query_scalar("SELECT id FROM highlights")
+        .fetch_one(&mut old.conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO passage_refs (ref, highlight_id, created_at) VALUES (?, ?, 0)")
+        .bind(PASSAGE_REF)
+        .bind(highlight)
+        .execute(&mut old.conn)
+        .await
+        .unwrap();
+    let vocation_body = format!(
+        "See [[Lydgate#Choice]], [[Rosamond]] and [the passage](bookmole://passage/{PASSAGE_REF})."
+    );
+    // (id, title, stored body, in the full-text index)
+    for (id, title, body, indexed) in [
+        (1, "Vocation", Some(vocation_body.as_str()), true),
+        (2, "Lydgate", Some(""), true),
+        (3, "Unstored", None, true),
+        (4, "Unindexed", Some("[[Vocation]]"), false),
+    ] {
+        old_note(&mut old.conn, id, title, body, indexed).await;
+    }
+    // As the earlier build kept them.
+    for (from, target, to) in [
+        (1, "Lydgate", Some(2)),
+        (1, "Rosamond", None),
+        (3, "Vocation", Some(1)),
+    ] {
+        sqlx::query("INSERT INTO note_links (from_note, to_note, target_title) VALUES (?, ?, ?)")
+            .bind(from)
+            .bind(to)
+            .bind(target)
+            .execute(&mut old.conn)
+            .await
+            .unwrap();
+    }
+    old.conn.close().await.unwrap();
+
+    let s = Storage::connect(&old.url).await.unwrap();
+    let due: i64 = sqlx::query_scalar("SELECT count(*) FROM note_links_due")
+        .fetch_one(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(due, 0);
+    let out = s.note_links_out(1).await.unwrap();
+    let shape: Vec<_> = out
+        .iter()
+        .map(|l| {
+            (
+                l.form.as_str(),
+                l.title.as_deref(),
+                l.resolved,
+                l.span.clone(),
+            )
+        })
+        .collect();
+    let at = |s: &str| {
+        let start = vocation_body.find(s).unwrap();
+        Some(start..start + s.len())
+    };
+    let uri = format!("[the passage](bookmole://passage/{PASSAGE_REF})");
+    assert_eq!(
+        shape,
+        [
+            (
+                "wikilink",
+                Some("Lydgate"),
+                Some((RefKind::Note, 2)),
+                at("[[Lydgate#Choice]]")
+            ),
+            ("wikilink", Some("Rosamond"), None, at("[[Rosamond]]")),
+            ("uri", None, Some((RefKind::Passage, highlight)), at(&uri)),
+        ]
+    );
+    let carried = s.note_links_out(3).await.unwrap();
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].span, None);
+    assert_eq!(carried[0].note_id, Some(1));
+    assert!(s.note_links_out(4).await.unwrap().is_empty());
+
+    let titles = |links: Vec<crate::storage::OutgoingLink>| -> Vec<String> {
+        links.into_iter().map(|l| l.target_title).collect()
+    };
+    assert_eq!(
+        titles(s.outgoing_links(1).await.unwrap()),
+        ["Lydgate", "Rosamond"]
+    );
+    let ids = |notes: Vec<crate::storage::NoteRecord>| -> Vec<i64> {
+        notes.into_iter().map(|n| n.id).collect()
+    };
+    assert_eq!(ids(s.backlinks(1).await.unwrap()), [3]);
+    assert_eq!(ids(s.backlinks(2).await.unwrap()), [1]);
+
+    sqlx::query("UPDATE note_bodies SET body = '' WHERE note_id = 1")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    s.pool().close().await;
+    let s = Storage::connect(&old.url).await.unwrap();
+    assert_eq!(
+        s.note_links_out(1).await.unwrap().len(),
+        3,
+        "a second open read the links again"
+    );
+}
+
+/// How long the first open after the update takes over `notes` notes with links, each reading
+/// its links again. Run by hand: `cargo test -p bookmole --lib reading_links_again -- --ignored
+/// --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a check"]
+async fn reading_links_again_over_a_large_library_is_timed() {
+    for notes in [10_000, 20_000] {
+        let mut old = older(0, 62).await;
+        for sql in [
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE ? > i)
+             INSERT INTO notes (id, file_path, title, kind, created_at, last_modified)
+             SELECT i, 'n' || i || '.md', 'Note ' || i, 'note', i, i FROM n",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE ? > i)
+             INSERT INTO note_bodies (note_id, body)
+             SELECT i, 'On [[Note ' || (1 + (i * 7) % ?1) || ']] and [[Note ' || (1 + (i * 13) % ?1)
+                    || '#Prelude]], with [a passage](bookmole://passage/'
+                    || printf('%026d', i) || ').' || char(10) || char(10)
+                    || 'Who can quit young lives after being long in company with them? ^b' || i
+               FROM n",
+            "INSERT INTO notes_fts (rowid, title, body)
+             SELECT n.id, n.title, b.body FROM notes n JOIN note_bodies b ON b.note_id = n.id",
+            "INSERT INTO note_links (from_note, to_note, target_title)
+             SELECT id, 1 + (id * 7) % ?1, 'Note ' || (1 + (id * 7) % ?1) FROM notes",
+        ] {
+            sqlx::query(sql)
+                .bind(notes)
+                .execute(&mut old.conn)
+                .await
+                .unwrap();
+        }
+        for m in MIGRATOR.iter().filter(|m| m.version >= 62) {
+            old.conn.apply(m).await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        let read = super::note_links::reindex_due(&mut old.conn).await.unwrap();
+        let reading = started.elapsed();
+        assert_eq!(read, usize::try_from(notes).unwrap());
+        old.conn.close().await.unwrap();
+        let started = std::time::Instant::now();
+        let s = Storage::connect(&old.url).await.unwrap();
+        let open = started.elapsed();
+        let links: i64 = sqlx::query_scalar("SELECT count(*) FROM note_links")
+            .fetch_one(s.pool())
+            .await
+            .unwrap();
+        assert_eq!(links, 3 * notes);
+        eprintln!("{notes} notes: reading links again took {reading:?}; the open after, {open:?}");
+    }
+}
