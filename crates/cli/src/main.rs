@@ -363,10 +363,25 @@ enum Cmd {
         #[arg(long)]
         search: Option<String>,
     },
-    /// Show what a note links to, and what links back to it
+    /// Show what a note links to (headings, blocks and passages too), and what links back to it
     Links {
         /// Note selector: id, or part of its title
         note: String,
+        /// Print the note, its links out and its links in as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the notes that link to an item, passage, note or list
+    Backlinks {
+        /// What the links reach
+        #[arg(value_enum)]
+        kind: commands::refs::Kind,
+        /// Its id, reference or bookmole:// link; an item may also be an ISBN or a title
+        /// fragment, and a note part of its title
+        id: String,
+        /// Print each link and the note it is written in as JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Open this reading's reflection — private, and it accretes as you read
     Reflect(ReflectArgs),
@@ -1013,7 +1028,10 @@ async fn run() -> Result<()> {
         Cmd::Notes { book, search } => {
             commands::note::list_or_search(&engine, book.as_deref(), search.as_deref()).await?
         }
-        Cmd::Links { note } => commands::note::links(&engine, &note).await?,
+        Cmd::Links { note, json } => commands::links::links(&engine, &note, json).await?,
+        Cmd::Backlinks { kind, id, json } => {
+            commands::links::backlinks(&engine, kind, &id, json).await?
+        }
         Cmd::Reflect(args) => commands::reflect::reflect(&engine, (&args).into()).await?,
         Cmd::Review(args) => commands::reflect::review(&engine, (&args).into()).await?,
         Cmd::Cite { note, highlight } => commands::reflect::cite(&engine, note, highlight).await?,

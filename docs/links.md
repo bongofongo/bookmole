@@ -87,3 +87,20 @@ are nested, as in `[[[[Dorothea]]]]`, the innermost `[[Dorothea]]` is the link a
 around it are text. A link must sit on one line. Text that only looks like part of a link, such
 as `[[` with no `]]`, is left alone. A byte order mark opening the file is not text.
 
+## Seeing links
+
+```
+bookmole links Finale                     what "Finale" links to, and what links to it
+bookmole backlinks passage <ref>          the notes that link to a passage
+bookmole backlinks item middlemarch       … to an item, by id, reference, ISBN or title
+bookmole backlinks note Dorothea          … to a note, by id, reference or title
+bookmole backlinks list 3                 … to a list
+```
+
+Each takes `--json`. `backlinks` takes an id, a reference or a `bookmole://` link of its kind.
+In the API, `NoteLinksOut` lists a note's links in body order, with each one's position in the
+body, and `BacklinksTo` lists the links that reach an item, passage, note or list, with the
+note each is written in.
+
+In queries, `links-to:` and `links-from:` follow links among notes, and `links-from:` among
+passages and items finds what notes link to; see [query.md](query.md).

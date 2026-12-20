@@ -11,6 +11,7 @@ pub mod find;
 pub mod goodreads;
 pub mod items;
 pub mod ko;
+pub mod links;
 pub mod note;
 pub mod query;
 pub mod rating;

@@ -119,38 +119,6 @@ pub async fn list_or_search(
     Ok(())
 }
 
-/// What a note links to and what links back; dangling targets print as text, not dropped.
-pub async fn links(engine: &Engine, selector: &str) -> Result<()> {
-    super::catch_up(engine).await;
-    let note = resolve_note(engine, selector).await?;
-    println!("#{} “{}”  ({})", note.id, note.title, note.file_path);
-
-    println!("links out:");
-    let outgoing = engine.outgoing_links(note.id).await?;
-    if outgoing.is_empty() {
-        println!("  (none — a [[wikilink]] in the body makes one)");
-    }
-    for link in outgoing {
-        match link.to {
-            Some(t) => println!("  → #{:<4} “{}”", t.id, t.title),
-            None => println!(
-                "  → “{}”  (text — no note by that title yet)",
-                link.target_title
-            ),
-        }
-    }
-
-    println!("links in:");
-    let inbound = engine.backlinks(note.id).await?;
-    if inbound.is_empty() {
-        println!("  (nothing links here yet)");
-    }
-    for n in inbound {
-        println!("  ← #{:<4} “{}”", n.id, n.title);
-    }
-    Ok(())
-}
-
 fn anchor(n: &bookmole::NoteRecord) -> String {
     let mut parts = Vec::new();
     if let Some(p) = n.page {
