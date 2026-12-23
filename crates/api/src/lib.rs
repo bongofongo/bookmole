@@ -366,6 +366,14 @@ impl Api {
             .into())
     }
 
+    pub async fn set_finished_on(&self, reading_id: i64, finished_on: &str) -> ApiResult<BookDto> {
+        Ok(self
+            .engine
+            .set_finished_on(reading_id, finished_on)
+            .await?
+            .into())
+    }
+
     pub async fn put_down_reading(&self, book_id: i64) -> ApiResult<ReadingDto> {
         let (r, p) = self.engine.put_down(book_id).await?;
         Ok(ReadingDto::new(r, p))
@@ -1790,6 +1798,10 @@ impl Api {
                 book_id,
                 finished_on,
             } => Response::Book(Some(self.finish_reading(book_id, finished_on).await?)),
+            R::SetFinishedOn {
+                reading_id,
+                finished_on,
+            } => Response::Book(Some(self.set_finished_on(reading_id, &finished_on).await?)),
             R::SetPageCount {
                 book_id,
                 page_count,
@@ -3497,6 +3509,7 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::PutDownReading { .. }
         | R::PickUpReading { .. }
         | R::FinishReading { .. }
+        | R::SetFinishedOn { .. }
         | R::SetPageCount { .. }
         | R::ListHighlights { .. }
         | R::HighlightsForReading { .. }

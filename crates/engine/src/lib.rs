@@ -1704,6 +1704,29 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("book id {book_id}")))
     }
 
+    /// Moves a finished reading's finish to another UTC `YYYY-MM-DD` day, under the refusals of
+    /// [`Engine::finish_reading_on`]. One write: the reading is never open in between. Refused for a
+    /// reading that is not finished.
+    pub async fn set_finished_on(&self, reading_id: i64, on: &str) -> Result<Book> {
+        self.refuse_removed_reading(reading_id).await?;
+        let reading = self
+            .storage
+            .get_reading(reading_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("reading id {reading_id}")))?;
+        let day_start = DayRange::new(on, on)?.unix_bounds().0;
+        let at = finish_instant(Some(day_start), storage::now_unix(), reading.started_at)?;
+        if !self.storage.move_finish(reading_id, at).await? {
+            return Err(EngineError::InvalidInput(format!(
+                "reading id {reading_id} is not finished"
+            )));
+        }
+        self.storage
+            .get_book(reading.book_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("book id {}", reading.book_id)))
+    }
+
     /// Records the page count as the user's own, held against later provider merges.
     /// Refuses below 1: `Progress` reads a stored `0` as no length.
     pub async fn set_page_count(&self, book_id: i64, page_count: i64) -> Result<Book> {

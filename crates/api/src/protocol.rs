@@ -189,6 +189,13 @@ pub enum Request {
         #[serde(default)]
         finished_on: Option<String>,
     },
+    /// Move a finished read's finish to `finished_on` (`YYYY-MM-DD`, UTC) and answer with its book.
+    /// Refused with `invalid_input` when the read is not finished or the day is before its start or
+    /// in the future.
+    SetFinishedOn {
+        reading_id: i64,
+        finished_on: String,
+    },
     /// Put the book's open read down: it stays open and in the book's reads, marked `abandoned` with
     /// `put_down_at`, and leaves currently-reading, reading-now and the timeline. Refused with
     /// `invalid_input` unless the open read is in state `reading`.

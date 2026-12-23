@@ -634,6 +634,21 @@ impl Storage {
         Ok(done.rows_affected() > 0)
     }
 
+    /// `false` when the reading is not a finished one, which is then left as it is.
+    pub(crate) async fn move_finish(&self, reading_id: i64, finished_at: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE readings SET finished_at = ?2, last_modified = ?4
+             WHERE id = ?1 AND finished_at IS NOT NULL AND status = ?3",
+        )
+        .bind(reading_id)
+        .bind(finished_at)
+        .bind(STATUS_FINISHED)
+        .bind(now_unix())
+        .execute(self.pool())
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     pub async fn finish_reading(&self, book_id: i64) -> Result<bool> {
         let now = now_unix();
         let done = sqlx::query(
