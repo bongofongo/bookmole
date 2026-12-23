@@ -149,7 +149,7 @@ pub enum ErrorCode {
     HostedSiteNeeded,
     /// The book is in Recently deleted, and this is a write only a reader who sees the book would
     /// make; `RestoreBook` allows it. Answered by `UpdateProgress`, `Reread`, `PutDown`, `PickUp`,
-    /// `FinishReadingOn`, `OpenReflection`, `OpenReview`, `OpenReflectionRecord`,
+    /// `FinishReadingOn`, `SetFinishedOn`, `OpenReflection`, `OpenReview`, `OpenReflectionRecord`,
     /// `CreateHighlight`, `SetCardPassage`, `MergeReadings`, `AddCopy`, `UpdateCopy`, `DeleteCopy`,
     /// `KeepCopyHere`, `MergeCopies`, `EnsureUnrecordedCopy` and the other requests that write a
     /// copy or place one, `CreateFlashcard`, `AddToList`, `MoveInList`, `RemoveFromList`, and

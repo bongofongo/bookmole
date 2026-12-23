@@ -32,6 +32,7 @@ ActiveReading book_id
 UpdateProgress book_id page finished
 Reread book_id
 FinishReading book_id finished_on
+SetFinishedOn reading_id finished_on
 PutDownReading book_id
 PickUpReading book_id
 SetPageCount book_id page_count

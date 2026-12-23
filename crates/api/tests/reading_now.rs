@@ -86,6 +86,42 @@ async fn finishing_through_dispatch_closes_the_read_and_refuses_a_second_time() 
 }
 
 #[tokio::test]
+async fn a_finish_day_changes_through_dispatch_with_the_refusals_of_finishing() {
+    let (api, _tmp) = api().await;
+    let id = seed(&api).await;
+    api.update_progress(id, Some(40), None).await.unwrap();
+    let read = api.active_reading(id).await.unwrap().unwrap().id;
+    let set = |reading_id: i64, day: &str| {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "method": "set_finished_on",
+            "params": { "reading_id": reading_id, "finished_on": day },
+        }))
+        .unwrap();
+        api.dispatch(request)
+    };
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+
+    let open = set(read, &today).await.unwrap_err();
+    assert_eq!(open.code, ErrorCode::InvalidInput, "{open:?}");
+
+    let finished = api.finish_reading(id, None).await.unwrap();
+    let b = book(set(read, &today).await.unwrap());
+    assert_eq!(b.id, Some(id));
+    assert!(matches!(b.progress, ProgressDto::Finished));
+    assert!(b.date_finished.is_some());
+
+    for bad in ["2001-01-01", "2999-01-01", "today"] {
+        let refused = set(read, bad).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidInput, "{bad}: {refused:?}");
+    }
+    let missing = set(9_999, &today).await.unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound, "{missing:?}");
+    let kept = api.get_reading(read).await.unwrap().unwrap();
+    assert_eq!(kept.finished_at, b.date_finished);
+    assert!(finished.finished);
+}
+
+#[tokio::test]
 async fn the_page_count_crosses_and_gives_progress_its_length() {
     let (api, _tmp) = api().await;
     let id = seed(&api).await;

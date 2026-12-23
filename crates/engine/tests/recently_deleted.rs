@@ -156,6 +156,12 @@ async fn writes_to_a_removed_book_are_refused_and_its_notes_stay_editable() {
     refused(engine.merge_copies(copy.id, copy.id).await.map(drop));
     refused(engine.reread(id).await.map(drop));
     refused(engine.finish_reading_on(id, None).await.map(drop));
+    refused(
+        engine
+            .set_finished_on(reading, "2026-01-01")
+            .await
+            .map(drop),
+    );
     refused(engine.put_down(id).await.map(drop));
     refused(engine.pick_up(id).await.map(drop));
     refused(engine.ensure_unrecorded_copy(id).await.map(drop));
