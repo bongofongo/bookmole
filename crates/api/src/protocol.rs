@@ -476,6 +476,18 @@ pub enum Request {
     DeleteNote {
         note_id: i64,
     },
+    /// `DeleteNote`, answering `DeletedNote`: all `RestoreNote` needs to put the note back. Nothing
+    /// of it is kept here, so the note is gone once the client drops the answer.
+    DeleteNoteToRestore {
+        note_id: i64,
+    },
+    /// Puts a deleted note back as it was, under a new id, and answers with it. Its file goes to its
+    /// old path, or beside it where the name was taken since. A book, read or passage gone for good
+    /// is left out. Refused with `invalid_input` when it is the review or reflection of a read that
+    /// has another one now.
+    RestoreNote {
+        deleted: DeletedNoteDto,
+    },
     RefreshNoteFromDisk {
         note_id: i64,
     },
@@ -1798,6 +1810,7 @@ pub enum Response {
     Links(Vec<OutgoingLinkDto>),
     LinkContexts(Vec<LinkContextDto>),
     CreatedNote(CreatedNoteDto),
+    DeletedNote(DeletedNoteDto),
     NoteRows(Vec<NoteRowDto>),
     NotePeriods(Vec<NotePeriodDto>),
     Threads(Vec<ThreadDto>),

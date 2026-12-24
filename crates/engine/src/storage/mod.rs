@@ -6,6 +6,7 @@ mod books;
 mod chunk;
 pub(crate) mod clashes;
 mod copies;
+mod deleted_notes;
 mod device_books;
 mod duplicates;
 mod field_provenance;
@@ -63,6 +64,7 @@ pub(crate) use books::{
 };
 pub(crate) use chunk::Chunk;
 pub use copies::{in_library_sql, touched_sql};
+pub use deleted_notes::{NoteTies, RowStamp};
 pub use device_books::LinkedBy;
 pub(crate) use duplicates::Arrived;
 pub use duplicates::{

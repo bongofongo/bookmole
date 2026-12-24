@@ -6276,3 +6276,70 @@ async fn a_book_is_found_by_its_citation_key() {
         "a book that is not there has no key"
     );
 }
+
+#[tokio::test]
+async fn a_note_deleted_to_restore_crosses_the_wire_and_back() {
+    let (api, _tmp) = api().await;
+    let id = api
+        .create_note(NewNoteDto {
+            title: Some("Prelude".into()),
+            body: "Saint Theresa, foundress of nothing.".into(),
+            page: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    let was = api.get_note(id).await.unwrap().unwrap();
+    let ask = |method: &str, params: serde_json::Value| -> Request {
+        serde_json::from_value(serde_json::json!({ "method": method, "params": params })).unwrap()
+    };
+
+    let answer = api
+        .dispatch(ask(
+            "delete_note_to_restore",
+            serde_json::json!({ "note_id": id }),
+        ))
+        .await
+        .unwrap();
+    let Response::DeletedNote(held) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(held.body, "Saint Theresa, foundress of nothing.");
+    assert!(held.text.starts_with("---\n"), "{}", held.text);
+    assert!(api.get_note(id).await.unwrap().is_none());
+
+    let sent = serde_json::to_value(&held).unwrap();
+    let answer = api
+        .dispatch(ask("restore_note", serde_json::json!({ "deleted": sent })))
+        .await
+        .unwrap();
+    let Response::Note(Some(back)) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        (
+            back.created_at,
+            back.last_modified,
+            back.page,
+            &back.title,
+            &back.file_path
+        ),
+        (
+            was.created_at,
+            was.last_modified,
+            was.page,
+            &was.title,
+            &was.file_path
+        )
+    );
+
+    let missing = api
+        .dispatch(ask(
+            "delete_note_to_restore",
+            serde_json::json!({ "note_id": 9_999 }),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+}

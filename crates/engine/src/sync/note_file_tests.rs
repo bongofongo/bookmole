@@ -973,6 +973,64 @@ async fn another_note_arriving_where_a_deleted_one_was_never_takes_its_file() {
     );
 }
 
+/// The one note `d` holds, whole: its row's ties, its text and the files under its vault.
+async fn only_note(d: &Device) -> (NoteRecord, String, Vec<String>) {
+    let mut notes = d
+        .engine
+        .list_notes(crate::NoteScope::All, None)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = notes.remove(0);
+    let body = body_of(&file(d, &note.file_path));
+    (note, body, files_under(d.engine.vault_dir()))
+}
+
+#[tokio::test]
+async fn a_note_deleted_and_restored_between_syncs_is_one_whole_note_everywhere() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let held = a.engine.delete_note_to_restore(&on_a).await.unwrap();
+    let back = a.engine.restore_note(&held).await.unwrap();
+    assert_eq!(back.file_path, on_a.file_path);
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    sync(&a, &server).await;
+
+    for d in [&a, &b] {
+        let (note, body, files) = only_note(d).await;
+        assert_eq!(body, PRELUDE);
+        assert_eq!(files, std::slice::from_ref(&on_a.file_path), "{got:?}");
+        assert_eq!(note.created_at, on_a.created_at);
+        assert_eq!((note.page, note.book_id.is_some()), (Some(3), true));
+    }
+    assert_eq!(only_note(&b).await.0.book_id, on_b.book_id);
+}
+
+#[tokio::test]
+async fn a_note_restored_after_its_deletion_synced_comes_back_everywhere() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let held = a.engine.delete_note_to_restore(&on_a).await.unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+    assert!(note_at(&b, &on_b.file_path).await.is_none());
+
+    a.engine.restore_note(&held).await.unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    sync(&a, &server).await;
+    for d in [&a, &b] {
+        let (note, body, files) = only_note(d).await;
+        assert_eq!(body, PRELUDE);
+        assert_eq!(files, std::slice::from_ref(&on_a.file_path), "{got:?}");
+        assert_eq!(note.created_at, on_a.created_at);
+    }
+    assert_eq!(only_note(&b).await.0.book_id, on_b.book_id);
+}
+
 #[tokio::test]
 async fn a_reused_id_never_moves_a_deleted_note_s_file() {
     let server = TestServer::default();
