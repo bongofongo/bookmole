@@ -399,6 +399,31 @@ pub(crate) async fn settle_notices(storage: &Storage, vault_dir: &Path) -> Resul
     Ok(())
 }
 
+/// A whole file for `note`: the frontmatter `create_note` writes, from the row, then `body`.
+pub(crate) async fn whole_file(
+    storage: &Storage,
+    note: &NoteToWrite,
+    body: &str,
+) -> Result<String> {
+    let book = match note.book_id {
+        Some(id) => storage.get_book(id).await?,
+        None => None,
+    };
+    let created = time::OffsetDateTime::from_unix_timestamp(note.created_at)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        .format(&time::format_description::well_known::Rfc3339)?;
+    let header = notes::frontmatter(
+        book.as_ref(),
+        note.reading_id,
+        note.highlight_id,
+        note.page,
+        note.location.as_deref(),
+        &note.kind,
+        &created,
+    );
+    Ok(format!("{header}{}\n", body.trim_end()))
+}
+
 impl Writer<'_> {
     /// What is at `rel` as [`Looked`] records it.
     fn seen(&self, rel: &str) -> Looked {
@@ -543,27 +568,6 @@ impl Writer<'_> {
         self.storage.forget_note_file(&rec.path).await
     }
 
-    /// A whole file for `note`: the frontmatter `create_note` writes, from the row, then `body`.
-    async fn generated(&self, note: &NoteToWrite, body: &str) -> Result<String> {
-        let book = match note.book_id {
-            Some(id) => self.storage.get_book(id).await?,
-            None => None,
-        };
-        let created = time::OffsetDateTime::from_unix_timestamp(note.created_at)
-            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
-            .format(&time::format_description::well_known::Rfc3339)?;
-        let header = notes::frontmatter(
-            book.as_ref(),
-            note.reading_id,
-            note.highlight_id,
-            note.page,
-            note.location.as_deref(),
-            &note.kind,
-            &created,
-        );
-        Ok(format!("{header}{}\n", body.trim_end()))
-    }
-
     async fn note(&mut self, id: i64, owners: &HashSet<i64>) -> Result<Done> {
         let Some(note) = self.storage.note_to_write(id).await? else {
             return Ok(Done::Settled);
@@ -594,7 +598,7 @@ impl Writer<'_> {
                 if rec.as_ref().is_some_and(|r| r.file_sha256.is_some()) {
                     return Ok(Done::Settled);
                 }
-                let content = self.generated(&note, &body).await?;
+                let content = whole_file(self.storage, &note, &body).await?;
                 match self.vault.place_new(&note.file_path, content.as_bytes()) {
                     Ok(true) => {
                         self.storage
@@ -706,7 +710,7 @@ impl Writer<'_> {
         if rec.is_none() && due.is_none() {
             return Ok(Done::Left(self.seen(&note.file_path)));
         }
-        let copy_content = self.generated(note, body).await?;
+        let copy_content = whole_file(self.storage, note, body).await?;
         let copy = match self.write_copy(&note.file_path, &copy_content).await {
             Ok(copy) => copy,
             Err(e) => return Ok(self.refused(id, &e)),

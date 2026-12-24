@@ -32,11 +32,11 @@ use bookmole::{
     UnmatchedRow,
 };
 use bookmole::{
-    BookDuplicates, BooksAlike, CopyDuplicates, DeviceProof, DuplicateKind, EngineError,
-    GoodreadsMatch, PossibleDuplicates, ReadingDuplicates, ReadingsAlike, RecoveryCode,
-    SyncBackoff, SyncConflict, SyncDevice, SyncDevices, SyncDue, SyncIfDue, SyncLibraryStatus,
-    SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule, SyncStanding, SyncState,
-    SyncStatus, SyncTitled,
+    BookDuplicates, BooksAlike, CopyDuplicates, DeletedNote, DeviceProof, DuplicateKind,
+    EngineError, GoodreadsMatch, NoteTies, PossibleDuplicates, ReadingDuplicates, ReadingsAlike,
+    RecoveryCode, RowStamp, SyncBackoff, SyncConflict, SyncDevice, SyncDevices, SyncDue, SyncIfDue,
+    SyncLibraryStatus, SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule,
+    SyncStanding, SyncState, SyncStatus, SyncTitled,
 };
 
 fn path_str(p: &Path) -> String {
@@ -1125,6 +1125,161 @@ impl From<CreatedNote> for CreatedNoteDto {
             title,
             file: path_str(&file),
             links,
+        }
+    }
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowStampDto {
+    pub id: i64,
+    pub created_at: i64,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitedDto {
+    pub highlight: RowStampDto,
+    pub cited_at: i64,
+}
+
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RatedDto {
+    pub scale: RowStampDto,
+    pub value: f64,
+}
+
+/// What a deleted note was tied to, for `RestoreNote` alone to read.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteTiesDto {
+    #[serde(default)]
+    pub book: Option<RowStampDto>,
+    #[serde(default)]
+    pub reading: Option<RowStampDto>,
+    #[serde(default)]
+    pub highlight: Option<RowStampDto>,
+    #[serde(default)]
+    pub citations: Vec<CitedDto>,
+    #[serde(default)]
+    pub rating: Option<RatedDto>,
+}
+
+/// A note `DeleteNoteToRestore` deleted. `RestoreNote` takes it back unchanged.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeletedNoteDto {
+    pub note: NoteDto,
+    /// The whole file, frontmatter included.
+    pub text: String,
+    /// The body alone, to show. `RestoreNote` reads `text`.
+    pub body: String,
+    pub ties: NoteTiesDto,
+}
+
+impl From<RowStamp> for RowStampDto {
+    fn from(RowStamp { id, created_at }: RowStamp) -> Self {
+        RowStampDto { id, created_at }
+    }
+}
+
+impl From<RowStampDto> for RowStamp {
+    fn from(RowStampDto { id, created_at }: RowStampDto) -> Self {
+        RowStamp { id, created_at }
+    }
+}
+
+impl From<DeletedNote> for DeletedNoteDto {
+    fn from(d: DeletedNote) -> Self {
+        let body = d.body();
+        let DeletedNote { note, text, ties } = d;
+        let NoteTies {
+            book,
+            reading,
+            highlight,
+            citations,
+            rating,
+        } = ties;
+        DeletedNoteDto {
+            note: note.into(),
+            text,
+            body,
+            ties: NoteTiesDto {
+                book: book.map(Into::into),
+                reading: reading.map(Into::into),
+                highlight: highlight.map(Into::into),
+                citations: citations
+                    .into_iter()
+                    .map(|(highlight, cited_at)| CitedDto {
+                        highlight: highlight.into(),
+                        cited_at,
+                    })
+                    .collect(),
+                rating: rating.map(|(scale, value)| RatedDto {
+                    scale: scale.into(),
+                    value,
+                }),
+            },
+        }
+    }
+}
+
+impl From<DeletedNoteDto> for DeletedNote {
+    fn from(d: DeletedNoteDto) -> Self {
+        let DeletedNoteDto {
+            note,
+            text,
+            body: _,
+            ties,
+        } = d;
+        DeletedNote {
+            note: NoteRecord {
+                id: note.id,
+                book_id: note.book_id,
+                reading_id: note.reading_id,
+                highlight_id: note.highlight_id,
+                page: note.page,
+                location: note.location,
+                file_path: note.file_path,
+                title: note.title,
+                kind: note.kind,
+                created_at: None,
+                last_modified: None,
+            }
+            .with_dates(note.created_at, note.last_modified),
+            text,
+            ties: NoteTies {
+                book: ties.book.map(Into::into),
+                reading: ties.reading.map(Into::into),
+                highlight: ties.highlight.map(Into::into),
+                citations: ties
+                    .citations
+                    .into_iter()
+                    .map(|c| (c.highlight.into(), c.cited_at))
+                    .collect(),
+                rating: ties.rating.map(|r| (r.scale.into(), r.value)),
+            },
         }
     }
 }

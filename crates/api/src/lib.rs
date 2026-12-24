@@ -851,6 +851,15 @@ impl Api {
         Ok(self.engine.delete_note(&note).await?)
     }
 
+    pub async fn delete_note_to_restore(&self, note_id: i64) -> ApiResult<DeletedNoteDto> {
+        let note = self.note(note_id).await?;
+        Ok(self.engine.delete_note_to_restore(&note).await?.into())
+    }
+
+    pub async fn restore_note(&self, deleted: DeletedNoteDto) -> ApiResult<NoteDto> {
+        Ok(self.engine.restore_note(&deleted.into()).await?.into())
+    }
+
     pub async fn refresh_note_from_disk(&self, note_id: i64) -> ApiResult<()> {
         let note = self.note(note_id).await?;
         Ok(self.engine.refresh_note_from_disk(&note).await?)
@@ -1984,6 +1993,10 @@ impl Api {
                 self.delete_note(note_id).await?;
                 Response::Unit
             }
+            R::DeleteNoteToRestore { note_id } => {
+                Response::DeletedNote(self.delete_note_to_restore(note_id).await?)
+            }
+            R::RestoreNote { deleted } => Response::Note(Some(self.restore_note(deleted).await?)),
             R::RefreshNoteFromDisk { note_id } => {
                 self.refresh_note_from_disk(note_id).await?;
                 Response::Unit
@@ -3569,6 +3582,8 @@ fn dispatch_part(request: &Request) -> u8 {
         | R::NoteBody { .. }
         | R::UpdateNoteBody { .. }
         | R::DeleteNote { .. }
+        | R::DeleteNoteToRestore { .. }
+        | R::RestoreNote { .. }
         | R::RefreshNoteFromDisk { .. }
         | R::OutgoingLinks { .. }
         | R::Backlinks { .. } => 2,

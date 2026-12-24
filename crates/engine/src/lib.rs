@@ -14,6 +14,9 @@ pub mod config;
 pub mod copies;
 pub mod crash;
 pub mod data_dir;
+mod deleted_notes;
+#[cfg(test)]
+mod deleted_notes_tests;
 pub mod device;
 pub mod diagnostic;
 /// The physical shape of one edition as proportions; height is 1.0 and the frontend picks the unit.
@@ -98,6 +101,7 @@ pub use copies::{
 };
 pub use crash::CrashContext;
 pub use data_dir::{DATA_DIR_ENV, DataDirError, LIBRARY_FOLDER_NAME, Platform};
+pub use deleted_notes::DeletedNote;
 pub use device::{
     DeviceBook, DeviceScan, DeviceState, MountSync, candidate_mounts, is_koreader_mount,
     koreader_dir, mount_roots, offers_reader,
@@ -185,6 +189,7 @@ pub use storage::{
     StatusFilter, Storage, parse_local_date,
 };
 pub use storage::{FileHome, FileHomeRow, NoteFileNotice, NoteFileNoticeKind};
+pub use storage::{NoteTies, RowStamp};
 
 /// A book tied to another as its part or its whole, and what the tie says.
 #[derive(Debug, Clone)]

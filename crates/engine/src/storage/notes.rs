@@ -36,6 +36,16 @@ pub struct NoteRecord {
     pub last_modified: Option<OffsetDateTime>,
 }
 
+impl NoteRecord {
+    /// Both dates from unix seconds, for a caller that holds no `OffsetDateTime`.
+    pub fn with_dates(mut self, created_at: Option<i64>, last_modified: Option<i64>) -> Self {
+        let at = |s: Option<i64>| s.and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok());
+        self.created_at = at(created_at);
+        self.last_modified = at(last_modified);
+        self
+    }
+}
+
 pub(super) const NOTE_COLUMNS: &str = "id, book_id, reading_id, highlight_id, page, location, \
      file_path, title, kind, created_at, last_modified";
 
@@ -213,7 +223,7 @@ impl Titles {
 
 /// Shared by insert and reindex so both resolve links alike; also back-resolves older dangling
 /// links to this title.
-async fn write_links(
+pub(super) async fn write_links(
     tx: &mut sqlx::SqliteConnection,
     note_id: i64,
     title: &str,
@@ -443,7 +453,11 @@ pub(super) async fn unindex_stored(tx: &mut sqlx::SqliteConnection, note_id: i64
 /// An unchanged body must not write the row at all, because a write to `note_bodies` is taken to
 /// mean the body changed. Trailing whitespace is no change, as in `reindex_from_body`. The promise
 /// holds for AFTER triggers only: a BEFORE INSERT trigger fires ahead of the conflict check.
-async fn put_body(tx: &mut sqlx::SqliteConnection, note_id: i64, body: &str) -> Result<()> {
+pub(super) async fn put_body(
+    tx: &mut sqlx::SqliteConnection,
+    note_id: i64,
+    body: &str,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO note_bodies (note_id, body) VALUES (?1, ?2)
          ON CONFLICT(note_id) DO UPDATE SET body = excluded.body
@@ -459,7 +473,11 @@ async fn put_body(tx: &mut sqlx::SqliteConnection, note_id: i64, body: &str) -> 
 
 /// Called by every writer of `notes_fts` and nothing else, so the parts columns always track the
 /// indexed body.
-async fn stamp_parts(tx: &mut sqlx::SqliteConnection, note_id: i64, body: &str) -> Result<()> {
+pub(super) async fn stamp_parts(
+    tx: &mut sqlx::SqliteConnection,
+    note_id: i64,
+    body: &str,
+) -> Result<()> {
     let (parts, latest_marker) = crate::notes::part_stamps(body);
     sqlx::query(
         "UPDATE notes SET parts = ?1,

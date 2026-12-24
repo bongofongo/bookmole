@@ -94,6 +94,8 @@ NotePath note_id
 NoteBody note_id
 UpdateNoteBody note_id body
 DeleteNote note_id
+DeleteNoteToRestore note_id
+RestoreNote deleted
 RefreshNoteFromDisk note_id
 OutgoingLinks note_id
 Backlinks note_id
