@@ -122,12 +122,21 @@ mod imp {
 
         /// A new file `name`, refused if anything at all is there already, a link included.
         pub(crate) fn create_new(&self, name: &str) -> io::Result<File> {
+            self.create_with(name, Mode::from_bits_truncate(0o644))
+        }
+
+        /// [`Dir::create_new`], for this user alone to read.
+        pub(crate) fn create_private(&self, name: &str) -> io::Result<File> {
+            self.create_with(name, Mode::from_bits_truncate(0o600))
+        }
+
+        fn create_with(&self, name: &str, mode: Mode) -> io::Result<File> {
             let flags = OFlag::O_WRONLY
                 | OFlag::O_CREAT
                 | OFlag::O_EXCL
                 | OFlag::O_NOFOLLOW
                 | OFlag::O_CLOEXEC;
-            let fd = openat(&self.fd, name, flags, Mode::from_bits_truncate(0o644))?;
+            let fd = openat(&self.fd, name, flags, mode)?;
             Ok(File::from(fd))
         }
 
@@ -372,6 +381,10 @@ mod imp {
                 .write(true)
                 .create_new(true)
                 .open(self.path.join(name))
+        }
+
+        pub(crate) fn create_private(&self, name: &str) -> io::Result<File> {
+            self.create_new(name)
         }
 
         pub(crate) fn open_read(&self, name: &str) -> io::Result<File> {

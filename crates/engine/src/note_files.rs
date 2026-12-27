@@ -8,6 +8,7 @@
 //! held open below it, never through a link.
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -115,11 +116,10 @@ fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
-/// Gives `temp` the permissions of `name`, both in `dir`: a file the reader made private stays
-/// private when it is replaced.
-fn same_permissions(dir: &Dir, name: &str, temp: &str) -> io::Result<()> {
+/// Gives `made` the permissions of `name` in `dir`: a file the reader made private stays private
+/// when it is replaced.
+fn same_permissions(dir: &Dir, name: &str, made: &File) -> io::Result<()> {
     let wanted = dir.open_read(name)?.metadata()?.permissions();
-    let made = dir.open_read(temp)?;
     if made.metadata()?.permissions() == wanted {
         return Ok(());
     }
@@ -157,12 +157,20 @@ impl Vault {
         }
     }
 
-    /// A temp file in `dir` holding `bytes`, flushed to disk.
-    fn temp(dir: &Dir, bytes: &[u8]) -> io::Result<String> {
+    /// A temp file in `dir` holding `bytes`, flushed to disk. One to go in the place of the file
+    /// `replacing` has its permissions before it holds a byte, so nobody reads there what they
+    /// could not read in the file.
+    fn temp(dir: &Dir, bytes: &[u8], replacing: Option<&str>) -> io::Result<String> {
         sweep_temps(dir);
         let name = temp_name();
-        let mut file = dir.create_new(&name)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let mut file = match replacing {
+            Some(_) => dir.create_private(&name)?,
+            None => dir.create_new(&name)?,
+        };
+        let written = replacing
+            .map_or(Ok(()), |old| same_permissions(dir, old, &file))
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.sync_all());
         if let Err(e) = written {
             dir.unlink(&name).ok();
             return Err(e);
@@ -173,7 +181,7 @@ impl Vault {
     /// Writes `bytes` at `rel` whole, unless anything at all is there: `Ok(false)` then.
     fn place_new(&self, rel: &str, bytes: &[u8]) -> io::Result<bool> {
         let (dir, name) = self.parent(rel, true)?;
-        let temp = Self::temp(&dir, bytes)?;
+        let temp = Self::temp(&dir, bytes, None)?;
         let placed = dir.link_new(&temp, &dir, name);
         dir.unlink(&temp).ok();
         if placed.as_ref().is_ok_and(|p| *p) {
@@ -191,19 +199,20 @@ impl Vault {
     /// [`Vault::replace_own`] for a file of at most `max` bytes.
     fn replace_within(&self, rel: &str, own: &str, bytes: &[u8], max: usize) -> io::Result<bool> {
         let (dir, name) = self.parent(rel, false)?;
-        let temp = Self::temp(&dir, bytes)?;
-        let still_own = dir
-            .read_small(name, max)?
-            .is_some_and(|b| sha256_hex(&b) == own);
-        if !still_own {
-            dir.unlink(&temp).ok();
+        // Gone or no file: nothing here is this device's to replace.
+        if !matches!(dir.stat(name)?, Some(st) if st.kind == Kind::File) {
             return Ok(false);
         }
-        if let Err(e) =
-            same_permissions(&dir, name, &temp).and_then(|()| dir.rename(&temp, &dir, name))
-        {
+        let temp = Self::temp(&dir, bytes, Some(name))?;
+        let replaced = dir.read_small(name, max).and_then(|now| {
+            if now.is_none_or(|b| sha256_hex(&b) != own) {
+                return Ok(false);
+            }
+            dir.rename(&temp, &dir, name).map(|()| true)
+        });
+        if !matches!(replaced, Ok(true)) {
             dir.unlink(&temp).ok();
-            return Err(e);
+            return replaced;
         }
         dir.sync().ok();
         Ok(true)
