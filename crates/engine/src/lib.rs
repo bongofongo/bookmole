@@ -2237,15 +2237,18 @@ impl Engine {
         files::content_path(&self.config.files_dir, &file.sha256, &file.format)
     }
 
-    /// Forgets the row and removes the bytes; `false` when the sha was not ours, so a repeat is a
-    /// no-op.
+    /// Removes the bytes and forgets the row; `false` when the sha was not ours, so a repeat is a
+    /// no-op. Bytes the disk will not remove are an error, and the file stays listed.
     pub async fn remove_file(&self, sha256: &str) -> Result<bool> {
         let Some(file) = self.storage.book_file(sha256).await? else {
             return Ok(false);
         };
+        match std::fs::remove_file(self.file_path(&file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         self.storage.delete_book_file(sha256).await?;
         self.storage.delete_place(PlaceKind::Store, sha256).await?;
-        std::fs::remove_file(self.file_path(&file)).ok();
         Ok(true)
     }
 

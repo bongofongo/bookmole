@@ -785,6 +785,32 @@ async fn a_file_can_be_given_up_and_giving_it_up_twice_is_a_no_op() {
     assert_eq!(library_size(&engine).await, 1);
 }
 
+/// A folder where the file was stands for any delete the disk refuses.
+#[tokio::test]
+async fn a_file_the_disk_will_not_remove_is_still_listed() {
+    let (tmp, engine) = engine().await;
+    let src = tmp.path().join("A Book With No ISBN.epub");
+    write_isbnless_epub(&src, "A Book With No ISBN");
+    let report = engine
+        .import_file(&src, FileImportOptions::default())
+        .await
+        .unwrap();
+    let book_id = report.book_id.unwrap();
+    keep(&engine, &src).await;
+    let row = engine.book_file(&report.sha256).await.unwrap().unwrap();
+    let stored = engine.file_path(&row);
+    std::fs::remove_file(&stored).unwrap();
+    std::fs::create_dir(&stored).unwrap();
+
+    let err = engine.remove_file(&report.sha256).await.unwrap_err();
+    assert!(matches!(err, bookmole::EngineError::Io(_)), "{err:?}");
+    assert_eq!(engine.book_files(book_id).await.unwrap().len(), 1);
+
+    std::fs::remove_dir(&stored).unwrap();
+    assert!(engine.remove_file(&report.sha256).await.unwrap());
+    assert!(engine.book_files(book_id).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn attaching_to_a_book_that_does_not_exist_is_an_error() {
     let (tmp, engine) = engine().await;
