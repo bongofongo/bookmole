@@ -1296,3 +1296,141 @@ async fn a_save_waits_while_a_sync_writes_the_note_file_and_neither_is_lost() {
     assert_eq!(body_of(&path), EDITED_HERE);
     assert_eq!(body_of(&file(&a, &on_a.file_path)), EDITED_HERE);
 }
+
+/// A second name for a note's file shows whether a save replaced the file or wrote into it: a
+/// write into it can be cut short by a crash, and the short text would then sync.
+#[tokio::test]
+async fn every_save_replaces_the_note_file_whole() {
+    let d = device().await;
+    let new = |title: &str, body: &str| NewNoteInput {
+        title: Some(title.into()),
+        body: body.into(),
+        ..Default::default()
+    };
+    d.engine
+        .create_note(new("Vocation", "Lydgate's."))
+        .await
+        .unwrap();
+    let vocation = d
+        .engine
+        .list_notes(Default::default(), None)
+        .await
+        .unwrap()
+        .remove(0);
+    let created = d
+        .engine
+        .create_note(new("Prelude", "On vocation."))
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let path = file(&d, &note.file_path);
+    let other = d.engine.vault_dir().join("second-name");
+
+    for save in ["link", "continue", "part", "body"] {
+        let before = read(&path);
+        std::fs::hard_link(&path, &other).unwrap();
+        match save {
+            "link" => d.engine.link_mention(note.id, vocation.id).await.unwrap(),
+            "continue" => {
+                d.engine
+                    .continue_note(note.id, EDITED_THERE, None)
+                    .await
+                    .unwrap();
+            }
+            "part" => {
+                d.engine
+                    .update_note_part(note.id, 2, EDITED_HERE)
+                    .await
+                    .unwrap();
+            }
+            _ => d.engine.update_note_body(&note, PRELUDE).await.unwrap(),
+        }
+        assert_ne!(read(&path), before, "{save} wrote nothing");
+        assert_eq!(read(&other), before, "{save} wrote into the file");
+        std::fs::remove_file(&other).unwrap();
+    }
+    assert_eq!(files_under(d.engine.vault_dir()).len(), 2);
+}
+
+#[tokio::test]
+async fn an_arrival_after_a_note_was_continued_here_is_no_clash() {
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    b.engine
+        .continue_note(on_b.id, EDITED_HERE, None)
+        .await
+        .unwrap();
+    sync(&b, &server).await;
+    sync(&a, &server).await;
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    let got = sync(&b, &server).await;
+    assert!(attention(&got).is_empty(), "{got:?}");
+    assert_eq!(body_of(&file(&b, &on_b.file_path)), EDITED_THERE);
+}
+
+#[tokio::test]
+async fn a_continuation_keeps_an_edit_made_outside_after_it_read_the_file() {
+    let d = device().await;
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let path = file(&d, &note.file_path);
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::based::SAVE_PAUSE.lock().unwrap() =
+        Some((note.file_path.clone(), reached_tx, release_rx));
+
+    let save = d.engine.continue_note(note.id, EDITED_HERE, None);
+    let outside = async {
+        reached.await.unwrap();
+        let edited = read(&path).replace(PRELUDE, EDITED_THERE);
+        std::fs::write(&path, edited).unwrap();
+        release.send(()).unwrap();
+    };
+    let (saved, ()) = tokio::join!(save, outside);
+    assert_eq!(refused_with(saved.unwrap_err()).body, EDITED_THERE);
+    assert_eq!(body_of(&path), EDITED_THERE);
+    let parts = d
+        .engine
+        .continue_note(note.id, EDITED_HERE, None)
+        .await
+        .unwrap();
+    let bodies: Vec<_> = parts.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(bodies, [EDITED_THERE, EDITED_HERE]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_goes_through_a_link_the_reader_made_inside_the_vault() {
+    let d = device().await;
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let path = file(&d, &note.file_path);
+    let kept = d.engine.vault_dir().join("kept.md");
+    std::fs::rename(&path, &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, &path).unwrap();
+
+    d.engine.update_note_body(&note, EDITED_HERE).await.unwrap();
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(body_of(&kept), EDITED_HERE);
+}
