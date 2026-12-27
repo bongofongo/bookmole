@@ -910,6 +910,61 @@ fn an_export_that_cannot_be_written_sends_no_card() {
         .has("1 card ->");
 }
 
+/// A code no reader could show is refused before anything is sent.
+#[test]
+fn a_pairing_that_fails_exits_non_zero() {
+    let cli = Cli::new();
+    let out = cli.try_run(&["ko", "pair", "nope"]);
+    assert!(!out.ok, "{}", out.stdout);
+    assert!(out.stderr.contains("not a pairing code"), "{}", out.stderr);
+    assert!(out.stderr.contains("on the reader"), "{}", out.stderr);
+}
+
+#[test]
+fn the_menu_ends_with_its_input() {
+    let cli = Cli::new();
+    let mut child = cli
+        .command()
+        .arg("repl")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("the binary runs");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still asking after its input ended");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success());
+}
+
+/// The sandbox's home is empty until a library is opened at the default location in it.
+#[test]
+fn an_empty_data_dir_opens_no_library() {
+    let cli = Cli::new();
+    let out = cli
+        .command()
+        .args(["--data-dir", "", "list"])
+        .env_remove("BOOKMOLE_DATA_DIR")
+        .output()
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("--data-dir"), "{stderr}");
+    let home = std::fs::read_dir(cli.root.path().join("home")).unwrap();
+    assert_eq!(
+        home.count(),
+        0,
+        "something was made at the default location"
+    );
+}
+
 fn run_at(cli: &Cli, data: &Path, extra: &[&str], args: &[&str]) -> Out {
     let out = cli
         .command()

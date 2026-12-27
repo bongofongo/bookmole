@@ -183,12 +183,11 @@ pub async fn fetch(engine: &Engine, typed: &str) -> Result<()> {
 
     let reports = match engine.pull_from_reader(&device.device_id).await {
         Ok(r) => r,
-        Err(e) => {
-            println!("{e}");
-            println!("    on the reader : Tools → bookmole → Let a computer fetch highlights");
-            println!("    then          : bookmole ko fetch {typed}");
-            return Ok(());
-        }
+        Err(e) => bail!(
+            "{e}\n    \
+             on the reader : Tools → bookmole → Let a computer fetch highlights\n    \
+             then          : bookmole ko fetch {typed}"
+        ),
     };
 
     if reports.is_empty() {
@@ -219,15 +218,16 @@ pub async fn pair(engine: &Engine, code: &str, host: Option<&str>) -> Result<()>
     let device = match engine.pair_with_reader(code, host).await {
         Ok(d) => d,
         Err(e) => {
-            println!("{e}");
-            println!("    on the reader : Tools → bookmole → Link a computer over wifi");
-            println!("    then          : bookmole ko pair <the code it shows>");
-            if host.is_none() {
-                println!(
-                    "    if it still cannot be found, add the address the reader shows: --host <address>"
-                );
-            }
-            return Ok(());
+            let or_by_address = if host.is_none() {
+                "\n    if it still cannot be found, add the address the reader shows: --host <address>"
+            } else {
+                ""
+            };
+            bail!(
+                "{e}\n    \
+                 on the reader : Tools → bookmole → Link a computer over wifi\n    \
+                 then          : bookmole ko pair <the code it shows>{or_by_address}"
+            )
         }
     };
     println!(
