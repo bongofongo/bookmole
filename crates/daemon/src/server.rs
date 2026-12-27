@@ -2,7 +2,7 @@
 //! and never accepts LAN peers: those use the engine's own wireless listener.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,23 +13,36 @@ use tokio::net::{UnixListener, UnixStream};
 /// Per-line read cap; a longer line closes the connection.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
 
-/// Binds with mode 0600, refusing a live socket at `path` and removing a stale one.
+/// Binds with mode 0600, refusing a live socket at `path` and removing a stale one. Anything else
+/// at `path` is someone's file: it is refused and left alone.
 pub async fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    if path.exists() {
+    // Not `exists`, which follows a link to whatever it names.
+    if let Ok(there) = std::fs::symlink_metadata(path) {
+        if !there.file_type().is_socket() {
+            anyhow::bail!(
+                "{} is already there and is not a socket, so it was left alone — pass another --socket",
+                path.display()
+            );
+        }
         match UnixStream::connect(path).await {
             Ok(_) => anyhow::bail!(
                 "a bookmoled is already listening on {} — stop it, or pass --socket",
                 path.display()
             ),
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 tracing::warn!(socket = %path.display(), "removing a stale socket");
                 std::fs::remove_file(path)?;
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!(
+                "cannot tell whether a bookmoled is listening on {}: {e}",
+                path.display()
+            ),
         }
     }
     let listener = UnixListener::bind(path)?;
@@ -37,12 +50,36 @@ pub async fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Removes the socket file on drop, including on a panic.
-pub struct SocketGuard(pub PathBuf);
+/// Removes the socket file on drop, including on a panic, unless another daemon has since bound
+/// its own there.
+pub struct SocketGuard {
+    path: PathBuf,
+    ours: Option<Identity>,
+}
+
+/// The inode alone is not enough: some filesystems give a removed file's to the next one made.
+type Identity = (u64, u64, i64, i64);
+
+fn identity(path: &Path) -> Option<Identity> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+impl SocketGuard {
+    /// Guards the socket [`bind`] just made at `path`.
+    pub fn new(path: &Path) -> SocketGuard {
+        SocketGuard {
+            path: path.to_path_buf(),
+            ours: identity(path),
+        }
+    }
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
+        if self.ours.is_some() && identity(&self.path) == self.ours {
+            std::fs::remove_file(&self.path).ok();
+        }
     }
 }
 
@@ -396,6 +433,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_not_a_socket_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("notes.md");
+        std::fs::write(&file, "Dorothea").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for path in [&file, &link] {
+            let err = bind(path).await.expect_err("must refuse");
+            assert!(err.to_string().contains("not a socket"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "Dorothea");
+    }
+
+    #[tokio::test]
     async fn the_socket_is_not_world_readable() {
         let tmp = tempfile::tempdir().unwrap();
         let (sock, _stop) = spawn(tmp.path()).await;
@@ -409,9 +460,23 @@ mod tests {
         let sock = tmp.path().join("rb.sock");
         {
             let _l = bind(&sock).await.unwrap();
-            let _guard = SocketGuard(sock.clone());
+            let _guard = SocketGuard::new(&sock);
             assert!(sock.exists());
         }
         assert!(!sock.exists());
+    }
+
+    /// A daemon stops accepting before it finishes shutting down, and another may start meanwhile.
+    #[tokio::test]
+    async fn the_guard_leaves_a_newer_daemons_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("rb.sock");
+        let older = bind(&sock).await.unwrap();
+        let guard = SocketGuard::new(&sock);
+        drop(older);
+        let _newer = bind(&sock).await.unwrap();
+        drop(guard);
+        assert!(sock.exists());
+        UnixStream::connect(&sock).await.unwrap();
     }
 }
