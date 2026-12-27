@@ -2680,13 +2680,12 @@ impl Engine {
     #[tracing::instrument(skip(self))]
     pub async fn start_listening(&self, minutes: Option<u32>) -> Result<wireless::ListenerStatus> {
         let bind = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-        let beacon = wireless::UdpBeacon::bind(bind).await?;
         self.wireless
-            .start(
+            .open(
                 self.storage.clone(),
                 plugin::this_computer().unwrap_or_else(|| "bookmole".into()),
                 bind,
-                Arc::new(beacon),
+                wireless::RENDEZVOUS_PORT,
                 minutes,
                 storage::now_unix(),
             )

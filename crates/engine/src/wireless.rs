@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -13,7 +14,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::diagnostic::Diagnostic;
-use crate::error::Result;
+use crate::error::{EngineError, Result};
 use crate::koreader::{PullReport, pull_sidecar};
 use crate::storage::{PairedDevice, Storage, now_unix};
 
@@ -30,6 +31,52 @@ const DEFAULT_WINDOW_MINUTES: u32 = 5;
 const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
+
+/// How long a silent peer is waited for. Connections are answered one at a time, so one that
+/// says nothing would otherwise shut every reader out.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// For the opening, before a peer has proved who it is.
+    open: Duration,
+    /// For each sidecar after it, over a slow network.
+    entry: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Patience {
+            open: Duration::from_secs(10),
+            entry: Duration::from_secs(60),
+        }
+    }
+}
+
+async fn within<T>(limit: Duration, answer: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, answer)
+        .await
+        .unwrap_or_else(|_| {
+            Err(EngineError::Timeout {
+                what: "waiting for the reader".into(),
+                after: limit,
+            })
+        })
+}
+
+/// Between tries after the door could not be answered, as when the process is out of files.
+const ACCEPT_RETRY: Duration = Duration::from_millis(200);
+
+/// The TCP half's door, behind a trait so a test can make it fail.
+#[async_trait::async_trait]
+trait Door: Send + Sync {
+    async fn answer(&self) -> std::io::Result<(TcpStream, SocketAddr)>;
+}
+
+#[async_trait::async_trait]
+impl Door for TcpListener {
+    async fn answer(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.accept().await
+    }
+}
 
 /// The UDP responder and the TCP listener share one lifetime: both are owned by one `Running`,
 /// whose `Drop` aborts both.
@@ -129,9 +176,11 @@ fn hex_to_bytes(s: &str) -> std::result::Result<Vec<u8>, ()> {
     if !s.len().is_multiple_of(2) {
         return Err(());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
+    // By bytes: `s` is whatever a peer sent, and a slice of it may not start on a character.
+    let digit = |b: u8| char::from(b).to_digit(16).ok_or(());
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8))
         .collect()
 }
 
@@ -325,19 +374,30 @@ pub struct UdpBeacon {
 }
 
 impl UdpBeacon {
-    /// Binds the fixed rendezvous port, where probes arrive, with broadcast enabled.
-    pub async fn bind(addr: IpAddr) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::new(addr, RENDEZVOUS_PORT)).await?;
+    async fn bind(addr: IpAddr, port: u16) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(SocketAddr::new(addr, port)).await?;
         socket.set_broadcast(true)?;
         Ok(UdpBeacon { socket })
+    }
+
+    /// [`UdpBeacon::bind`] on a port a listener just let go of: its task closes the socket a
+    /// moment after it is told to end.
+    async fn bind_when_free(addr: IpAddr, port: u16) -> std::io::Result<Self> {
+        for _ in 0..20 {
+            match Self::bind(addr, port).await {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                done => return done,
+            }
+        }
+        Self::bind(addr, port).await
     }
 
     /// Binds any port: a host both listening and pulling already holds the fixed one, and a seeker
     /// sends first.
     pub async fn bind_ephemeral(addr: IpAddr) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddr::new(addr, 0)).await?;
-        socket.set_broadcast(true)?;
-        Ok(UdpBeacon { socket })
+        Self::bind(addr, 0).await
     }
 
     pub fn deadline(self, d: std::time::Duration) -> TimedBeacon {
@@ -445,6 +505,18 @@ impl Drop for Running {
 pub struct Listener {
     state: Mutex<Option<State>>,
     running: Mutex<Option<Running>>,
+    /// Held while the door is opened, so two askings at once do not race for the port.
+    opening: Mutex<()>,
+    patience: Patience,
+}
+
+fn mode_for(minutes: Option<u32>, now: i64) -> ListenerMode {
+    match minutes {
+        Some(0) => ListenerMode::Always,
+        minutes => ListenerMode::Window {
+            until: now + i64::from(minutes.unwrap_or(DEFAULT_WINDOW_MINUTES)) * 60,
+        },
+    }
 }
 
 impl Listener {
@@ -471,8 +543,60 @@ impl Listener {
         }
     }
 
-    /// Starting an already-running listener replaces it, so pressing *Listen now* twice extends the
-    /// window.
+    /// Opens the door, answering probes on `port`. One already open keeps its sockets, and any
+    /// push in progress: only its window changes, so asking twice extends it.
+    pub async fn open(
+        self: &Arc<Self>,
+        storage: Storage,
+        name: String,
+        bind: IpAddr,
+        port: u16,
+        minutes: Option<u32>,
+        now: i64,
+    ) -> Result<ListenerStatus> {
+        let _opening = self.opening.lock().await;
+        if self.extend(mode_for(minutes, now), now).await {
+            return Ok(self.status(now).await);
+        }
+        self.stop().await;
+        let beacon = UdpBeacon::bind_when_free(bind, port).await?;
+        self.start(storage, name, bind, Arc::new(beacon), minutes, now)
+            .await
+    }
+
+    /// Gives an open, answering listener another window; `false` when there is none.
+    async fn extend(self: &Arc<Self>, mode: ListenerMode, now: i64) -> bool {
+        let mut running = self.running.lock().await;
+        let Some(running) = running
+            .as_mut()
+            .filter(|r| !r.tcp.is_finished() && !r.udp.is_finished())
+        else {
+            return false;
+        };
+        match self.state.lock().await.as_mut() {
+            Some(state) if state.mode.is_open(now) => state.mode = mode,
+            _ => return false,
+        }
+        if let Some(old) = running.expiry.take() {
+            old.abort();
+        }
+        running.expiry = self.expire(mode, now);
+        true
+    }
+
+    fn expire(self: &Arc<Self>, mode: ListenerMode, now: i64) -> Option<JoinHandle<()>> {
+        let ListenerMode::Window { until } = mode else {
+            return None;
+        };
+        let me = Arc::clone(self);
+        let secs = (until - now).max(0) as u64;
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            me.stop().await;
+        }))
+    }
+
+    /// Starting an already-running listener replaces it.
     pub async fn start(
         self: &Arc<Self>,
         storage: Storage,
@@ -485,15 +609,7 @@ impl Listener {
         let tcp = TcpListener::bind(SocketAddr::new(bind, 0)).await?;
         let port = tcp.local_addr()?.port();
 
-        let mode = match minutes {
-            Some(0) => ListenerMode::Always,
-            Some(m) => ListenerMode::Window {
-                until: now + i64::from(m) * 60,
-            },
-            None => ListenerMode::Window {
-                until: now + i64::from(DEFAULT_WINDOW_MINUTES) * 60,
-            },
-        };
+        let mode = mode_for(minutes, now);
 
         // State is installed before the tasks, so a probe arriving between the two finds an open listener.
         {
@@ -522,17 +638,7 @@ impl Listener {
             let storage = storage.clone();
             tokio::spawn(async move { me.serve_tcp(storage, tcp).await })
         };
-        let expiry = match mode {
-            ListenerMode::Window { until } => {
-                let me = Arc::clone(self);
-                let secs = (until - now).max(0) as u64;
-                Some(tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                    me.stop().await;
-                }))
-            }
-            _ => None,
-        };
+        let expiry = self.expire(mode, now);
 
         *self.running.lock().await = Some(Running {
             tcp: tcp_task,
@@ -617,10 +723,15 @@ impl Listener {
         Ok(Some(serde_json::to_vec(&reply)?))
     }
 
-    async fn serve_tcp(&self, storage: Storage, tcp: TcpListener) {
+    async fn serve_tcp(&self, storage: Storage, door: impl Door) {
         loop {
-            let Ok((stream, peer)) = tcp.accept().await else {
-                return;
+            let (stream, peer) = match door.answer().await {
+                Ok(come) => come,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not answer a reader");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
             };
             match self.serve_push(&storage, stream, peer).await {
                 Ok(report) => {
@@ -655,7 +766,7 @@ impl Listener {
             }};
         }
 
-        let open: Open = match read_json_line(&mut reader).await? {
+        let open: Open = match within(self.patience.open, read_json_line(&mut reader)).await? {
             Some(o) => o,
             None => refuse!(WirelessRefusal::Malformed("no opening frame".into())),
         };
@@ -688,8 +799,15 @@ impl Listener {
         write.write_all(&to_line(&Ack::ok())?).await?;
         write.flush().await?;
 
-        let report =
-            receive_entries(storage, &device, &open.nonce, &mut reader, &mut write).await?;
+        let report = receive_entries(
+            storage,
+            &device,
+            &open.nonce,
+            &mut reader,
+            &mut write,
+            self.patience.entry,
+        )
+        .await?;
 
         let now = now_unix();
         // `last_wireless_at` means this reader reached us; `last_synced_at` means everything it had is
@@ -724,6 +842,7 @@ async fn receive_entries<R, W>(
     nonce: &str,
     reader: &mut BufReader<R>,
     write: &mut W,
+    patience: Duration,
 ) -> Result<WirelessReport>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
@@ -734,7 +853,7 @@ where
         ..Default::default()
     };
     loop {
-        let frame: PushFrame = match read_json_line(reader).await? {
+        let frame: PushFrame = match within(patience, read_json_line(reader)).await? {
             Some(f) => f,
             None => {
                 return Err(
@@ -760,7 +879,7 @@ where
             return Err(r.into());
         }
         let mut body = vec![0u8; len as usize];
-        reader.read_exact(&mut body).await?;
+        within(patience, async { Ok(reader.read_exact(&mut body).await?) }).await?;
 
         if sha256_hex(&body) != sha256 {
             let r = WirelessRefusal::Malformed(format!(
@@ -850,7 +969,11 @@ pub async fn pull_from(
     };
 
     let target = SocketAddr::new(addr.ip(), here.tcp_port);
-    let stream = TcpStream::connect(target).await?;
+    let patience = Patience::default();
+    let stream = within(patience.open, async {
+        Ok(TcpStream::connect(target).await?)
+    })
+    .await?;
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
 
@@ -867,7 +990,7 @@ pub async fn pull_from(
     write.write_all(b"\n").await?;
     write.flush().await?;
 
-    match read_json_line::<Ack, _>(&mut reader).await? {
+    match within(patience.entry, read_json_line::<Ack, _>(&mut reader)).await? {
         Some(a) if a.ok => {}
         Some(a) => {
             return Err(WirelessRefusal::Malformed(
@@ -878,7 +1001,15 @@ pub async fn pull_from(
         None => return Err(WirelessRefusal::Malformed("the reader said nothing".into()).into()),
     }
 
-    let report = receive_entries(storage, device, nonce, &mut reader, &mut write).await?;
+    let report = receive_entries(
+        storage,
+        device,
+        nonce,
+        &mut reader,
+        &mut write,
+        patience.entry,
+    )
+    .await?;
     storage
         .stamp_wireless_contact(&device.device_id, Some(&addr.ip().to_string()))
         .await?;
@@ -1073,8 +1204,154 @@ mod tests {
             "nonce-0001",
             &mac(TOKEN, "nonce-0001")
         ));
-        for bad in ["", "zz", "a38b2086", "not-hex-at-all"] {
+        for bad in ["", "zz", "a38b2086", "not-hex-at-all", "a\u{e9}a"] {
             assert!(!verify(TOKEN, "nonce-0001", bad), "{bad}");
+        }
+    }
+
+    const DEVICE: &str = "0123456789abcdef0123456789abcdef";
+    const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    async fn paired() -> Storage {
+        let storage = Storage::connect("sqlite::memory:").await.unwrap();
+        storage
+            .record_pairing(DEVICE, None, TOKEN, 1, None, 1)
+            .await
+            .unwrap();
+        storage
+    }
+
+    /// Opens a session as the paired reader; whether it was let in, within five seconds.
+    async fn let_in(port: u16, nonce: &str) -> (BufReader<TcpStream>, bool) {
+        let stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let open = Open {
+            v: PROTOCOL_VERSION,
+            device_id: DEVICE.into(),
+            nonce: nonce.into(),
+            mac: mac(TOKEN, &open_challenge(nonce)),
+        };
+        let line = to_line(&open).unwrap();
+        stream.get_mut().write_all(&line).await.unwrap();
+        let ack = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_json_line::<Ack, _>(&mut stream),
+        )
+        .await;
+        let ok = matches!(ack, Ok(Ok(Some(Ack { ok: true, .. }))));
+        (stream, ok)
+    }
+
+    async fn free_port() -> u16 {
+        let socket = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        socket.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn a_silent_peer_shuts_nobody_out() {
+        let storage = paired().await;
+        let listener = Arc::new(Listener {
+            patience: Patience {
+                open: Duration::from_millis(250),
+                entry: Duration::from_millis(250),
+            },
+            ..Default::default()
+        });
+        let port = free_port().await;
+        let open = listener
+            .open(storage, "desk".into(), LOOPBACK, port, Some(0), now_unix())
+            .await
+            .unwrap();
+        let tcp = open.tcp_port.unwrap();
+
+        let _stranger = TcpStream::connect((LOOPBACK, tcp)).await.unwrap();
+        let (mut stalled, ok) = let_in(tcp, "a").await;
+        assert!(ok, "shut out by a peer that never spoke");
+        let entry = PushFrame::Entry {
+            name: "Middlemarch.sdr".into(),
+            len: 100,
+            sha256: String::new(),
+            mac: String::new(),
+        };
+        let line = to_line(&entry).unwrap();
+        stalled.get_mut().write_all(&line).await.unwrap();
+        let (_reader, ok) = let_in(tcp, "b").await;
+        assert!(ok, "shut out by a reader that stopped mid-sidecar");
+    }
+
+    struct FailsOnce(TcpListener, std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Door for FailsOnce {
+        async fn answer(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+            if !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("too many open files"));
+            }
+            self.0.accept().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_could_not_be_answered_does_not_end_the_listening() {
+        let storage = paired().await;
+        let listener = Arc::new(Listener::new());
+        let port = free_port().await;
+        listener
+            .open(
+                storage.clone(),
+                "desk".into(),
+                LOOPBACK,
+                port,
+                Some(0),
+                now_unix(),
+            )
+            .await
+            .unwrap();
+        let tcp = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let door = tcp.local_addr().unwrap().port();
+        let me = Arc::clone(&listener);
+        let serving = tokio::spawn(async move {
+            me.serve_tcp(storage, FailsOnce(tcp, Default::default()))
+                .await;
+        });
+        let (_reader, ok) = let_in(door, "a").await;
+        assert!(ok);
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn asking_to_listen_twice_extends_the_window_and_keeps_a_session() {
+        let storage = paired().await;
+        let listener = Arc::new(Listener::new());
+        let port = free_port().await;
+        let now = now_unix();
+        let ask = |minutes| {
+            listener.open(
+                storage.clone(),
+                "desk".into(),
+                LOOPBACK,
+                port,
+                Some(minutes),
+                now,
+            )
+        };
+        let first = ask(1).await.unwrap();
+        let (mut reader, ok) = let_in(first.tcp_port.unwrap(), "a").await;
+        assert!(ok);
+
+        let second = ask(10).await.unwrap();
+        let until = now + 10 * 60;
+        assert_eq!(second.mode, ListenerMode::Window { until });
+        assert_eq!(second.tcp_port, first.tcp_port);
+        let done = to_line(&PushFrame::Done).unwrap();
+        reader.get_mut().write_all(&done).await.unwrap();
+        let ack = read_json_line::<Ack, _>(&mut reader).await.unwrap();
+        assert!(ack.is_some_and(|a| a.ok), "the session was cut off");
+
+        // Closed by that session, then by hand: it opens again on the same port each time.
+        for _ in 0..5 {
+            assert!(ask(1).await.unwrap().mode.is_open(now));
+            listener.stop().await;
         }
     }
 

@@ -421,6 +421,37 @@ async fn a_stranger_is_answered_with_silence_and_refused_on_connect() {
     assert!(ack.ok);
 }
 
+/// A credential is a stranger's text: one that is not hex, whatever its characters, is refused and
+/// the listener goes on answering.
+#[tokio::test]
+async fn a_credential_that_is_not_hex_is_refused_and_the_listener_lives() {
+    let (tmp, engine) = engine().await;
+    let (device_id, token) = pair(&engine, tmp.path()).await;
+    let listener = Arc::new(Listener::new());
+    start(&listener, &engine, Arc::new(ScriptedBeacon::default()), 5).await;
+    let port = listener.status(0).await.tcp_port.unwrap();
+
+    let stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+    let mut stranger = Reader {
+        stream: BufReader::new(stream),
+        nonce: "x".into(),
+        token: token.clone(),
+    };
+    stranger
+        .send(&Open {
+            v: 1,
+            device_id: device_id.clone(),
+            nonce: "x".into(),
+            mac: "a\u{e9}a".into(),
+        })
+        .await;
+    let ack = stranger.ack().await;
+    assert!(ack.error.unwrap_or_default().contains("could not prove"));
+
+    let (_reader, ack) = Reader::connect(port, &device_id, &token, "y").await;
+    assert!(ack.ok, "{ack:?}");
+}
+
 #[tokio::test]
 async fn a_replayed_nonce_is_refused() {
     let (tmp, engine) = engine().await;
