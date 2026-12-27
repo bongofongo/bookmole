@@ -35,18 +35,20 @@ pub async fn export(
         ),
         None => None,
     };
-    let export = engine.export_anki(book_id, all).await?;
-    if export.count == 0 {
+    let saved = engine
+        .write_anki_export(book_id, all, |filename| {
+            Ok(out.map_or_else(|| PathBuf::from(filename), Path::to_path_buf))
+        })
+        .await?;
+    let Some(path) = saved.path else {
         println!(
             "nothing written: every card had gone out in an earlier file. \
              --all writes them all again; Anki updates the notes it has \
              rather than adding copies."
         );
         return Ok(());
-    }
-    let out = out.map_or_else(|| PathBuf::from(&export.filename), Path::to_path_buf);
-    std::fs::write(&out, &export.text)?;
-    println!("{}", sent(export.count, &out));
+    };
+    println!("{}", sent(saved.count, &path));
     Ok(())
 }
 
