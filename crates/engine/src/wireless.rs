@@ -432,14 +432,18 @@ impl Beacon for UdpBeacon {
     async fn recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
         // A fixed buffer keeps a flood from costing allocation; a probe is a small JSON object.
         let mut buf = vec![0u8; 2048];
-        match self.socket.recv_from(&mut buf).await {
-            Ok((n, from)) => {
-                buf.truncate(n);
-                Some((buf, from))
-            }
-            Err(e) => {
-                tracing::debug!(error = %e, "rendezvous socket closed");
-                None
+        loop {
+            match self.socket.recv_from(&mut buf).await {
+                Ok((n, from)) => {
+                    buf.truncate(n);
+                    return Some((buf, from));
+                }
+                // The socket stays open, so an error passes: ending here would leave the listener
+                // saying it is open with no reader able to find it.
+                Err(e) => {
+                    tracing::debug!(error = %e, "could not read a rendezvous probe");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
             }
         }
     }
@@ -564,7 +568,8 @@ impl Listener {
             .await
     }
 
-    /// Gives an open, answering listener another window; `false` when there is none.
+    /// Gives an open, answering listener another window; `false` when there is none. One open for
+    /// good stays so: a passing ask does not shut what was opened to stay.
     async fn extend(self: &Arc<Self>, mode: ListenerMode, now: i64) -> bool {
         let mut running = self.running.lock().await;
         let Some(running) = running
@@ -574,6 +579,7 @@ impl Listener {
             return false;
         };
         match self.state.lock().await.as_mut() {
+            Some(state) if state.mode == ListenerMode::Always => return true,
             Some(state) if state.mode.is_open(now) => state.mode = mode,
             _ => return false,
         }
@@ -1353,6 +1359,16 @@ mod tests {
             assert!(ask(1).await.unwrap().mode.is_open(now));
             listener.stop().await;
         }
+
+        // Open for good, it is not shut by a passing ask for a while.
+        let good = ask(0).await.unwrap();
+        assert_eq!(good.mode, ListenerMode::Always);
+        let asked = ask(1).await.unwrap();
+        assert_eq!(
+            (asked.mode, asked.tcp_port),
+            (ListenerMode::Always, good.tcp_port)
+        );
+        listener.stop().await;
     }
 
     #[test]
