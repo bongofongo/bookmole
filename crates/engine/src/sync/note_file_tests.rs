@@ -1434,3 +1434,59 @@ async fn a_save_goes_through_a_link_the_reader_made_inside_the_vault() {
     assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
     assert_eq!(body_of(&kept), EDITED_HERE);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_note_the_reader_made_private_stays_private_when_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = device().await;
+    let note = one_note(&d).await;
+    let path = file(&d, &note.file_path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    d.engine.update_note_body(&note, EDITED_HERE).await.unwrap();
+    assert_eq!(body_of(&path), EDITED_HERE);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn a_continuation_never_writes_over_text_that_arrived_and_is_not_in_the_file_yet() {
+    let d = device().await;
+    let note = one_note(&d).await;
+    for sql in [
+        "INSERT INTO note_files_due (note_id, contested) VALUES (?1, 0)",
+        "UPDATE note_bodies SET body = 'Text from elsewhere' WHERE note_id = ?1",
+    ] {
+        sqlx::query(sql)
+            .bind(note.id)
+            .execute(a_pool(&d))
+            .await
+            .unwrap();
+    }
+    let refused = d
+        .engine
+        .continue_note(note.id, EDITED_HERE, None)
+        .await
+        .unwrap_err();
+    let now = refused_with(refused);
+    assert_eq!(now.body, "Text from elsewhere");
+    assert_eq!(body_of(&file(&d, &note.file_path)), PRELUDE);
+    d.engine
+        .update_note_body_from(&note, &now.base, EDITED_HERE)
+        .await
+        .unwrap();
+    assert_eq!(body_of(&file(&d, &note.file_path)), EDITED_HERE);
+}
+
+async fn one_note(d: &Device) -> NoteRecord {
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    d.engine.get_note(created.id).await.unwrap().unwrap()
+}
