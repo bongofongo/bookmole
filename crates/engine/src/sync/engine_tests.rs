@@ -405,6 +405,9 @@ async fn two_syncs_at_once_take_turns_and_both_succeed() {
 
 #[tokio::test]
 async fn a_sync_while_another_connection_writes_waits_its_turn_and_loses_nothing() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     let server = TestServer::default();
     let (a, b) = (device().await, device().await);
     let code = create(&a, &server).await;
@@ -427,12 +430,22 @@ async fn a_sync_while_another_connection_writes_waits_its_turn_and_loses_nothing
         .execute(&mut writer)
         .await
         .unwrap();
+    // No round succeeds while the lock is held, so a second one starts only once the first has
+    // given way.
+    let rounds = Arc::new(Mutex::new(Vec::new()));
+    let mut receiver = Receiver::default();
+    receiver.faults.paces = Some(rounds.clone());
     let release = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while rounds.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
         writer.close().await.unwrap();
     });
-    let during = sync_with(&b, &server, Receiver::default()).await;
+    let during = sync_with(&b, &server, receiver).await;
     release.await.unwrap();
     match during {
         Ok(_) | Err(EngineError::Sync(SyncError::Interrupted)) => {}
