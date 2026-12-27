@@ -159,7 +159,7 @@ pub use plugin::{
 };
 pub use progress::{Fraction, FractionSource, Progress};
 pub use providers::ItemRecord;
-pub use providers::googlebooks::verify_key as verify_google_key;
+pub use providers::googlebooks::{KeyVerdict, verify_key as verify_google_key};
 pub use providers::{ProviderId, SearchRequest};
 pub use removal::{FileKept, RemovedFile, RemovedNow};
 pub use search::held::Held;

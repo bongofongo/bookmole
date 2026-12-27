@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use bookmole::KeyVerdict;
 use clap::{Subcommand, ValueEnum};
 
 use crate::config_file::{self, mask};
@@ -60,10 +61,11 @@ async fn set_google_key(value: Option<String>, verify: bool) -> Result<()> {
     if verify {
         println!("verifying against Google Books...");
         match bookmole::verify_google_key(&value).await {
-            Ok(()) => println!("ok ✓"),
-            Err(reason) => {
+            Ok(KeyVerdict::Works) => println!("ok ✓"),
+            Ok(KeyVerdict::Refused(reason)) => {
                 bail!("key rejected: {reason}\nnothing saved (drop --verify to save anyway)")
             }
+            Err(e) => bail!("{e}\nnothing saved (drop --verify to save anyway)"),
         }
     }
 

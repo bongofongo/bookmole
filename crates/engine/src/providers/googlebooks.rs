@@ -28,29 +28,71 @@ fn scrubbed(e: reqwest::Error) -> EngineError {
     }
 }
 
-/// Live-checks an API key. `Err` carries a human-readable reason and never the key itself.
-pub async fn verify_key(key: &str) -> std::result::Result<(), String> {
+/// What Google said of an API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyVerdict {
+    Works,
+    /// Refused, with Google's reason, which never holds the key.
+    Refused(String),
+}
+
+/// Live-checks an API key. `Err` means Google gave no verdict (unreachable, rate limited, out of
+/// quota, or failing), so nothing is known of the key.
+pub async fn verify_key(key: &str) -> Result<KeyVerdict> {
+    verify_key_at(DEFAULT_BASE, key).await
+}
+
+#[doc(hidden)]
+pub async fn verify_key_at(base: &str, key: &str) -> Result<KeyVerdict> {
     let client = Client::new();
-    let mut url = Url::parse("https://www.googleapis.com/books/v1/volumes").expect("static url");
+    let mut url = Url::parse(base)?;
     url.query_pairs_mut()
         .append_pair("q", "the")
         .append_pair("maxResults", "1")
         .append_pair("key", key);
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| scrub_key(&format!("network error: {e}")))?;
+    let resp = client.get(url).send().await.map_err(scrubbed)?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(());
+        return Ok(KeyVerdict::Works);
     }
     let body = resp.text().await.unwrap_or_default();
-    let reason = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| status.to_string());
-    Err(scrub_key(&reason))
+    let error = serde_json::from_str::<serde_json::Value>(&body)
+        .map(|v| v["error"].clone())
+        .unwrap_or_default();
+    let reason = error["message"]
+        .as_str()
+        .map_or_else(|| status.to_string(), scrub_key);
+    let out_of_quota = status.as_u16() == 429 || (status.as_u16() == 403 && names_a_quota(&error));
+    if matches!(status.as_u16(), 400 | 401 | 403) && !out_of_quota {
+        return Ok(KeyVerdict::Refused(reason));
+    }
+    Err(EngineError::Provider {
+        provider: ProviderId::GoogleBooks,
+        message: if out_of_quota {
+            format!("rate limit reached, so the key could not be checked: {reason}")
+        } else {
+            format!("the key could not be checked: {reason}")
+        },
+    })
+}
+
+/// Google answers 403 both for a key it refuses and for a good one that has used its quota.
+fn names_a_quota(error: &serde_json::Value) -> bool {
+    ["errors", "details"]
+        .iter()
+        .filter_map(|list| error[list].as_array())
+        .flatten()
+        .filter_map(|e| e["reason"].as_str())
+        .any(|reason| {
+            matches!(
+                reason,
+                "rateLimitExceeded"
+                    | "userRateLimitExceeded"
+                    | "dailyLimitExceeded"
+                    | "quotaExceeded"
+                    | "RATE_LIMIT_EXCEEDED"
+            )
+        })
 }
 
 const DEFAULT_BASE: &str = "https://www.googleapis.com/books/v1/volumes";
