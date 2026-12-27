@@ -3769,7 +3769,8 @@ impl Engine {
 
     /// Anki's text-import format with a stable GUID per card, so a re-import updates rather than
     /// duplicates. `book_id: None` is the whole library; an unknown book is `NotFound`. Exported cards
-    /// are marked, so `include_exported: false` means only cards made since the last file.
+    /// are marked, so `include_exported: false` means only cards made since the last file. They are
+    /// marked before the caller has the text: to write a file, use [`Engine::write_anki_export`].
     pub async fn export_anki(
         &self,
         book_id: Option<i64>,
@@ -3856,11 +3857,36 @@ impl Engine {
     }
 
     /// [`Engine::export_anki`] written to [`Engine::exports_dir`]; writes nothing when no card went
-    /// out. Cards are marked only after the write lands, so a failed write loses none.
+    /// out.
     pub async fn save_anki_export(
         &self,
         book_id: Option<i64>,
         include_exported: bool,
+    ) -> Result<SavedAnkiExport> {
+        self.write_anki_export(book_id, include_exported, |filename| {
+            let dir = self.exports_dir();
+            std::fs::create_dir_all(dir)?;
+            // A same-second export gets a suffix, not an overwrite: the first file's cards are already marked.
+            let mut path = dir.join(filename);
+            let mut n = 2;
+            while path.exists() {
+                let stem = filename.trim_end_matches(".txt");
+                path = dir.join(format!("{stem}-{n}.txt"));
+                n += 1;
+            }
+            Ok(path)
+        })
+        .await
+    }
+
+    /// [`Engine::export_anki`] written where `place` says, given the suggested file name; writes
+    /// nothing when no card went out. Cards are marked only after the write lands, so a failed
+    /// write loses none.
+    pub async fn write_anki_export(
+        &self,
+        book_id: Option<i64>,
+        include_exported: bool,
+        place: impl FnOnce(&str) -> Result<PathBuf>,
     ) -> Result<SavedAnkiExport> {
         let (export, ids) = self.build_anki(book_id, include_exported).await?;
         if export.count == 0 {
@@ -3869,17 +3895,13 @@ impl Engine {
                 count: 0,
             });
         }
-        let dir = self.exports_dir();
-        std::fs::create_dir_all(dir)?;
-        // A same-second export gets a suffix, not an overwrite: the first file's cards are already marked.
-        let mut path = dir.join(&export.filename);
-        let mut n = 2;
-        while path.exists() {
-            let stem = export.filename.trim_end_matches(".txt");
-            path = dir.join(format!("{stem}-{n}.txt"));
-            n += 1;
+        let path = place(&export.filename)?;
+        let mut file = std::fs::File::create(&path)?;
+        std::io::Write::write_all(&mut file, export.text.as_bytes())?;
+        // A pipe or a terminal cannot be synced.
+        if file.metadata()?.is_file() {
+            file.sync_all()?;
         }
-        std::fs::write(&path, &export.text)?;
         self.storage.mark_flashcards_exported(&ids).await?;
         Ok(SavedAnkiExport {
             path: Some(path),

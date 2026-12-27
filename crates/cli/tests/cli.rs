@@ -895,6 +895,21 @@ fn cards_export_writes_anki_headers_and_a_stable_guid() {
     );
 }
 
+#[test]
+fn an_export_that_cannot_be_written_sends_no_card() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Middlemarch.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    let out = cli.root.path().join("no such folder/deck.txt");
+    let failed = cli.try_run(&["cards", "export", "--out", out.to_str().unwrap()]);
+    assert!(!failed.ok);
+    let out = cli.root.path().join("deck.txt");
+    cli.run(&["cards", "export", "--out", out.to_str().unwrap()])
+        .has("1 card ->");
+}
+
 fn run_at(cli: &Cli, data: &Path, extra: &[&str], args: &[&str]) -> Out {
     let out = cli
         .command()
