@@ -693,6 +693,13 @@ impl Writer<'_> {
                         .record_note_file(&note.file_path, id, &note.title, Some(&sha), &incoming)
                         .await?;
                 }
+                // A note deleted and put back finds its own file here, reported as left.
+                self.storage
+                    .forget_left_after_delete(&note.file_path)
+                    .await?;
+                self.out.attention.retain(|n| {
+                    n.kind != NoteFileNoticeKind::LeftAfterDelete || n.file != note.file_path
+                });
                 return Ok(Done::Settled);
             }
             if Self::own(rec, text) && !contested {

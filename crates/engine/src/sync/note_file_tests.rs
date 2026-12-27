@@ -1006,6 +1006,8 @@ async fn a_note_deleted_and_restored_between_syncs_is_one_whole_note_everywhere(
         assert_eq!((note.page, note.book_id.is_some()), (Some(3), true));
     }
     assert_eq!(only_note(&b).await.0.book_id, on_b.book_id);
+    assert_eq!(attention(&got), []);
+    assert_eq!(b.engine.note_file_notices().await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -1029,6 +1031,8 @@ async fn a_note_restored_after_its_deletion_synced_comes_back_everywhere() {
         assert_eq!(note.created_at, on_a.created_at);
     }
     assert_eq!(only_note(&b).await.0.book_id, on_b.book_id);
+    assert_eq!(attention(&got), []);
+    assert_eq!(b.engine.note_file_notices().await.unwrap(), []);
 }
 
 #[tokio::test]
