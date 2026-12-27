@@ -428,6 +428,16 @@ impl Storage {
             .collect())
     }
 
+    /// Drops the notice that `file` was left by a deleted note: a live note has it now.
+    pub(crate) async fn forget_left_after_delete(&self, file: &str) -> Result<()> {
+        sqlx::query("DELETE FROM note_file_notices WHERE kind = ? AND path = ?")
+            .bind(NoteFileNoticeKind::LeftAfterDelete.as_str())
+            .bind(file)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn forget_note_file_notice(&self, id: i64) -> Result<bool> {
         let done = sqlx::query("DELETE FROM note_file_notices WHERE id = ?")
             .bind(id)
