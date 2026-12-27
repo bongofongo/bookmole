@@ -300,10 +300,64 @@ async fn pushing_the_same_thing_twice_changes_nothing() {
     listener.stop().await;
 }
 
-/// A sidecar without a `partial_md5_checksum` is not idempotent: the import creates a book and
-/// warns `SidecarNotIdentified`, over the wire as over a cable.
+/// A book the library holds already is matched by its title, over the wire as over a cable, and
+/// linked, so the next push matches it by checksum.
 #[tokio::test]
-async fn a_sidecar_with_no_checksum_is_no_more_idempotent_over_the_wire() {
+async fn a_push_of_a_book_already_here_joins_it() {
+    let (tmp, engine) = engine().await;
+    let (device_id, token) = pair(&engine, tmp.path()).await;
+    let here = engine
+        .save_book(&bookmole::Book {
+            title: Some("The Odyssey".into()),
+            authors: vec!["Homer".into()],
+            isbn_13: Some("9780140268867".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let listener = Arc::new(Listener::new());
+    start(&listener, &engine, Arc::new(ScriptedBeacon::default()), 5).await;
+    let port = listener.status(0).await.tcp_port.unwrap();
+    let (mut reader, ack) = Reader::connect(port, &device_id, &token, "n").await;
+    assert!(ack.ok, "{ack:?}");
+    let body = std::fs::read_to_string(SIDECAR).unwrap();
+    assert!(
+        reader
+            .push("The Odyssey.sdr/metadata.epub.lua", &body)
+            .await
+            .ok
+    );
+    assert!(reader.done().await.ok);
+
+    let books = engine.list_books(&Default::default()).await.unwrap();
+    assert_eq!(books.len(), 1, "a duplicate was made");
+    assert_eq!(engine.list_highlights(here).await.unwrap().len(), 4);
+    let linked = engine
+        .storage()
+        .find_book_by_partial_md5("aa11bb22cc33dd44ee55ff6677889900")
+        .await
+        .unwrap();
+    assert_eq!(linked.and_then(|b| b.id), Some(here));
+}
+
+/// A sidecar without a `partial_md5_checksum` is matched by title alone, over the wire as over a
+/// cable.
+#[tokio::test]
+async fn a_sidecar_with_no_checksum_is_matched_over_the_wire_as_over_a_cable() {
+    let (_cable_tmp, by_cable) = self::engine().await;
+    for _ in 0..2 {
+        bookmole::device::sync_device(
+            by_cable.storage(),
+            &[std::path::PathBuf::from(UNIDENTIFIED_SIDECAR)],
+        )
+        .await
+        .unwrap();
+    }
+    let by_cable = by_cable.list_books(&Default::default()).await.unwrap();
+    assert_eq!(by_cable.len(), 1);
+
     let (tmp, engine) = engine().await;
     let (device_id, token) = pair(&engine, tmp.path()).await;
     let listener = Arc::new(Listener::new());
@@ -332,11 +386,8 @@ async fn a_sidecar_with_no_checksum_is_no_more_idempotent_over_the_wire() {
         );
         assert!(reader.done().await.ok);
     }
-    assert_eq!(
-        engine.list_books(&Default::default()).await.unwrap().len(),
-        2,
-        "this is the documented cable behaviour, not a wireless bug"
-    );
+    let books = engine.list_books(&Default::default()).await.unwrap();
+    assert_eq!(books.len(), by_cable.len());
     listener.stop().await;
 }
 
