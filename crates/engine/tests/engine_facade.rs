@@ -431,6 +431,52 @@ async fn a_second_sweep_over_an_unchanged_vault_writes_nothing() {
 }
 
 #[tokio::test]
+async fn the_sweep_reports_an_unreadable_note_and_reads_the_rest() {
+    let (_tmp, engine) = engine().await;
+    let mut made = Vec::new();
+    for body in ["first thought", "second thought", "third thought"] {
+        made.push(
+            engine
+                .create_note(NewNoteInput {
+                    body: body.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    for note in &made {
+        let raw = std::fs::read_to_string(&note.file).unwrap();
+        std::fs::write(&note.file, raw.replace("thought", "calculation")).unwrap();
+    }
+    std::fs::write(&made[1].file, b"Dorothea \xff\xfe").unwrap();
+    for note in &made {
+        days_later(&note.file);
+    }
+
+    let report = engine.reconcile_vault().await.unwrap();
+    assert_eq!((report.checked, report.reindexed), (3, 2), "{report:?}");
+    assert_eq!(report.warnings.len(), 1, "{report:?}");
+    assert!(
+        matches!(
+            &report.warnings[0].kind,
+            bookmole::DiagnosticKind::NoteUnreadable { note_id, path, .. }
+                if *note_id == made[1].id && *path == made[1].file
+        ),
+        "{report:?}"
+    );
+    let indexed = |word: &'static str| {
+        engine.search_marks(word, Some(bookmole::SearchSource::Note), None, 10)
+    };
+    assert_eq!(indexed("calculation").await.unwrap().len(), 2);
+    assert_eq!(
+        indexed("second").await.unwrap().len(),
+        1,
+        "the unreadable note keeps what was last indexed"
+    );
+}
+
+#[tokio::test]
 async fn the_sweep_never_deletes_a_note_whose_file_is_missing() {
     let (_tmp, engine) = engine().await;
     let saved = engine.save_book(&book("Middlemarch")).await.unwrap();

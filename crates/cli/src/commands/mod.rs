@@ -25,9 +25,15 @@ use crate::render;
 
 /// Syncs the note index with the vault before reading it. Never fatal: a failed sweep falls back
 /// to the existing index.
-pub(crate) async fn catch_up(engine: &Engine) {
-    if let Err(e) = engine.reconcile_vault().await {
-        tracing::warn!(error = %e, "could not reconcile the vault");
+pub(crate) async fn catch_up(engine: &Engine, quiet: bool) {
+    match engine.reconcile_vault().await {
+        Ok(report) if !quiet => {
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not reconcile the vault"),
     }
 }
 

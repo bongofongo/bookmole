@@ -262,6 +262,12 @@ pub enum DiagnosticKind {
         title: String,
         skipped: usize,
     },
+    /// A note's file could not be read, so the note keeps the text last indexed.
+    NoteUnreadable {
+        note_id: i64,
+        path: PathBuf,
+        class: ErrorClass,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,6 +674,18 @@ impl Diagnostic {
         }
     }
 
+    pub fn note_unreadable(note_id: i64, path: PathBuf, err: &EngineError) -> Self {
+        Diagnostic {
+            kind: DiagnosticKind::NoteUnreadable {
+                note_id,
+                path,
+                class: ErrorClass::from(err),
+            },
+            severity: Severity::Warning,
+            detail: format!("{err}; the note is searched as it was last read"),
+        }
+    }
+
     pub fn kindle_notebook_unmatched(path: PathBuf, title: Option<&str>) -> Self {
         Diagnostic {
             kind: DiagnosticKind::KindleNotebookUnmatched {
@@ -790,7 +808,8 @@ impl fmt::Display for Diagnostic {
             DiagnosticKind::KindleClippingsUnreadable { path, .. }
             | DiagnosticKind::KindleEntriesUnparsed { path, .. }
             | DiagnosticKind::KindleNotebookUnreadable { path, .. }
-            | DiagnosticKind::KindleNotebookUnmatched { path, .. } => {
+            | DiagnosticKind::KindleNotebookUnmatched { path, .. }
+            | DiagnosticKind::NoteUnreadable { path, .. } => {
                 write!(f, "{}: {}", path.display(), self.detail)
             }
             DiagnosticKind::KindleTitleUnmatched { title, .. }

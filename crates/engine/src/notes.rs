@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 use time::macros::format_description;
 
 use crate::book::Book;
+use crate::diagnostic::{Diagnostic, ErrorClass};
 use crate::error::{EngineError, Result};
 use crate::storage::Storage;
 
@@ -896,11 +897,13 @@ pub async fn create_note(
 
 /// What a vault sweep found. `absent` exists so a missing file is asserted never to delete a note;
 /// a frontend must not present it as work owed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VaultReconcile {
     pub checked: usize,
     pub reindexed: usize,
     pub absent: usize,
+    /// One per note whose file is there and could not be read.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// A note file's whole content, or `None` when absent. Any other read error propagates.
@@ -1174,9 +1177,23 @@ pub(crate) async fn reconcile_vault(storage: &Storage, vault: &Path) -> Result<V
         if !newer {
             continue;
         }
-        let Some(content) = content_on_disk(&path)? else {
-            report.absent += 1;
-            continue;
+        let content = match content_on_disk(&path) {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                report.absent += 1;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    note_id = note.id,
+                    class = ?ErrorClass::from(&e),
+                    "a note's file could not be read"
+                );
+                report
+                    .warnings
+                    .push(Diagnostic::note_unreadable(note.id, path, &e));
+                continue;
+            }
         };
         if take_in(storage, note.id, &note.file_path, &note.title, &content).await? {
             report.reindexed += 1;

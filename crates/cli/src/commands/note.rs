@@ -73,6 +73,7 @@ pub async fn list_or_search(
     engine: &Engine,
     book_selector: Option<&str>,
     query: Option<&str>,
+    quiet: bool,
 ) -> Result<()> {
     if let Some(q) = query {
         return super::find::find(
@@ -80,6 +81,7 @@ pub async fn list_or_search(
             q,
             Some(bookmole::SearchSource::Note),
             super::find::DEFAULT_LIMIT,
+            quiet,
         )
         .await;
     }
@@ -113,8 +115,8 @@ pub async fn list_or_search(
 }
 
 /// What a note links to and what links back; dangling targets print as text, not dropped.
-pub async fn links(engine: &Engine, selector: &str) -> Result<()> {
-    super::catch_up(engine).await;
+pub async fn links(engine: &Engine, selector: &str, quiet: bool) -> Result<()> {
+    super::catch_up(engine, quiet).await;
     let note = resolve_note(engine, selector).await?;
     println!("#{} “{}”  ({})", note.id, note.title, note.file_path);
 

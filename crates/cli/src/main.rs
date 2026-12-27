@@ -850,12 +850,13 @@ async fn run() -> Result<()> {
                 (_, true) => Some(bookmole::SearchSource::Highlight),
                 _ => None,
             };
-            commands::find::find(&engine, &query, source, limit).await?
+            commands::find::find(&engine, &query, source, limit, cli.quiet).await?
         }
         Cmd::Notes { book, search } => {
-            commands::note::list_or_search(&engine, book.as_deref(), search.as_deref()).await?
+            commands::note::list_or_search(&engine, book.as_deref(), search.as_deref(), cli.quiet)
+                .await?
         }
-        Cmd::Links { note } => commands::note::links(&engine, &note).await?,
+        Cmd::Links { note } => commands::note::links(&engine, &note, cli.quiet).await?,
         Cmd::Reflect(args) => commands::reflect::reflect(&engine, (&args).into()).await?,
         Cmd::Review(args) => commands::reflect::review(&engine, (&args).into()).await?,
         Cmd::Cite { note, highlight } => commands::reflect::cite(&engine, note, highlight).await?,
