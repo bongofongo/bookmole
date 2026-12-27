@@ -136,7 +136,7 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service (GNOME Keyring, KWallet) over D-Bus, spoken by zbus in pure Rust with
 # RustCrypto's ciphers: no libdbus or OpenSSL to build against.
-zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2", default-features = false, features = ["crypto-rust", "rt-default"] }
 # The PDF helper's landlock ruleset: reading files and nothing more. **MIT OR Apache-2.0**, from
 # the landlock maintainers; it needs enumflags2 and thiserror, both permissive. Its seccomp filter
 # is written out in `src/pdf_helper/sandbox.rs` instead: seccompiler, the obvious crate, does not
