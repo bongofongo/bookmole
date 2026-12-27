@@ -104,7 +104,7 @@ async fn run() -> anyhow::Result<()> {
 
     let listener = server::bind(&socket).await?;
     // After `bind`, so a failed start never deletes another daemon's socket.
-    let _guard = server::SocketGuard(socket.clone());
+    let _guard = server::SocketGuard::new(&socket);
     tracing::info!(socket = %socket.display(), api = bookmole_api::API_VERSION, "listening");
 
     let auto_sync =
