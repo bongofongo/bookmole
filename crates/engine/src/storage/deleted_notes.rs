@@ -173,7 +173,8 @@ impl Storage {
                 .await?;
             }
         }
-        if let Some((scale, value)) = ties.rating
+        if note.kind == "review"
+            && let Some((scale, value)) = ties.rating
             && let Some(scale) = still(&mut tx, "rating_scales", Some(scale)).await?
         {
             sqlx::query("INSERT INTO review_ratings (note_id, scale_id, value) VALUES (?, ?, ?)")
