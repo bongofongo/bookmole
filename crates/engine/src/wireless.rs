@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::diagnostic::Diagnostic;
 use crate::error::Result;
-use crate::koreader::{PullReport, import_book_from_sidecar_src_for_device};
+use crate::koreader::{PullReport, pull_sidecar};
 use crate::storage::{PairedDevice, Storage, now_unix};
 
 /// Fixed, not configurable: the tested value must be the shipped value. The TCP port is
@@ -780,14 +780,8 @@ where
             return Err(r.into());
         };
 
-        match import_book_from_sidecar_src_for_device(
-            storage,
-            &src,
-            &PathBuf::from(&name),
-            Some(&device.device_id),
-        )
-        .await
-        {
+        let origin = PathBuf::from(&name);
+        match pull_sidecar(storage, &src, &origin, false, Some(&device.device_id)).await {
             Ok(pull) => {
                 report.warnings.extend(pull.warnings.iter().cloned());
                 report.pulled.push(pull);
@@ -796,7 +790,7 @@ where
             Err(e) => {
                 report
                     .warnings
-                    .push(Diagnostic::sidecar_unreadable(PathBuf::from(&name), &e));
+                    .push(Diagnostic::sidecar_unreadable(origin, &e));
                 write
                     .write_all(&to_line(&Ack {
                         ok: false,

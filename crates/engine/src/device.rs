@@ -320,7 +320,7 @@ async fn scan_one(
     };
 
     let Some((matched, matched_by)) =
-        koreader::match_book_in(storage, Some(titles), path, &probe).await?
+        koreader::match_book_in(storage, Some(titles), Some(path), &probe).await?
     else {
         book.state = DeviceState::New {
             candidates: koreader::match_candidates_in(storage, Some(titles), &probe).await?,
@@ -490,33 +490,11 @@ pub async fn sync_device_for(
     let mut out = Vec::new();
     for path in paths {
         for sidecar in find_sidecars(path)? {
-            out.push(sync_one(storage, &sidecar, device_id).await?);
+            let src = std::fs::read_to_string(&sidecar)?;
+            out.push(koreader::pull_sidecar(storage, &src, &sidecar, true, device_id).await?);
         }
     }
     Ok(out)
-}
-
-async fn sync_one(
-    storage: &Storage,
-    sidecar: &Path,
-    device_id: Option<&str>,
-) -> Result<PullReport> {
-    // Import first: it matches an existing book; creating directly would duplicate an already-linked
-    // book.
-    let mut report = koreader::import_for_device(storage, sidecar, false, device_id).await?;
-    if let Some(stats) = report.imported.pop() {
-        return Ok(PullReport {
-            stats,
-            warnings: report.warnings,
-        });
-    }
-
-    let mut pulled =
-        koreader::import_book_from_sidecar_for_device(storage, sidecar, device_id).await?;
-    let mut warnings = report.warnings;
-    warnings.append(&mut pulled.warnings);
-    pulled.warnings = warnings;
-    Ok(pulled)
 }
 
 /// One definition of a plausible reader, shared by every fixture, since `is_koreader_mount` gates

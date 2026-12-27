@@ -694,14 +694,15 @@ pub async fn match_book(
     sidecar_path: &Path,
     sc: &KoSidecar,
 ) -> Result<Option<(Book, MatchMethod)>> {
-    match_book_in(storage, None, sidecar_path, sc).await
+    match_book_in(storage, None, Some(sidecar_path), sc).await
 }
 
-/// [`match_book`], by `titles` where a pass that makes no book read them once.
+/// [`match_book`], by `titles` where a pass that makes no book read them once. `sidecar_path` is
+/// `None` for a sidecar that is not on this machine's disk.
 pub(crate) async fn match_book_in(
     storage: &Storage,
     titles: Option<&TitleIndex>,
-    sidecar_path: &Path,
+    sidecar_path: Option<&Path>,
     sc: &KoSidecar,
 ) -> Result<Option<(Book, MatchMethod)>> {
     // The recorded link goes first: it is not a guess, and it covers sidecars with no sibling
@@ -712,7 +713,7 @@ pub(crate) async fn match_book_in(
         return Ok(Some((book, MatchMethod::Md5)));
     }
 
-    if let Some(sdr_dir) = sidecar_path.parent()
+    if let Some(sdr_dir) = sidecar_path.and_then(Path::parent)
         && sdr_dir.extension().and_then(|e| e.to_str()) == Some("sdr")
         && let (Some(parent), Some(stem)) = (sdr_dir.parent(), sdr_dir.file_stem())
     {
@@ -884,7 +885,7 @@ pub async fn import_for_device(
             }
         };
         let Some((book, matched_by)) =
-            match_book_in(storage, Some(&titles), &sidecar_path, &sc).await?
+            match_book_in(storage, Some(&titles), Some(&sidecar_path), &sc).await?
         else {
             let candidates = match_candidates_in(storage, Some(&titles), &sc).await?;
             report.unmatched.push(UnmatchedSidecar {
@@ -895,26 +896,9 @@ pub async fn import_for_device(
             });
             continue;
         };
-        let Some(book_id) = book.id else {
-            tracing::error!(title = %book.display_title(), "matched book has no id; skipping");
-            continue;
-        };
-
-        // Record the link so the next import matches on md5, not an editable title. Not in `dry_run`.
-        if !dry_run && let Some(md5) = &sc.partial_md5 {
-            storage
-                .link_device_book(md5, book_id, LinkedBy::Auto)
-                .await?;
-        }
-
-        let target = ImportTarget {
-            book_id,
-            book_title: book.display_title().to_string(),
-            matched_by,
-        };
-        let stats = import_into(
+        let stats = import_matched(
             storage,
-            target,
+            (&book, matched_by),
             &sc,
             &sidecar_path,
             dry_run,
@@ -925,6 +909,72 @@ pub async fn import_for_device(
         report.imported.push(stats);
     }
     Ok(report)
+}
+
+/// Brings one sidecar across from a reader: into the book [`match_book`] finds, else into a book
+/// made from it. The one rule for a cable and for the network. `on_disk` says `origin` is a path
+/// on this machine, so the ebook beside it may be looked at; a name a reader sent never is.
+pub(crate) async fn pull_sidecar(
+    storage: &Storage,
+    src: &str,
+    origin: &Path,
+    on_disk: bool,
+    device_id: Option<&str>,
+) -> Result<PullReport> {
+    let sc = parse_sidecar(src)?;
+    let Some((book, matched_by)) =
+        match_book_in(storage, None, on_disk.then_some(origin), &sc).await?
+    else {
+        return pull_into_its_own_book(storage, &sc, origin, device_id).await;
+    };
+    let mut warnings = Vec::new();
+    let stats = import_matched(
+        storage,
+        (&book, matched_by),
+        &sc,
+        origin,
+        false,
+        device_id,
+        &mut warnings,
+    )
+    .await?;
+    Ok(PullReport { stats, warnings })
+}
+
+/// Imports a sidecar into the book it matched.
+async fn import_matched(
+    storage: &Storage,
+    (book, matched_by): (&Book, MatchMethod),
+    sc: &KoSidecar,
+    sidecar_path: &Path,
+    dry_run: bool,
+    device_id: Option<&str>,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<BookImportStats> {
+    let book_id = book
+        .id
+        .ok_or_else(|| EngineError::Other("matched book has no id".into()))?;
+    // Record the link so the next import matches on md5, not an editable title. Not in `dry_run`.
+    if !dry_run && let Some(md5) = &sc.partial_md5 {
+        storage
+            .link_device_book(md5, book_id, LinkedBy::Auto)
+            .await?;
+    }
+    let target = ImportTarget {
+        book_id,
+        book_title: book.display_title().to_string(),
+        matched_by,
+    };
+    import_into(
+        storage,
+        target,
+        sc,
+        sidecar_path,
+        dry_run,
+        device_id,
+        warnings,
+    )
+    .await
 }
 
 struct ImportTarget {
@@ -1341,8 +1391,8 @@ pub async fn import_book_from_sidecar_for_device(
     import_book_from_sidecar_src_for_device(storage, &src, sidecar, device_id).await
 }
 
-/// [`import_book_from_sidecar`] with the bytes supplied, so a wireless push shares the one
-/// parser and idempotency rule. `origin` names the source for diagnostics only.
+/// [`import_book_from_sidecar`] with the bytes supplied. `origin` names the source for
+/// diagnostics only.
 pub async fn import_book_from_sidecar_src(
     storage: &Storage,
     src: &str,
@@ -1357,9 +1407,16 @@ pub async fn import_book_from_sidecar_src_for_device(
     origin: &Path,
     device_id: Option<&str>,
 ) -> Result<PullReport> {
-    let sidecar = origin;
-    let sc = parse_sidecar(src)?;
+    pull_into_its_own_book(storage, &parse_sidecar(src)?, origin, device_id).await
+}
 
+/// Imports a sidecar into the book its checksum is linked to, else into a new one.
+async fn pull_into_its_own_book(
+    storage: &Storage,
+    sc: &KoSidecar,
+    sidecar: &Path,
+    device_id: Option<&str>,
+) -> Result<PullReport> {
     let mut warnings = Vec::new();
     let (book_id, matched_by) = match sc.partial_md5.as_deref() {
         Some(md5) => match storage.find_book_by_partial_md5(md5).await? {
@@ -1371,7 +1428,7 @@ pub async fn import_book_from_sidecar_src_for_device(
             }
             None => {
                 let id = storage
-                    .upsert_book(&book_from_sidecar(&sc), Some(Source::KOReader))
+                    .upsert_book(&book_from_sidecar(sc), Some(Source::KOReader))
                     .await?;
                 storage.link_device_book(md5, id, LinkedBy::Auto).await?;
                 (id, MatchMethod::New)
@@ -1385,7 +1442,7 @@ pub async fn import_book_from_sidecar_src_for_device(
             warnings.push(Diagnostic::sidecar_not_identified(sidecar.to_path_buf()));
             (
                 storage
-                    .upsert_book(&book_from_sidecar(&sc), Some(Source::KOReader))
+                    .upsert_book(&book_from_sidecar(sc), Some(Source::KOReader))
                     .await?,
                 MatchMethod::New,
             )
@@ -1405,7 +1462,7 @@ pub async fn import_book_from_sidecar_src_for_device(
     let stats = import_into(
         storage,
         target,
-        &sc,
+        sc,
         sidecar,
         false,
         device_id,
