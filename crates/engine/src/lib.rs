@@ -3320,26 +3320,7 @@ impl Engine {
 
     /// Replaces a note's body, keeping its frontmatter, and reindexes FTS and wikilink edges.
     pub async fn update_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
-        let was = self.storage.indexed_body(note.id).await?;
-        notes::check_body_growth(body, was.as_deref())?;
-        let file = self.owned_note_file(note).await?;
-        let content = std::fs::read_to_string(&file)?;
-        let body = body.trim_end();
-        let written = notes::with_body(&content, body);
-        std::fs::write(&file, &written)?;
-        let links = notes::extract_wikilinks(body);
-        self.storage
-            .reindex_note(note.id, &note.title, body, &links)
-            .await?;
-        notes::record_written(
-            &self.storage,
-            &note.file_path,
-            note.id,
-            &note.title,
-            &written,
-            body,
-        )
-        .await;
+        self.rewrite_note(note, |_| Ok(body.to_owned())).await?;
         Ok(())
     }
 

@@ -399,15 +399,16 @@ impl Engine {
             return Err(EngineError::InvalidInput("a page is not negative".into()));
         }
         let note = self.note_or_not_found(note_id).await?;
-        let current = self.note_body(&note)?;
-        let n = notes::split_parts(&current).len() as i64 + 1;
-        let marker = PartMarker {
-            n,
-            at: OffsetDateTime::now_utc().unix_timestamp(),
-            page,
-        };
-        let next = notes::append_part(&current, marker, body);
-        self.write_note_body(&note, &next).await?;
+        let next = self
+            .rewrite_note(&note, |current| {
+                let marker = PartMarker {
+                    n: notes::split_parts(current).len() as i64 + 1,
+                    at: OffsetDateTime::now_utc().unix_timestamp(),
+                    page,
+                };
+                Ok(notes::append_part(current, marker, body))
+            })
+            .await?;
         Ok(parts_of(&note, &next))
     }
 
@@ -420,24 +421,15 @@ impl Engine {
     ) -> Result<Vec<NotePart>> {
         refuse_marker(body)?;
         let note = self.note_or_not_found(note_id).await?;
-        let current = self.note_body(&note)?;
-        let next = usize::try_from(n - 1)
-            .ok()
-            .and_then(|i| notes::replace_part(&current, i, body))
-            .ok_or_else(|| EngineError::NotFound(format!("part {n} of note {note_id}")))?;
-        self.write_note_body(&note, &next).await?;
+        let next = self
+            .rewrite_note(&note, |current| {
+                usize::try_from(n - 1)
+                    .ok()
+                    .and_then(|i| notes::replace_part(current, i, body))
+                    .ok_or_else(|| EngineError::NotFound(format!("part {n} of note {note_id}")))
+            })
+            .await?;
         Ok(parts_of(&note, &next))
-    }
-
-    pub(crate) async fn write_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
-        let file = self.owned_note_file(note).await?;
-        let content = std::fs::read_to_string(&file)?;
-        let body = body.trim_end();
-        std::fs::write(&file, notes::with_body(&content, body))?;
-        let links = notes::extract_wikilinks(body);
-        self.storage
-            .reindex_note(note.id, &note.title, body, &links)
-            .await
     }
 
     /// Notes mentioning this one's title without linking it, in index rank, at most `limit`.
@@ -492,13 +484,15 @@ impl Engine {
                 "note {to_note_id}'s title cannot be written as a [[link]]"
             )));
         }
-        let body = self.note_body(&from)?;
-        let next = notes::link_first_mention(&body, &to.title).ok_or_else(|| {
-            EngineError::NotFound(format!(
-                "note {from_note_id} no longer mentions note {to_note_id} without a link"
-            ))
-        })?;
-        self.write_note_body(&from, &next).await
+        self.rewrite_note(&from, |body| {
+            notes::link_first_mention(body, &to.title).ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "note {from_note_id} no longer mentions note {to_note_id} without a link"
+                ))
+            })
+        })
+        .await?;
+        Ok(())
     }
 
     /// A passage typed by hand: `source = 'user'`, no `pos0`, `ko_datetime` of now to the nanosecond.

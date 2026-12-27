@@ -2,6 +2,8 @@
 //! given, so an edit open across a sync never writes over what another device saved meanwhile.
 //! Note text is the reader's private writing: never log it above `trace!`.
 
+use std::path::Path;
+
 use crate::Engine;
 use crate::error::{EngineError, Result};
 use crate::storage::begin;
@@ -127,7 +129,7 @@ impl Standing {
     }
 }
 
-/// Holds a based save after its check, until the test answers.
+/// Holds a save after it read the note's file and before it writes it, until the test answers.
 #[cfg(test)]
 pub(crate) static SAVE_PAUSE: std::sync::Mutex<Option<SavePause>> = std::sync::Mutex::new(None);
 
@@ -164,6 +166,51 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| standing.file.clone());
         let on = standing.check(note.id, base)?;
+        let next = make(&on)?;
+        let body = next.trim_end();
+        notes::check_body_growth(body, Some(&was))?;
+        self.put_note_text(&mut tx, note, &file, &content, body)
+            .await?;
+        sqlx::query("DELETE FROM note_files_due WHERE note_id = ?")
+            .bind(note.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(body.to_owned())
+    }
+
+    /// Writes what `make` builds on the note's text as its file holds it now, and answers the
+    /// body written. Refused as [`Engine::update_note_body_from`] is when the file changes
+    /// between that read and the write.
+    pub(crate) async fn rewrite_note(
+        &self,
+        note: &NoteRecord,
+        make: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<String> {
+        let file = self.owned_note_file(note).await?;
+        let mut tx = begin::write(self.storage.pool()).await?;
+        let content = std::fs::read_to_string(&file)?;
+        let was = notes::note_body(&content);
+        let was = was.trim_end();
+        let next = make(was)?;
+        let body = next.trim_end();
+        notes::check_body_growth(body, Some(was))?;
+        self.put_note_text(&mut tx, note, &file, &content, body)
+            .await?;
+        tx.commit().await?;
+        Ok(body.to_owned())
+    }
+
+    /// Replaces the note's file, read as `content`, with the same header over `body`, and brings
+    /// the index and the record of the file in line.
+    async fn put_note_text(
+        &self,
+        tx: &mut SqliteConnection,
+        note: &NoteRecord,
+        file: &Path,
+        content: &str,
+        body: &str,
+    ) -> Result<()> {
         #[cfg(test)]
         {
             let pause = SAVE_PAUSE
@@ -175,26 +222,22 @@ impl Engine {
                 let _ = release.await;
             }
         }
-        let next = make(&on)?;
-        let body = next.trim_end();
-        notes::check_body_growth(body, Some(&was))?;
-        let written = notes::with_body(&content, body);
-        let own = sha256_hex(content.as_bytes());
+        let written = notes::with_body(content, body);
         if !crate::note_files::replace_note_file(
             &self.config.vault_dir,
             &note.file_path,
-            &own,
+            content.as_bytes(),
             written.as_bytes(),
         )? {
             // Written over outside the app since it was read here: the reader is shown that.
-            let now = std::fs::read_to_string(&file)?;
+            let now = std::fs::read_to_string(file)?;
             return Err(EngineError::ChangedSinceRead {
                 what: format!("note {}", note.id),
                 now: Box::new(StoredNow::NoteBody(BasedBody::of(&notes::note_body(&now)))),
             });
         }
         reindex_note_in(
-            &mut tx,
+            &mut *tx,
             note.id,
             &note.title,
             body,
@@ -202,20 +245,14 @@ impl Engine {
         )
         .await?;
         record_note_file_in(
-            &mut tx,
+            &mut *tx,
             &note.file_path,
             note.id,
             &note.title,
             Some(&sha256_hex(written.as_bytes())),
             &notes::body_sha256(body),
         )
-        .await?;
-        sqlx::query("DELETE FROM note_files_due WHERE note_id = ?")
-            .bind(note.id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(body.to_owned())
+        .await
     }
 
     /// [`Engine::update_note_body`], only while the note's text is still what `base` names.

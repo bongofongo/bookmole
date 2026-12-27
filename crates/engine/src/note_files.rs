@@ -71,16 +71,21 @@ const TEMP_SUFFIX: &str = ".tmp";
 /// The most copies tried beside one file before giving up.
 const COPY_TRIES: usize = 100;
 
-/// Replaces the note file at `rel` in `vault` with `bytes`, only while its bytes still hash to
-/// `own`: `Ok(false)` otherwise, with nothing changed. A save writes its note's file as the file
-/// pass does, never over a file changed since it was read, nor half.
+/// Replaces the note file at `rel` in `vault` with `bytes`, only while it still holds `read`:
+/// `Ok(false)` otherwise, with nothing changed. A save writes its note's file as the file pass
+/// does, never over a file changed since it was read, nor half. A link the reader made inside
+/// the vault stays a link: the file it names is the one replaced.
 pub(crate) fn replace_note_file(
     vault: &Path,
     rel: &str,
-    own: &str,
+    read: &[u8],
     bytes: &[u8],
 ) -> io::Result<bool> {
-    Vault::open(vault)?.replace_own(rel, own, bytes)
+    let root = std::fs::canonicalize(vault)?;
+    let resolved = std::fs::canonicalize(vault.join(rel))?;
+    let rel = notes::vault_relative(&root, &resolved).unwrap_or_else(|| rel.to_owned());
+    let max = read.len().max(NOTE_BODY_MAX + HEADER_SLACK);
+    Vault::open(&root)?.replace_within(&rel, &sha256_hex(read), bytes, max)
 }
 
 /// Holds the file pass after it took the write lock to replace a note's file, until the test
@@ -169,10 +174,15 @@ impl Vault {
     /// Replaces the file at `rel` with `bytes`, only while its bytes still hash to `own`:
     /// `Ok(false)` otherwise, with nothing changed.
     fn replace_own(&self, rel: &str, own: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.replace_within(rel, own, bytes, NOTE_BODY_MAX + HEADER_SLACK)
+    }
+
+    /// [`Vault::replace_own`] for a file of at most `max` bytes.
+    fn replace_within(&self, rel: &str, own: &str, bytes: &[u8], max: usize) -> io::Result<bool> {
         let (dir, name) = self.parent(rel, false)?;
         let temp = Self::temp(&dir, bytes)?;
         let still_own = dir
-            .read_small(name, NOTE_BODY_MAX + HEADER_SLACK)?
+            .read_small(name, max)?
             .is_some_and(|b| sha256_hex(&b) == own);
         if !still_own {
             dir.unlink(&temp).ok();
