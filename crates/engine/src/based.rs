@@ -181,7 +181,7 @@ impl Engine {
 
     /// Writes what `make` builds on the note's text as its file holds it now, and answers the
     /// body written. Refused as [`Engine::update_note_body_from`] is when the file changes
-    /// between that read and the write.
+    /// between that read and the write, or another device's text is not in the file yet.
     pub(crate) async fn rewrite_note(
         &self,
         note: &NoteRecord,
@@ -190,11 +190,13 @@ impl Engine {
         let file = self.owned_note_file(note).await?;
         let mut tx = begin::write(self.storage.pool()).await?;
         let content = std::fs::read_to_string(&file)?;
-        let was = notes::note_body(&content);
-        let was = was.trim_end();
-        let next = make(was)?;
+        // Text that arrived and is not in the file yet is refused with, never written over.
+        let standing = Standing::read(&mut tx, note.id, &content).await?;
+        let base = standing.file_base();
+        let was = standing.check(note.id, &base)?;
+        let next = make(&was)?;
         let body = next.trim_end();
-        notes::check_body_growth(body, Some(was))?;
+        notes::check_body_growth(body, Some(&was))?;
         self.put_note_text(&mut tx, note, &file, &content, body)
             .await?;
         tx.commit().await?;

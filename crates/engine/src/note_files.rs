@@ -115,6 +115,17 @@ fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
+/// Gives `temp` the permissions of `name`, both in `dir`: a file the reader made private stays
+/// private when it is replaced.
+fn same_permissions(dir: &Dir, name: &str, temp: &str) -> io::Result<()> {
+    let wanted = dir.open_read(name)?.metadata()?.permissions();
+    let made = dir.open_read(temp)?;
+    if made.metadata()?.permissions() == wanted {
+        return Ok(());
+    }
+    made.set_permissions(wanted)
+}
+
 impl Vault {
     fn open(vault: &Path) -> io::Result<Vault> {
         Ok(Vault {
@@ -188,7 +199,9 @@ impl Vault {
             dir.unlink(&temp).ok();
             return Ok(false);
         }
-        if let Err(e) = dir.rename(&temp, &dir, name) {
+        if let Err(e) =
+            same_permissions(&dir, name, &temp).and_then(|()| dir.rename(&temp, &dir, name))
+        {
             dir.unlink(&temp).ok();
             return Err(e);
         }
