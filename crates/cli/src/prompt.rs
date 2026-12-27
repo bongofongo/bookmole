@@ -3,11 +3,16 @@ use std::io::{self, Write};
 use anyhow::Result;
 
 pub fn get_user_input(prompt: &str) -> Result<String> {
+    Ok(ask(prompt)?.unwrap_or_default())
+}
+
+/// [`get_user_input`], with `None` once input has ended, for a caller that would ask again.
+pub fn ask(prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    Ok(input.trim().to_string())
+    let read = io::stdin().read_line(&mut input)?;
+    Ok((read > 0).then(|| input.trim().to_string()))
 }
 
 pub fn confirm(prompt: &str) -> Result<bool> {

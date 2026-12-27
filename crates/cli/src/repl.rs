@@ -2,7 +2,7 @@ use anyhow::Result;
 use bookmole::Engine;
 
 use crate::commands::{self, search::SearchArgs};
-use crate::prompt::get_user_input;
+use crate::prompt::{ask, get_user_input};
 
 pub async fn run(engine: &Engine) -> Result<()> {
     let menu = "\nbookmole:\
@@ -15,7 +15,10 @@ pub async fn run(engine: &Engine) -> Result<()> {
         \n\texit                    [e]\nenter: ";
 
     loop {
-        let input = get_user_input(menu)?;
+        let Some(input) = ask(menu)? else {
+            println!();
+            break;
+        };
         let result = match input.as_str() {
             "s" => search(engine).await,
             "r" => epub(engine).await,
