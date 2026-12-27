@@ -150,12 +150,14 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
         _ => return String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string()),
     };
     let units: Vec<u16> = bytes[2..]
-        .chunks_exact(2)
-        .map(|p| {
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&p| {
             if be {
-                u16::from_be_bytes([p[0], p[1]])
+                u16::from_be_bytes(p)
             } else {
-                u16::from_le_bytes([p[0], p[1]])
+                u16::from_le_bytes(p)
             }
         })
         .collect();
