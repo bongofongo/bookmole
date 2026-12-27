@@ -9,6 +9,7 @@ use crate::device::{is_koreader_mount, koreader_dir};
 use crate::error::Result;
 use crate::files::sha256_of;
 use crate::koreader::{eval_table, get_int, get_str, sandboxed_lua};
+use crate::notes::sha256_hex;
 
 /// The directory we own on a reader. Nothing outside it is ever written.
 pub const PLUGIN_DIR_NAME: &str = "bookmole.koplugin";
@@ -27,23 +28,27 @@ const ENDPOINT_FILE: &str = "endpoint.lua";
 
 const UNHASHED_FILES: [&str; 3] = [MANIFEST_FILE, PAIRING_FILE, ENDPOINT_FILE];
 
-/// Whether `name` is OS litter: `.DS_Store`, or the AppleDouble `._x` shadow of a file we own.
-/// Shadows of anyone else's files stay theirs.
-fn is_os_litter(name: &str) -> bool {
-    if name == ".DS_Store" {
-        return true;
-    }
-    name.strip_prefix("._").is_some_and(|shadowed| {
-        UNHASHED_FILES.contains(&shadowed) || FILES.iter().any(|(ours, _)| *ours == shadowed)
-    })
+/// What a file of ours is called until all of it is written.
+const UNFINISHED: &str = ".new";
+
+/// Whether `name` is litter: `.DS_Store`, a file of ours an interrupted install did not finish, or
+/// the AppleDouble `._x` shadow of a file we own. Shadows of anyone else's files stay theirs.
+fn is_litter(name: &str) -> bool {
+    let shadowed = name.strip_prefix("._");
+    let file = shadowed.unwrap_or(name);
+    let unfinished = file.strip_suffix(UNFINISHED);
+    let ours = unfinished.unwrap_or(file);
+    name == ".DS_Store"
+        || (shadowed.is_some() || unfinished.is_some())
+            && (UNHASHED_FILES.contains(&ours) || shipped(ours).is_some())
 }
 
-fn sweep_os_litter(dir: &Path) {
+fn sweep_litter(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if is_os_litter(&entry.file_name().to_string_lossy()) {
+        if is_litter(&entry.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -59,6 +64,26 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../koplugin/bookmole.koplugin/main.lua"),
     ),
 ];
+
+fn shipped(name: &str) -> Option<&'static str> {
+    FILES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, body)| *body)
+}
+
+/// Puts a file of ours in place whole, so a reader unplugged meanwhile keeps the old one.
+fn put(dir: &Path, name: &str, body: &str) -> Result<()> {
+    use std::io::Write as _;
+    let unfinished = dir.join(format!("{name}{UNFINISHED}"));
+    let mut file = std::fs::File::create(&unfinished)?;
+    file.write_all(body.as_bytes())?;
+    // Best effort: not every volume a reader mounts as can be told to sync.
+    let _ = file.sync_all();
+    drop(file);
+    std::fs::rename(&unfinished, dir.join(name))?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PluginRefusal {
@@ -194,39 +219,79 @@ fn check_mount(mount: &Path) -> Result<PathBuf> {
     })
 }
 
+/// File names and the sha256 of each.
 type Manifest = BTreeMap<String, String>;
 
-fn read_manifest(dir: &Path) -> Result<Option<(i64, Manifest)>> {
-    let path = dir.join(MANIFEST_FILE);
-    let Ok(src) = std::fs::read_to_string(&path) else {
-        return Ok(None);
-    };
-    let lua = sandboxed_lua()?;
-    let root = eval_table(&lua, &src, MANIFEST_FILE)?;
-    let version = get_int(&root, "version").unwrap_or(0);
-    let mut files = Manifest::new();
-    if let Ok(mlua::Value::Table(t)) = root.get::<mlua::Value>("files") {
-        for pair in t.pairs::<String, String>().flatten() {
-            files.insert(pair.0, pair.1);
-        }
-    }
-    Ok(Some((version, files)))
+#[derive(Debug, Default)]
+struct Installed {
+    files: Manifest,
+    /// What an install that did not finish was putting in place of `files`.
+    writing: Manifest,
 }
 
-fn write_manifest(dir: &Path, version: i64, files: &Manifest) -> Result<()> {
+impl Installed {
+    fn knows(&self, name: &str) -> bool {
+        self.files.contains_key(name) || self.writing.contains_key(name)
+    }
+
+    /// Whether the file is as bookmole wrote it. The start of what we ship counts: installs once
+    /// wrote over the file itself, and one that was cut off left that much.
+    fn wrote(&self, name: &str, path: &Path) -> Result<bool> {
+        let hash = sha256_of(path)?;
+        if self.files.get(name) == Some(&hash) || self.writing.get(name) == Some(&hash) {
+            return Ok(true);
+        }
+        let Some(body) = shipped(name) else {
+            return Ok(false);
+        };
+        Ok(body.as_bytes().starts_with(&std::fs::read(path)?))
+    }
+}
+
+/// `None` when there is no manifest. One that cannot be read was cut off, and names nothing.
+fn read_manifest(dir: &Path) -> Result<Option<Installed>> {
+    let path = dir.join(MANIFEST_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let src = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
+    let lua = sandboxed_lua()?;
+    let Ok(root) = eval_table(&lua, &src, MANIFEST_FILE) else {
+        return Ok(Some(Installed::default()));
+    };
+    let hashes = |key: &str| match root.get::<mlua::Value>(key) {
+        Ok(mlua::Value::Table(t)) => t.pairs::<String, String>().flatten().collect(),
+        _ => Manifest::new(),
+    };
+    Ok(Some(Installed {
+        files: hashes("files"),
+        writing: hashes("writing"),
+    }))
+}
+
+fn write_manifest(
+    dir: &Path,
+    version: i64,
+    files: &Manifest,
+    writing: Option<&Manifest>,
+) -> Result<()> {
     let mut s = String::from(
         "-- Written by bookmole. What it installed, and the sha256 of each\n\
          -- file as written, so that removing the plugin can remove exactly what\n\
          -- was put here and nothing a person added afterwards.\n\
          return {\n",
     );
-    s.push_str(&format!("    version = {version},\n    files = {{\n"));
-    for (name, hash) in files {
-        s.push_str(&format!("        [\"{name}\"] = \"{hash}\",\n"));
+    s.push_str(&format!("    version = {version},\n"));
+    for (key, hashes) in [("files", Some(files)), ("writing", writing)] {
+        let Some(hashes) = hashes else { continue };
+        s.push_str(&format!("    {key} = {{\n"));
+        for (name, hash) in hashes {
+            s.push_str(&format!("        [\"{name}\"] = \"{hash}\",\n"));
+        }
+        s.push_str("    },\n");
     }
-    s.push_str("    },\n}\n");
-    std::fs::write(dir.join(MANIFEST_FILE), s)?;
-    Ok(())
+    s.push_str("}\n");
+    put(dir, MANIFEST_FILE, &s)
 }
 
 fn read_installed_version(dir: &Path) -> Result<Option<i64>> {
@@ -234,8 +299,10 @@ fn read_installed_version(dir: &Path) -> Result<Option<i64>> {
         return Ok(None);
     };
     let lua = sandboxed_lua()?;
-    let root = eval_table(&lua, &src, "_meta.lua")?;
-    Ok(get_int(&root, "version"))
+    // Cut off by an interrupted install, or edited, which its hash says.
+    Ok(eval_table(&lua, &src, "_meta.lua")
+        .ok()
+        .and_then(|root| get_int(&root, "version")))
 }
 
 /// One computer this reader is paired with. Carries no token: this type crosses into a DTO,
@@ -289,13 +356,17 @@ fn lua_quote(s: &str) -> String {
 }
 
 /// Every computer `pairing.lua` names. Accepts the older flat single-computer table as a one-entry
-/// list; entries missing an id or token are dropped, not repaired.
+/// list; entries missing an id or token are dropped, not repaired. A file cut off before its end
+/// names none: its secrets are lost, and refusing it would refuse every install after.
 fn read_stored_pairings(dir: &Path) -> Result<Vec<StoredPairing>> {
     let Ok(src) = std::fs::read_to_string(dir.join(PAIRING_FILE)) else {
         return Ok(Vec::new());
     };
     let lua = sandboxed_lua()?;
-    let root = eval_table(&lua, &src, PAIRING_FILE)?;
+    let root = match eval_table(&lua, &src, PAIRING_FILE) {
+        Err(_) if !src.trim_end().ends_with('}') => return Ok(Vec::new()),
+        root => root?,
+    };
 
     let entry = |t: &mlua::Table| -> Option<StoredPairing> {
         let device_id = get_str(t, "device_id").filter(|s| !s.is_empty())?;
@@ -354,8 +425,7 @@ fn write_pairings(dir: &Path, computers: &[StoredPairing]) -> Result<()> {
         body.push_str("        },\n");
     }
     body.push_str("    },\n}\n");
-    std::fs::write(dir.join(PAIRING_FILE), body)?;
-    Ok(())
+    put(dir, PAIRING_FILE, &body)
 }
 
 /// One address of one computer, as `endpoint.lua` records it. A computer has several; their file
@@ -453,8 +523,7 @@ fn write_endpoints(dir: &Path, endpoints: &[StoredEndpoint]) -> Result<()> {
         body.push_str("    },\n");
     }
     body.push_str("}\n");
-    std::fs::write(dir.join(ENDPOINT_FILE), body)?;
-    Ok(())
+    put(dir, ENDPOINT_FILE, &body)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,24 +663,23 @@ pub fn inspect(mount: &Path) -> Result<PluginStatus> {
         .collect();
     status.device_id = status.pairings.first().map(|p| p.device_id.clone());
 
-    if let Some((_, manifest)) = read_manifest(&dir)? {
-        let mut present: BTreeMap<String, PathBuf> = BTreeMap::new();
+    // A missing file of ours is not an obstruction (reinstall restores it); only changed bytes are.
+    if let Some(manifest) = read_manifest(&dir)? {
         for entry in std::fs::read_dir(&dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if UNHASHED_FILES.contains(&name.as_str()) || is_os_litter(&name) {
+            if UNHASHED_FILES.contains(&name.as_str()) || is_litter(&name) {
                 continue;
             }
-            present.insert(name, entry.path());
-        }
-        for (name, expected) in &manifest {
-            // A missing file of ours is not an obstruction (reinstall restores it); only changed bytes are.
-            if let Some(path) = present.remove(name)
-                && sha256_of(&path)? != *expected
-            {
-                status.modified.push(name.clone());
+            if manifest.knows(&name) || shipped(&name).is_some() {
+                if !manifest.wrote(&name, &entry.path())? {
+                    status.modified.push(name);
+                }
+            } else {
+                status.unrecognised.push(name);
             }
         }
-        status.unrecognised = present.into_keys().collect();
+        status.modified.sort();
+        status.unrecognised.sort();
     }
     Ok(status)
 }
@@ -658,15 +726,29 @@ pub fn install(
     let dir = &status.plugin_dir;
     std::fs::create_dir_all(dir)?;
 
+    // Named before any file is replaced: an install that stops half way leaves some of each, and
+    // whichever bookmole installs next must know both for its own.
+    let mut here = Manifest::new();
     let mut manifest = Manifest::new();
-    let mut written = Vec::new();
     for (name, body) in FILES {
         let path = dir.join(name);
-        std::fs::write(&path, body)?;
-        manifest.insert((*name).to_string(), sha256_of(&path)?);
+        if path.is_file() {
+            here.insert((*name).to_string(), sha256_of(&path)?);
+        }
+        manifest.insert((*name).to_string(), sha256_hex(body.as_bytes()));
+    }
+    write_manifest(
+        dir,
+        status.installed_version.unwrap_or(0),
+        &here,
+        Some(&manifest),
+    )?;
+    let mut written = Vec::new();
+    for (name, body) in FILES {
+        put(dir, name, body)?;
         written.push((*name).to_string());
     }
-    write_manifest(dir, PLUGIN_VERSION, &manifest)?;
+    write_manifest(dir, PLUGIN_VERSION, &manifest, None)?;
 
     // Read stored pairings back off the device: the public `Pairing` has no token, and rewriting from
     // it would blank other computers' secrets.
@@ -712,7 +794,7 @@ pub fn install(
     }
     written.sort();
     // Last, after every write, so the OS shadow files those writes left are swept too.
-    sweep_os_litter(dir);
+    sweep_litter(dir);
 
     Ok(InstallReport {
         plugin_dir: dir.clone(),
@@ -741,17 +823,22 @@ pub fn uninstall(mount: &Path) -> Result<UninstallReport> {
             removed_pairings,
         });
     }
-    let Some((_, manifest)) = read_manifest(&dir)? else {
+    let Some(manifest) = read_manifest(&dir)? else {
         return Err(PluginRefusal::NoManifest { path: dir }.into());
     };
     refuse_if_obstructed(&status)?;
 
+    let mut names: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+    names.extend(manifest.files.keys().map(String::as_str));
+    names.extend(manifest.writing.keys().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
     let mut removed = Vec::new();
-    for name in manifest.keys() {
+    for name in names {
         let path = dir.join(name);
         if path.is_file() {
             std::fs::remove_file(&path)?;
-            removed.push(name.clone());
+            removed.push(name.to_string());
         }
     }
     // The device wrote `endpoint.lua` and nobody else will remove it.
@@ -762,7 +849,7 @@ pub fn uninstall(mount: &Path) -> Result<UninstallReport> {
             removed.push(name.to_string());
         }
     }
-    sweep_os_litter(&dir);
+    sweep_litter(&dir);
     // `remove_dir`, not `remove_dir_all`: anything still inside keeps the directory, backing up the
     // refusals above.
     let _ = std::fs::remove_dir(&dir);
@@ -1042,12 +1129,12 @@ mod tests {
 
         let newer = format!("return {{ version = {} }}\n", PLUGIN_VERSION + 1);
         std::fs::write(dir.join("_meta.lua"), &newer).unwrap();
-        let mut manifest = read_manifest(&dir).unwrap().unwrap().1;
+        let mut manifest = read_manifest(&dir).unwrap().unwrap().files;
         manifest.insert(
             "_meta.lua".into(),
             sha256_of(&dir.join("_meta.lua")).unwrap(),
         );
-        write_manifest(&dir, PLUGIN_VERSION + 1, &manifest).unwrap();
+        write_manifest(&dir, PLUGIN_VERSION + 1, &manifest, None).unwrap();
 
         let err = refusal(install(tmp.path(), "d", "t", 0, None, None).unwrap_err());
         assert_eq!(
@@ -1208,6 +1295,138 @@ mod tests {
         assert_eq!(
             inspect(tmp.path()).unwrap().device_id.as_deref(),
             Some("dev-1")
+        );
+    }
+
+    /// A reader carrying an older plugin, as an install of that version left it.
+    fn older_install() -> tempfile::TempDir {
+        let tmp = mount();
+        install_here(tmp.path());
+        let dir = dir_of(tmp.path());
+        let mut files = Manifest::new();
+        for (name, body) in [
+            ("_meta.lua", "return { version = 1 }\n"),
+            ("main.lua", "-- version one\nreturn {}\n"),
+        ] {
+            std::fs::write(dir.join(name), body).unwrap();
+            files.insert(name.into(), sha256_of(&dir.join(name)).unwrap());
+        }
+        write_manifest(&dir, 1, &files, None).unwrap();
+        tmp
+    }
+
+    /// Every place an upgrade can stop, a file cut short in each: installing again finishes it.
+    #[test]
+    fn an_interrupted_upgrade_is_finished_by_installing_again() {
+        let shipped = |name: &str| FILES.iter().find(|(n, _)| *n == name).unwrap().1;
+        let (meta, main) = (shipped("_meta.lua"), shipped("main.lua"));
+        let half = |s: &str| s[..s.floor_char_boundary(s.len() / 2)].to_string();
+        let manifest = {
+            let tmp = mount();
+            install_here(tmp.path());
+            std::fs::read_to_string(dir_of(tmp.path()).join(MANIFEST_FILE)).unwrap()
+        };
+        let stops: [&[(&str, String)]; 7] = [
+            &[("_meta.lua", String::new())],
+            &[("_meta.lua", half(meta))],
+            &[("_meta.lua", meta.into())],
+            &[("_meta.lua", meta.into()), ("main.lua", half(main))],
+            &[("_meta.lua", meta.into()), ("main.lua", main.into())],
+            &[
+                ("_meta.lua", meta.into()),
+                ("main.lua", main.into()),
+                (MANIFEST_FILE, half(&manifest)),
+            ],
+            &[
+                ("_meta.lua", meta.into()),
+                ("main.lua", main.into()),
+                (MANIFEST_FILE, manifest.clone()),
+                (
+                    PAIRING_FILE,
+                    "return {\n    computers = {\n        {\n".into(),
+                ),
+            ],
+        ];
+        for stop in stops {
+            let tmp = older_install();
+            let dir = dir_of(tmp.path());
+            for (name, left) in stop {
+                std::fs::write(dir.join(name), left).unwrap();
+            }
+            let at = stop.last().unwrap();
+            install(tmp.path(), "dev-1", "tok-1", 1, Some("desk"), None)
+                .unwrap_or_else(|e| panic!("stopped at {} bytes of {}: {e}", at.1.len(), at.0));
+            for (name, body) in FILES {
+                assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *body);
+            }
+            let status = inspect(tmp.path()).unwrap();
+            assert_eq!(status.condition(), PluginCondition::Current);
+            assert_eq!(status.device_id.as_deref(), Some("dev-1"));
+            uninstall(tmp.path()).unwrap();
+            assert!(!dir.exists());
+        }
+    }
+
+    /// A folder where a file is to be written stands for a reader unplugged there.
+    #[test]
+    fn an_upgrade_that_stops_leaves_word_of_what_it_was_writing() {
+        let tmp = older_install();
+        let dir = dir_of(tmp.path());
+        let old_main = sha256_of(&dir.join("main.lua")).unwrap();
+        std::fs::create_dir(dir.join("main.lua.new")).unwrap();
+        install(tmp.path(), "dev-1", "tok-1", 1, None, None).unwrap_err();
+
+        let left = read_manifest(&dir).unwrap().unwrap();
+        assert_eq!(left.files["main.lua"], old_main);
+        for (name, body) in FILES {
+            assert_eq!(left.writing[*name], sha256_hex(body.as_bytes()));
+        }
+        assert!(!inspect(tmp.path()).unwrap().is_obstructed());
+
+        std::fs::remove_dir(dir.join("main.lua.new")).unwrap();
+        install(tmp.path(), "dev-1", "tok-1", 1, None, None).unwrap();
+        assert!(read_manifest(&dir).unwrap().unwrap().writing.is_empty());
+    }
+
+    /// The version that was interrupted need not be the one that finishes.
+    #[test]
+    fn another_versions_interrupted_upgrade_is_finished_too() {
+        let tmp = older_install();
+        let dir = dir_of(tmp.path());
+        let files = read_manifest(&dir).unwrap().unwrap().files;
+        let meta = "return { version = 2 }\n";
+        std::fs::write(dir.join("_meta.lua"), meta).unwrap();
+        std::fs::write(dir.join("main.lua.new"), "-- version tw").unwrap();
+        let writing = Manifest::from([
+            ("_meta.lua".into(), sha256_hex(meta.as_bytes())),
+            ("main.lua".into(), sha256_hex(b"-- version two\n")),
+        ]);
+        write_manifest(&dir, 1, &files, Some(&writing)).unwrap();
+        install(tmp.path(), "dev-1", "tok-1", 1, None, None).unwrap();
+        assert_eq!(
+            inspect(tmp.path()).unwrap().condition(),
+            PluginCondition::Current
+        );
+        assert!(!dir.join("main.lua.new").exists());
+    }
+
+    #[test]
+    fn an_edited_file_is_refused_beside_an_interrupted_upgrade_too() {
+        let tmp = older_install();
+        let dir = dir_of(tmp.path());
+        std::fs::write(dir.join("_meta.lua"), FILES[0].1).unwrap();
+        let theirs = format!("{}-- and a line of mine\n", FILES[1].1);
+        std::fs::write(dir.join("main.lua"), &theirs).unwrap();
+        let err = install(tmp.path(), "dev-1", "tok-1", 1, None, None).unwrap_err();
+        assert_eq!(
+            refusal(err),
+            PluginRefusal::Modified {
+                paths: vec!["main.lua".into()]
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("main.lua")).unwrap(),
+            theirs
         );
     }
 
