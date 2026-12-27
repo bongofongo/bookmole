@@ -352,3 +352,59 @@ async fn an_answer_changed_to_name_a_file_outside_the_vault_or_no_kind_writes_no
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_delete_that_fails_leaves_the_note_and_its_file_as_they_were() {
+    let (_tmp, engine) = engine().await;
+    let prelude = write(
+        &engine,
+        NewNoteInput {
+            title: Some("Prelude".into()),
+            body: "Saint Theresa".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let path = engine.note_path(&prelude).unwrap();
+    let edited = format!(
+        "{}\nnot indexed yet\n",
+        std::fs::read_to_string(&path).unwrap()
+    );
+    std::fs::write(&path, &edited).unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON notes
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(engine.storage().pool())
+    .await
+    .unwrap();
+
+    engine.delete_note_to_restore(&prelude).await.unwrap_err();
+    assert!(engine.get_note(prelude.id).await.unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+#[tokio::test]
+async fn a_kind_spelled_another_way_is_kept_as_the_kind_it_names() {
+    let (_tmp, engine) = engine().await;
+    let book = seed_book(&engine, "Middlemarch").await;
+    engine.update_progress(book, Some(40), None).await.unwrap();
+    let read = engine.active_reading(book).await.unwrap().unwrap().id;
+    let review = write(
+        &engine,
+        NewNoteInput {
+            book_id: Some(book),
+            reading_id: Some(read),
+            kind: NoteKind::Review,
+            body: "A study of provincial life.".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut held = take(&engine, &review).await;
+    held.note.kind = "Review".into();
+    let back = engine.restore_note(&held).await.unwrap();
+    assert_eq!(back.kind, "review");
+    // Spelled another way, it is still this read's one review.
+    engine.restore_note(&held).await.unwrap_err();
+}

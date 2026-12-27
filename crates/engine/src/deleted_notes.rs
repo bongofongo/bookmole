@@ -2,7 +2,7 @@
 //! kept here, so it lasts only as long as the caller does.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::Engine;
 use crate::error::{EngineError, Result};
@@ -36,6 +36,16 @@ fn beside(path: &str, n: usize) -> String {
     }
 }
 
+/// Writes `text` at `file` unless a file is there. The caller already has an error to answer with.
+fn put_back(file: &Path, text: &str) {
+    let written = std::fs::File::create_new(file).and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(error) = written
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        tracing::warn!(%error, "could not put back the file of a note that was not deleted");
+    }
+}
+
 impl Engine {
     /// [`Engine::delete_note`], answering what [`Engine::restore_note`] needs to put the note back.
     /// Where the note has no file of its own to read, its text is the indexed one under the
@@ -50,6 +60,7 @@ impl Engine {
             Err(EngineError::InvalidInput(_)) => None,
             Err(e) => return Err(e),
         };
+        let had_file = read.is_some();
         let text = match read {
             Some(text) => text,
             None => {
@@ -63,7 +74,13 @@ impl Engine {
             }
         };
         let ties = self.storage.note_ties(note).await?;
-        self.delete_note(note).await?;
+        if let Err(e) = self.delete_note(note).await {
+            // The file goes before the row, so the note may stand without its text.
+            if had_file && let Ok(file) = self.owned_note_file(note).await {
+                put_back(&file, &text);
+            }
+            return Err(e);
+        }
         Ok(DeletedNote {
             note: note.clone(),
             text,
@@ -77,7 +94,8 @@ impl Engine {
     /// Recently deleted is not gone, and keeps its notes. Refused, with nothing written, when the
     /// note is a review or reflection of a read that has another one now.
     pub async fn restore_note(&self, deleted: &DeletedNote) -> Result<NoteRecord> {
-        deleted.note.kind.parse::<notes::NoteKind>()?;
+        let mut note = deleted.note.clone();
+        note.kind = note.kind.parse::<notes::NoteKind>()?.as_str().to_string();
         std::fs::create_dir_all(&self.config.vault_dir)?;
         let (path, file) = self
             .place_again(&deleted.note.file_path, &deleted.text)
@@ -86,7 +104,7 @@ impl Engine {
         let links = notes::extract_wikilinks(&body);
         let inserted = self
             .storage
-            .insert_deleted_note(&deleted.note, &deleted.ties, &path, &body, &links)
+            .insert_deleted_note(&note, &deleted.ties, &path, &body, &links)
             .await;
         let id = match inserted {
             Ok(id) => id,
