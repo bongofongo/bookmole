@@ -3374,7 +3374,8 @@ impl Engine {
     }
 
     /// Brings every note's index in line with its file, once: the half a watcher cannot see, edits
-    /// made while bookmole was not running. A note whose file is missing is left exactly as it is.
+    /// made while bookmole was not running. A note whose file is missing is left exactly as it is,
+    /// and so is one whose file cannot be read, which is a warning.
     pub async fn reconcile_vault(&self) -> Result<VaultReconcile> {
         notes::reconcile_vault(&self.storage, &self.config.vault_dir).await
     }

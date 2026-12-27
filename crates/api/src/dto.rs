@@ -2860,6 +2860,12 @@ pub enum DiagnosticKindDto {
         title: String,
         skipped: u32,
     },
+    /// A note's file could not be read, so the note keeps the text last indexed.
+    NoteUnreadable {
+        note_id: i64,
+        path: String,
+        class: ErrorClassDto,
+    },
 }
 
 impl From<DiagnosticKind> for DiagnosticKindDto {
@@ -3065,6 +3071,15 @@ impl From<DiagnosticKind> for DiagnosticKindDto {
                 book_id,
                 title,
                 skipped: u32::try_from(skipped).unwrap_or(u32::MAX),
+            },
+            K::NoteUnreadable {
+                note_id,
+                path,
+                class,
+            } => DiagnosticKindDto::NoteUnreadable {
+                note_id,
+                path: path_str(&path),
+                class: class.into(),
             },
         }
     }

@@ -12,8 +12,9 @@ pub async fn find(
     query: &str,
     source: Option<SearchSource>,
     limit: i64,
+    quiet: bool,
 ) -> Result<()> {
-    super::catch_up(engine).await;
+    super::catch_up(engine, quiet).await;
 
     let hits = engine.search_marks(query, source, None, limit).await?;
     if hits.is_empty() {
