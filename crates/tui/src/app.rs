@@ -2878,7 +2878,7 @@ impl App {
     async fn finish_verify(&mut self, key: String) {
         self.dirty = true;
         let stage = match bookmole::verify_google_key(&key).await {
-            Ok(()) => {
+            Ok(bookmole::KeyVerdict::Works) => {
                 self.engine.set_google_api_key(Some(key.clone()));
                 let saved = match &self.config_dir {
                     Some(dir) => config::save_google_key(dir, &key),
@@ -2895,9 +2895,13 @@ impl App {
                     },
                 }
             }
-            Err(reason) => ApiKeyStage::Result {
+            Ok(bookmole::KeyVerdict::Refused(reason)) => ApiKeyStage::Result {
                 ok: false,
                 message: reason,
+            },
+            Err(e) => ApiKeyStage::Result {
+                ok: false,
+                message: e.to_string(),
             },
         };
         if let Some(modal) = self.api_key.as_mut() {

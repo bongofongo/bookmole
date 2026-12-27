@@ -85,12 +85,9 @@ impl Api {
         self.engine.set_google_api_key(key);
     }
 
+    /// `false` is a key Google refused; an error is no answer, and says nothing of the key.
     pub async fn verify_google_key(&self, key: &str) -> ApiResult<bool> {
-        match bookmole::verify_google_key(key).await {
-            Ok(()) => Ok(true),
-            // A refused key is an answer, not a failure.
-            Err(_) => Ok(false),
-        }
+        Ok(bookmole::verify_google_key(key).await? == bookmole::KeyVerdict::Works)
     }
 
     pub async fn search(&self, request: SearchRequestDto) -> ApiResult<SearchOutcomeDto> {

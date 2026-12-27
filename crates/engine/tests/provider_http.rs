@@ -1,8 +1,8 @@
 //! Provider behaviour that only real HTTP can exercise: status codes and malformed bodies.
 
 use bookmole::providers::MetadataProvider;
-use bookmole::providers::googlebooks::GoogleBooksProvider;
-use bookmole::{ProviderId, SearchRequest};
+use bookmole::providers::googlebooks::{GoogleBooksProvider, verify_key_at};
+use bookmole::{ErrorClass, KeyVerdict, ProviderId, SearchRequest};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -131,4 +131,69 @@ async fn the_key_is_sent_only_when_configured() {
             "key presence wrong for {key:?}: {query}"
         );
     }
+}
+
+async fn verdict_on(status: u16, body: &str) -> bookmole::Result<KeyVerdict> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .mount(&server)
+        .await;
+    verify_key_at(&format!("{}/books/v1/volumes", server.uri()), KEY).await
+}
+
+#[tokio::test]
+async fn only_googles_refusal_refuses_a_key() {
+    assert_eq!(verdict_on(200, "{}").await.unwrap(), KeyVerdict::Works);
+    for (status, body) in [
+        (
+            400,
+            r#"{"error":{"message":"API key not valid.","errors":[{"reason":"badRequest"}]}}"#,
+        ),
+        (
+            403,
+            r#"{"error":{"message":"Books API is not enabled.","errors":[{"reason":"accessNotConfigured"}]}}"#,
+        ),
+    ] {
+        assert!(
+            matches!(verdict_on(status, body).await.unwrap(), KeyVerdict::Refused(why) if why.contains("not")),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_key_google_gave_no_verdict_on_is_not_refused() {
+    for (status, body, class) in [
+        (429, "", ErrorClass::RateLimited),
+        (
+            403,
+            r#"{"error":{"message":"Daily Limit Exceeded","errors":[{"reason":"dailyLimitExceeded"}]}}"#,
+            ErrorClass::RateLimited,
+        ),
+        (
+            403,
+            r#"{"error":{"message":"Quota exceeded","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
+            ErrorClass::RateLimited,
+        ),
+        (500, "", ErrorClass::Network),
+        (503, "<html>", ErrorClass::Network),
+    ] {
+        let err = verdict_on(status, body).await.unwrap_err();
+        assert_eq!(ErrorClass::from(&err), class, "{status}: {err}");
+    }
+}
+
+/// Offline: nothing listens on the port.
+#[tokio::test]
+async fn a_key_that_could_not_be_sent_is_not_refused_and_not_told() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let err = verify_key_at(&format!("http://127.0.0.1:{port}/"), KEY)
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains(KEY), "{err}");
 }
