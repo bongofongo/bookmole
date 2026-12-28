@@ -268,7 +268,10 @@ impl Storage {
         &self,
         phrase: &str,
     ) -> Result<Vec<(NoteRecord, String, String)>> {
-        let quoted = format!("body : \"{}\"", phrase.trim().replace('"', "\"\""));
+        let Some(words) = super::fts_phrase(phrase) else {
+            return Ok(Vec::new());
+        };
+        let quoted = format!("body : {words}");
         tracing::trace!(phrase = %quoted, "looking for unlinked mentions");
         let columns = qualified(NOTE_COLUMNS, "n");
         let sql = format!(

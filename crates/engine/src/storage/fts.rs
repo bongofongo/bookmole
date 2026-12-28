@@ -475,6 +475,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_nul_in_a_phrase_does_not_fail_the_search_for_mentions() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        assert!(s.mention_candidates("mill\0s").await.unwrap().is_empty());
+        assert!(s.mention_candidates("\0").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_imported_highlight_is_findable() {
         let (s, book) = seeded().await;
         s.insert_highlight(book, &hl("we are all of us born in moral stupidity"))
