@@ -116,10 +116,14 @@ fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
-/// Gives `made` the permissions of `name` in `dir`: a file the reader made private stays private
-/// when it is replaced.
+/// Gives `made`, a private file, the permissions of `name` in `dir`: what stands for a file the
+/// reader made private is private too. With nothing at `name`, `made` stays private.
 fn same_permissions(dir: &Dir, name: &str, made: &File) -> io::Result<()> {
-    let wanted = dir.open_read(name)?.metadata()?.permissions();
+    let wanted = match dir.open_read(name) {
+        Ok(file) => file.metadata()?.permissions(),
+        Err(e) if missing(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if made.metadata()?.permissions() == wanted {
         return Ok(());
     }
@@ -158,16 +162,16 @@ impl Vault {
     }
 
     /// A temp file in `dir` holding `bytes`, flushed to disk. One to go in the place of the file
-    /// `replacing` has its permissions before it holds a byte, so nobody reads there what they
-    /// could not read in the file.
-    fn temp(dir: &Dir, bytes: &[u8], replacing: Option<&str>) -> io::Result<String> {
+    /// `like`, or beside it, has its permissions before it holds a byte, so nobody reads there
+    /// what they could not read in the file.
+    fn temp(dir: &Dir, bytes: &[u8], like: Option<&str>) -> io::Result<String> {
         sweep_temps(dir);
         let name = temp_name();
-        let mut file = match replacing {
+        let mut file = match like {
             Some(_) => dir.create_private(&name)?,
             None => dir.create_new(&name)?,
         };
-        let written = replacing
+        let written = like
             .map_or(Ok(()), |old| same_permissions(dir, old, &file))
             .and_then(|()| file.write_all(bytes))
             .and_then(|()| file.sync_all());
@@ -180,8 +184,13 @@ impl Vault {
 
     /// Writes `bytes` at `rel` whole, unless anything at all is there: `Ok(false)` then.
     fn place_new(&self, rel: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.place_like(rel, bytes, None)
+    }
+
+    /// [`Vault::place_new`], with the permissions of the file `like` in the same folder.
+    fn place_like(&self, rel: &str, bytes: &[u8], like: Option<&str>) -> io::Result<bool> {
         let (dir, name) = self.parent(rel, true)?;
-        let temp = Self::temp(&dir, bytes, None)?;
+        let temp = Self::temp(&dir, bytes, like)?;
         let placed = dir.link_new(&temp, &dir, name);
         dir.unlink(&temp).ok();
         if placed.as_ref().is_ok_and(|p| *p) {
@@ -799,7 +808,10 @@ impl Writer<'_> {
             } else {
                 format!("{dir}/{copy_name}")
             };
-            if self.vault.place_new(&path, content.as_bytes())? {
+            if self
+                .vault
+                .place_like(&path, content.as_bytes(), Some(name))?
+            {
                 return Ok(path);
             }
             if self
