@@ -65,6 +65,9 @@ async fn within<T>(limit: Duration, answer: impl Future<Output = Result<T>>) -> 
 /// Between tries after the door could not be answered, as when the process is out of files.
 const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 
+/// The errors in a row, one [`ACCEPT_RETRY`] apart, after which a rendezvous socket is given up.
+const PROBE_TRIES: usize = 50;
+
 /// The TCP half's door, behind a trait so a test can make it fail.
 #[async_trait::async_trait]
 trait Door: Send + Sync {
@@ -432,20 +435,22 @@ impl Beacon for UdpBeacon {
     async fn recv(&self) -> Option<(Vec<u8>, SocketAddr)> {
         // A fixed buffer keeps a flood from costing allocation; a probe is a small JSON object.
         let mut buf = vec![0u8; 2048];
-        loop {
+        for _ in 0..PROBE_TRIES {
             match self.socket.recv_from(&mut buf).await {
                 Ok((n, from)) => {
                     buf.truncate(n);
                     return Some((buf, from));
                 }
-                // The socket stays open, so an error passes: ending here would leave the listener
-                // saying it is open with no reader able to find it.
+                // An error usually passes, and ending at the first would leave the listener saying
+                // it is open with no reader able to find it. One that does not pass ends here, so
+                // that asking to listen again binds a new socket.
                 Err(e) => {
                     tracing::debug!(error = %e, "could not read a rendezvous probe");
                     tokio::time::sleep(ACCEPT_RETRY).await;
                 }
             }
         }
+        None
     }
 
     async fn send_to(&self, bytes: &[u8], to: SocketAddr) -> std::io::Result<()> {
