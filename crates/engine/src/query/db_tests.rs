@@ -1113,6 +1113,52 @@ async fn pages_partition_every_sort_of_every_scope() {
     }
 }
 
+/// Items by progress and notes by relevance, one row to a page: each row once, in the order one
+/// page of them all has. Every ratio is held by two items, and most have no short decimal.
+#[tokio::test]
+async fn a_page_of_one_row_neither_repeats_nor_skips_a_row_on_a_real_key() {
+    let (_tmp, e) = engine().await;
+    let mut id = 0;
+    for q in [3, 7, 11, 13, 15, 17, 19, 21, 23, 29] {
+        for p in 1..q {
+            for times in [1, 2] {
+                id += 1;
+                exec(
+                    &e,
+                    &format!(
+                        "INSERT INTO books (id, title, page_count, kind, created_at, last_modified)
+                         VALUES ({id}, 'Middlemarch', {}, 'book', 0, 0)",
+                        q * times
+                    ),
+                )
+                .await;
+                exec(
+                    &e,
+                    &format!(
+                        "INSERT INTO readings (book_id, status, current_page, created_at,
+                                               last_modified)
+                         VALUES ({id}, 'reading', {}, 0, 0)",
+                        p * times
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+    for i in 0..40 {
+        let body = format!("{} {}", "grief ".repeat(1 + i % 7), "duty ".repeat(i));
+        note(&e, None, &format!("Note {i}"), &body).await;
+    }
+    for (scope, text, sort) in [
+        (Scope::Items, "", QuerySort::Progress),
+        (Scope::Notes, "grief", QuerySort::Relevance),
+    ] {
+        let whole = paged(&e, scope, text, sort, super::MAX_LIMIT).await;
+        assert!(whole.len() >= 40);
+        assert_eq!(paged(&e, scope, text, sort, 1).await, whole, "{scope}");
+    }
+}
+
 #[tokio::test]
 async fn a_cursor_from_another_query_is_refused() {
     let lib = library().await;

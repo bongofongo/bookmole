@@ -287,17 +287,33 @@ pub(crate) fn fingerprint(scope: Scope, canonical: &str, sort: QuerySort) -> Str
         .collect()
 }
 
+/// A real key is its bits in hex: a decimal can read back as the number beside it, and "strictly
+/// after" that one repeats or skips a row. Version 1 wrote decimals.
+const CURSOR_VERSION: i64 = 2;
+
+fn real_text(r: f64) -> String {
+    format!("{:016x}", r.to_bits())
+}
+
+fn real_of(text: &str) -> Option<f64> {
+    if text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = f64::from_bits(u64::from_str_radix(text, 16).ok()?);
+    (!r.is_nan()).then_some(r)
+}
+
 pub(crate) fn encode_cursor(fingerprint: &str, values: &[KeyValue]) -> String {
     let keys: Vec<serde_json::Value> = values
         .iter()
         .map(|v| match v {
             KeyValue::Int(i) => serde_json::Value::from(*i),
-            KeyValue::Real(r) => serde_json::Value::from(*r),
+            KeyValue::Real(r) => serde_json::Value::from(real_text(*r)),
             KeyValue::Text(t) => serde_json::Value::from(t.as_str()),
             KeyValue::Null => serde_json::Value::Null,
         })
         .collect();
-    let json = serde_json::json!({ "v": 1, "q": fingerprint, "k": keys });
+    let json = serde_json::json!({ "v": CURSOR_VERSION, "q": fingerprint, "k": keys });
     base64url(json.to_string().as_bytes())
 }
 
@@ -309,7 +325,7 @@ pub(crate) fn decode_cursor(
     let bad = || QueryError::request(QueryErrorKind::BadCursor);
     let bytes = unbase64url(cursor).ok_or_else(bad)?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-    if json["v"] != 1 || json["q"] != fingerprint {
+    if json["v"] != CURSOR_VERSION || json["q"] != fingerprint {
         return Err(bad());
     }
     let values = json["k"].as_array().ok_or_else(bad)?;
@@ -328,7 +344,7 @@ pub(crate) fn decode_cursor(
             }
             match k.ty {
                 KeyTy::Int => v.as_i64().map(KeyValue::Int),
-                KeyTy::Real => v.as_f64().map(KeyValue::Real),
+                KeyTy::Real => v.as_str().and_then(real_of).map(KeyValue::Real),
                 KeyTy::Text => v.as_str().map(|s| KeyValue::Text(s.to_string())),
             }
             .ok_or_else(bad)
@@ -400,6 +416,52 @@ mod tests {
         assert_eq!(
             decode_cursor(&null, &fp, &keys),
             Ok(vec![KeyValue::Null, KeyValue::Int(7)])
+        );
+    }
+
+    #[test]
+    fn a_real_key_reads_back_bit_for_bit() {
+        let keys = keys(Scope::Items, QuerySort::Progress);
+        let mut reals = vec![0.0, -0.0, f64::MIN_POSITIVE, 5e-324, f64::MAX, -7.25e-6];
+        for q in 1..200u32 {
+            for p in 1..=q {
+                let r = f64::from(p) / f64::from(q);
+                reals.extend([r, r.next_up(), r.next_down()]);
+            }
+        }
+        for r in reals {
+            let c = encode_cursor("q", &[KeyValue::Real(r), KeyValue::Int(7)]);
+            let Ok(back) = decode_cursor(&c, "q", &keys) else {
+                panic!("{r:?} is refused")
+            };
+            let KeyValue::Real(b) = back[0] else {
+                panic!("{:?}", back[0])
+            };
+            assert_eq!(b.to_bits(), r.to_bits(), "{r:?} came back as {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_of_another_form_is_refused() {
+        let keys = keys(Scope::Items, QuerySort::Progress);
+        for json in [
+            r#"{"v":1,"q":"q","k":[0.25,7]}"#,
+            r#"{"v":1,"q":"q","k":["3fd0000000000000",7]}"#,
+            r#"{"v":2,"q":"q","k":[0.25,7]}"#,
+            r#"{"v":2,"q":"q","k":["0.25",7]}"#,
+            r#"{"v":2,"q":"q","k":["+fd0000000000000",7]}"#,
+            r#"{"v":2,"q":"q","k":["7ff8000000000000",7]}"#,
+        ] {
+            assert_eq!(
+                decode_cursor(&base64url(json.as_bytes()), "q", &keys),
+                Err(QueryError::request(QueryErrorKind::BadCursor)),
+                "{json}"
+            );
+        }
+        let good = r#"{"v":2,"q":"q","k":["3fd0000000000000",7]}"#;
+        assert_eq!(
+            decode_cursor(&base64url(good.as_bytes()), "q", &keys),
+            Ok(vec![KeyValue::Real(0.25), KeyValue::Int(7)])
         );
     }
 
