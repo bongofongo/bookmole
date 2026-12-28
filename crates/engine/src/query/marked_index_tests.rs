@@ -30,7 +30,18 @@ async fn seed(e: &Engine) {
 }
 
 async fn plan_of(e: &Engine, scope: Scope, text: &str, sort: Option<QuerySort>) -> Vec<String> {
+    plan_at(e, scope, text, sort, 0).await
+}
+
+async fn plan_at(
+    e: &Engine,
+    scope: Scope,
+    text: &str,
+    sort: Option<QuerySort>,
+    utc_offset_minutes: i32,
+) -> Vec<String> {
     let mut r = request(scope, text);
+    r.utc_offset_minutes = utc_offset_minutes;
     r.limit = 50;
     r.sort = sort;
     let (_, _, plan) = super::run::plan(&r).unwrap();
@@ -79,12 +90,14 @@ async fn a_marked_range_inside_an_items_query_searches_the_index() {
     let (_tmp, e) = engine().await;
     seed(&e).await;
     let text = "passage:(marked:2024)";
-    let plan = plan_of(&e, Scope::Items, text, None).await;
-    assert!(
-        plan.iter()
-            .any(|l| l.starts_with("SEARCH") && l.contains("idx_highlights_marked (<expr>>?")),
-        "{plan:#?}"
-    );
+    for minutes in [0, -660, 840] {
+        let plan = plan_at(&e, Scope::Items, text, None, minutes).await;
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("SEARCH") && l.contains("idx_highlights_marked (<expr>>?")),
+            "{minutes}: {plan:#?}"
+        );
+    }
     exec(&e, "DROP INDEX idx_highlights_marked").await;
     let plan = plan_of(&e, Scope::Items, text, None).await;
     assert!(

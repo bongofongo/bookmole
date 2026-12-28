@@ -86,7 +86,8 @@ pub struct PassageRow {
     /// The stored origin word (`koreader`, `apple_books`, ...).
     pub origin: String,
     pub annotation: Option<String>,
-    /// Unix seconds: the source's own stamp, else when Bookmole stored it.
+    /// Unix seconds: the source's own stamp, else when Bookmole stored it. A stamp with no zone is
+    /// the reader's clock read as if in UTC.
     pub marked_at: i64,
 }
 

@@ -10695,7 +10695,8 @@ pub struct PassageDto {
     /// The note the source carried with it.
     #[serde(default)]
     pub origin_note: Option<String>,
-    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage.
+    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage. A KOReader or
+    /// Kindle stamp has no zone and is the reader's clock read as if in UTC.
     pub marked_at: i64,
 }
 

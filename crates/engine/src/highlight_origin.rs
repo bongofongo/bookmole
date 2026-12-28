@@ -51,6 +51,23 @@ open_string_enum! {
 }
 
 impl HighlightOrigin {
+    /// Whether this source's stamps are stored in UTC, as instants: its importer read a zone or an
+    /// epoch, or Bookmole wrote the stamp. (A PDF may date a mark with no zone; its importer stores
+    /// that as UTC.) KOReader and the Kindle write their own clock and no
+    /// zone, stored as written: that is the reader's wall clock.
+    pub(crate) fn stamps_in_utc(&self) -> bool {
+        match self {
+            HighlightOrigin::AppleBooks
+            | HighlightOrigin::Preview
+            | HighlightOrigin::Zotero
+            | HighlightOrigin::User => true,
+            HighlightOrigin::Koreader
+            | HighlightOrigin::Kindle
+            | HighlightOrigin::KindleApp
+            | HighlightOrigin::Unknown(_) => false,
+        }
+    }
+
     /// The origin implied by the legacy `highlights.source` word; unknown words mean KOReader.
     pub fn from_source(source: &str) -> HighlightOrigin {
         source.parse().unwrap_or(HighlightOrigin::Koreader)

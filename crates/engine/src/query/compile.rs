@@ -13,6 +13,7 @@ use super::ast::{Cmp, DateExpr, Match, Node, NodeKind, Query, Scope, Term, Value
 use super::dates::bounds;
 use super::error::{QueryError, QueryErrorKind};
 use super::fields::{self, Shape};
+use crate::highlight_origin::HighlightOrigin;
 use crate::refs::{Fragment, Ref, RefKind, RefText, Uri};
 use crate::storage::{SHOWN_DETAILS, fts_phrase, fts_query, kind_sql};
 
@@ -36,6 +37,26 @@ pub(crate) fn marked_sql(a: &str) -> String {
     format!(
         "COALESCE(CASE WHEN {a}.ko_datetime GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' \
          THEN CAST(strftime('%s', {a}.ko_datetime) AS INTEGER) END, {a}.created_at)"
+    )
+}
+
+/// Whether [`marked_sql`] is a time on the reader's own clock, read as if in UTC, rather than an
+/// instant: a stamp a device wrote with no zone. A stamp with one is an instant, as is the time a
+/// passage was stored.
+fn marked_on_the_wall_sql(a: &str) -> String {
+    let in_utc: Vec<String> = HighlightOrigin::ALL
+        .iter()
+        .filter(|o| o.stamps_in_utc())
+        .map(|o| format!("'{o}'"))
+        .collect();
+    format!(
+        "({a}.ko_datetime GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' \
+         AND strftime('%s', {a}.ko_datetime) IS NOT NULL \
+         AND {a}.ko_datetime NOT GLOB '*[Zz]*' \
+         AND {a}.ko_datetime NOT GLOB '*[+-][0-9][0-9]:[0-9][0-9]*' \
+         AND {} NOT IN ({}))",
+        origin_sql(a),
+        in_utc.join(", ")
     )
 }
 
@@ -694,7 +715,7 @@ impl Compiler {
                      WHERE r{d}.status = 'finished' AND {span})"
                 ))
             }
-            (Value::Date(m), Scope::Passages, "marked") => self.date(&marked_sql(a), m, t),
+            (Value::Date(m), Scope::Passages, "marked") => self.marked(a, m, t),
             (Value::Date(m), Scope::Notes, "created") => {
                 self.date(&format!("{a}.created_at"), m, t)
             }
@@ -867,6 +888,43 @@ impl Compiler {
     }
 
     fn date(&mut self, col: &str, m: &Match<DateExpr>, t: &Term) -> Result<String, QueryError> {
+        if matches!(m, Match::Range(None, None)) {
+            return Ok(format!("{col} IS NOT NULL"));
+        }
+        let (lo, hi) = self.span(m, t)?;
+        Ok(self.within(col, lo, hi))
+    }
+
+    /// `marked:`. A stamp on the reader's own clock is compared with the reader's days as it
+    /// stands, an instant with the days shifted by the reader's zone. The outer range, wide enough
+    /// for both, is on the expression `idx_highlights_marked` holds, so the index serves it.
+    fn marked(&mut self, a: &str, m: &Match<DateExpr>, t: &Term) -> Result<String, QueryError> {
+        let col = marked_sql(a);
+        let shift = self.offset_s;
+        if shift == 0 || matches!(m, Match::Range(None, None)) {
+            return self.date(&col, m, t);
+        }
+        let (lo, hi) = self.span(m, t)?;
+        let outer = self.within(
+            &col,
+            lo.map(|lo| lo.min(lo + shift)),
+            hi.map(|hi| hi.max(hi + shift)),
+        );
+        let p = self.bind(Bind::Int(shift));
+        let clock = format!(
+            "{col} + CASE WHEN {} THEN 0 ELSE {p} END",
+            marked_on_the_wall_sql(a)
+        );
+        let days = self.within(&clock, lo.map(|lo| lo + shift), hi.map(|hi| hi + shift));
+        Ok(format!("{outer} AND {days}"))
+    }
+
+    /// The instants `m` begins at and ends before, each `None` where it is open.
+    fn span(
+        &self,
+        m: &Match<DateExpr>,
+        t: &Term,
+    ) -> Result<(Option<i64>, Option<i64>), QueryError> {
         // `None`: a relative day while only checking, with no today to count it from.
         let span = |d: &DateExpr| -> Result<Option<(i64, i64)>, QueryError> {
             let today = match self.today {
@@ -885,12 +943,11 @@ impl Compiler {
                 )
             })
         };
-        let (lo, hi): (Option<i64>, Option<i64>) = match m {
+        Ok(match m {
             Match::Is(d) => {
                 let b = span(d)?;
                 (b.map(|(s, _)| s), b.map(|(_, e)| e))
             }
-            Match::Range(None, None) => return Ok(format!("{col} IS NOT NULL")),
             Match::Range(a, b) => {
                 let lo = a.as_ref().map(&span).transpose()?.flatten().map(|(s, _)| s);
                 let hi = b.as_ref().map(&span).transpose()?.flatten().map(|(_, e)| e);
@@ -910,7 +967,11 @@ impl Compiler {
                     Cmp::Le => (None, Some(e)),
                 },
             },
-        };
+        })
+    }
+
+    /// `col` in `[lo, hi)`, an absent end open.
+    fn within(&mut self, col: &str, lo: Option<i64>, hi: Option<i64>) -> String {
         let mut parts = Vec::new();
         if let Some(lo) = lo {
             let p = self.bind(Bind::Int(lo));
@@ -921,9 +982,9 @@ impl Compiler {
             parts.push(format!("{col} < {p}"));
         }
         if parts.is_empty() {
-            return Ok("1".into());
+            return "1".into();
         }
-        Ok(parts.join(" AND "))
+        parts.join(" AND ")
     }
 }
 

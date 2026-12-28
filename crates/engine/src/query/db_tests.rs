@@ -1005,12 +1005,102 @@ async fn the_request_is_checked_before_it_runs() {
 #[tokio::test]
 async fn the_day_is_the_readers() {
     let lib = library().await;
-    // Passage 1 was marked at 10:00 UTC on 1 February 2024: still 31 January eleven hours west.
-    let mut r = request(Scope::Passages, "marked:2024-01-31");
-    r.utc_offset_minutes = -11 * 60;
-    assert_eq!(ids(&lib.e.query(&r).await.unwrap()), vec![1]);
-    r.utc_offset_minutes = 0;
-    assert_eq!(ids(&lib.e.query(&r).await.unwrap()), Vec::<i64>::new());
+    let marked = async |day: &str, minutes: i32| {
+        let mut r = request(Scope::Passages, &format!("marked:{day}"));
+        r.utc_offset_minutes = minutes;
+        ids(&lib.e.query(&r).await.unwrap())
+    };
+    // Passage 1 is stamped 10:00 on 1 February 2024 by the reader's own device: that day wherever
+    // the reader is.
+    for minutes in [-11 * 60, 0, 14 * 60] {
+        assert_eq!(marked("2024-02-01", minutes).await, [1], "{minutes}");
+        assert!(marked("2024-01-31", minutes).await.is_empty(), "{minutes}");
+        assert!(marked("2024-02-02", minutes).await.is_empty(), "{minutes}");
+    }
+    // Passage 2 has no stamp and was stored at midnight UTC as 4 March 2024 began: still 3 March
+    // west of there.
+    for (minutes, day) in [
+        (-60, "2024-03-03"),
+        (0, "2024-03-04"),
+        (14 * 60, "2024-03-04"),
+    ] {
+        assert_eq!(marked(day, minutes).await, [2], "{minutes}");
+    }
+}
+
+/// Which stamps are the reader's wall clock and which are instants: what KOReader and the Kindle
+/// write has no zone, what the other importers store is UTC, and a zone in the text settles it.
+#[tokio::test]
+async fn a_stamp_is_the_wall_clock_only_where_its_source_wrote_no_zone() {
+    let (_tmp, e) = engine().await;
+    exec(
+        &e,
+        "INSERT INTO books (id, title, kind, created_at, last_modified)
+         VALUES (1, 'Middlemarch', 'book', 0, 0)",
+    )
+    .await;
+    // All near the turn of 9 March 2024; stored a year later, so the stamp is what dates them.
+    let early = "2024-03-09 01:30:00";
+    let late = "2024-03-09 22:30:00";
+    let rows: [(i64, &str, String); 17] = [
+        (1, "'koreader'", early.into()),
+        (2, "'koreader'", late.into()),
+        (3, "'kindle'", early.into()),
+        (4, "'kindle'", late.into()),
+        (5, "NULL", early.into()),
+        (6, "NULL", late.into()),
+        (7, "'apple_books'", early.into()),
+        (8, "'apple_books'", late.into()),
+        (9, "'preview'", early.into()),
+        (10, "'preview'", late.into()),
+        (11, "'zotero'", early.into()),
+        (12, "'zotero'", late.into()),
+        (13, "'user'", format!("{early}.123456789")),
+        (14, "'user'", format!("{late}.123456789")),
+        (15, "'koreader'", "2024-03-09T01:30:00Z".into()),
+        (16, "'koreader'", "2024-03-09T23:30:00+01:00".into()),
+        (17, "'koreader'", "2024-03-09".into()),
+    ];
+    for (id, origin, stamp) in &rows {
+        exec(
+            &e,
+            &format!(
+                "INSERT INTO highlights (id, book_id, text, origin, source, ko_datetime,
+                                         identity_hash, created_at)
+                 VALUES ({id}, 1, 'passage {id}', {origin}, 'koreader', '{stamp}', 'h{id}', {})",
+                at("2025-03-09", 12)
+            ),
+        )
+        .await;
+    }
+    let marked = async |text: &str, minutes: i32| {
+        let mut r = request(Scope::Passages, text);
+        r.utc_offset_minutes = minutes;
+        let mut found = ids(&e.query(&r).await.unwrap());
+        found.sort_unstable();
+        found
+    };
+    let all: Vec<i64> = (1..=17).collect();
+    let wall = [1, 2, 3, 4, 5, 6, 17];
+    let (early, late) = ([7, 9, 11, 13, 15], [8, 10, 12, 14, 16]);
+    let with = |more: &[i64]| {
+        let mut v = [&wall[..], more].concat();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(marked("marked:2024-03-09", 0).await, all);
+    // Three hours west, half past one in UTC is the evening before; three hours east, half past
+    // ten in the evening is the morning after.
+    assert_eq!(marked("marked:2024-03-09", -180).await, with(&late));
+    assert_eq!(marked("marked:2024-03-08", -180).await, early);
+    assert_eq!(marked("marked:2024-03-09", 180).await, with(&early));
+    assert_eq!(marked("marked:2024-03-10", 180).await, late);
+    assert_eq!(marked("marked:<2024-03-09", -180).await, early);
+    assert_eq!(marked("marked:>=2024-03-09", -180).await, with(&late));
+    assert_eq!(marked("marked:>2024-03-09", 180).await, late);
+    assert_eq!(marked("marked:..2024-03-09", 180).await, with(&early));
+    assert_eq!(marked("marked:..", 180).await, all);
+    assert_eq!(marked("-marked:2024-03-09", 180).await, late);
 }
 
 /// Every page of `scope` under `sort`, `limit` at a time, joined.

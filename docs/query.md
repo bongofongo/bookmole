@@ -88,6 +88,11 @@ A day is a calendar day where you are: the caller says what today is and how far
 UTC. On the command line that is `--utc-offset` in minutes (`--utc-offset 60` for an hour east);
 without it, days are cut in UTC.
 
+A KOReader or Kindle passage carries the time its own clock showed, with no zone. That is already
+your clock, so `marked` reads it as written, wherever you are now. Every other passage is dated by
+an instant (the one its app recorded, or when it was added to the library if it has none), which
+falls on the day it was where you are.
+
 ## Items
 
 Removed items are left out unless the query names `removed`.

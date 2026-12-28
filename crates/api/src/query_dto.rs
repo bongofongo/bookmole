@@ -266,7 +266,9 @@ pub struct PassageRowDto {
     pub origin: String,
     #[serde(default)]
     pub annotation: Option<String>,
-    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage.
+    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage. A KOReader or
+    /// Kindle stamp has no zone and is the reader's clock read as if in UTC: show its day in UTC,
+    /// and any other in the reader's zone, to show the day `marked` finds.
     pub marked_at: i64,
 }
 
