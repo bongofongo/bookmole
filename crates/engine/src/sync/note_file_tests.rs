@@ -1436,17 +1436,30 @@ async fn a_save_goes_through_a_link_the_reader_made_inside_the_vault() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn a_note_the_reader_made_private_stays_private_when_saved() {
+fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_keeps_the_permissions_of_the_note_file() {
     let d = device().await;
     let note = one_note(&d).await;
     let path = file(&d, &note.file_path);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    d.engine.update_note_body(&note, EDITED_HERE).await.unwrap();
-    assert_eq!(body_of(&path), EDITED_HERE);
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    for (n, wanted) in [0o600, 0o640, 0o664, 0o400].into_iter().enumerate() {
+        set_mode(&path, wanted);
+        let body = format!("{EDITED_HERE} {n}");
+        d.engine.update_note_body(&note, &body).await.unwrap();
+        assert_eq!(body_of(&path), body);
+        assert_eq!(mode(&path), wanted, "{wanted:o}");
+    }
 }
 
 #[tokio::test]
@@ -1491,26 +1504,34 @@ async fn one_note(d: &Device) -> NoteRecord {
     d.engine.get_note(created.id).await.unwrap().unwrap()
 }
 
+/// The copy a second clash writes over is the first one's, made when the note was not private.
 #[cfg(unix)]
 #[tokio::test]
-async fn the_conflict_copy_of_a_private_note_is_private() {
-    use std::os::unix::fs::PermissionsExt;
+async fn a_conflict_copy_has_the_permissions_the_note_has_now() {
     let server = TestServer::default();
     let (a, b) = pair(&server).await;
     let (on_a, on_b) = shared_note(&a, &b, &server).await;
     let path = file(&b, &on_b.file_path);
-    let edited = read(&path).replace(PRELUDE, EDITED_HERE);
-    std::fs::write(&path, &edited).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    a.engine
-        .update_note_body(&on_a, EDITED_THERE)
-        .await
-        .unwrap();
-    sync(&a, &server).await;
-    sync(&b, &server).await;
-
     let copy = file(&b, &copy_beside(&on_b.file_path));
-    assert_eq!(body_of(&copy), EDITED_THERE);
-    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    // The last can be written by its owner and not read: the arrival is still set beside it.
+    for (n, (of_note, of_copy)) in [(0o640, 0o640), (0o600, 0o600), (0o200, 0o600)]
+        .into_iter()
+        .enumerate()
+    {
+        let here = format!("{EDITED_HERE} {n}");
+        let there = format!("{EDITED_THERE} {n}");
+        let edited = read(&path).replace(&body_of(&path), &here);
+        std::fs::write(&path, &edited).unwrap();
+        set_mode(&path, of_note);
+        a.engine.update_note_body(&on_a, &there).await.unwrap();
+        sync(&a, &server).await;
+        sync(&b, &server).await;
+        assert_eq!(body_of(&copy), there, "{of_note:o}");
+        assert_eq!(mode(&copy), of_copy, "{of_note:o}");
+        assert_eq!(mode(&path), of_note, "{of_note:o}");
+        set_mode(&path, 0o600);
+        assert_eq!(body_of(&path), here, "{of_note:o}");
+        sync(&b, &server).await;
+        sync(&a, &server).await;
+    }
 }

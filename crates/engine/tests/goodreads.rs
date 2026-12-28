@@ -373,6 +373,45 @@ async fn a_dry_run_writes_nothing() {
     }
 }
 
+/// An emptied file is written again, unless another device's text is still to go in it.
+#[tokio::test]
+async fn a_review_that_arrived_and_is_not_in_its_file_yet_is_kept_and_the_import_goes_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = bookmole::EngineConfig::in_memory(tmp.path());
+    config.db_url = format!(
+        "sqlite://{}?mode=rwc",
+        tmp.path().join("library.db").display()
+    );
+    let engine = Engine::open(config).await.unwrap();
+    let path = recorded("library-export.csv");
+    engine.import_goodreads(&path, plain()).await.unwrap();
+    let middlemarch = book(&engine, "Middlemarch").await;
+    let review = engine
+        .list_notes(NoteScope::of_book(middlemarch.id), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == "review")
+        .expect("imported review");
+    engine.update_note_body(&review, "").await.unwrap();
+    let pool = sqlx::SqlitePool::connect(engine.db_url()).await.unwrap();
+    for sql in [
+        "UPDATE note_bodies SET body = 'Written elsewhere' WHERE note_id = ?1",
+        "INSERT INTO note_files_due (note_id) VALUES (?1)",
+    ] {
+        sqlx::query(sql)
+            .bind(review.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let again = engine.import_goodreads(&path, plain()).await.unwrap();
+    assert_eq!(again.books[0].review, TextOutcome::KeptOurs);
+    assert_eq!(again.books.len(), 5, "the rows after it were not imported");
+    assert_eq!(engine.note_body(&review).unwrap(), "");
+}
+
 #[tokio::test]
 async fn a_review_edited_here_survives_a_re_import() {
     let (_tmp, engine) = common::engine().await;
