@@ -459,7 +459,8 @@ pub enum Request {
     },
     /// Replaces a note's body whatever its file holds now. Unsafe across a sync: an editor open
     /// while another device's text arrives in the file writes over it, and no conflict is
-    /// recorded. Refused with `changed_since_read` only while that text is not in the file yet.
+    /// recorded. Refused with `changed_since_read` only while that text is not in the file yet, or
+    /// when the file changes during the write.
     /// An editor saves with `UpdateNoteBodyFrom`.
     UpdateNoteBody {
         note_id: i64,
