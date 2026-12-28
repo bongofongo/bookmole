@@ -72,11 +72,16 @@ fn shipped(name: &str) -> Option<&'static str> {
         .map(|(_, body)| *body)
 }
 
-/// Puts a file of ours in place whole, so a reader unplugged meanwhile keeps the old one.
+/// Puts a file of ours in place whole, so a reader unplugged meanwhile keeps the old one. What an
+/// interrupted install left is removed first and never written into: it may be a link out of here.
 fn put(dir: &Path, name: &str, body: &str) -> Result<()> {
     use std::io::Write as _;
     let unfinished = dir.join(format!("{name}{UNFINISHED}"));
-    let mut file = std::fs::File::create(&unfinished)?;
+    match std::fs::remove_file(&unfinished) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut file = std::fs::File::create_new(&unfinished)?;
     file.write_all(body.as_bytes())?;
     // Best effort: not every volume a reader mounts as can be told to sync.
     let _ = file.sync_all();
@@ -248,6 +253,16 @@ impl Installed {
     }
 }
 
+/// Whether `name` is a file directly in the plugin's directory. The manifest comes from the reader,
+/// and [`uninstall`] removes what it names: `../` or a whole path would reach files elsewhere.
+fn is_plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(only)), None) if only == name
+    ) && !name.contains(['/', '\\', ':'])
+}
+
 /// `None` when there is no manifest. One that cannot be read was cut off, and names nothing.
 fn read_manifest(dir: &Path) -> Result<Option<Installed>> {
     let path = dir.join(MANIFEST_FILE);
@@ -260,7 +275,11 @@ fn read_manifest(dir: &Path) -> Result<Option<Installed>> {
         return Ok(Some(Installed::default()));
     };
     let hashes = |key: &str| match root.get::<mlua::Value>(key) {
-        Ok(mlua::Value::Table(t)) => t.pairs::<String, String>().flatten().collect(),
+        Ok(mlua::Value::Table(t)) => t
+            .pairs::<String, String>()
+            .flatten()
+            .filter(|(name, _)| is_plain_name(name))
+            .collect(),
         _ => Manifest::new(),
     };
     Ok(Some(Installed {
@@ -1268,6 +1287,73 @@ mod tests {
         let err = refusal(uninstall(tmp.path()).unwrap_err());
         assert!(matches!(err, PluginRefusal::NoManifest { .. }));
         assert!(dir.join("main.lua").is_file());
+    }
+
+    #[test]
+    fn uninstalling_removes_nothing_outside_the_plugin_whatever_the_manifest_names() {
+        let tmp = mount();
+        install_here(tmp.path());
+        let dir = dir_of(tmp.path());
+        let beside = dir.parent().unwrap().join("beside.lua");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let whole = elsewhere.path().join("letters.md");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let within = dir.join("sub/kept.lua");
+        for path in [&beside, &whole, &within] {
+            std::fs::write(path, "the reader's own").unwrap();
+        }
+        let names = [
+            "../beside.lua",
+            "./../beside.lua",
+            "sub/kept.lua",
+            whole.to_str().unwrap(),
+            "..",
+            "",
+        ];
+        let named = |key: &str| {
+            let rows: String = names
+                .iter()
+                .map(|n| format!("[{}] = \"00\",", lua_quote(n)))
+                .collect();
+            format!("{key} = {{{rows}}},")
+        };
+        let manifest = format!("return {{ {} {} }}", named("files"), named("writing"));
+        std::fs::write(dir.join(MANIFEST_FILE), manifest).unwrap();
+        let read = read_manifest(&dir).unwrap().unwrap();
+        assert!(read.files.is_empty() && read.writing.is_empty(), "{read:?}");
+
+        // The folder is not ours, so it is refused; without it the plugin goes and they stay.
+        assert!(uninstall(tmp.path()).is_err());
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        uninstall(tmp.path()).unwrap();
+        assert!(!dir.exists());
+        assert!(beside.exists() && whole.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_never_writes_through_a_link_left_where_a_file_is_being_put() {
+        let tmp = mount();
+        let dir = dir_of(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let theirs = elsewhere.path().join("letters.md");
+        std::fs::write(&theirs, "the reader's own").unwrap();
+        for name in ["main.lua", "_meta.lua", MANIFEST_FILE, PAIRING_FILE] {
+            let link = dir.join(format!("{name}{UNFINISHED}"));
+            std::os::unix::fs::symlink(&theirs, link).unwrap();
+        }
+        install_here(tmp.path());
+        assert_eq!(
+            std::fs::read_to_string(&theirs).unwrap(),
+            "the reader's own"
+        );
+        for name in ["main.lua", "_meta.lua", MANIFEST_FILE, PAIRING_FILE] {
+            let kind = std::fs::symlink_metadata(dir.join(name))
+                .unwrap()
+                .file_type();
+            assert!(kind.is_file(), "{name}");
+        }
     }
 
     #[test]
