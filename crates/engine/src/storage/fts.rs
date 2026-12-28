@@ -82,6 +82,13 @@ impl SearchHit {
 /// Shared by both queries so their snippets are shaped identically.
 const SNIPPET_TOKENS: i64 = 12;
 
+/// The words of `raw`. A NUL parts them as a space does: fts5 reads its expression only up to one,
+/// which would leave a quote open.
+fn words(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|c: char| c.is_whitespace() || c == '\0')
+        .filter(|w| !w.is_empty())
+}
+
 /// Every token becomes a quoted phrase, because fts5 reads `-`, `*`, `:`, `'` and `NEAR` as syntax.
 /// Only a trailing `*` (prefix search) survives; tokens are ANDed.
 pub(crate) fn fts_query(raw: &str) -> Option<String> {
@@ -92,7 +99,7 @@ pub(crate) fn fts_query(raw: &str) -> Option<String> {
 /// The whole of `raw` as one quoted phrase: its words, adjacent and in order. `None` when it holds
 /// nothing but whitespace.
 pub(crate) fn fts_phrase(raw: &str) -> Option<String> {
-    let words: Vec<&str> = raw.split_whitespace().collect();
+    let words: Vec<&str> = words(raw).collect();
     (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ").replace('"', "\"\"")))
 }
 
@@ -103,7 +110,7 @@ fn fts_any(raw: &str) -> Option<String> {
 
 fn fts_phrases(raw: &str) -> Vec<String> {
     let mut phrases: Vec<String> = Vec::new();
-    for token in raw.split_whitespace() {
+    for token in words(raw) {
         let (body, prefix) = match token.strip_suffix('*') {
             Some(stem) => (stem, true),
             None => (token, false),

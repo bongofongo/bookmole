@@ -43,6 +43,14 @@ pub enum QueryErrorKind {
     },
     /// A range whose end comes before its start.
     InvertedRange { field: String },
+    /// More than [`super::MAX_DEPTH`] parentheses, `-` and sub-queries inside one another.
+    TooDeep,
+    /// More than [`super::MAX_TERMS`] words, phrases and fields, or fewer that together read more
+    /// tables than SQLite takes in one statement.
+    TooManyTerms,
+    /// A word, phrase or value of more than [`super::MAX_VALUE`] bytes, or more than
+    /// [`super::MAX_TEXT`] of them together.
+    ValueTooLong,
     /// Part of the language that this build reads but cannot answer yet.
     NotYetAvailable { what: String },
     /// The sort does not apply to this scope.
@@ -116,6 +124,24 @@ impl fmt::Display for QueryErrorKind {
             K::InvertedRange { field } => {
                 write!(f, "the range given for `{field}` ends before it starts")
             }
+            K::TooDeep => write!(
+                f,
+                "a query nests `(` and `-` at most {} deep",
+                super::MAX_DEPTH
+            ),
+            K::TooManyTerms => {
+                write!(
+                    f,
+                    "a query holds at most {} terms, and fewer that follow links or references",
+                    super::MAX_TERMS
+                )
+            }
+            K::ValueTooLong => write!(
+                f,
+                "a word or value holds at most {} bytes, and all of them at most {}",
+                super::MAX_VALUE,
+                super::MAX_TEXT
+            ),
             K::NotYetAvailable { what } => write!(f, "{what} is not available yet"),
             K::BadSort { sort, scope } => write!(f, "{scope} cannot be sorted by {sort}"),
             K::BadCursor => write!(

@@ -17,12 +17,44 @@ use super::fields::{self, FieldDef, Shape, Unresolved};
 use super::lexer::{Tok, Token, lex};
 use crate::identifiers::{normalise_arxiv, normalise_doi};
 
+/// How deep a query may nest: every `(`, `-` and sub-query is one level. The parser, the printer
+/// and the compiler all recurse once a level, and so does SQLite, which refuses an expression more
+/// than 1,000 deep and counts one inside sub-queries as the sum of the depths of all around it:
+/// `part-of:(` alone reaches that at 14 levels, and with every term of [`MAX_TERMS`] at 8.
+pub const MAX_DEPTH: usize = 6;
+
+/// How long a word, phrase or value may be, in bytes. SQLite refuses a `LIKE` pattern of more than
+/// 50,000, and escaping can double one.
+pub const MAX_VALUE: usize = 4_096;
+
+/// How long the words, phrases and values of a query may be together, in bytes. fts5 takes some
+/// 800 bytes of memory for each.
+pub const MAX_TEXT: usize = 4 * MAX_VALUE;
+
+/// How many terms a query may hold: every word, phrase and field, sub-queries' included.
+pub const MAX_TERMS: usize = 256;
+
 pub fn parse(scope: Scope, text: &str) -> Result<Query, QueryError> {
     let tokens = lex(text)?;
+    let mut bytes = 0;
+    let mut over = None;
+    for t in &tokens {
+        if let Tok::Word(s) | Tok::Phrase(s) | Tok::Value(s) = &t.tok {
+            bytes += s.len();
+            if s.len() > MAX_VALUE {
+                return err(QueryErrorKind::ValueTooLong, t.span);
+            }
+            if bytes > MAX_TEXT {
+                over.get_or_insert(t.span);
+            }
+        }
+    }
     let mut p = Parser {
         tokens,
         at: 0,
         end: text.len(),
+        depth: 0,
+        terms: 0,
     };
     if p.tokens.is_empty() {
         return Ok(Query::default());
@@ -32,6 +64,9 @@ pub fn parse(scope: Scope, text: &str) -> Result<Query, QueryError> {
         // `or` stops only at `)` or the end.
         return Err(QueryError::at(QueryErrorKind::UnexpectedClose, t.span));
     }
+    if let Some(span) = over {
+        return err(QueryErrorKind::ValueTooLong, span);
+    }
     Ok(Query { root: Some(root) })
 }
 
@@ -39,18 +74,103 @@ pub fn parse(scope: Scope, text: &str) -> Result<Query, QueryError> {
 /// scope, every value of its field's shape, every word one word, no empty `and` or `or`. What it
 /// returns prints as text that reads back as itself.
 pub(crate) fn tree(scope: Scope, q: &Query) -> Result<Query, QueryError> {
+    let q = tree_at(scope, q, &mut Walk::default())?;
+    if q.root
+        .as_ref()
+        .is_some_and(|n| written_depth(n) > MAX_DEPTH)
+    {
+        return Err(QueryError::request(QueryErrorKind::TooDeep));
+    }
+    Ok(q)
+}
+
+/// The most nodes on one path of a query [`parse`] accepts: a sub-query is up to three (its
+/// term, an `or`, an `and` in that), and the top an `or`, an `and` and the last term.
+const MAX_PATH: usize = 3 * MAX_DEPTH + 3;
+
+/// Where [`tree`] is in a built query.
+#[derive(Default)]
+struct Walk {
+    /// Nodes above this one, bounding the walk's own recursion.
+    path: usize,
+    terms: usize,
+    bytes: usize,
+}
+
+impl Walk {
+    fn read(&mut self, value: &str) -> Result<(), QueryError> {
+        self.bytes += value.len();
+        if value.len() > MAX_VALUE || self.bytes > MAX_TEXT {
+            return Err(QueryError::request(QueryErrorKind::ValueTooLong));
+        }
+        Ok(())
+    }
+}
+
+/// How deep the text of `n` nests: a level for each `-` and each `(` the printer writes.
+fn written_depth(n: &Node) -> usize {
+    let grouped = |inner: &Node, parens: bool| written_depth(inner) + usize::from(parens);
+    match &n.kind {
+        NodeKind::And(items) => items
+            .iter()
+            .map(|i| grouped(i, matches!(i.kind, NodeKind::And(_) | NodeKind::Or(_))))
+            .max()
+            .unwrap_or(0),
+        NodeKind::Or(items) => items
+            .iter()
+            .map(|i| grouped(i, matches!(i.kind, NodeKind::Or(_))))
+            .max()
+            .unwrap_or(0),
+        NodeKind::Not(inner) => {
+            1 + grouped(
+                inner,
+                matches!(inner.kind, NodeKind::And(_) | NodeKind::Or(_)),
+            )
+        }
+        NodeKind::Term(Term {
+            value: Value::Query(q),
+            ..
+        }) => 1 + q.root.as_ref().map_or(0, written_depth),
+        NodeKind::Word(_) | NodeKind::Phrase(_) | NodeKind::Term(_) => 0,
+    }
+}
+
+fn tree_at(scope: Scope, q: &Query, walk: &mut Walk) -> Result<Query, QueryError> {
+    let Some(root) = &q.root else {
+        return Ok(Query::default());
+    };
     Ok(Query {
-        root: q.root.as_ref().map(|n| tree_node(scope, n)).transpose()?,
+        root: Some(tree_node(scope, root, walk)?),
     })
 }
 
-fn tree_node(scope: Scope, n: &Node) -> Result<Node, QueryError> {
+fn tree_node(scope: Scope, n: &Node, walk: &mut Walk) -> Result<Node, QueryError> {
+    let refuse = |kind| Err(QueryError::request(kind));
+    walk.path += 1;
+    if walk.path > MAX_PATH {
+        return refuse(QueryErrorKind::TooDeep);
+    }
+    if matches!(
+        n.kind,
+        NodeKind::Word(_) | NodeKind::Phrase(_) | NodeKind::Term(_)
+    ) {
+        walk.terms += 1;
+        if walk.terms > MAX_TERMS {
+            return refuse(QueryErrorKind::TooManyTerms);
+        }
+    }
+    let built = tree_kind(scope, n, walk);
+    walk.path -= 1;
+    built
+}
+
+fn tree_kind(scope: Scope, n: &Node, walk: &mut Walk) -> Result<Node, QueryError> {
     let refuse = |kind| Err(QueryError::request(kind));
     Ok(Node::new(match &n.kind {
         NodeKind::And(items) | NodeKind::Or(items) => {
             let mut built = items
                 .iter()
-                .map(|i| tree_node(scope, i))
+                .map(|i| tree_node(scope, i, walk))
                 .collect::<Result<Vec<_>, _>>()?;
             match built.len() {
                 0 => return refuse(QueryErrorKind::EmptyNode),
@@ -59,20 +179,24 @@ fn tree_node(scope: Scope, n: &Node) -> Result<Node, QueryError> {
                 _ => NodeKind::Or(built),
             }
         }
-        NodeKind::Not(inner) => NodeKind::Not(Box::new(tree_node(scope, inner)?)),
+        NodeKind::Not(inner) => NodeKind::Not(Box::new(tree_node(scope, inner, walk)?)),
         NodeKind::Word(w) => {
+            walk.read(w)?;
             let one = matches!(lex(w).as_deref(), Ok([Token { tok: Tok::Word(x), .. }]) if x == w);
             if !one {
                 return refuse(QueryErrorKind::NotAWord { word: w.clone() });
             }
             NodeKind::Word(w.clone())
         }
-        NodeKind::Phrase(p) => NodeKind::Phrase(p.clone()),
-        NodeKind::Term(t) => NodeKind::Term(tree_term(scope, t)?),
+        NodeKind::Phrase(p) => {
+            walk.read(p)?;
+            NodeKind::Phrase(p.clone())
+        }
+        NodeKind::Term(t) => NodeKind::Term(tree_term(scope, t, walk)?),
     }))
 }
 
-fn tree_term(scope: Scope, t: &Term) -> Result<Term, QueryError> {
+fn tree_term(scope: Scope, t: &Term, walk: &mut Walk) -> Result<Term, QueryError> {
     let none = Span::default();
     let def = match fields::resolve(scope, &t.field) {
         Ok(def) => def,
@@ -94,10 +218,11 @@ fn tree_term(scope: Scope, t: &Term) -> Result<Term, QueryError> {
             let (Shape::Sub(inner) | Shape::SubOrText(inner)) = def.shape else {
                 return Err(QueryError::request(bad(def, "(…)")));
             };
-            Value::Query(Box::new(tree(inner, q)?))
+            Value::Query(Box::new(tree_at(inner, q, walk)?))
         }
         v => {
             let raw = super::print::value_text(v).unwrap_or_default();
+            walk.read(&raw)?;
             text_value(def, &raw, none).map_err(|e| QueryError::request(e.kind))?
         }
     };
@@ -113,6 +238,9 @@ struct Parser {
     tokens: Vec<Token>,
     at: usize,
     end: usize,
+    /// The `(`, `-` and sub-queries open here.
+    depth: usize,
+    terms: usize,
 }
 
 fn err<T>(kind: QueryErrorKind, span: Span) -> Result<T, QueryError> {
@@ -128,6 +256,24 @@ impl Parser {
         let t = self.tokens.get(self.at).cloned();
         self.at += 1;
         t
+    }
+
+    /// One level further in, by what `span` holds. An error ends the parse, so only a caller that
+    /// goes on comes back out.
+    fn deeper(&mut self, span: Span) -> Result<(), QueryError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return err(QueryErrorKind::TooDeep, span);
+        }
+        Ok(())
+    }
+
+    fn count_term(&mut self, span: Span) -> Result<(), QueryError> {
+        self.terms += 1;
+        if self.terms > MAX_TERMS {
+            return err(QueryErrorKind::TooManyTerms, span);
+        }
+        Ok(())
     }
 
     fn end_span(&self) -> Span {
@@ -179,7 +325,9 @@ impl Parser {
             if !self.peek().is_some_and(Self::starts_unary) {
                 return err(QueryErrorKind::DanglingNot, t.span);
             }
+            self.deeper(t.span)?;
             let inner = self.unary(scope)?;
+            self.depth -= 1;
             let span = t.span.to(inner.span);
             return Ok(Node {
                 kind: NodeKind::Not(Box::new(inner)),
@@ -191,14 +339,19 @@ impl Parser {
 
     fn atom(&mut self, scope: Scope) -> Result<Node, QueryError> {
         let t = self.next().expect("checked by the caller");
+        if t.tok != Tok::LParen {
+            self.count_term(t.span)?;
+        }
         match t.tok {
             Tok::LParen => {
                 if self.peek().is_some_and(|n| n.tok == Tok::RParen) {
                     let close = self.next().expect("peeked");
                     return err(QueryErrorKind::EmptyGroup, t.span.to(close.span));
                 }
+                self.deeper(t.span)?;
                 let inner = self.or(scope)?;
                 self.close(t.span)?;
+                self.depth -= 1;
                 Ok(inner)
             }
             Tok::Word(w) => Ok(Node {
@@ -256,6 +409,7 @@ impl Parser {
                 let (Shape::Sub(inner) | Shape::SubOrText(inner)) = def.shape else {
                     return err(bad(def, "(…)"), t.span);
                 };
+                self.deeper(field_span.to(t.span))?;
                 let query = if self.peek().is_some_and(|n| n.tok == Tok::RParen) {
                     Query::default()
                 } else {
@@ -264,6 +418,7 @@ impl Parser {
                     }
                 };
                 let close = self.close(t.span)?;
+                self.depth -= 1;
                 (Value::Query(Box::new(query)), t.span.to(close))
             }
             Tok::Value(raw) | Tok::Phrase(raw) => (text_value(def, &raw, t.span)?, t.span),
@@ -332,6 +487,10 @@ fn bad(def: &FieldDef, value: &str) -> QueryErrorKind {
 
 fn text_value(def: &FieldDef, raw: &str, span: Span) -> Result<Value, QueryError> {
     let refuse = || err(bad(def, raw), span);
+    // SQLite reads a `LIKE` pattern only up to one.
+    if raw.contains('\0') {
+        return refuse();
+    }
     let word = || {
         let w = raw.trim().to_lowercase();
         (!w.is_empty() && !w.contains(char::is_whitespace)).then_some(w)
@@ -510,6 +669,175 @@ mod tests {
         };
         assert_eq!(t.field, "item");
         assert_eq!(t.value, Value::Query(Box::default()));
+    }
+
+    /// Text that nests far past any stack is refused where it passes the limit, whatever nests.
+    #[test]
+    fn text_nested_too_deep_is_refused_where_it_is() {
+        let many = 200_000;
+        for (scope, open, at) in [
+            (Scope::Items, "(", Span::new(6, 7)),
+            (Scope::Items, "-", Span::new(6, 7)),
+            (Scope::Items, "-(", Span::new(6, 7)),
+            (Scope::Items, "a (b OR ", Span::new(50, 51)),
+            (Scope::Notes, "links-to:(", Span::new(60, 70)),
+            (Scope::Passages, "item:(passage:(", Span::new(45, 51)),
+        ] {
+            let e = parse(scope, &open.repeat(many)).unwrap_err();
+            assert_eq!(e.kind, QueryErrorKind::TooDeep, "{open}");
+            assert_eq!(e.span, Some(at), "{open}");
+        }
+    }
+
+    #[test]
+    fn as_many_levels_and_terms_as_the_limits_say_are_read() {
+        let nested =
+            |open: &str, close: &str, n: usize| format!("{}a{}", open.repeat(n), close.repeat(n));
+        for (scope, open, close) in [
+            (Scope::Items, "(", ")"),
+            (Scope::Items, "-", ""),
+            (Scope::Notes, "links-to:(", ")"),
+            (Scope::Items, "(b OR c ", ")"),
+            (Scope::Notes, "links-to:(b OR c ", ")"),
+        ] {
+            let deepest = parse(scope, &nested(open, close, MAX_DEPTH)).unwrap();
+            // What the text can say a tree can, and no more.
+            assert_eq!(tree(scope, &deepest), Ok(deepest.without_spans()), "{open}");
+            assert_eq!(
+                parse(scope, &nested(open, close, MAX_DEPTH + 1))
+                    .unwrap_err()
+                    .kind,
+                QueryErrorKind::TooDeep,
+                "{open}"
+            );
+            if open != "(" {
+                let deeper = Query {
+                    root: Some(match scope {
+                        Scope::Notes => {
+                            let mut one = parse(scope, "links-to:(b)").unwrap().root.unwrap();
+                            if let NodeKind::Term(t) = &mut one.kind {
+                                t.value = Value::Query(Box::new(deepest));
+                            }
+                            one
+                        }
+                        _ => Node::new(NodeKind::Not(Box::new(deepest.root.unwrap()))),
+                    }),
+                };
+                assert_eq!(
+                    tree(scope, &deeper),
+                    Err(QueryError::request(QueryErrorKind::TooDeep)),
+                    "{open}"
+                );
+            }
+        }
+        // Levels side by side are not levels inside one another.
+        let beside = nested("(", ")", MAX_DEPTH);
+        assert!(parse(Scope::Items, &format!("{beside} {beside} -(a)")).is_ok());
+
+        for joiner in [" ", " OR "] {
+            let words = |n: usize| vec!["title:a"; n].join(joiner);
+            let most = parse(Scope::Items, &words(MAX_TERMS)).unwrap();
+            assert_eq!(tree(Scope::Items, &most), Ok(most.without_spans()));
+            let text = words(MAX_TERMS + 1);
+            let e = parse(Scope::Items, &text).unwrap_err();
+            assert_eq!(e.kind, QueryErrorKind::TooManyTerms);
+            let last = text.len() - "title:a".len();
+            assert_eq!(e.span, Some(Span::new(last, last + "title:".len())));
+            let Some(Node {
+                kind: NodeKind::And(mut items) | NodeKind::Or(mut items),
+                ..
+            }) = most.root
+            else {
+                panic!("one list of terms")
+            };
+            items.push(Node::new(NodeKind::Word("a".into())));
+            let more = Query {
+                root: Some(Node::new(NodeKind::And(items))),
+            };
+            assert_eq!(
+                tree(Scope::Items, &more),
+                Err(QueryError::request(QueryErrorKind::TooManyTerms))
+            );
+        }
+        // A sub-query's terms count too.
+        let inside = ["a"; MAX_TERMS].join(" ");
+        assert_eq!(
+            kind_of(Scope::Notes, &format!("links-to:({inside})")),
+            QueryErrorKind::TooManyTerms
+        );
+    }
+
+    /// A tree nested by nodes that print as nothing is refused before it is walked.
+    #[test]
+    fn a_tree_nested_too_deep_is_refused_whatever_nests_it() {
+        for wrap in [
+            (|n| NodeKind::Not(Box::new(n))) as fn(Node) -> NodeKind,
+            |n| NodeKind::And(vec![n]),
+            |n| NodeKind::Or(vec![n]),
+        ] {
+            let mut n = Node::new(NodeKind::Word("a".into()));
+            for _ in 0..2_000 {
+                n = Node::new(wrap(n));
+            }
+            assert_eq!(
+                tree(Scope::Items, &Query { root: Some(n) }),
+                Err(QueryError::request(QueryErrorKind::TooDeep))
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_too_long_is_refused_in_text_and_in_a_tree() {
+        let long = "a".repeat(MAX_VALUE + 1);
+        for (text, at) in [
+            (long.clone(), 0),
+            (format!("b \"{long}\""), 2),
+            (format!("title:{long}"), 6),
+        ] {
+            let e = parse(Scope::Items, &text).unwrap_err();
+            assert_eq!(e.kind, QueryErrorKind::ValueTooLong);
+            assert_eq!(e.span, Some(Span::new(at, text.len())));
+        }
+        let term = |value: &str| {
+            let mut root = parse(Scope::Items, "title:a").unwrap().root.unwrap();
+            if let NodeKind::Term(t) = &mut root.kind {
+                t.value = Value::Text(value.into());
+            }
+            root.kind
+        };
+        for (kind, ok) in [
+            (NodeKind::Word(long.clone()), false),
+            (NodeKind::Phrase(long.clone()), false),
+            (term(&long), false),
+            (NodeKind::Word(long[1..].into()), true),
+            (term(&long[1..]), true),
+        ] {
+            let q = Query {
+                root: Some(Node::new(kind)),
+            };
+            assert_eq!(tree(Scope::Items, &q).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn values_too_long_together_are_refused_in_text_and_in_a_tree() {
+        let one = "a".repeat(MAX_VALUE);
+        let most = [one.as_str(); MAX_TEXT / MAX_VALUE].join(" ");
+        let over = format!("{most} title:b");
+        let q = parse(Scope::Items, &most).unwrap();
+        assert!(tree(Scope::Items, &q).is_ok());
+        let e = parse(Scope::Items, &over).unwrap_err();
+        assert_eq!(e.kind, QueryErrorKind::ValueTooLong);
+        assert_eq!(e.span, Some(Span::new(over.len() - 1, over.len())));
+        let NodeKind::And(mut items) = q.root.unwrap().kind else {
+            panic!("a list of words");
+        };
+        items.push(parse(Scope::Items, "title:b").unwrap().root.unwrap());
+        let q = Query {
+            root: Some(Node::new(NodeKind::And(items))),
+        };
+        let e = tree(Scope::Items, &q).unwrap_err();
+        assert_eq!(e.kind, QueryErrorKind::ValueTooLong);
     }
 
     #[test]

@@ -22,7 +22,9 @@ pub const MAX_LIMIT: i64 = 500;
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryInput {
     Text(String),
-    /// A query built rather than typed, checked as strictly as text. Its errors carry no span.
+    /// A query built rather than typed, checked as strictly as text and held to the same limits
+    /// ([`super::MAX_DEPTH`], [`super::MAX_TERMS`], [`super::MAX_VALUE`],
+    /// [`super::MAX_TEXT`]). Its errors carry no span.
     Ast(Query),
 }
 

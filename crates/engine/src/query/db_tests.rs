@@ -1557,6 +1557,193 @@ async fn a_built_value_stays_one_value_whatever_it_holds() {
     }
 }
 
+/// Every way to nest, as deep as it goes, with each kind of term as often as it may stand, side by
+/// side and shared out over the levels; and whether so few of them must run.
+fn queries_at_the_limits() -> Vec<(Scope, String, bool)> {
+    use super::{MAX_DEPTH, MAX_TERMS};
+    let items = [
+        "mill",
+        "author:eliot",
+        "state:reading",
+        "citekey:eliot1871",
+        "ref:11111111111111111111111111",
+        "part-of:11111111111111111111111111",
+        "links-from:\"On egoism\"",
+    ];
+    let passages = [
+        "good",
+        "marked:2024-03-04",
+        "item:11111111111111111111111111",
+        "links-from:\"Loose ends\"",
+    ];
+    let notes = [
+        "dorothea",
+        "links-to:\"Casaubon#Key\"",
+        "links-to:22222222222222222222222222",
+        "links-to:(title:casaubon)",
+        "links-from:\"Loose ends\"",
+        "has:backlinks",
+    ];
+    // "both": a list of all in a list of any, two lists deep with no parenthesis.
+    let joined = |term: &str, n: usize, joiner: &str| match joiner {
+        "both" => format!(
+            "{} {}",
+            vec![term; n.div_ceil(2)].join(" OR "),
+            vec![term; n / 2].join(" ")
+        ),
+        _ => vec![term; n].join(joiner),
+    };
+    let mut texts = Vec::new();
+    for (scope, terms, opens) in [
+        (
+            Scope::Items,
+            &items[..],
+            &[
+                "(",
+                "-",
+                "-(",
+                "part-of:(",
+                "has-part:(",
+                "-part-of:(",
+                "passage:(item:(",
+                "note:(item:(",
+                "links-from:(item:(",
+            ][..],
+        ),
+        (
+            Scope::Passages,
+            &passages[..],
+            &[
+                "(",
+                "-(",
+                "item:(passage:(",
+                "cited-by:(cites:(",
+                "links-from:(cites:(",
+            ][..],
+        ),
+        (
+            Scope::Notes,
+            &notes[..],
+            &[
+                "(-",
+                "links-to:(",
+                "links-from:(",
+                "-links-to:(",
+                "cites:(cited-by:(",
+            ][..],
+        ),
+    ] {
+        for term in terms {
+            // `links-to:(..)` is two terms.
+            let most = MAX_TERMS / if term.contains('(') { 2 } else { 1 };
+            for joiner in [" ", " OR ", "both"] {
+                for n in [most, most / 4, 8] {
+                    texts.push((scope, joined(term, n, joiner), n == 8));
+                }
+                for open in opens {
+                    let levels = open.matches('(').count()
+                        + usize::from(open.starts_with('-') || open.ends_with('-'));
+                    let n = (MAX_DEPTH - usize::from(term.contains('('))) / levels;
+                    let close = ")".repeat(open.matches('(').count() * n);
+                    for each in [1, (most - MAX_DEPTH) / (n + 1)] {
+                        if open.ends_with('-') && each > 1 {
+                            continue;
+                        }
+                        let some = joined(term, each, joiner);
+                        let around = if open.ends_with('-') {
+                            open.repeat(n)
+                        } else {
+                            format!(
+                                "{some}{}{open}",
+                                if joiner == "both" { " " } else { joiner }
+                            )
+                            .repeat(n)
+                        };
+                        texts.push((scope, format!("{around}{some}{close}"), false));
+                    }
+                }
+            }
+        }
+    }
+    texts
+}
+
+/// Whatever the limits accept, SQLite runs.
+#[tokio::test]
+async fn a_query_within_the_limits_runs() {
+    let lib = library().await;
+    let texts = queries_at_the_limits();
+    let mut ran = 0;
+    for (scope, text, must_run) in &texts {
+        let mut r = request(*scope, text);
+        r.utc_offset_minutes = 60;
+        r.limit = 5;
+        let started = std::time::Instant::now();
+        let shown: String = text.chars().take(90).collect();
+        let checked = super::check(*scope, text).map_err(|e| e.kind);
+        match lib.e.query(&r).await {
+            Ok(_) => ran += 1,
+            Err(error) => {
+                assert_eq!(
+                    checked.as_ref().err(),
+                    Some(&QueryErrorKind::TooManyTerms),
+                    "{scope}: {shown}: {error}"
+                );
+                assert!(!must_run, "{scope}: {shown}: {error}");
+            }
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{scope}: {shown}: {took:?}");
+    }
+    println!("{ran} of {} ran", texts.len());
+    assert!(ran * 2 > texts.len(), "{ran} of {} ran", texts.len());
+}
+
+/// No value fails in SQLite, however long and whatever is in it: it is refused as a query or runs.
+#[tokio::test]
+async fn any_value_of_any_field_runs_or_is_refused_as_a_query() {
+    let lib = library().await;
+    let mut values = vec!["mill\0s".to_string(), "\0".into(), "a\0".into()];
+    for c in ["a", "%", "a ", "\u{1f4d6}", "\\\""] {
+        for bytes in [2_000, 4_096, 5_000, 60_000] {
+            values.push(c.repeat(bytes / c.len()));
+        }
+    }
+    for scope in Scope::ALL {
+        let fields: Vec<String> = field_names(scope).iter().map(|f| format!("{f}:")).collect();
+        for field in fields.iter().map(String::as_str).chain([""]) {
+            for value in &values {
+                let text = format!("{field}\"{value}\"");
+                let shown: String = text.chars().take(40).collect();
+                let checked = super::check(scope, &text);
+                let ran = lib.e.query(&request(scope, &text)).await;
+                assert_eq!(
+                    ran.is_ok(),
+                    checked.is_ok(),
+                    "{scope}: {shown:?} of {}: {:?}",
+                    value.len(),
+                    ran.err().map(|e| e.to_string())
+                );
+            }
+        }
+    }
+}
+
+/// SQLite reads a `LIKE` pattern only up to a NUL, which would match the end of a title.
+#[tokio::test]
+async fn a_nul_never_cuts_a_value_short() {
+    let lib = library().await;
+    for text in ["title:\"march\0s\"", "author:\"eliot\0s\""] {
+        let kind = lib.refused(Scope::Items, text).await;
+        assert!(matches!(kind, QueryErrorKind::BadValue { .. }), "{kind:?}");
+    }
+    let found = async |text: &str| match lib.e.query(&request(Scope::Items, text)).await {
+        Ok(page) => page.rows.len(),
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(found("\"mi\0\0\"").await, found("mi").await);
+}
+
 #[tokio::test]
 async fn checking_text_finds_what_running_it_would_refuse() {
     let refused = |scope, text: &str| {

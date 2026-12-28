@@ -9,8 +9,8 @@ use bookmole_api::{
     GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, LinkFormDto, ListSortDto, MomentKindDto,
     NewCopyDto, NewNoteDto, NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto,
     QueryNodeDto, QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto,
-    ReadingStateDto, RefKindDto, Request, ResolvedRefDto, Response, SearchHitDto, SearchSourceDto,
-    ShapeSourceDto, StatusFilterDto, TenureDto,
+    ReadingStateDto, RefKindDto, Reply, Request, ResolvedRefDto, Response, SearchHitDto,
+    SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
 };
 
 /// The `TempDir` is returned so the vault outlives the test body.
@@ -6775,4 +6775,74 @@ async fn a_tree_cannot_change_its_meaning_through_a_name_or_a_value() {
         panic!("expected items")
     };
     assert!(rows.is_empty(), "the value is one title, not an OR");
+}
+
+/// A tree nested past the limit is refused as a query, one nested past what JSON is read to as a
+/// line that does not parse; neither reaches the end of the stack.
+#[tokio::test]
+async fn a_tree_nested_too_deep_is_refused_whatever_its_depth() {
+    let (api, _tmp) = api().await;
+    let line = |open: &str, close: &str, n: usize| {
+        format!(
+            r#"{{"method":"query","params":{{"scope":"notes","query":{{"form":"tree","root":{}{{"node":"word","text":"a"}}{}}},
+               "limit":10,"today":"2026-12-04","utc_offset_minutes":0}}}}"#,
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    for (open, close) in [
+        (r#"{"node":"not","item":"#, "}"),
+        (r#"{"node":"and","items":["#, "]}"),
+        (r#"{"node":"sub","field":"links-to","query":"#, "}"),
+    ] {
+        let mut refused = 0;
+        for n in 1..130 {
+            let Ok(request) = serde_json::from_str::<Request>(&line(open, close, n)) else {
+                assert!(refused > 0 || open.contains("and"), "{open} {n}");
+                break;
+            };
+            match api.dispatch(request).await {
+                Ok(_) => assert!(
+                    refused == 0 && (n <= 6 || open.contains("and")),
+                    "{open} {n}"
+                ),
+                Err(err) => {
+                    let Some(ApiErrorDetail::Query { error }) = err.detail else {
+                        panic!("{open} {n}: {err:?}")
+                    };
+                    assert_eq!(error.kind, QueryErrorKindDto::TooDeep, "{open} {n}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(serde_json::from_str::<Request>(&line(open, close, 100_000)).is_err());
+    }
+}
+
+/// The tree of the deepest query text may hold, in the shape that takes the most JSON, is read
+/// back by a client from the reply it comes in.
+#[tokio::test]
+async fn the_deepest_query_s_tree_is_read_back_from_its_reply() {
+    let (api, _tmp) = api().await;
+    let deepest = format!("{}b{}", "b OR a links-to:(".repeat(6), ")".repeat(6));
+    let parse = |text: String| Request::ParseQuery {
+        scope: QueryScopeDto::Notes,
+        text,
+    };
+    let answer = ok(api.dispatch(parse(deepest.clone())).await);
+    assert!(matches!(
+        answer,
+        Response::ParsedQuery(ParsedQueryDto::Parsed { .. })
+    ));
+    let line = Reply::ok(1, answer.clone()).to_line();
+    let back: Reply = serde_json::from_str(line.trim_end()).expect("within what JSON is read to");
+    assert_eq!(back, Reply::ok(1, answer));
+
+    let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+        ok(api.dispatch(parse(format!("links-to:({deepest})"))).await)
+    else {
+        panic!("one level more was read")
+    };
+    assert_eq!(error.kind, QueryErrorKindDto::TooDeep);
+    assert!(error.start.is_some());
 }

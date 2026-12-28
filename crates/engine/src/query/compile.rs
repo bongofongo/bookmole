@@ -41,6 +41,25 @@ pub(crate) fn marked_sql(a: &str) -> String {
     )
 }
 
+/// The most tables the SQL of a query may read, counted each time it names one. SQLite refuses a
+/// common table expression in a statement that has 1,000 open; `links-to:` with a
+/// bare reference, which may name a row of any kind, reads some 90.
+const MAX_TABLES: usize = 900;
+
+/// `parts` joined as a tree of halves: side by side, they make an expression as deep as they are
+/// many, and SQLite refuses one more than 1,000 deep, sub-queries' depths added up.
+fn balanced(parts: &[String], joiner: &str) -> String {
+    if parts.len() <= 2 {
+        return parts.join(joiner);
+    }
+    let (left, right) = parts.split_at(parts.len() / 2);
+    format!(
+        "({}){joiner}({})",
+        balanced(left, joiner),
+        balanced(right, joiner)
+    )
+}
+
 /// Whether [`marked_sql`] is a time on the reader's own clock, read as if in UTC, rather than an
 /// instant: a stamp a device wrote with no zone. A stamp with one is an instant, as is the time a
 /// passage was stored.
@@ -271,6 +290,12 @@ impl Compiler {
             positive_text(scope, root, &mut atoms);
         }
         let relevance = (!atoms.is_empty()).then(|| atoms.join(" OR "));
+        // No value is in the text, so each of these words opens a table.
+        let tables = ["FROM ", "JOIN "].map(|w| predicate.matches(w).count());
+        if tables.iter().sum::<usize>() > MAX_TABLES {
+            let span = q.root.as_ref().map(|r| r.span).unwrap_or_default();
+            return Err(QueryError::at(QueryErrorKind::TooManyTerms, span));
+        }
         Ok(Compiled {
             predicate,
             relevance,
@@ -337,7 +362,7 @@ impl Compiler {
                 for item in items {
                     parts.push(format!("({})", self.node(scope, a, item)?));
                 }
-                parts.join(joiner)
+                balanced(&parts, joiner)
             }
             NodeKind::Not(inner) => format!("({}) IS NOT 1", self.node(scope, a, inner)?),
             NodeKind::Word(w) => self.text(scope, a, w, false),
@@ -352,7 +377,12 @@ impl Compiler {
         }
         match scope {
             Scope::Items => {
-                let needle = if phrase { s } else { s.trim_end_matches('*') };
+                let spaced = s.replace('\0', " ");
+                let needle = if phrase {
+                    spaced.trim()
+                } else {
+                    spaced.trim_end_matches('*')
+                };
                 match trigram_expr(needle) {
                     Some(expr) => {
                         let p = self.bind(Bind::Text(expr));
@@ -976,8 +1006,9 @@ fn text_expr(s: &str, phrase: bool) -> Option<String> {
 
 /// The trigram expression for a needle long enough for the index.
 fn trigram_expr(needle: &str) -> Option<String> {
+    let needle = needle.replace('\0', " ");
     (needle.trim().chars().count() >= TRIGRAM)
-        .then(|| fts_phrase(needle.trim()))
+        .then(|| fts_phrase(&needle))
         .flatten()
 }
 

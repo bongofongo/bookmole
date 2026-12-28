@@ -34,7 +34,7 @@ pub use error::{QueryError, QueryErrorKind};
 pub use fields::field_names;
 pub use order::QuerySort;
 pub(crate) use order::{KeyTy, KeyValue};
-pub use parser::parse;
+pub use parser::{MAX_DEPTH, MAX_TERMS, MAX_TEXT, MAX_VALUE, parse};
 pub use print::{print, value_text};
 pub use run::{
     MAX_LIMIT, ParsedQuery, PassageRow, QueryInput, QueryPage, QueryRequest, QueryRows, check,

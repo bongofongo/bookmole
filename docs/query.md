@@ -52,6 +52,11 @@ Free text works differently in each scope:
 
 Free text with no letters or digits in it (`"..."`) finds everything.
 
+A query holds at most 256 terms (words, phrases and fields, those of its sub-queries included), or
+fewer when many of them follow links or references. It nests at most 6 deep: each `(`, each `-` and
+each sub-query is a level inside the one around it. One word or value holds at most 4,096 bytes,
+and all of them together at most 16,384.
+
 ### Canonical text
 
 Every query has one canonical form: canonical field names, single spaces, the fewest parentheses

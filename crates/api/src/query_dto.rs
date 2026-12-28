@@ -386,6 +386,13 @@ pub enum QueryErrorKindDto {
     InvertedRange {
         field: String,
     },
+    /// It nests parentheses, `-` and sub-queries deeper than the engine reads.
+    TooDeep,
+    /// It holds more words, phrases and fields than the engine reads, or too many that follow links
+    /// or references.
+    TooManyTerms,
+    /// A word, phrase or value longer than the engine reads, or too many long ones together.
+    ValueTooLong,
     /// Read, but not answered by this build yet: `ref:`, `item:<ref>`, a link's `#` fragment.
     NotYetAvailable,
     /// A built query's `and` or `or` with no items.
@@ -437,6 +444,9 @@ impl From<QueryError> for QueryErrorDto {
             },
             K::BadValue { field, value, .. } => QueryErrorKindDto::BadValue { field, value },
             K::InvertedRange { field } => QueryErrorKindDto::InvertedRange { field },
+            K::TooDeep => QueryErrorKindDto::TooDeep,
+            K::TooManyTerms => QueryErrorKindDto::TooManyTerms,
+            K::ValueTooLong => QueryErrorKindDto::ValueTooLong,
             K::NotYetAvailable { .. } => QueryErrorKindDto::NotYetAvailable,
             K::EmptyNode => QueryErrorKindDto::EmptyNode,
             K::NotAWord { word } => QueryErrorKindDto::NotAWord { word },
