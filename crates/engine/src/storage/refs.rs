@@ -186,20 +186,30 @@ async fn made_in(conn: &mut SqliteConnection, kind: RefKind, id: i64) -> Result<
 /// every device holding the same folds and rows names the same row.
 pub(crate) fn naming_sql(kind: RefKind, param: &str) -> String {
     format!(
-        "(WITH RECURSIVE chain(ref, n) AS ({chain})
-          SELECT r.{owner} FROM chain c JOIN {table} r ON r.ref = c.ref
+        "(WITH RECURSIVE chain(ref, n) AS
+           (SELECT {param}, 0
+            UNION SELECT f.into_ref, c.n + 1 FROM folded_refs f JOIN chain c ON f.ref = c.ref
+             WHERE c.n < {MAX_FOLDS})
+          SELECT r.{owner} FROM chain c CROSS JOIN {table} r ON r.ref = c.ref
            ORDER BY c.n, c.ref LIMIT 1)",
-        chain = CHAIN.replace("?1", param),
         owner = kind.owner_column(),
         table = kind.table(),
     )
 }
 
-/// The references reached from the one bound at `?1` along the folds, each with how many folds
-/// away it is; past 64, a chain is a cycle.
-const CHAIN: &str = "SELECT ?1, 0
-     UNION SELECT f.into_ref, c.n + 1 FROM folded_refs f JOIN chain c ON f.ref = c.ref
-      WHERE c.n < 64";
+/// The folds followed from one reference, either way; past this many, a chain is a cycle.
+pub(crate) const MAX_FOLDS: u32 = 64;
+
+/// [`naming_sql`] for the reference in a column, read once per row: one a row holds, as nearly
+/// all are, is answered without following any fold.
+pub(crate) fn named_sql(kind: RefKind, column: &str) -> String {
+    format!(
+        "COALESCE((SELECT r.{owner} FROM {table} r WHERE r.ref = {column}), {naming})",
+        owner = kind.owner_column(),
+        table = kind.table(),
+        naming = naming_sql(kind, column),
+    )
+}
 
 impl Storage {
     /// The reference shown for a row, or `None` when nothing has asked for one yet.

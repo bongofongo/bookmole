@@ -720,6 +720,139 @@ async fn a_link_is_found_by_what_it_names() {
     }
 }
 
+async fn fold(e: &Engine, gone: crate::refs::Ref, into: crate::refs::Ref) {
+    exec(
+        e,
+        &format!(
+            "INSERT INTO folded_refs (ref, into_ref, created_at) VALUES ('{gone}', '{into}', 0)"
+        ),
+    )
+    .await;
+}
+
+/// A link written with a name of a row folded away is a link to the row kept, two folds on, from
+/// either side; one whose folds lead round to nothing is found by its own reference alone.
+#[tokio::test]
+async fn a_link_to_a_folded_row_is_found_as_a_link_to_the_row_kept() {
+    use crate::refs::{EntityUri, Ref, RefKind};
+    let lib = library().await;
+    let s = lib.e.storage();
+    let casaubon = s.ensure_ref(RefKind::Note, lib.n[CASAUBON]).await.unwrap();
+    let r = |n: u8| Ref([n; 16]);
+    let (note_gone, passage_gone, item_gone, round) = (r(1), r(2), r(3), r(4));
+    let before = |gone: Ref| Ref([gone.0[0] + 16; 16]);
+    let mut folds = vec![(round, before(round)), (before(round), round)];
+    for (gone, into) in [
+        (note_gone, casaubon),
+        (passage_gone, Ref::parse(PASSAGE_TWO).unwrap()),
+        (item_gone, Ref::parse(ITEM_ONE).unwrap()),
+    ] {
+        folds.extend([(gone, into), (before(gone), gone)]);
+    }
+    for (gone, into) in folds {
+        fold(&lib.e, gone, into).await;
+    }
+    let uri = |k, r| EntityUri::new(k, r).to_string();
+    let by_note = note(
+        &lib.e,
+        None,
+        "Keys",
+        &format!(
+            "[a](bookmole://note/{}#Key) [b](bookmole://note/{round})",
+            before(note_gone)
+        ),
+    )
+    .await;
+    let by_rest = note(
+        &lib.e,
+        None,
+        "Quotes",
+        &format!(
+            "[a]({}) [b]({}#^p-{})",
+            uri(RefKind::Item, before(item_gone)),
+            uri(RefKind::Note, note_gone),
+            before(passage_gone),
+        ),
+    )
+    .await;
+    let keys_gone = r(5);
+    let keys = s.ensure_ref(RefKind::Note, by_note).await.unwrap();
+    fold(&lib.e, keys_gone, keys).await;
+    let (egoism, loose) = (lib.n[EGOISM], lib.n[LOOSE]);
+    for (scope, text, want) in [
+        (
+            Scope::Notes,
+            "links-to:(title:casaubon)".to_string(),
+            vec![egoism, by_note, by_rest],
+        ),
+        (
+            Scope::Notes,
+            "links-to:casaubon".into(),
+            vec![egoism, by_note, by_rest],
+        ),
+        (Scope::Notes, "links-to:casaubon#key".into(), vec![by_note]),
+        (
+            Scope::Notes,
+            format!("links-to:{casaubon}"),
+            vec![egoism, by_note, by_rest],
+        ),
+        // The name of a row folded away names the row kept, and so every link to it.
+        (
+            Scope::Notes,
+            format!("links-to:{}", uri(RefKind::Note, note_gone)),
+            vec![egoism, by_note, by_rest],
+        ),
+        (
+            Scope::Notes,
+            format!("links-to:{PASSAGE_TWO}"),
+            vec![loose, by_rest],
+        ),
+        (
+            Scope::Notes,
+            format!("links-to:{ITEM_ONE}"),
+            vec![loose, by_rest],
+        ),
+        (Scope::Notes, format!("links-to:{round}"), vec![by_note]),
+        (
+            Scope::Notes,
+            "links-from:keys".into(),
+            vec![lib.n[CASAUBON]],
+        ),
+        (
+            Scope::Notes,
+            "links-from:quotes".into(),
+            vec![lib.n[CASAUBON]],
+        ),
+        (Scope::Passages, "links-from:quotes".into(), vec![2]),
+        (Scope::Items, "links-from:quotes".into(), vec![1]),
+        (
+            Scope::Notes,
+            format!("links-from:{keys_gone}"),
+            vec![lib.n[CASAUBON]],
+        ),
+    ] {
+        let mut want = want;
+        want.sort_unstable();
+        assert_eq!(lib.found(scope, &text).await, want, "{scope}: {text}");
+    }
+
+    // `Loose ends` is linked to by a folded name only.
+    let loose_ref = s.ensure_ref(RefKind::Note, loose).await.unwrap();
+    let gone = r(6);
+    note(
+        &lib.e,
+        None,
+        "Threads",
+        &format!("[a](bookmole://note/{gone})"),
+    )
+    .await;
+    let backlinks = lib.found(Scope::Notes, "has:backlinks").await;
+    assert!(!backlinks.contains(&loose));
+    fold(&lib.e, gone, loose_ref).await;
+    let backlinks = lib.found(Scope::Notes, "has:backlinks").await;
+    assert!(backlinks.contains(&loose));
+}
+
 /// `bookmole://note/<note>#^p-<passage>` is a link to the passage, and reaches the note too.
 #[tokio::test]
 async fn a_passage_in_a_note_uri_is_found_as_the_passage_and_the_note() {

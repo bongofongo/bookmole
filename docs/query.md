@@ -203,6 +203,10 @@ any other, so `item:(mill)` finds no note about a removed *The Mill on the Floss
 | `has` | | `links`, `backlinks` or `parts` | that hold a link of any kind, are linked to from another note (by title or reference), or have more than one part |
 | `ref` | | a reference | named by this permanent reference, bare or as `bookmole://note/…` |
 
+A link written with a reference that was folded into another is a link to what the other names.
+Where a reference names nothing here, `links-to` finds the links written with it, and with those
+folded into it.
+
 Examples:
 
 ```

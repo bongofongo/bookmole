@@ -12,6 +12,7 @@ use sqlx::{Row, SqliteConnection};
 
 use super::Storage;
 use super::notes::{NOTE_COLUMNS, Titles, qualified, row_to_note};
+use super::refs::{MAX_FOLDS, named_sql, naming_sql};
 use crate::error::{EngineError, Result};
 use crate::links::{LinkForm, LinkRef, Scan, scan};
 use crate::refs::{Fragment, RefKind};
@@ -54,18 +55,22 @@ pub struct Backlink {
 }
 
 /// The columns [`decode`] reads, `l` being `note_links`; `by_ref` resolves the reference.
-const LINK_COLUMNS: &str = "l.from_note AS from_note, l.ordinal AS ordinal, l.form AS form,
+fn link_columns() -> String {
+    let by_kind: String = RefKind::ALL
+        .into_iter()
+        .map(|k| format!(" WHEN '{k}' THEN {}", named_sql(k, "l.target_ref")))
+        .collect();
+    format!(
+        "l.from_note AS from_note, l.ordinal AS ordinal, l.form AS form,
        l.target_title AS target_title, l.to_note AS to_note, l.target_kind AS target_kind,
        l.target_ref AS target_ref, l.note_ref AS note_ref, l.fragment_kind AS fragment_kind,
        l.fragment AS fragment,
        l.span_start AS span_start, l.span_end AS span_end,
-       CASE l.target_kind
-         WHEN 'passage' THEN (SELECT r.highlight_id FROM passage_refs r WHERE r.ref = l.target_ref)
-         WHEN 'item' THEN (SELECT r.book_id FROM item_refs r WHERE r.ref = l.target_ref)
-         WHEN 'note' THEN (SELECT r.note_id FROM note_refs r WHERE r.ref = l.target_ref)
-         WHEN 'list' THEN (SELECT r.list_id FROM list_refs r WHERE r.ref = l.target_ref)
-       END AS by_ref,
-       (SELECT r.note_id FROM note_refs r WHERE r.ref = l.note_ref) AS by_note_ref";
+       CASE l.target_kind{by_kind} END AS by_ref,
+       {by_note} AS by_note_ref",
+        by_note = named_sql(RefKind::Note, "l.note_ref"),
+    )
+}
 
 fn span(start: Option<i64>, end: Option<i64>) -> Option<Range<usize>> {
     let (start, end) = (usize::try_from(start?).ok()?, usize::try_from(end?).ok()?);
@@ -267,30 +272,81 @@ pub(crate) async fn reindex_due(conn: &mut SqliteConnection) -> Result<usize> {
     }
 }
 
-/// The links that reach the row of `kind` whose id is bound as `?1`, with their notes.
-pub(crate) fn backlinks_sql(kind: RefKind) -> String {
-    let by_ref = format!(
-        "SELECT l.rowid FROM note_links l
-          WHERE l.target_kind = '{kind}'
-            AND l.target_ref IN (SELECT r.ref FROM {table} r WHERE r.{owner} = ?1)",
-        kind = kind.as_str(),
+/// What the links [`reaching_sql`] finds reach.
+pub(crate) enum Reached<'a> {
+    /// The rows this `SELECT` gives, by its one column, `id`.
+    Rows(&'a str),
+    /// The row the reference bound at this parameter names; where it names none here (yet), that
+    /// reference itself.
+    Reference(&'a str),
+}
+
+/// `SELECT` of `column` of every link that reaches a row of `kind`: by a reference that names it,
+/// its own or one folded into it, and, for a note, by title too. A reference counts for the row
+/// [`naming_sql`] says it names and for no other its folds lead to. `narrowed` is ` AND ..` over
+/// the link, `l{tag}`; `tag` keeps the names of nested queries apart.
+///
+/// `reached` appears once: SQLite writes a common table out again wherever it is named, so a
+/// second mention would double the work at each level of nested queries. Hence the links are
+/// found within the recursion too, as its last `step`.
+pub(crate) fn reaching_sql(
+    kind: RefKind,
+    reached: &Reached<'_>,
+    column: &str,
+    narrowed: &str,
+    tag: &str,
+) -> String {
+    let (t, l) = (format!("reach{tag}"), format!("l{tag}"));
+    let seeds = match reached {
+        Reached::Rows(select) => format!("SELECT 0, id, NULL, 0 FROM ({select})"),
+        Reached::Reference(param) => {
+            let named = naming_sql(kind, param);
+            format!("SELECT 0, {named}, NULL, 0 UNION SELECT 1, {named}, {param}, 0")
+        }
+    };
+    let to_a_note = if kind == RefKind::Note {
+        format!(
+            "UNION SELECT 2, {l}.{column}, NULL, 0
+               FROM {t} CROSS JOIN note_links {l} ON {l}.to_note = {t}.id
+              WHERE {t}.step = 0{narrowed}
+             UNION SELECT 2, {l}.{column}, NULL, 0
+               FROM {t} CROSS JOIN note_links {l} ON {l}.note_ref = {t}.ref
+              WHERE {t}.step = 1 AND {named} IS {t}.id{narrowed}",
+            named = named_sql(RefKind::Note, &format!("{l}.note_ref")),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "WITH RECURSIVE {t}(step, id, ref, folds) AS (
+           {seeds}
+           UNION SELECT 1, {t}.id, r.ref, 0
+             FROM {t} CROSS JOIN {table} r ON r.{owner} = {t}.id
+            WHERE {t}.step = 0
+           UNION SELECT 1, {t}.id, f.ref, {t}.folds + 1
+             FROM {t} CROSS JOIN folded_refs f ON f.into_ref = {t}.ref
+            WHERE {t}.step = 1 AND {t}.folds < {MAX_FOLDS}
+           UNION SELECT 2, {l}.{column}, NULL, 0
+             FROM {t} CROSS JOIN note_links {l} ON {l}.target_ref = {t}.ref
+            WHERE {t}.step = 1 AND {l}.target_kind = '{kind}' AND {named} IS {t}.id{narrowed}
+           {to_a_note})
+         SELECT id FROM {t} WHERE step = 2",
         table = kind.table(),
         owner = kind.owner_column(),
-    );
-    let reaching = match kind {
-        RefKind::Note => format!(
-            "SELECT rowid FROM note_links WHERE to_note = ?1 UNION {by_ref}
-             UNION SELECT l.rowid FROM note_links l
-              WHERE l.note_ref IN (SELECT r.ref FROM note_refs r WHERE r.note_id = ?1)"
-        ),
-        _ => by_ref,
-    };
+        named = named_sql(kind, &format!("{l}.target_ref")),
+    )
+}
+
+/// The links that reach the row of `kind` whose id is bound as `?1`, with their notes.
+pub(crate) fn backlinks_sql(kind: RefKind) -> String {
     let columns = qualified(NOTE_COLUMNS, "n");
     format!(
-        "SELECT {columns}, {LINK_COLUMNS}
+        "SELECT {columns}, {link_columns}
            FROM note_links l JOIN notes n ON n.id = l.from_note
           WHERE l.rowid IN ({reaching})
-          ORDER BY n.created_at DESC, n.id DESC, l.ordinal"
+          ORDER BY n.created_at DESC, n.id DESC, l.ordinal",
+        link_columns = link_columns(),
+        reaching = reaching_sql(kind, &Reached::Rows("SELECT ?1 AS id"), "rowid", "", "0"),
     )
 }
 
@@ -306,7 +362,8 @@ impl Storage {
             return Err(EngineError::NotFound(format!("note id {note_id}")));
         }
         let sql = format!(
-            "SELECT {LINK_COLUMNS} FROM note_links l WHERE l.from_note = ? ORDER BY l.ordinal"
+            "SELECT {} FROM note_links l WHERE l.from_note = ? ORDER BY l.ordinal",
+            link_columns()
         );
         let rows = sqlx::query(&sql)
             .bind(note_id)
@@ -319,7 +376,8 @@ impl Storage {
 
     /// Every link that reaches the row of `kind` with id `id`, with the note it is written in:
     /// newest note first, then in body order. A note is reached by title, by any of its
-    /// references, or by `[[#Heading]]` in itself; anything else by any of its references.
+    /// references, or by `[[#Heading]]` in itself; anything else by any of its references. A
+    /// reference of a row folded into it is one of its own.
     /// `NotFound` for no such row.
     pub async fn backlinks_to(&self, kind: RefKind, id: i64) -> Result<Vec<Backlink>> {
         if !self.ref_owner_exists(kind, id).await? {
@@ -349,7 +407,7 @@ impl Storage {
 mod tests {
     use super::*;
     use crate::book::Book;
-    use crate::refs::EntityUri;
+    use crate::refs::{EntityUri, Ref};
     use crate::storage::{NewHighlight, NewNoteMeta};
 
     const PASSAGE: &str = "Who can quit young lives after being long in company with them?";
@@ -525,6 +583,125 @@ mod tests {
                 Some((RefKind::Passage, l.passage))
             ]
         );
+    }
+
+    async fn fold(s: &Storage, folds: &[(&str, &str)]) {
+        for (gone, into) in folds {
+            sqlx::query("INSERT INTO folded_refs (ref, into_ref, created_at) VALUES (?, ?, 0)")
+                .bind(gone)
+                .bind(into)
+                .execute(s.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A link written with a name of a row folded away reaches the row kept, two folds on and for
+    /// every kind, and the row kept lists it.
+    #[tokio::test]
+    async fn a_link_to_a_folded_row_reaches_the_row_kept() {
+        let l = library().await;
+        let list = l.s.create_list("Victorian novels", None).await.unwrap().id;
+        let vocation = l.note("Vocation", "").await;
+        for (kind, id, n) in [
+            (RefKind::Passage, l.passage, 1u8),
+            (RefKind::Item, l.book, 2),
+            (RefKind::Note, vocation, 3),
+            (RefKind::List, list, 4),
+        ] {
+            let own = l.s.ensure_ref(kind, id).await.unwrap();
+            let (gone, before) = (Ref([n; 16]), Ref([n + 16; 16]));
+            let body = format!("[a](bookmole://{kind}/{gone}) [b](bookmole://{kind}/{before})");
+            let from = l.note(&format!("Of a {kind}"), &body).await;
+            let resolved = async || {
+                let out = l.s.note_links_out(from).await.unwrap();
+                out.iter().map(|l| l.resolved).collect::<Vec<_>>()
+            };
+            assert_eq!(resolved().await, [None, None], "{kind}");
+            assert!(l.back(kind, id).await.is_empty(), "{kind}");
+
+            let (own, gone, before) = (own.to_string(), gone.to_string(), before.to_string());
+            fold(&l.s, &[(&gone, &own), (&before, &gone)]).await;
+            assert_eq!(resolved().await, [Some((kind, id)); 2], "{kind}");
+            assert_eq!(l.back(kind, id).await, [(from, 0), (from, 1)], "{kind}");
+        }
+    }
+
+    /// `bookmole://note/<note>#^p-<passage>` where both were folded away reaches both rows kept,
+    /// and the block in the note kept.
+    #[tokio::test]
+    async fn a_passage_in_a_folded_note_reaches_both_rows_kept() {
+        let l = library().await;
+        let (note_gone, passage_gone) = (Ref([1; 16]).to_string(), Ref([2; 16]).to_string());
+        let quoted = format!("> {PASSAGE}\n> ^p-{passage_gone}\n");
+        let quotes = l.note("Quotes", &quoted).await;
+        let note = l.s.ensure_ref(RefKind::Note, quotes).await.unwrap();
+        let passage = l.s.ensure_ref(RefKind::Passage, l.passage).await.unwrap();
+        let body = format!("[it](bookmole://note/{note_gone}#^p-{passage_gone})");
+        let from = l.note("Finale", &body).await;
+        fold(
+            &l.s,
+            &[
+                (&note_gone, &note.to_string()),
+                (&passage_gone, &passage.to_string()),
+            ],
+        )
+        .await;
+        let out = l.s.note_links_out(from).await.unwrap();
+        assert_eq!(out[0].note_id, Some(quotes));
+        assert_eq!(out[0].resolved, Some((RefKind::Passage, l.passage)));
+        assert!(out[0].block_span.is_some());
+        assert_eq!(l.back(RefKind::Note, quotes).await, [(from, 0)]);
+        assert_eq!(l.back(RefKind::Passage, l.passage).await, [(from, 0)]);
+    }
+
+    /// A link is a backlink of the one row its reference resolves to, however many rows its folds
+    /// lead to; folds that come back on themselves reach nothing and end.
+    #[tokio::test]
+    async fn a_link_is_a_backlink_of_the_row_it_resolves_to_and_no_other() {
+        let l = library().await;
+        let near = l.note("Near", "").await;
+        let far = l.note("Far", "").await;
+        let near_ref = l.s.ensure_ref(RefKind::Note, near).await.unwrap();
+        let far_ref = l.s.ensure_ref(RefKind::Note, far).await.unwrap();
+        let (near_ref, far_ref) = (near_ref.to_string(), far_ref.to_string());
+        let r = |n: u8| Ref([n; 16]).to_string();
+        // 1 leads to `near` in one fold and to `far` in two; 3 and 4 only to each other; and
+        // `near`'s own reference is folded into `far`'s, though `near` still holds it.
+        let folds = [
+            (r(1), near_ref.clone()),
+            (r(1), r(2)),
+            (r(2), far_ref.clone()),
+            (r(3), r(4)),
+            (r(4), r(3)),
+            (near_ref.clone(), far_ref.clone()),
+            (far_ref.clone(), near_ref.clone()),
+        ];
+        for (gone, into) in &folds {
+            fold(&l.s, &[(gone, into)]).await;
+        }
+        let names = [r(1), r(2), r(3), near_ref, far_ref];
+        let body: String = names
+            .iter()
+            .map(|n| format!("[x](bookmole://note/{n}) "))
+            .collect();
+        let from = l.note("Finale", &body).await;
+        let out = l.s.note_links_out(from).await.unwrap();
+        let mut reached = Vec::new();
+        for (link, name) in out.iter().zip(&names) {
+            let name = Ref::parse(name).unwrap();
+            assert_eq!(
+                link.resolved,
+                l.s.resolve_ref(Some(RefKind::Note), name).await.unwrap()
+            );
+            reached.push(link.note_id);
+        }
+        assert_eq!(
+            reached,
+            [Some(near), Some(far), None, Some(near), Some(far)]
+        );
+        assert_eq!(l.back(RefKind::Note, near).await, [(from, 0), (from, 3)]);
+        assert_eq!(l.back(RefKind::Note, far).await, [(from, 1), (from, 4)]);
     }
 
     #[tokio::test]

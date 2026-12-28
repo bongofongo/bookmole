@@ -15,7 +15,8 @@ use super::error::{QueryError, QueryErrorKind};
 use super::fields::{self, Shape};
 use crate::highlight_origin::HighlightOrigin;
 use crate::refs::{Fragment, Ref, RefKind, RefText, Uri};
-use crate::storage::{SHOWN_DETAILS, fts_phrase, fts_query, kind_sql};
+use crate::storage::refs::{named_sql, naming_sql};
+use crate::storage::{Reached, SHOWN_DETAILS, fts_phrase, fts_query, kind_sql, reaching_sql};
 
 /// One value bound to `?N`, numbered in the order compiled.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,12 +147,12 @@ fn linked_from_elsewhere(a: &str) -> String {
     format!(
         "{a}.id IN (SELECT to_note FROM note_links \
          WHERE to_note IS NOT NULL AND to_note <> from_note \
-         UNION SELECT r.note_id FROM note_links l \
-         JOIN note_refs r ON r.ref = l.target_ref \
-         WHERE l.target_kind = 'note' AND l.from_note <> r.note_id \
-         UNION SELECT r.note_id FROM note_links l \
-         JOIN note_refs r ON r.ref = l.note_ref \
-         WHERE l.from_note <> r.note_id)"
+         UNION SELECT {target} FROM note_links l \
+         WHERE l.target_kind = 'note' AND l.from_note <> {target} \
+         UNION SELECT {note} FROM note_links l \
+         WHERE l.note_ref IS NOT NULL AND l.from_note <> {note})",
+        target = named_sql(RefKind::Note, "l.target_ref"),
+        note = named_sql(RefKind::Note, "l.note_ref"),
     )
 }
 
@@ -388,10 +389,7 @@ impl Compiler {
     /// `{a}.{column}` is the row a reference of `kind` names.
     fn named_by(&mut self, a: &str, column: &str, kind: RefKind, reference: Ref) -> String {
         let p = self.bind(Bind::Text(reference.to_string()));
-        format!(
-            "{a}.{column} IN {}",
-            crate::storage::refs::naming_sql(kind, &p)
-        )
+        format!("{a}.{column} IN {}", naming_sql(kind, &p))
     }
 
     /// `ref:` in `scope`: the row a reference of that scope's kind names.
@@ -429,9 +427,7 @@ impl Compiler {
                 fragment: None,
             }) => {
                 let p = self.bind(Bind::Text(reference.to_string()));
-                Ok(format!(
-                    "SELECT nr{d}.note_id FROM note_refs nr{d} WHERE nr{d}.ref = {p}"
-                ))
+                Ok(format!("SELECT {}", naming_sql(RefKind::Note, &p)))
             }
             Some(LinkTarget::Title {
                 title,
@@ -459,10 +455,10 @@ impl Compiler {
         match scope {
             Scope::Notes => format!(
                 "{a}.id IN (SELECT COALESCE(l{d}.to_note, \
-                 (SELECT lr{d}.note_id FROM note_refs lr{d} \
-                   WHERE l{d}.target_kind = 'note' AND lr{d}.ref = l{d}.target_ref), \
-                 (SELECT ln{d}.note_id FROM note_refs ln{d} WHERE ln{d}.ref = l{d}.note_ref)) \
-                 FROM note_links l{d} WHERE l{d}.from_note IN ({from}))"
+                 CASE l{d}.target_kind WHEN 'note' THEN {target} END, {note}) \
+                 FROM note_links l{d} WHERE l{d}.from_note IN ({from}))",
+                target = named_sql(RefKind::Note, &format!("l{d}.target_ref")),
+                note = named_sql(RefKind::Note, &format!("l{d}.note_ref")),
             ),
             Scope::Passages | Scope::Items => {
                 let kind = if scope == Scope::Passages {
@@ -471,12 +467,9 @@ impl Compiler {
                     RefKind::Item
                 };
                 format!(
-                    "{a}.id IN (SELECT lr{d}.{owner} FROM note_links l{d} \
-                     JOIN {table} lr{d} ON lr{d}.ref = l{d}.target_ref \
+                    "{a}.id IN (SELECT {target} FROM note_links l{d} \
                      WHERE l{d}.target_kind = '{kind}' AND l{d}.from_note IN ({from}))",
-                    owner = kind.owner_column(),
-                    table = kind.table(),
-                    kind = kind.as_str(),
+                    target = named_sql(kind, &format!("l{d}.target_ref")),
                 )
             }
         }
@@ -485,77 +478,33 @@ impl Compiler {
     /// `links-to` with a title or a reference, either with a heading or block after `#`.
     fn links_to(&mut self, a: &str, t: &Term, text: &str) -> Result<String, QueryError> {
         let d = self.depth;
-        let (reaching, fragment) = match link_target(text) {
-            Some(LinkTarget::Title { title, fragment }) => {
-                // The notes with this title, reached by its text, by their references, or by a
-                // link to a place in themselves; with no such note, the text alone.
-                let p = self.bind(Bind::Text(title));
-                let titled = format!(
-                    "SELECT nt{d}.id FROM notes nt{d} WHERE nt{d}.title = {p} COLLATE NOCASE"
-                );
-                let refs = format!(
-                    "SELECT nr{d}.ref FROM note_refs nr{d} WHERE nr{d}.note_id IN ({titled})"
-                );
-                (
-                    vec![
-                        format!("l{d}.target_title = {p} COLLATE NOCASE"),
-                        format!("l{d}.to_note IN ({titled})"),
-                        format!("(l{d}.target_kind = 'note' AND l{d}.target_ref IN ({refs}))"),
-                        format!("l{d}.note_ref IN ({refs})"),
-                    ],
-                    fragment,
-                )
-            }
+        let unread = || {
+            QueryError::at(
+                QueryErrorKind::BadValue {
+                    field: t.field.clone(),
+                    value: text.to_string(),
+                    expected: "a notes query in parentheses, a title, or a reference, \
+                               each with a `#heading` or `#^block` if wanted"
+                        .into(),
+                },
+                t.value_span,
+            )
+        };
+        // `kinds`: those a reference may name; `None` for a title.
+        let (to, kinds, fragment) = match link_target(text) {
+            Some(LinkTarget::Title { title, fragment }) => (title, None, fragment),
             Some(LinkTarget::Reference {
                 kind,
                 reference,
                 fragment,
             }) => {
-                let p = self.bind(Bind::Text(reference.to_string()));
-                let mut reaching = Vec::new();
-                for k in RefKind::ALL {
-                    if kind.is_some_and(|wanted| wanted != k) {
-                        continue;
-                    }
-                    // Any reference of the row it names, so a link written with another of them
-                    // counts too; and the reference itself, for a row not here (yet).
-                    reaching.push(format!(
-                        "(l{d}.target_kind = '{kind}' AND l{d}.target_ref IN \
-                         (SELECT {p} UNION SELECT la{d}.ref FROM {table} la{d} \
-                          WHERE la{d}.{owner} IN \
-                           (SELECT lb{d}.{owner} FROM {table} lb{d} WHERE lb{d}.ref = {p})))",
-                        kind = k.as_str(),
-                        table = k.table(),
-                        owner = k.owner_column(),
-                    ));
-                }
-                if kind.is_none_or(|k| k == RefKind::Note) {
-                    reaching.push(format!(
-                        "l{d}.to_note IN (SELECT lc{d}.note_id FROM note_refs lc{d} \
-                         WHERE lc{d}.ref = {p})"
-                    ));
-                    reaching.push(format!(
-                        "l{d}.note_ref IN (SELECT {p} UNION SELECT la{d}.ref FROM note_refs la{d} \
-                         WHERE la{d}.note_id IN \
-                          (SELECT lb{d}.note_id FROM note_refs lb{d} WHERE lb{d}.ref = {p}))"
-                    ));
-                }
-                (reaching, fragment)
+                let kinds = kind.map_or(RefKind::ALL.to_vec(), |k| vec![k]);
+                (reference.to_string(), Some(kinds), fragment)
             }
-            Some(LinkTarget::Unreadable) | None => {
-                return Err(QueryError::at(
-                    QueryErrorKind::BadValue {
-                        field: t.field.clone(),
-                        value: text.to_string(),
-                        expected: "a notes query in parentheses, a title, or a reference, \
-                                   each with a `#heading` or `#^block` if wanted"
-                            .into(),
-                    },
-                    t.value_span,
-                ));
-            }
+            Some(LinkTarget::Unreadable) | None => return Err(unread()),
         };
-        let fragment = match fragment {
+        let to = self.bind(Bind::Text(to));
+        let place = match fragment {
             None => String::new(),
             Some(Fragment::Heading(h)) => {
                 let p = self.bind(Bind::Text(h));
@@ -568,10 +517,30 @@ impl Compiler {
                 format!(" AND l{d}.fragment_kind = 'block' AND l{d}.fragment = {p}")
             }
         };
-        let selects: Vec<String> = reaching
-            .iter()
-            .map(|r| format!("SELECT l{d}.from_note FROM note_links l{d} WHERE {r}{fragment}"))
-            .collect();
+        let from = |kind, reached: &Reached<'_>| {
+            let links = reaching_sql(kind, reached, "from_note", &place, &d.to_string());
+            format!("SELECT * FROM ({links})")
+        };
+        let selects: Vec<String> = match kinds {
+            // The notes with this title, however a link reaches them; with no such note, the text
+            // alone.
+            None => {
+                let titled = format!(
+                    "SELECT nt{d}.id AS id FROM notes nt{d} WHERE nt{d}.title = {to} COLLATE NOCASE"
+                );
+                vec![
+                    format!(
+                        "SELECT l{d}.from_note FROM note_links l{d} \
+                         WHERE l{d}.target_title = {to} COLLATE NOCASE{place}"
+                    ),
+                    from(RefKind::Note, &Reached::Rows(&titled)),
+                ]
+            }
+            Some(kinds) => kinds
+                .into_iter()
+                .map(|k| from(k, &Reached::Reference(&to)))
+                .collect(),
+        };
         Ok(format!("{a}.id IN ({})", selects.join(" UNION ")))
     }
 
@@ -672,19 +641,10 @@ impl Compiler {
                 self.sub(Scope::Passages, q, "{}.id", false)?
             )),
             (Value::Query(q), Scope::Notes, "links-to") => {
-                let by_title = self.sub(Scope::Notes, q, "{}.id", false)?;
-                let by_ref = self.sub(Scope::Notes, q, "{}.id", false)?;
-                let by_note_ref = self.sub(Scope::Notes, q, "{}.id", false)?;
-                Ok(format!(
-                    "{a}.id IN (SELECT l{d}.from_note FROM note_links l{d} \
-                     WHERE l{d}.to_note IN ({by_title}) \
-                     UNION SELECT l{d}.from_note FROM note_links l{d} \
-                     JOIN note_refs lr{d} ON lr{d}.ref = l{d}.target_ref \
-                     WHERE l{d}.target_kind = 'note' AND lr{d}.note_id IN ({by_ref}) \
-                     UNION SELECT l{d}.from_note FROM note_links l{d} \
-                     JOIN note_refs ln{d} ON ln{d}.ref = l{d}.note_ref \
-                     WHERE ln{d}.note_id IN ({by_note_ref}))"
-                ))
+                let to = self.sub(Scope::Notes, q, "{}.id AS id", false)?;
+                let to = Reached::Rows(&to);
+                let links = reaching_sql(RefKind::Note, &to, "from_note", "", &d.to_string());
+                Ok(format!("{a}.id IN ({links})"))
             }
             (Value::Text(text), Scope::Notes, "links-to") => self.links_to(a, t, text),
             (Value::Query(q), _, "links-from") => {

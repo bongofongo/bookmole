@@ -26,6 +26,7 @@ mod note_links;
 pub(crate) use note_files::record_note_file_in;
 #[cfg(test)]
 pub(crate) use note_links::backlinks_sql;
+pub(crate) use note_links::{Reached, reaching_sql};
 pub(crate) use notes::{KindTaken, reindex_note_in, take_kind_in};
 pub(crate) use reader_values::{SHOWN_DETAILS, kind_sql, providers_kind_sql};
 mod note_rows;

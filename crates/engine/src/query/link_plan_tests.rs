@@ -1,4 +1,4 @@
-//! The indexes of `note_links` (migration 0054) as SQLite uses them: the plans of the queries
+//! The indexes of `note_links` and `folded_refs` (migrations 0062 and 0063) as SQLite uses them: the plans of the queries
 //! that follow links by title, by reference and by the note they are written in, and of the
 //! backlinks a row is shown with.
 
@@ -35,6 +35,9 @@ async fn seed(e: &Engine) {
                 CASE WHEN i % 6 = 1 THEN printf('1%025d', 1 + (i * 17) % 2000) END,
                 0, 10
            FROM n",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+         INSERT INTO folded_refs (ref, into_ref, created_at)
+         SELECT printf('2%025d', i), printf('1%025d', 1 + i % 2000), 0 FROM n",
         "ANALYZE",
     ] {
         exec(e, sql).await;
@@ -55,6 +58,8 @@ async fn plan_of_backlinks(e: &Engine, kind: RefKind) -> Vec<String> {
         crate::storage::backlinks_sql(kind)
     ))
     .bind(7)
+    // A plan kept from before an index was dropped is not made again.
+    .persistent(false)
     .fetch_all(e.storage().pool())
     .await
     .unwrap()
@@ -63,10 +68,14 @@ async fn plan_of_backlinks(e: &Engine, kind: RefKind) -> Vec<String> {
     .collect()
 }
 
-/// A scan of every link: what an index on `note_links` is there to prevent.
+/// A scan of every link, or of every fold: what their indexes are there to prevent. An automatic
+/// index is one too, since building it reads them all.
 fn scans_links(plan: &[String]) -> bool {
     plan.iter().any(|l| {
-        l.starts_with("SCAN l") && !l.starts_with("SCAN lr") || l.starts_with("SCAN note_links")
+        l.starts_with("SCAN l")
+            || l.starts_with("SCAN note_links")
+            || l.starts_with("SCAN f")
+            || l.contains("AUTOMATIC")
     })
 }
 
@@ -104,6 +113,11 @@ async fn following_links_searches_an_index_of_note_links() {
         ),
         (
             Scope::Notes,
+            "links-to:(Note42)".to_string(),
+            "idx_folded_refs_into",
+        ),
+        (
+            Scope::Notes,
             "links-to:\"Note42#Prelude\"".to_string(),
             "idx_note_links_target",
         ),
@@ -136,6 +150,10 @@ async fn following_links_searches_an_index_of_note_links() {
             plan.iter().any(|l| l.contains("idx_note_links_ref")) && !scans_links(&plan),
             "backlinks to a {kind}: {plan:#?}"
         );
+        assert!(
+            plan.iter().any(|l| l.contains("idx_folded_refs_into")),
+            "backlinks to a {kind}: {plan:#?}"
+        );
     }
     let plan = plan_of_backlinks(&e, RefKind::Note).await;
     assert!(
@@ -149,10 +167,11 @@ async fn following_links_searches_an_index_of_note_links() {
         "idx_note_links_ref",
         "idx_note_links_note_ref",
         "idx_notes_title",
+        "idx_folded_refs_into",
     ] {
         exec(&e, &format!("DROP INDEX {index}")).await;
     }
-    for (scope, text, index) in &cases[..8] {
+    for (scope, text, index) in &cases[..9] {
         let plan = plan_of(&e, *scope, text).await;
         assert!(
             !plan.iter().any(|l| l.contains(index)),
