@@ -567,6 +567,12 @@ impl Listener {
         if self.extend(mode_for(minutes, now), now).await {
             return Ok(self.status(now).await);
         }
+        // Open for good and no longer answering: it is started again as it was.
+        let for_good = matches!(
+            self.state.lock().await.as_ref().map(|s| s.mode),
+            Some(ListenerMode::Always)
+        );
+        let minutes = if for_good { Some(0) } else { minutes };
         self.stop().await;
         let beacon = UdpBeacon::bind_when_free(bind, port).await?;
         self.start(storage, name, bind, Arc::new(beacon), minutes, now)
@@ -1373,6 +1379,20 @@ mod tests {
             (asked.mode, asked.tcp_port),
             (ListenerMode::Always, good.tcp_port)
         );
+
+        // Nor when its socket was given up and has to be bound again; stopped, it is.
+        {
+            let mut running = listener.running.lock().await;
+            let udp = &mut running.as_mut().unwrap().udp;
+            udp.abort();
+            let _ = udp.await;
+        }
+        let again = ask(1).await.unwrap();
+        assert_eq!(again.mode, ListenerMode::Always);
+        assert_ne!(again.tcp_port, good.tcp_port);
+        listener.stop().await;
+        let until = now + 60;
+        assert_eq!(ask(1).await.unwrap().mode, ListenerMode::Window { until });
         listener.stop().await;
     }
 
