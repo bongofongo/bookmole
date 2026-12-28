@@ -3321,6 +3321,8 @@ impl Engine {
     }
 
     /// Replaces a note's body, keeping its frontmatter, and reindexes FTS and wikilink edges.
+    /// Refused with [`EngineError::ChangedSinceRead`] while another device's text is stored and
+    /// not in the file yet.
     pub async fn update_note_body(&self, note: &NoteRecord, body: &str) -> Result<()> {
         self.rewrite_note(note, |_| Ok(body.to_owned())).await?;
         Ok(())

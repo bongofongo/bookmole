@@ -457,9 +457,10 @@ pub enum Request {
     NoteBody {
         note_id: i64,
     },
-    /// Replaces a note's body whatever it holds now. Unsafe across a sync: an editor open while
-    /// another device's text arrives writes over it, and no conflict is recorded. An editor
-    /// saves with `UpdateNoteBodyFrom`.
+    /// Replaces a note's body whatever its file holds now. Unsafe across a sync: an editor open
+    /// while another device's text arrives in the file writes over it, and no conflict is
+    /// recorded. Refused with `changed_since_read` only while that text is not in the file yet.
+    /// An editor saves with `UpdateNoteBodyFrom`.
     UpdateNoteBody {
         note_id: i64,
         body: String,
@@ -518,7 +519,8 @@ pub enum Request {
         note_id: i64,
     },
     /// Append a dated part; answers every part after the append. Refuses an
-    /// empty body and a body holding a part marker line (`invalid_input`).
+    /// empty body and a body holding a part marker line (`invalid_input`), and
+    /// answers `changed_since_read` as `UpdateNoteBody` does.
     ContinueNote {
         note_id: i64,
         body: String,
@@ -527,7 +529,7 @@ pub enum Request {
     },
     /// Rewrite part `n` (1-based) and nothing else — markers untouched.
     /// `UpdateNoteBody` still means the whole raw body, markers included. Unsafe across a sync
-    /// as `UpdateNoteBody` is: an editor saves with `UpdateNotePartFrom`.
+    /// as `UpdateNoteBody` is, and refused as it is: an editor saves with `UpdateNotePartFrom`.
     UpdateNotePart {
         note_id: i64,
         n: i64,
@@ -541,7 +543,8 @@ pub enum Request {
         limit: i64,
     },
     /// Link the first unlinked mention of `to`'s title in `from`'s body, and
-    /// re-index it. `not_found` when the phrase is no longer there.
+    /// re-index it. `not_found` when the phrase is no longer there, and
+    /// `changed_since_read` as `UpdateNoteBody` answers it.
     LinkMention {
         from_note_id: i64,
         to_note_id: i64,

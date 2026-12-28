@@ -748,8 +748,13 @@ async fn write_body(engine: &Engine, note_id: i64, text: &str) -> Result<TextOut
     if !body.trim().is_empty() {
         return Ok(TextOutcome::KeptOurs);
     }
-    engine.update_note_body(&note, text).await?;
-    Ok(TextOutcome::Written)
+    match engine.update_note_body(&note, text).await {
+        Ok(()) => Ok(TextOutcome::Written),
+        // Another device's text is stored and not in the file yet: the reader's, as text in the
+        // file is.
+        Err(EngineError::ChangedSinceRead { .. }) => Ok(TextOutcome::KeptOurs),
+        Err(e) => Err(e),
+    }
 }
 
 async fn write_side_note(

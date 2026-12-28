@@ -8,7 +8,6 @@
 //! held open below it, never through a link.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -86,7 +85,7 @@ pub(crate) fn replace_note_file(
     let resolved = std::fs::canonicalize(vault.join(rel))?;
     let rel = notes::vault_relative(&root, &resolved).unwrap_or_else(|| rel.to_owned());
     let max = read.len().max(NOTE_BODY_MAX + HEADER_SLACK);
-    Vault::open(&root)?.replace_within(&rel, &sha256_hex(read), bytes, max)
+    Vault::open(&root)?.replace_within(&rel, &sha256_hex(read), bytes, max, split(&rel).1)
 }
 
 /// Holds the file pass after it took the write lock to replace a note's file, until the test
@@ -114,20 +113,6 @@ fn temp_name() -> String {
 /// Whether a folder on the way is missing, as opposed to being something that is not a folder.
 fn missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
-}
-
-/// Gives `made`, a private file, the permissions of `name` in `dir`: what stands for a file the
-/// reader made private is private too. With nothing at `name`, `made` stays private.
-fn same_permissions(dir: &Dir, name: &str, made: &File) -> io::Result<()> {
-    let wanted = match dir.open_read(name) {
-        Ok(file) => file.metadata()?.permissions(),
-        Err(e) if missing(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if made.metadata()?.permissions() == wanted {
-        return Ok(());
-    }
-    made.set_permissions(wanted)
 }
 
 impl Vault {
@@ -172,7 +157,7 @@ impl Vault {
             None => dir.create_new(&name)?,
         };
         let written = like
-            .map_or(Ok(()), |old| same_permissions(dir, old, &file))
+            .map_or(Ok(()), |like| dir.copy_permissions(like, &file))
             .and_then(|()| file.write_all(bytes))
             .and_then(|()| file.sync_all());
         if let Err(e) = written {
@@ -202,17 +187,26 @@ impl Vault {
     /// Replaces the file at `rel` with `bytes`, only while its bytes still hash to `own`:
     /// `Ok(false)` otherwise, with nothing changed.
     fn replace_own(&self, rel: &str, own: &str, bytes: &[u8]) -> io::Result<bool> {
-        self.replace_within(rel, own, bytes, NOTE_BODY_MAX + HEADER_SLACK)
+        let max = NOTE_BODY_MAX + HEADER_SLACK;
+        self.replace_within(rel, own, bytes, max, split(rel).1)
     }
 
-    /// [`Vault::replace_own`] for a file of at most `max` bytes.
-    fn replace_within(&self, rel: &str, own: &str, bytes: &[u8], max: usize) -> io::Result<bool> {
+    /// [`Vault::replace_own`] for a file of at most `max` bytes, leaving it with the permissions
+    /// of the file `like` in the same folder.
+    fn replace_within(
+        &self,
+        rel: &str,
+        own: &str,
+        bytes: &[u8],
+        max: usize,
+        like: &str,
+    ) -> io::Result<bool> {
         let (dir, name) = self.parent(rel, false)?;
         // Gone or no file: nothing here is this device's to replace.
         if !matches!(dir.stat(name)?, Some(st) if st.kind == Kind::File) {
             return Ok(false);
         }
-        let temp = Self::temp(&dir, bytes, Some(name))?;
+        let temp = Self::temp(&dir, bytes, Some(like))?;
         let replaced = dir.read_small(name, max).and_then(|now| {
             if now.is_none_or(|b| sha256_hex(&b) != own) {
                 return Ok(false);
@@ -788,19 +782,27 @@ impl Writer<'_> {
             .conflict_copy_of(rel)
             .await
             .map_err(io::Error::other)?;
+        let (dir, name) = split(rel);
+        let max = NOTE_BODY_MAX + HEADER_SLACK;
         if let Some((path, own)) = earlier {
-            match self.vault.read(&path, NOTE_BODY_MAX + HEADER_SLACK)? {
-                Some(bytes) if sha256_hex(&bytes) == sha => return Ok(path),
+            match self.vault.read(&path, max)? {
+                // Even with the same text: the note may have been made private since.
                 Some(bytes)
                     if sha256_hex(&bytes) == own
-                        && self.vault.replace_own(&path, &own, content.as_bytes())? =>
+                        && self.vault.replace_within(
+                            &path,
+                            &own,
+                            content.as_bytes(),
+                            max,
+                            name,
+                        )? =>
                 {
                     return Ok(path);
                 }
+                Some(bytes) if sha256_hex(&bytes) == sha => return Ok(path),
                 _ => {}
             }
         }
-        let (dir, name) = split(rel);
         for n in 1..=COPY_TRIES {
             let copy_name = copy_name(name, n);
             let path = if dir.is_empty() {

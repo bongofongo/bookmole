@@ -176,6 +176,11 @@ pub enum ErrorCode {
     /// `SetAnnotationFrom`) found the value changed since that base was read, most likely by a
     /// sync. Nothing was written; `detail` holds what is stored now, to show beside what was
     /// typed. Saving again from it succeeds.
+    ///
+    /// The note requests that take no base (`UpdateNoteBody`, `UpdateNotePart`, `ContinueNote`,
+    /// `LinkMention`) answer it while another device's text is stored and not in the note's file
+    /// yet, or when the file changes as they write it. A sync usually writes the file, after which
+    /// they succeed; until then `UpdateNoteBodyFrom` with the base in `detail` does.
     ChangedSinceRead,
     /// The sync server deleted its copy of the library, as a hosted service may after a
     /// subscription lapsed. Everything on this device is kept; automatic sync stops. Older builds

@@ -56,7 +56,7 @@ mod imp {
     use nix::sys::stat::{FileStat, Mode, SFlag, fstatat, mkdirat};
     use nix::unistd::{UnlinkatFlags, fsync, linkat, unlinkat};
     use std::os::fd::OwnedFd;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[allow(clippy::unnecessary_cast)]
     fn stat_of(st: &FileStat) -> Stat {
@@ -168,6 +168,23 @@ mod imp {
                 Err(Errno::ENOENT) => Ok(None),
                 Err(e) => Err(e.into()),
             }
+        }
+
+        /// Gives `made`, a private file, the permissions of the file `name`: what stands for a
+        /// file the reader made private is private too. With no file at `name`, `made` stays
+        /// private. `name` is not opened, so one this user cannot read is no error; this user can
+        /// always read `made`.
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn copy_permissions(&self, name: &str, made: &File) -> io::Result<()> {
+            let mode = match fstatat(&self.fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) if stat_of(&st).kind == Kind::File => st.st_mode as u32 & 0o777 | 0o400,
+                Ok(_) | Err(Errno::ENOENT) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            if made.metadata()?.mode() & 0o777 == mode {
+                return Ok(());
+            }
+            made.set_permissions(std::fs::Permissions::from_mode(mode))
         }
 
         pub(crate) fn rename(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<()> {
@@ -414,6 +431,10 @@ mod imp {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             }
+        }
+
+        pub(crate) fn copy_permissions(&self, _name: &str, _made: &File) -> io::Result<()> {
+            Ok(())
         }
 
         pub(crate) fn rename(&self, name: &str, to: &Dir, to_name: &str) -> io::Result<()> {
