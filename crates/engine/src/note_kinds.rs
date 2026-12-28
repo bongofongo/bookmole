@@ -9,7 +9,8 @@ use crate::storage::{KindTaken, NoteRecord, now_unix, record_note_file_in, take_
 impl Engine {
     /// Gives a note another kind, under the kind's rules: a reflection or review needs the
     /// note's reading and is one per reading, a literature note needs its item and is one per
-    /// item. Refused with [`EngineError::NoteKindRefused`], changing nothing. The file's header
+    /// item. Refused with [`EngineError::NoteKindRefused`], or, when the file changes while its
+    /// header is written, [`EngineError::ChangedSinceRead`], changing nothing. The file's header
     /// gets the kind, even when the row already had it, and keeps every other byte; a file with
     /// no header is left alone.
     pub async fn set_note_kind(&self, note_id: i64, kind: NoteKind) -> Result<NoteRecord> {
@@ -32,7 +33,8 @@ impl Engine {
             .bind(note_id)
             .fetch_optional(&mut *tx)
             .await?;
-            std::fs::write(&file, &rewritten)?;
+            self.replace_file_read(&note, &file, &content, &rewritten)
+                .await?;
             wrote = true;
             // Still this device's own copy only if it was before: the reader's unsaved edit is
             // not claimed as read in.

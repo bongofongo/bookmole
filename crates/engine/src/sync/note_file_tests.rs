@@ -8,7 +8,7 @@ use super::test_server::TestServer;
 use crate::config::EngineConfig;
 use crate::notes::{frontmatter_and_body, parse_frontmatter};
 use crate::storage::{NoteFileNoticeKind, NoteRecord, SearchSource};
-use crate::{Book, Engine, NewNoteInput, SyncOutcome, UnwrittenReason};
+use crate::{Book, Engine, NewNoteInput, NoteKind, SyncOutcome, UnwrittenReason};
 
 const PRELUDE: &str = "Who that cares much to know the history of man has not dwelt on the life \
                        of Saint Theresa?";
@@ -1231,6 +1231,46 @@ async fn a_save_from_a_base_keeps_an_edit_made_outside_after_it_read_the_file() 
         .await
         .unwrap();
     assert_eq!(body_of(&path), EDITED_HERE);
+}
+
+/// Changing a note's kind rewrites its header: an edit made outside while it does is kept, and the
+/// kind stays as it was.
+#[tokio::test]
+async fn a_kind_change_keeps_an_edit_made_outside_after_it_read_the_file() {
+    let d = device().await;
+    let created = d
+        .engine
+        .create_note(NewNoteInput {
+            title: Some("Prelude".into()),
+            body: PRELUDE.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let note = d.engine.get_note(created.id).await.unwrap().unwrap();
+    let path = file(&d, &note.file_path);
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *crate::based::SAVE_PAUSE.lock().unwrap() =
+        Some((note.file_path.clone(), reached_tx, release_rx));
+
+    let change = d.engine.set_note_kind(note.id, NoteKind::Question);
+    let outside = async {
+        reached.await.unwrap();
+        let edited = read(&path).replace(PRELUDE, EDITED_THERE);
+        std::fs::write(&path, edited).unwrap();
+        release.send(()).unwrap();
+    };
+    let (changed, ()) = tokio::join!(change, outside);
+    let now = refused_with(changed.unwrap_err());
+    assert_eq!(now.body, EDITED_THERE);
+    assert_eq!(body_of(&path), EDITED_THERE);
+    let kept = d.engine.get_note(note.id).await.unwrap().unwrap();
+    assert_eq!(kept.kind, note.kind);
+
+    let again = d.engine.set_note_kind(note.id, NoteKind::Question).await;
+    assert_eq!(again.unwrap().kind, "question");
+    assert_eq!(body_of(&path), EDITED_THERE);
 }
 
 /// Text from another device written to a note's file and a save from a base here never
