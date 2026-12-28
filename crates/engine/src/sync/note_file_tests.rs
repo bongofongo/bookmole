@@ -1490,3 +1490,27 @@ async fn one_note(d: &Device) -> NoteRecord {
         .unwrap();
     d.engine.get_note(created.id).await.unwrap().unwrap()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_conflict_copy_of_a_private_note_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = TestServer::default();
+    let (a, b) = pair(&server).await;
+    let (on_a, on_b) = shared_note(&a, &b, &server).await;
+    let path = file(&b, &on_b.file_path);
+    let edited = read(&path).replace(PRELUDE, EDITED_HERE);
+    std::fs::write(&path, &edited).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    a.engine
+        .update_note_body(&on_a, EDITED_THERE)
+        .await
+        .unwrap();
+    sync(&a, &server).await;
+    sync(&b, &server).await;
+
+    let copy = file(&b, &copy_beside(&on_b.file_path));
+    assert_eq!(body_of(&copy), EDITED_THERE);
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
