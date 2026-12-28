@@ -596,7 +596,7 @@ async fn pdf_anchors_import_at_a_page_and_a_point_and_the_rest_are_reported() {
     let stored = storage.list_highlights(book_id).await.expect("list");
     let mut read: Vec<_> = stored
         .iter()
-        .map(|h| (h.page, h.pos_kind, h.mark, h.origin_note.clone()))
+        .map(|h| (h.page, h.pos_kind.clone(), h.mark, h.origin_note.clone()))
         .collect();
     read.sort_by_key(|r| r.0);
     assert_eq!(
@@ -1584,7 +1584,7 @@ async fn the_same_passage_from_two_origins_is_two_rows_in_one_group() {
     let all = storage.list_highlights(book_id).await.unwrap();
     assert_eq!(all.len(), 3, "never merged");
     assert_eq!(same_passages(&all), vec![vec![a, b]]);
-    let origin = |id: i64| all.iter().find(|h| h.id == id).unwrap().origin;
+    let origin = |id: i64| all.iter().find(|h| h.id == id).unwrap().origin.clone();
     assert_eq!(origin(a), HighlightOrigin::Koreader);
     assert_eq!(origin(b), HighlightOrigin::User);
     assert_eq!(origin(lone), HighlightOrigin::User);
@@ -1740,8 +1740,7 @@ async fn a_late_rehash_keeps_the_original_rows_and_every_annotation() {
         .imported[0]
         .book_id;
 
-    // Any hash without the current prefix reads as the earlier formula.
-    sqlx::query("UPDATE highlights SET identity_hash = 'earlier-' || id, created_at = id")
+    sqlx::query("UPDATE highlights SET identity_hash = printf('%064x', id), created_at = id")
         .execute(&pool)
         .await
         .unwrap();

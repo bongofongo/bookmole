@@ -457,8 +457,10 @@ impl Storage {
         .await?;
 
         let links_created: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM note_links l JOIN notes n ON n.id = l.from_note
-              WHERE n.created_at >= ? AND n.created_at < ?",
+            "SELECT count(*) FROM (
+                 SELECT DISTINCT l.from_note, l.target_title
+                   FROM note_links l JOIN notes n ON n.id = l.from_note
+                  WHERE l.target_title IS NOT NULL AND n.created_at >= ? AND n.created_at < ?)",
         )
         .bind(start)
         .bind(end)
@@ -656,7 +658,6 @@ mod tests {
                     location: None,
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();
@@ -1522,7 +1523,6 @@ mod props {
                                 location: None,
                             },
                             "",
-                            &[],
                         )
                         .await
                         .unwrap();

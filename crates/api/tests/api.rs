@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use bookmole::{Engine, EngineConfig};
 use bookmole_api::{
-    Api, ApiError, BibliographyFormatDto, BookDto, BookFilterDto, BookQueryDto, CopyFormDto,
-    DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, GraphEdgeKindDto, GraphScopeDto,
-    LinkDirectionDto, ListSortDto, MomentKindDto, NewCopyDto, NewNoteDto, NoteKindDto, Outcome,
-    ReadingFilterDto, ReadingQueryDto, ReadingStateDto, Request, Response, SearchHitDto,
+    AnchorDto, Api, ApiError, ApiErrorDetail, BibliographyFormatDto, BookDto, BookFilterDto,
+    BookQueryDto, CopyFormDto, DayRangeDto, EntryShowDto, EntrySortDto, ErrorCode, FragmentDto,
+    GraphEdgeKindDto, GraphScopeDto, LinkDirectionDto, LinkFormDto, ListSortDto, MomentKindDto,
+    NewCopyDto, NewNoteDto, NoteKindDto, Outcome, ParsedQueryDto, QueryErrorKindDto, QueryInputDto,
+    QueryNodeDto, QueryRowsDto, QueryScopeDto, QuerySortDto, ReadingFilterDto, ReadingQueryDto,
+    ReadingStateDto, RefKindDto, Reply, Request, ResolvedRefDto, Response, SearchHitDto,
     SearchSourceDto, ShapeSourceDto, StatusFilterDto, TenureDto,
 };
 
@@ -2110,6 +2112,79 @@ async fn resurface_passage_crosses_the_seam_like_the_note() {
     assert!(matches!(parsed, Request::ResurfacePassage { .. }));
     let bad = api.resurface_passage("10/11/2026").await.unwrap_err();
     assert_eq!(bad.code, ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn links_out_and_backlinks_cross_the_seam_with_fragments_and_spans() {
+    let (api, _tmp) = api().await;
+    let book_id = seed(&api).await;
+    let item = api.ensure_ref(RefKindDto::Item, book_id).await.unwrap();
+    let target = api
+        .create_note(NewNoteDto {
+            title: Some("Symphony".into()),
+            body: "## Act one\n\nA line. ^b1\n".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let body = format!("See [[Symphony#Act one]], [[Symphony#^b1|it]] and ![the book]({item}).");
+    let source = api
+        .create_note(NewNoteDto {
+            title: Some("Travelling".into()),
+            body: body.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let out = api.note_links_out(source.id).await.unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(
+        out[0].fragment,
+        Some(FragmentDto::Heading("Act one".into()))
+    );
+    assert_eq!(out[0].to_note_id, Some(target.id));
+    let span = out[0].span.as_ref().unwrap();
+    assert_eq!(
+        &body[span.start as usize..span.end as usize],
+        "[[Symphony#Act one]]"
+    );
+    assert_eq!(out[1].fragment, Some(FragmentDto::Block("b1".into())));
+    assert!(out[1].block_span.is_some());
+    assert_eq!(out[2].form, LinkFormDto::Embed);
+    assert_eq!(out[2].target_kind.as_deref(), Some("item"));
+    assert_eq!(out[2].resolved.as_ref().map(|r| r.id), Some(book_id));
+    match ok(api
+        .dispatch(Request::NoteLinksOut { note_id: source.id })
+        .await)
+    {
+        Response::BodyLinks(rows) => assert_eq!(rows, out),
+        other => panic!("expected body links, got {other:?}"),
+    }
+
+    let back = api.backlinks_to(RefKindDto::Item, book_id).await.unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].note.id, source.id);
+    assert_eq!(back[0].link, out[2]);
+    match ok(api
+        .dispatch(Request::BacklinksTo {
+            kind: RefKindDto::Note,
+            id: target.id,
+        })
+        .await)
+    {
+        Response::Backlinks(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected backlinks, got {other:?}"),
+    }
+    let json = serde_json::to_value(&out[2]).unwrap();
+    assert_eq!(json["form"], "embed");
+    assert_eq!(
+        api.backlinks_to(RefKindDto::List, 999)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
 }
 
 #[tokio::test]
@@ -5939,7 +6014,7 @@ async fn highlight_positions_say_where_each_mark_sits() {
         .iter()
         .find(|p| p.highlight_id == typed.id)
         .unwrap();
-    assert_eq!((mine.pos_kind, mine.pos0.as_deref()), (None, None));
+    assert_eq!((mine.pos_kind.as_ref(), mine.pos0.as_deref()), (None, None));
     let err = api
         .dispatch(Request::HighlightPositions { book_id: 9999 })
         .await
@@ -6275,4 +6350,499 @@ async fn a_book_is_found_by_its_citation_key() {
         None,
         "a book that is not there has no key"
     );
+}
+
+/// A passage read whole, by id and by reference; a reference made only when asked, then the
+/// same every time, resolving to what it names.
+#[tokio::test]
+async fn a_passage_is_read_whole_and_named_by_its_reference() {
+    let (api, tmp) = api().await;
+    use bookmole::preview::{SyntheticPage, synthetic_annotated_pdf_with};
+    let bytes = synthetic_annotated_pdf_with(
+        &[SyntheticPage {
+            lines: vec![(
+                72.0,
+                700.0,
+                1,
+                "Dorothea found the town provincial and kind".to_string(),
+            )],
+            annots: vec![
+                "/Subtype /Highlight /Rect [72 697 144 712] \
+                 /QuadPoints [72 712 144 712 72 697 144 697] /NM (nm-1)"
+                    .to_string(),
+            ],
+        }],
+        &[("Title", "Middlemarch")],
+        None,
+    );
+    let path = tmp.path().join("marked.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let book = api.import_file(&path, true).await.unwrap().book_id.unwrap();
+    let id = api.list_highlights(book).await.unwrap()[0].id;
+
+    let read = |r: Response| match r {
+        Response::Passage(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let passage = read(ok(api.dispatch(Request::Passage { id }).await));
+    assert_eq!(passage.reference, None, "reading never makes one");
+    assert_eq!(passage.book.as_ref().map(|b| b.id), Some(book));
+    match passage.anchor {
+        Some(AnchorDto::Pdf {
+            page,
+            ref frame,
+            ref rects,
+            ..
+        }) => {
+            assert_eq!((page, frame.as_str(), rects.len()), (1, "pdf", 1));
+            assert_eq!(rects[0], [72.0, 697.0, 144.0, 712.0]);
+        }
+        ref other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        passage.mark,
+        Some(bookmole_api::HighlightMarkDto::Highlight)
+    );
+    let json = serde_json::to_value(&passage).unwrap();
+    assert_eq!(json["anchor"]["form"], "pdf");
+    assert!(json.get("ref").is_some());
+
+    let kind = RefKindDto::Passage;
+    assert_eq!(
+        ok(api.dispatch(Request::RefOf { kind, id }).await),
+        Response::MaybeText(None)
+    );
+    let Response::Text(uri) = ok(api.dispatch(Request::EnsureRef { kind, id }).await) else {
+        panic!()
+    };
+    assert!(uri.starts_with("bookmole://passage/"), "{uri}");
+    assert_eq!(
+        ok(api.dispatch(Request::EnsureRef { kind, id }).await),
+        Response::Text(uri.clone())
+    );
+    assert_eq!(
+        ok(api.dispatch(Request::RefOf { kind, id }).await),
+        Response::MaybeText(Some(uri.clone()))
+    );
+    let bare = uri.rsplit('/').next().unwrap().to_ascii_uppercase();
+    for text in [uri.clone(), bare.clone()] {
+        let found = read(ok(api.dispatch(Request::PassageByRef { text }).await));
+        assert_eq!(
+            (found.id, found.reference.as_deref()),
+            (id, Some(uri.as_str()))
+        );
+    }
+    let resolved = ok(api
+        .dispatch(Request::ResolveRef {
+            text: format!("{uri}#^why"),
+        })
+        .await);
+    assert_eq!(
+        resolved,
+        Response::ResolvedRef(ResolvedRefDto {
+            kind: Some("passage".into()),
+            id: Some(id),
+            fragment: Some(FragmentDto::Block("why".into())),
+            exists: true,
+        })
+    );
+    let elsewhere = ok(api
+        .dispatch(Request::ResolveRef {
+            text: "bookmole://shelf/anything".into(),
+        })
+        .await);
+    assert_eq!(
+        elsewhere,
+        Response::ResolvedRef(ResolvedRefDto {
+            kind: Some("shelf".into()),
+            id: None,
+            fragment: None,
+            exists: false,
+        })
+    );
+}
+
+/// What a passage request cannot find or cannot read, it says which.
+#[tokio::test]
+async fn a_passage_request_names_what_is_wrong() {
+    let (api, _tmp) = api().await;
+    for (request, code) in [
+        (Request::Passage { id: 9999 }, ErrorCode::NotFound),
+        (
+            Request::EnsureRef {
+                kind: RefKindDto::Note,
+                id: 9999,
+            },
+            ErrorCode::NotFound,
+        ),
+        (
+            Request::PassageByRef {
+                text: "not a reference".into(),
+            },
+            ErrorCode::InvalidInput,
+        ),
+        (
+            Request::PassageByRef {
+                text: "bookmole://item/00000000000000000000000000".into(),
+            },
+            ErrorCode::InvalidInput,
+        ),
+        (
+            Request::PassageByRef {
+                text: "00000000000000000000000000".into(),
+            },
+            ErrorCode::NotFound,
+        ),
+    ] {
+        assert_eq!(api.dispatch(request).await.unwrap_err().code, code);
+    }
+}
+
+fn query_request(scope: QueryScopeDto, text: &str, limit: i64) -> Request {
+    Request::Query {
+        scope,
+        query: QueryInputDto::Text { text: text.into() },
+        sort: None,
+        limit,
+        cursor: None,
+        today: "2026-12-04".into(),
+        utc_offset_minutes: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_query_pages_through_items() {
+    let (api, _tmp) = api().await;
+    let mandel = seed(&api).await;
+    let eliot = api
+        .save_book(BookDto {
+            title: Some("Middlemarch".into()),
+            authors: vec!["George Eliot".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("save")
+        .id
+        .expect("id");
+
+    let Response::QueryPage(page) = ok(api
+        .dispatch(query_request(QueryScopeDto::Items, "authors:eliot", 10))
+        .await)
+    else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, "author:eliot");
+    let QueryRowsDto::Items(rows) = &page.rows else {
+        panic!("expected items")
+    };
+    assert_eq!(rows.iter().map(|b| b.id).collect::<Vec<_>>(), [Some(eliot)]);
+    assert_eq!(page.next, None);
+
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut request = query_request(QueryScopeDto::Items, "", 1);
+        if let Request::Query {
+            cursor: c, sort, ..
+        } = &mut request
+        {
+            *c = cursor.clone();
+            *sort = Some(QuerySortDto::Title);
+        }
+        let Response::QueryPage(page) = ok(api.dispatch(request).await) else {
+            panic!("expected a page")
+        };
+        let QueryRowsDto::Items(rows) = page.rows else {
+            panic!("expected items")
+        };
+        seen.extend(rows.into_iter().filter_map(|b| b.id));
+        if page.next.is_none() {
+            break;
+        }
+        cursor = page.next;
+    }
+    assert_eq!(seen, [eliot, mandel]);
+}
+
+#[tokio::test]
+async fn a_query_tree_runs_like_its_text() {
+    let (api, _tmp) = api().await;
+    seed(&api).await;
+    let tree = QueryNodeDto::And {
+        items: vec![
+            QueryNodeDto::Term {
+                field: "title".into(),
+                value: "station eleven".into(),
+            },
+            QueryNodeDto::Not {
+                item: Box::new(QueryNodeDto::Sub {
+                    field: "passages".into(),
+                    query: None,
+                }),
+            },
+        ],
+    };
+    let request = Request::Query {
+        scope: QueryScopeDto::Items,
+        query: QueryInputDto::Tree { root: Some(tree) },
+        sort: None,
+        limit: 10,
+        cursor: None,
+        today: "2026-12-04".into(),
+        utc_offset_minutes: 0,
+    };
+    let Response::QueryPage(page) = ok(api.dispatch(request).await) else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, "title:\"station eleven\" -passage:()");
+    let QueryRowsDto::Items(rows) = page.rows else {
+        panic!("expected items")
+    };
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_bad_query_is_an_invalid_query_error() {
+    let (api, _tmp) = api().await;
+    let err = api
+        .dispatch(query_request(QueryScopeDto::Items, "colour:red", 10))
+        .await
+        .expect_err("passages have colours, items do not");
+    assert_eq!(err.code, ErrorCode::InvalidQuery);
+    assert!(err.message.contains("colour"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn parse_query_reads_text_or_says_where_it_goes_wrong() {
+    let (api, _tmp) = api().await;
+    let parse = |text: &str| Request::ParseQuery {
+        scope: QueryScopeDto::Passages,
+        text: text.into(),
+    };
+    let Response::ParsedQuery(ParsedQueryDto::Parsed { canonical, root }) = ok(api
+        .dispatch(parse("book:(middlemarch)  color:yellow"))
+        .await)
+    else {
+        panic!("expected a parsed query")
+    };
+    assert_eq!(canonical, "item:(middlemarch) colour:yellow");
+    let Some(QueryNodeDto::And { items }) = root else {
+        panic!("expected two terms")
+    };
+    assert_eq!(items.len(), 2);
+
+    let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+        ok(api.dispatch(parse("grief shelf:read")).await)
+    else {
+        panic!("expected an invalid query")
+    };
+    assert_eq!(
+        error.kind,
+        QueryErrorKindDto::UnknownField {
+            field: "shelf".into()
+        }
+    );
+    assert_eq!((error.start, error.end), (Some(6), Some(11)));
+    assert_eq!(error.message, "there is no field `shelf`");
+}
+
+#[tokio::test]
+async fn a_refused_query_says_what_and_where_in_its_detail() {
+    let (api, _tmp) = api().await;
+    let err = api
+        .dispatch(query_request(
+            QueryScopeDto::Items,
+            "grief year:1880..1850",
+            10,
+        ))
+        .await
+        .expect_err("the range ends before it starts");
+    assert_eq!(err.code, ErrorCode::InvalidQuery);
+    let Some(ApiErrorDetail::Query { error }) = err.detail else {
+        panic!("no query detail: {:?}", err.detail)
+    };
+    assert_eq!(
+        error.kind,
+        QueryErrorKindDto::InvertedRange {
+            field: "year".into()
+        }
+    );
+    assert_eq!((error.start, error.end), (Some(11), Some(21)));
+    let wire = serde_json::to_value(ApiErrorDetail::Query { error }).unwrap();
+    assert_eq!(wire["now"], "query");
+    assert_eq!(wire["error"]["kind"]["kind"], "inverted_range");
+}
+
+#[tokio::test]
+async fn parse_query_runs_every_check_a_run_would() {
+    let (api, _tmp) = api().await;
+    let invalid = |text: &str| Request::ParseQuery {
+        scope: QueryScopeDto::Items,
+        text: text.into(),
+    };
+    for (text, kind, span) in [
+        (
+            "year:1880..1850",
+            QueryErrorKindDto::InvertedRange {
+                field: "year".into(),
+            },
+            (5, 15),
+        ),
+        (
+            "ref:abc",
+            QueryErrorKindDto::BadValue {
+                field: "ref".into(),
+                value: "abc".into(),
+            },
+            (4, 7),
+        ),
+        (
+            "added:9999",
+            QueryErrorKindDto::BadValue {
+                field: "added".into(),
+                value: "9999".into(),
+            },
+            (6, 10),
+        ),
+    ] {
+        let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+            ok(api.dispatch(invalid(text)).await)
+        else {
+            panic!("{text} was read")
+        };
+        assert_eq!(error.kind, kind, "{text}");
+        assert_eq!(
+            (error.start, error.end),
+            (Some(span.0), Some(span.1)),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tree_cannot_change_its_meaning_through_a_name_or_a_value() {
+    let (api, _tmp) = api().await;
+    seed(&api).await;
+    let send = |tree: &str| {
+        serde_json::from_str::<Request>(&format!(
+            r#"{{"method":"query","params":{{"scope":"items","query":{{"form":"tree","root":{tree}}},
+               "limit":10,"today":"2026-12-04","utc_offset_minutes":0}}}}"#
+        ))
+        .unwrap()
+    };
+    let refused = |r: Result<Response, ApiError>| {
+        let err = r.expect_err("refused");
+        assert_eq!(err.code, ErrorCode::InvalidQuery);
+        match err.detail {
+            Some(ApiErrorDetail::Query { error }) => error.kind,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(
+            api.dispatch(send(
+                r#"{"node":"term","field":"kind:paper OR title","value":"gammaword"}"#
+            ))
+            .await
+        ),
+        QueryErrorKindDto::UnknownField {
+            field: "kind:paper OR title".into()
+        }
+    );
+    assert_eq!(
+        refused(api.dispatch(send(r#"{"node":"and","items":[]}"#)).await),
+        QueryErrorKindDto::EmptyNode
+    );
+    assert_eq!(
+        refused(
+            api.dispatch(send(r#"{"node":"word","text":"a OR b"}"#))
+                .await
+        ),
+        QueryErrorKindDto::NotAWord {
+            word: "a OR b".into()
+        }
+    );
+    let Response::QueryPage(page) = ok(api
+        .dispatch(send(
+            r#"{"node":"term","field":"title","value":"x\") OR title:(\"station"}"#,
+        ))
+        .await)
+    else {
+        panic!("expected a page")
+    };
+    assert_eq!(page.canonical, r#"title:"x\") OR title:(\"station""#);
+    let QueryRowsDto::Items(rows) = page.rows else {
+        panic!("expected items")
+    };
+    assert!(rows.is_empty(), "the value is one title, not an OR");
+}
+
+/// A tree nested past the limit is refused as a query, one nested past what JSON is read to as a
+/// line that does not parse; neither reaches the end of the stack.
+#[tokio::test]
+async fn a_tree_nested_too_deep_is_refused_whatever_its_depth() {
+    let (api, _tmp) = api().await;
+    let line = |open: &str, close: &str, n: usize| {
+        format!(
+            r#"{{"method":"query","params":{{"scope":"notes","query":{{"form":"tree","root":{}{{"node":"word","text":"a"}}{}}},
+               "limit":10,"today":"2026-12-04","utc_offset_minutes":0}}}}"#,
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    for (open, close) in [
+        (r#"{"node":"not","item":"#, "}"),
+        (r#"{"node":"and","items":["#, "]}"),
+        (r#"{"node":"sub","field":"links-to","query":"#, "}"),
+    ] {
+        let mut refused = 0;
+        for n in 1..130 {
+            let Ok(request) = serde_json::from_str::<Request>(&line(open, close, n)) else {
+                assert!(refused > 0 || open.contains("and"), "{open} {n}");
+                break;
+            };
+            match api.dispatch(request).await {
+                Ok(_) => assert!(
+                    refused == 0 && (n <= 6 || open.contains("and")),
+                    "{open} {n}"
+                ),
+                Err(err) => {
+                    let Some(ApiErrorDetail::Query { error }) = err.detail else {
+                        panic!("{open} {n}: {err:?}")
+                    };
+                    assert_eq!(error.kind, QueryErrorKindDto::TooDeep, "{open} {n}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(serde_json::from_str::<Request>(&line(open, close, 100_000)).is_err());
+    }
+}
+
+/// The tree of the deepest query text may hold, in the shape that takes the most JSON, is read
+/// back by a client from the reply it comes in.
+#[tokio::test]
+async fn the_deepest_query_s_tree_is_read_back_from_its_reply() {
+    let (api, _tmp) = api().await;
+    let deepest = format!("{}b{}", "b OR a links-to:(".repeat(6), ")".repeat(6));
+    let parse = |text: String| Request::ParseQuery {
+        scope: QueryScopeDto::Notes,
+        text,
+    };
+    let answer = ok(api.dispatch(parse(deepest.clone())).await);
+    assert!(matches!(
+        answer,
+        Response::ParsedQuery(ParsedQueryDto::Parsed { .. })
+    ));
+    let line = Reply::ok(1, answer.clone()).to_line();
+    let back: Reply = serde_json::from_str(line.trim_end()).expect("within what JSON is read to");
+    assert_eq!(back, Reply::ok(1, answer));
+
+    let Response::ParsedQuery(ParsedQueryDto::Invalid { error }) =
+        ok(api.dispatch(parse(format!("links-to:({deepest})"))).await)
+    else {
+        panic!("one level more was read")
+    };
+    assert_eq!(error.kind, QueryErrorKindDto::TooDeep);
+    assert!(error.start.is_some());
 }

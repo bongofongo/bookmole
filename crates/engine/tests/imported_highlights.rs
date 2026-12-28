@@ -264,14 +264,31 @@ async fn removal_spares_anything_of_ours() {
     assert!(s.imported_highlight_kept(carded).await.unwrap());
 
     let p = HighlightOrigin::Preview;
-    assert!(s.remove_imported_highlight(book, p, "a").await.unwrap());
     assert!(
-        !s.remove_imported_highlight(book, p, "a").await.unwrap(),
+        s.remove_imported_highlight(book, p.clone(), "a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.remove_imported_highlight(book, p.clone(), "a")
+            .await
+            .unwrap(),
         "already gone"
     );
-    assert!(!s.remove_imported_highlight(book, p, "b").await.unwrap());
-    assert!(!s.remove_imported_highlight(book, p, "c").await.unwrap());
-    assert_eq!(s.imported_highlights(book, p).await.unwrap().len(), 2);
+    assert!(
+        !s.remove_imported_highlight(book, p.clone(), "b")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.remove_imported_highlight(book, p.clone(), "c")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.imported_highlights(book, p.clone()).await.unwrap().len(),
+        2
+    );
     assert_eq!(s.list_flashcards_for_book(book).await.unwrap().len(), 1);
 }
 
@@ -386,25 +403,32 @@ async fn removal_in_one_copy_never_reaches_another() {
         .unwrap()
         .id();
 
-    assert!(!s.remove_imported_highlight(book, p, "nm").await.unwrap());
-    assert_eq!(s.imported_highlights(book, p).await.unwrap().len(), 2);
+    assert!(
+        !s.remove_imported_highlight(book, p.clone(), "nm")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.imported_highlights(book, p.clone()).await.unwrap().len(),
+        2
+    );
 
     assert!(
-        s.remove_imported_highlight_in_copy(book, p, c2, "nm")
+        s.remove_imported_highlight_in_copy(book, p.clone(), c2, "nm")
             .await
             .unwrap()
     );
     assert!(s.get_highlight(b).await.unwrap().is_none());
     assert!(s.get_highlight(a).await.unwrap().is_some());
     assert!(
-        !s.remove_imported_highlight_in_copy(book, p, c2, "nm")
+        !s.remove_imported_highlight_in_copy(book, p.clone(), c2, "nm")
             .await
             .unwrap(),
         "already gone"
     );
     s.set_annotation(a, Some("mine")).await.unwrap();
     assert!(
-        !s.remove_imported_highlight_in_copy(book, p, c1, "nm")
+        !s.remove_imported_highlight_in_copy(book, p.clone(), c1, "nm")
             .await
             .unwrap()
     );
@@ -513,7 +537,7 @@ async fn merged_copies_re_import_without_duplicating() {
     s.merge_copies(c1, c2).await.unwrap();
     let p = HighlightOrigin::Preview;
     assert!(
-        s.imported_highlights(book, p)
+        s.imported_highlights(book, p.clone())
             .await
             .unwrap()
             .iter()
@@ -529,7 +553,10 @@ async fn merged_copies_re_import_without_duplicating() {
             );
         }
     }
-    assert_eq!(s.imported_highlights(book, p).await.unwrap().len(), 8);
+    assert_eq!(
+        s.imported_highlights(book, p.clone()).await.unwrap().len(),
+        8
+    );
 
     // Known limit: once a shared key differs from both rows, the oldest row (file A's) is refreshed.
     let mut changed = scoped(None, "1|h|shared-place", "B", Some(c1));
@@ -538,7 +565,10 @@ async fn merged_copies_re_import_without_duplicating() {
         s.upsert_imported_highlight(book, &changed).await.unwrap(),
         ImportedOutcome::Updated(ids[3])
     );
-    assert_eq!(s.imported_highlights(book, p).await.unwrap().len(), 8);
+    assert_eq!(
+        s.imported_highlights(book, p.clone()).await.unwrap().len(),
+        8
+    );
 }
 
 #[tokio::test]

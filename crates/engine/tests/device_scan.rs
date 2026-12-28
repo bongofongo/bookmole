@@ -145,6 +145,34 @@ async fn a_second_scan_of_an_unmodified_tree_parses_nothing() {
     assert_eq!(third.cached, 4);
 }
 
+/// What an earlier sidecar reading cached is not trusted: the next scan reads the file again,
+/// and the one after uses what this reading cached.
+#[tokio::test]
+async fn facts_an_earlier_reading_cached_are_read_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KOBOeReader");
+    place(&root, "Middlemarch.sdr", "Middlemarch.sdr");
+    place(&root, "Multi-Chapter.sdr", "Odyssey.sdr");
+    let url = format!("sqlite://{}", tmp.path().join("app.db").display());
+    let s = Storage::connect(&url).await.unwrap();
+    seed(&s, "Middlemarch").await;
+
+    let first = device::scan_device(&s, &root).await.unwrap();
+    assert_eq!(first.cached, 0);
+    let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect(&url)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sidecar_seen SET parsed_by = parsed_by - 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let again = device::scan_device(&s, &root).await.unwrap();
+    assert_eq!(again.cached, 0, "both are read again");
+    let then = device::scan_device(&s, &root).await.unwrap();
+    assert_eq!(then.cached, 2);
+}
+
 #[tokio::test]
 async fn a_cache_hit_still_knows_what_the_device_said() {
     let tmp = tempfile::tempdir().unwrap();

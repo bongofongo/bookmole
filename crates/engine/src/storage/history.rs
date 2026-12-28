@@ -122,9 +122,9 @@ impl Storage {
     /// A `ko_datetime` that cannot be read falls back to when the row was stored.
     pub(crate) async fn passage_stamps(&self) -> Result<Vec<MarkStamp>> {
         let rows = sqlx::query(&format!(
-            "SELECT id, book_id, reading_id, source,
-                    COALESCE(CAST(strftime('%s', ko_datetime) AS INTEGER), created_at) AS at
+            "SELECT id, book_id, reading_id, source, {} AS at
                FROM highlights WHERE {} ORDER BY id",
+            crate::query::marked_sql("highlights"),
             super::present_sql("highlights.book_id")
         ))
         .fetch_all(self.pool())

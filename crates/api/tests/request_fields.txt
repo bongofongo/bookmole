@@ -295,3 +295,18 @@ ExportQuotes book_id
 RemakeSyncLibrary server device_label library_id entitlement
 FollowSyncLibrary server recovery_code device_label library_id
 StartHostedRemake device_label site library_id
+SetNoteKind note_id kind
+OpenLiteratureNote book_id
+LiteratureNoteFor book_id
+Query scope query sort limit cursor today utc_offset_minutes
+ParseQuery scope text
+RefOf kind id
+EnsureRef kind id
+ResolveRef text
+Passage id
+PassageByRef text
+EventsAfter cursor limit
+EventCursorNow
+WaitForEvents cursor timeout_ms
+NoteLinksOut note_id
+BacklinksTo kind id

@@ -5,8 +5,10 @@ use time::OffsetDateTime;
 
 use super::begin;
 use super::highlights::{HIGHLIGHT_COLUMNS, row_to_highlight};
+use super::note_links::{unlink, write_links};
 use super::{Highlight, Storage, now_unix};
 use crate::error::{EngineError, Result};
+use crate::notes::{KindRefusal, NoteAnchor, NoteKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct NewNoteMeta<'a> {
@@ -172,7 +174,7 @@ impl Titles {
         Titles::Read(None)
     }
 
-    async fn resolve(
+    pub(super) async fn resolve(
         &mut self,
         tx: &mut sqlx::SqliteConnection,
         target: &str,
@@ -211,36 +213,96 @@ impl Titles {
     }
 }
 
-/// Shared by insert and reindex so both resolve links alike; also back-resolves older dangling
-/// links to this title.
-async fn write_links(
-    tx: &mut sqlx::SqliteConnection,
+/// What asking a note to take a kind did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KindTaken {
+    Same,
+    Changed,
+    Refused(KindRefusal),
+}
+
+/// Why `kind` cannot be the kind of a note on `book_id` and `reading_id`; `note_id` is the
+/// note itself when it exists, never counted as the one already there.
+pub(crate) async fn kind_refusal_in(
+    conn: &mut sqlx::SqliteConnection,
+    note_id: Option<i64>,
+    kind: &NoteKind,
+    book_id: Option<i64>,
+    reading_id: Option<i64>,
+) -> Result<Option<KindRefusal>> {
+    if let NoteKind::Other(word) = kind {
+        return Ok(Some(KindRefusal::Unknown(word.clone())));
+    }
+    Ok(match kind.anchor() {
+        NoteAnchor::Free => None,
+        NoteAnchor::Reading => match reading_id {
+            None => Some(KindRefusal::NeedsReading(kind.clone())),
+            Some(reading) => sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, title FROM notes WHERE reading_id = ? AND kind = ? AND id IS NOT ?
+                 ORDER BY created_at, file_path, id LIMIT 1",
+            )
+            .bind(reading)
+            .bind(kind.as_str())
+            .bind(note_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|(note_id, title)| KindRefusal::ReadingTaken {
+                kind: kind.clone(),
+                note_id,
+                title,
+            }),
+        },
+        NoteAnchor::Item => match book_id {
+            None => Some(KindRefusal::NeedsItem),
+            Some(book) => sqlx::query_as::<_, (i64, String)>(&format!(
+                "SELECT id, title FROM notes WHERE book_id = ? AND kind = 'literature'
+                   AND id IS NOT ? {LITERATURE_ORDER} LIMIT 1"
+            ))
+            .bind(book)
+            .bind(note_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|(note_id, title)| KindRefusal::LiteratureTaken { note_id, title }),
+        },
+    })
+}
+
+/// Every device orders an item's literature notes alike: synced duplicates are kept, and the
+/// oldest is the item's.
+const LITERATURE_ORDER: &str = "ORDER BY created_at, file_path, id";
+
+/// Gives note `note_id` the kind `kind` when the rules allow it; a kind it already has, under
+/// any spelling, is no change.
+pub(crate) async fn take_kind_in(
+    conn: &mut sqlx::SqliteConnection,
     note_id: i64,
-    title: &str,
-    links: &[String],
-    titles: &mut Titles,
-) -> Result<()> {
-    for target in links {
-        let to_note = titles.resolve(tx, target).await?;
-        sqlx::query(
-            r#"INSERT INTO note_links (from_note, to_note, target_title) VALUES (?, ?, ?)
-               ON CONFLICT(from_note, target_title) DO UPDATE SET to_note = excluded.to_note"#,
+    kind: &NoteKind,
+) -> Result<KindTaken> {
+    let Some((stored, book_id, reading_id)) =
+        sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
+            "SELECT kind, book_id, reading_id FROM notes WHERE id = ?",
         )
         .bind(note_id)
-        .bind(to_note)
-        .bind(target)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *conn)
+        .await?
+    else {
+        return Err(EngineError::NotFound(format!("note id {note_id}")));
+    };
+    if NoteKind::from_stored(&stored)
+        .as_str()
+        .eq_ignore_ascii_case(kind.as_str())
+    {
+        return Ok(KindTaken::Same);
     }
-
-    sqlx::query(
-        "UPDATE note_links SET to_note = ? WHERE to_note IS NULL AND target_title = ? COLLATE NOCASE",
-    )
-    .bind(note_id)
-    .bind(title)
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
+    if let Some(refusal) = kind_refusal_in(conn, Some(note_id), kind, book_id, reading_id).await? {
+        return Ok(KindTaken::Refused(refusal));
+    }
+    sqlx::query("UPDATE notes SET kind = ? WHERE id = ?")
+        .bind(kind.as_str())
+        .bind(note_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(KindTaken::Changed)
 }
 
 /// [`Storage::reindex_note`] inside a transaction the caller holds.
@@ -249,14 +311,9 @@ pub(crate) async fn reindex_note_in(
     note_id: i64,
     title: &str,
     body: &str,
-    links: &[String],
 ) -> Result<()> {
     reindex(tx, note_id, title, body).await?;
-    sqlx::query("DELETE FROM note_links WHERE from_note = ?")
-        .bind(note_id)
-        .execute(&mut *tx)
-        .await?;
-    write_links(tx, note_id, title, links, &mut Titles::Each).await
+    write_links(tx, note_id, title, body, &mut Titles::Each).await
 }
 
 async fn reindex(
@@ -315,12 +372,7 @@ pub(super) async fn reindex_stored(
         .execute(&mut *tx)
         .await?;
     stamp_parts(tx, note_id, &body).await?;
-    sqlx::query("DELETE FROM note_links WHERE from_note = ?")
-        .bind(note_id)
-        .execute(&mut *tx)
-        .await?;
-    let links = crate::notes::extract_wikilinks(&body);
-    write_links(tx, note_id, &title, &links, titles).await
+    write_links(tx, note_id, &title, &body, titles).await
 }
 
 /// The name a file system that ignores case and Unicode normalisation gives `path`: its
@@ -431,13 +483,11 @@ pub(crate) async fn settle_groups(
 /// Takes a note out of the index: what [`reindex_stored`] does for a note that is gone, for one
 /// whose stored file path is refused. It stays listed, unsearchable and unlinked.
 pub(super) async fn unindex_stored(tx: &mut sqlx::SqliteConnection, note_id: i64) -> Result<()> {
-    for sql in [
-        "DELETE FROM notes_fts WHERE rowid = ?",
-        "DELETE FROM note_links WHERE from_note = ?",
-    ] {
-        sqlx::query(sql).bind(note_id).execute(&mut *tx).await?;
-    }
-    Ok(())
+    sqlx::query("DELETE FROM notes_fts WHERE rowid = ?")
+        .bind(note_id)
+        .execute(&mut *tx)
+        .await?;
+    unlink(tx, note_id).await
 }
 
 /// An unchanged body must not write the row at all, because a write to `note_bodies` is taken to
@@ -485,12 +535,8 @@ pub struct NoteFile {
 }
 
 impl Storage {
-    pub async fn insert_note(
-        &self,
-        meta: NewNoteMeta<'_>,
-        body: &str,
-        links: &[String],
-    ) -> Result<i64> {
+    /// Its links are read from `body`.
+    pub async fn insert_note(&self, meta: NewNoteMeta<'_>, body: &str) -> Result<i64> {
         let NewNoteMeta {
             book_id,
             reading_id,
@@ -506,6 +552,8 @@ impl Storage {
                 "a note's file is not a markdown file inside the vault".into(),
             ));
         }
+        // Immediate, so the kind's one-per-reading or one-per-item check and the insert are one
+        // step: two notes made at once cannot both pass it.
         let mut tx = begin::write(self.pool()).await?;
         let key = path_key(file_path);
         if groups(&mut tx, &[key.clone()].into())
@@ -516,6 +564,17 @@ impl Storage {
             return Err(EngineError::InvalidInput(
                 "another note's file has this name but for case or accents".into(),
             ));
+        }
+        if let Some(refusal) = kind_refusal_in(
+            &mut tx,
+            None,
+            &NoteKind::from_stored(kind),
+            book_id,
+            reading_id,
+        )
+        .await?
+        {
+            return Err(refusal.into());
         }
         let now = now_unix();
         let note_id: i64 = sqlx::query_scalar(
@@ -543,21 +602,24 @@ impl Storage {
             .await?;
 
         put_body(&mut tx, note_id, body).await?;
-        write_links(&mut tx, note_id, title, links, &mut Titles::Each).await?;
+        write_links(&mut tx, note_id, title, body, &mut Titles::Each).await?;
         stamp_parts(&mut tx, note_id, body).await?;
 
         tx.commit().await?;
         Ok(note_id)
     }
 
-    pub async fn set_note_links(&self, note_id: i64, title: &str, links: &[String]) -> Result<()> {
+    /// Indexes links to `targets` from note `note_id` as if its body held one `[[target]]` each.
+    #[cfg(test)]
+    pub(crate) async fn set_note_links(
+        &self,
+        note_id: i64,
+        title: &str,
+        targets: &[String],
+    ) -> Result<()> {
+        let body: Vec<String> = targets.iter().map(|t| format!("[[{t}]]")).collect();
         let mut tx = begin::write(self.pool()).await?;
-        // Replaced, not merged: a link deleted from the body must leave the graph.
-        sqlx::query("DELETE FROM note_links WHERE from_note = ?")
-            .bind(note_id)
-            .execute(&mut *tx)
-            .await?;
-        write_links(&mut tx, note_id, title, links, &mut Titles::Each).await?;
+        write_links(&mut tx, note_id, title, &body.join(" "), &mut Titles::Each).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -571,15 +633,9 @@ impl Storage {
 
     /// One transaction so a dropped future (the watcher is raced in `select!`) rolls back instead of
     /// leaving body and edges disagreeing.
-    pub async fn reindex_note(
-        &self,
-        note_id: i64,
-        title: &str,
-        body: &str,
-        links: &[String],
-    ) -> Result<()> {
+    pub async fn reindex_note(&self, note_id: i64, title: &str, body: &str) -> Result<()> {
         let mut tx = begin::write(self.pool()).await?;
-        reindex_note_in(&mut tx, note_id, title, body, links).await?;
+        reindex_note_in(&mut tx, note_id, title, body).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -707,6 +763,20 @@ impl Storage {
         row.as_ref().map(row_to_note).transpose()
     }
 
+    /// The item's literature note: the oldest by `(created_at, file_path)`, which every device
+    /// computes alike when duplicates arrive by sync.
+    pub async fn literature_note_for(&self, book_id: i64) -> Result<Option<NoteRecord>> {
+        let sql = format!(
+            "SELECT {NOTE_COLUMNS} FROM notes WHERE book_id = ? AND kind = 'literature'
+             {LITERATURE_ORDER} LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(book_id)
+            .fetch_optional(self.pool())
+            .await?;
+        row.as_ref().map(row_to_note).transpose()
+    }
+
     pub async fn get_note(&self, note_id: i64) -> Result<Option<NoteRecord>> {
         let sql = format!("SELECT {NOTE_COLUMNS} FROM notes WHERE id = ?");
         let row = sqlx::query(&sql)
@@ -782,23 +852,30 @@ impl Storage {
             .collect())
     }
 
+    /// Each title note `note_id` links to once, in body order, with the note it resolves to.
     pub async fn note_links(&self, note_id: i64) -> Result<Vec<(String, Option<i64>)>> {
-        let rows = sqlx::query("SELECT target_title, to_note FROM note_links WHERE from_note = ?")
-            .bind(note_id)
-            .fetch_all(self.pool())
-            .await?;
+        let rows = sqlx::query(
+            "SELECT target_title, to_note FROM note_links
+              WHERE from_note = ? AND target_title IS NOT NULL
+              GROUP BY target_title ORDER BY min(ordinal)",
+        )
+        .bind(note_id)
+        .fetch_all(self.pool())
+        .await?;
         rows.iter()
             .map(|r| Ok((r.try_get("target_title")?, r.try_get("to_note")?)))
             .collect()
     }
 
-    /// Ordered by `rowid`, which is body order because `set_note_links` rewrites the whole set.
+    /// Each title linked to once, in body order.
     pub async fn outgoing_links(&self, note_id: i64) -> Result<Vec<OutgoingLink>> {
         let columns = qualified(NOTE_COLUMNS, "n");
         let sql = format!(
             "SELECT l.target_title AS target_title, {columns}
-             FROM note_links l LEFT JOIN notes n ON n.id = l.to_note
-             WHERE l.from_note = ? ORDER BY l.rowid"
+             FROM (SELECT target_title, to_note, min(ordinal) AS ordinal FROM note_links
+                    WHERE from_note = ? AND target_title IS NOT NULL GROUP BY target_title) l
+             LEFT JOIN notes n ON n.id = l.to_note
+             ORDER BY l.ordinal"
         );
         let rows = sqlx::query(&sql)
             .bind(note_id)
@@ -824,8 +901,11 @@ impl Storage {
     pub async fn backlinks(&self, note_id: i64) -> Result<Vec<NoteRecord>> {
         let columns = qualified(NOTE_COLUMNS, "n");
         let sql = format!(
-            "SELECT {columns} FROM note_links l JOIN notes n ON n.id = l.from_note
-             WHERE l.to_note = ? ORDER BY n.created_at DESC, n.id DESC"
+            "SELECT {columns}
+             FROM (SELECT DISTINCT from_note, target_title FROM note_links
+                    WHERE to_note = ? AND target_title IS NOT NULL) l
+             JOIN notes n ON n.id = l.from_note
+             ORDER BY n.created_at DESC, n.id DESC"
         );
         let rows = sqlx::query(&sql)
             .bind(note_id)
@@ -840,8 +920,9 @@ impl Storage {
         let columns = qualified(NOTE_COLUMNS, "n");
         let sql = format!(
             "SELECT l.target_title AS target_title, {columns}
-             FROM note_links l JOIN notes n ON n.id = l.from_note
-             WHERE l.to_note = ?1 AND l.from_note <> ?1
+             FROM (SELECT DISTINCT from_note, target_title FROM note_links
+                    WHERE to_note = ?1 AND from_note <> ?1 AND target_title IS NOT NULL) l
+             JOIN notes n ON n.id = l.from_note
              ORDER BY COALESCE(n.last_modified, n.created_at) DESC, n.id DESC"
         );
         let rows = sqlx::query(&sql)
@@ -1234,7 +1315,6 @@ mod tests {
                     kind: "note",
                 },
                 "First words.",
-                &[],
             )
             .await
             .unwrap();
@@ -1281,15 +1361,15 @@ mod tests {
             kind: "note",
         };
         let t = s
-            .insert_note(meta("unsorted/t.md", "Target"), "x", &["Target".into()])
+            .insert_note(meta("unsorted/t.md", "Target"), "[[Target]]")
             .await
             .unwrap();
         let older = s
-            .insert_note(meta("unsorted/o.md", "Older"), "x", &["Target".into()])
+            .insert_note(meta("unsorted/o.md", "Older"), "[[Target]]")
             .await
             .unwrap();
         let newer = s
-            .insert_note(meta("unsorted/n.md", "Newer"), "x", &["target".into()])
+            .insert_note(meta("unsorted/n.md", "Newer"), "[[target]]")
             .await
             .unwrap();
         // `older` was created first but kept last.
@@ -1332,7 +1412,6 @@ mod tests {
                     kind: "note",
                 },
                 "Reminds me of [[Vocation]] as a concept.",
-                &["Vocation".to_string()],
             )
             .await
             .unwrap();
@@ -1352,7 +1431,6 @@ mod tests {
                     kind: "note",
                 },
                 "A calling, and what it costs.",
-                &[],
             )
             .await
             .unwrap();
@@ -1392,7 +1470,6 @@ mod tests {
                     kind: "note",
                 },
                 "body",
-                &[],
             )
             .await
             .unwrap();
@@ -1460,7 +1537,6 @@ mod tests {
                         kind: "note",
                     },
                     "body",
-                    &[],
                 )
                 .await
                 .unwrap();
@@ -1517,7 +1593,6 @@ mod tests {
                 kind: "note",
             },
             "body",
-            &[],
         )
         .await
         .unwrap();
@@ -1533,7 +1608,6 @@ mod tests {
                 kind: "note",
             },
             "body",
-            &[],
         )
         .await
         .unwrap();

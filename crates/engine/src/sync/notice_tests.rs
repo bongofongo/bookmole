@@ -146,7 +146,6 @@ async fn reflection(s: &Storage, book: i64, reading: i64, path: &str) -> i64 {
             kind: "reflection",
         },
         "Florence, and what it asks of her.",
-        &[],
     )
     .await
     .unwrap()
@@ -551,7 +550,6 @@ async fn what_another_device_attaches_to_the_removed_reading_follows_the_reading
             kind: "note",
         },
         "Written while the other device folded.",
-        &[],
     )
     .await
     .unwrap();

@@ -1,13 +1,20 @@
 # Fuzzing
 
-Three targets, run nightly (`.github/workflows/fuzz.yml`) — never on a PR,
+Four targets, run nightly (`.github/workflows/fuzz.yml`) — never on a PR,
 since this needs nightly and a wall-clock budget.
 
 ```
 cargo +nightly fuzz run -s none parse_sidecar   -- -timeout=10 fuzz/corpus/parse_sidecar fuzz/seeds/parse_sidecar
 cargo +nightly fuzz run -s none epub_info       -- -timeout=10 fuzz/corpus/epub_info fuzz/seeds/epub_info
 cargo +nightly fuzz run -s none epubkit_package -- -timeout=10 fuzz/corpus/epubkit_package fuzz/seeds/epubkit_package
+cargo +nightly fuzz run -s none note_links      -- -timeout=10 fuzz/corpus/note_links fuzz/seeds/note_links
 ```
+
+`note_links` feeds arbitrary UTF-8 to `links::scan`, which reads the links and
+block ids in a note's body, and checks that every span it returns lies in the
+body, on character boundaries, in order. Its seeds are notes written the ways
+the scanner has to tell apart: links in and out of code, nested brackets,
+unclosed fences.
 
 `epubkit_package` feeds the bytes straight to `epubkit::Package::from_bytes`
 — no temp file, so every execution is parsing — and then asks what opened for

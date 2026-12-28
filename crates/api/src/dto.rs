@@ -38,6 +38,7 @@ use bookmole::{
     SyncOutcome, SyncRemoval, SyncRow, SyncRowTooLarge, SyncSchedule, SyncStanding, SyncState,
     SyncStatus, SyncTitled,
 };
+use bookmole::{CopyForm, HighlightOrigin, PosKind, Tenure};
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -915,6 +916,10 @@ pub enum NoteKindDto {
     Session,
     Reflection,
     Review,
+    Question,
+    Claim,
+    /// The one note about an item as a source; needs `book_id`.
+    Literature,
 }
 
 impl From<NoteKindDto> for NoteKind {
@@ -924,6 +929,9 @@ impl From<NoteKindDto> for NoteKind {
             NoteKindDto::Session => NoteKind::Session,
             NoteKindDto::Reflection => NoteKind::Reflection,
             NoteKindDto::Review => NoteKind::Review,
+            NoteKindDto::Question => NoteKind::Question,
+            NoteKindDto::Claim => NoteKind::Claim,
+            NoteKindDto::Literature => NoteKind::Literature,
         }
     }
 }
@@ -949,7 +957,8 @@ pub struct NoteDto {
     /// Relative to the vault root; `note_path` is the absolute path.
     pub file_path: String,
     pub title: String,
-    /// `note` | `session` | `reflection` | `review`.
+    /// `note` | `session` | `reflection` | `review` | `question` | `claim` | `literature`, or a
+    /// word a newer build wrote, which behaves as `note`.
     pub kind: String,
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -6128,16 +6137,6 @@ impl From<bookmole::ShelfSuggestion> for ShelfSuggestionDto {
 
 wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    CopyFormDto <=> bookmole::CopyForm { File, Print, App }
-}
-
-wire_enum! {
-    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    TenureDto <=> bookmole::Tenure { Own, Borrowed, Rented, Subscription, Unrecorded }
-}
-
-wire_enum! {
-    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
     PlaceKindDto <=> bookmole::PlaceKind { Calibre, Reader, Path, Store, AppleBooks }
 }
 
@@ -6304,13 +6303,44 @@ impl CopyDto {
     }
 }
 
-wire_enum! {
+/// A [`wire_enum!`] over an engine enum that reads a newer build's word as `Unknown`: on the wire
+/// the word is a plain string either way, and a word this build does not name is `Other`, kept as
+/// sent.
+macro_rules! open_wire_enum {
+    ($(#[$m:meta])* $dto:ident <=> $eng:ident { $($var:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $dto {
+            $($var,)+
+            /// A word this build does not know, as it was stored.
+            #[serde(untagged)]
+            Other(String),
+        }
+
+        impl From<$dto> for $eng {
+            fn from(d: $dto) -> Self {
+                match d {
+                    $($dto::$var => $eng::$var,)+
+                    $dto::Other(word) => $eng::from_stored(&word),
+                }
+            }
+        }
+        impl From<$eng> for $dto {
+            fn from(e: $eng) -> Self {
+                match e {
+                    $($eng::$var => $dto::$var,)+
+                    $eng::Unknown(word) => $dto::Other(word),
+                }
+            }
+        }
+    };
+}
+
+open_wire_enum! {
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    HighlightOriginDto <=> bookmole::HighlightOrigin {
-        Koreader, Preview, AppleBooks, Kindle, KindleApp, Zotero, User,
-        /// An app a client's build is too old to name.
-        #[serde(other)]
-        Other
+    HighlightOriginDto <=> HighlightOrigin {
+        Koreader, Preview, AppleBooks, Kindle, KindleApp, Zotero, User
     }
 }
 
@@ -6323,12 +6353,26 @@ wire_enum! {
     }
 }
 
-wire_enum! {
+open_wire_enum! {
     /// The unit a highlight's stored position is in (never converted).
     #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
-    PosKindDto <=> bookmole::PosKind {
+    PosKindDto <=> PosKind {
         KoreaderXpointer, KindleLocation, EpubCfi, PdfRect, KoreaderPage
     }
+}
+
+open_wire_enum! {
+    /// What a copy is. A word this build does not know is read as `other` and written back only
+    /// as it was stored.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    CopyFormDto <=> CopyForm { File, Print, App }
+}
+
+open_wire_enum! {
+    /// How a copy is held. A word this build does not know is read as `other` and written back
+    /// only as it was stored.
+    #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "bindings.ts"))]
+    TenureDto <=> Tenure { Own, Borrowed, Rented, Subscription, Unrecorded }
 }
 
 #[cfg_attr(
@@ -6409,7 +6453,7 @@ impl From<bookmole::BookStanding> for BookStandingDto {
     derive(ts_rs::TS),
     ts(export, export_to = "bindings.ts")
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct LibraryCopyRowDto {
     pub book_id: i64,
@@ -10387,7 +10431,7 @@ pub struct HighlightPositionDto {
     pub highlight_id: i64,
     #[serde(default)]
     pub page: Option<i64>,
-    /// A unit this build does not know reads as `null`.
+    /// A unit this build does not know reads as `other`; in a build before `other`, as `null`.
     #[serde(default, deserialize_with = "known_or_none")]
     pub pos_kind: Option<PosKindDto>,
     /// The start: an xpointer, a CFI, a location, or for `pdf_rect` `p{page}:{tag}:{numbers}`,
@@ -10419,6 +10463,458 @@ impl From<bookmole::HighlightPosition> for HighlightPositionDto {
             page,
             pos_kind: pos_kind.map(Into::into),
             pos0,
+        }
+    }
+}
+
+/// What a permanent reference names.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefKindDto {
+    Item,
+    Passage,
+    Note,
+    List,
+}
+
+impl From<RefKindDto> for bookmole::refs::RefKind {
+    fn from(k: RefKindDto) -> Self {
+        match k {
+            RefKindDto::Item => bookmole::refs::RefKind::Item,
+            RefKindDto::Passage => bookmole::refs::RefKind::Passage,
+            RefKindDto::Note => bookmole::refs::RefKind::Note,
+            RefKindDto::List => bookmole::refs::RefKind::List,
+        }
+    }
+}
+
+/// A place inside a note, from a URI's `#...`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum FragmentDto {
+    /// `#Heading`: the heading's text, decoded.
+    Heading(String),
+    /// `#^block-id`: the block id, without the caret.
+    Block(String),
+}
+
+impl From<bookmole::refs::Fragment> for FragmentDto {
+    fn from(f: bookmole::refs::Fragment) -> Self {
+        match f {
+            bookmole::refs::Fragment::Heading(h) => FragmentDto::Heading(h),
+            bookmole::refs::Fragment::Block(b) => FragmentDto::Block(b),
+        }
+    }
+}
+
+/// What a reference or `bookmole://` URI names in this library.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRefDto {
+    /// `item`, `passage`, `note`, `list`, or a kind a newer build names. `null` for a bare
+    /// reference this library holds nothing for.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The row it names here; `null` when there is none (yet: it may not have synced).
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub fragment: Option<FragmentDto>,
+    pub exists: bool,
+}
+
+impl From<bookmole::refs::ResolvedRef> for ResolvedRefDto {
+    fn from(r: bookmole::refs::ResolvedRef) -> Self {
+        let exists = r.exists();
+        let bookmole::refs::ResolvedRef { kind, id, fragment } = r;
+        ResolvedRefDto {
+            kind: kind.map(|k| k.as_str().to_owned()),
+            id,
+            fragment: fragment.map(Into::into),
+            exists,
+        }
+    }
+}
+
+/// Where a passage sits in its file, by the unit of its position; see `docs/anchors.md`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum AnchorDto {
+    /// KOReader's xpointers of the first and last character.
+    KoreaderXpointer {
+        start: String,
+        #[serde(default)]
+        end: Option<String>,
+    },
+    /// KOReader's first and last point in a document it pages (PDF, DjVu): the page from 1, and
+    /// the point in the page's own units from the top left of the page as drawn. `turn` is as
+    /// KOReader wrote it, where it wrote one other than 0; see `docs/anchors.md`.
+    KoreaderPage {
+        start: PagePointDto,
+        #[serde(default)]
+        end: Option<PagePointDto>,
+    },
+    EpubCfi {
+        cfi: String,
+    },
+    KindleLocation {
+        start: i64,
+        #[serde(default)]
+        end: Option<i64>,
+    },
+    /// Rectangles on a PDF page, each `[x0, y0, x1, y1]`. In `frame` `pdf` they are points in
+    /// the file's own space, `y` upward; in `page`, fractions of the page as shown (after its
+    /// crop and rotation) from its top-left corner.
+    Pdf {
+        page: i64,
+        frame: String,
+        rects: Vec<[f64; 4]>,
+    },
+    /// A position this build cannot read: its unit, if any, and the columns as stored.
+    Unknown {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        pos0: Option<String>,
+        #[serde(default)]
+        pos1: Option<String>,
+    },
+}
+
+/// A point on a page KOReader pages.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PagePointDto {
+    pub page: i64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub turn: Option<i64>,
+}
+
+impl From<bookmole::anchor::PagePoint> for PagePointDto {
+    fn from(p: bookmole::anchor::PagePoint) -> Self {
+        PagePointDto {
+            page: i64::from(p.page),
+            x: p.x,
+            y: p.y,
+            turn: p.turn,
+        }
+    }
+}
+
+impl From<bookmole::anchor::Anchor> for AnchorDto {
+    fn from(a: bookmole::anchor::Anchor) -> Self {
+        use bookmole::anchor::Anchor as A;
+        match a {
+            A::KoreaderXpointer { start, end } => AnchorDto::KoreaderXpointer { start, end },
+            A::EpubCfi { cfi } => AnchorDto::EpubCfi { cfi },
+            A::KindleLocation { start, end } => AnchorDto::KindleLocation {
+                start: i64::try_from(start).unwrap_or(i64::MAX),
+                end: end.map(|e| i64::try_from(e).unwrap_or(i64::MAX)),
+            },
+            A::KoreaderPage { start, end } => AnchorDto::KoreaderPage {
+                start: start.into(),
+                end: end.map(Into::into),
+            },
+            A::Pdf { page, frame, rects } => AnchorDto::Pdf {
+                page: i64::from(page),
+                frame: frame.as_str().to_owned(),
+                rects: rects.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+            },
+            A::Unknown { kind, pos0, pos1 } => AnchorDto::Unknown { kind, pos0, pos1 },
+        }
+    }
+}
+
+/// One passage whole. `text`, `annotation` and `origin_note` are the reader's own: never log
+/// them.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassageDto {
+    pub id: i64,
+    /// Its `bookmole://passage/...` URI, when something has asked for one (`EnsureRef`); reading
+    /// a passage never makes one.
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+    /// `null` only for a passage whose item was removed while it was read.
+    #[serde(default)]
+    pub book: Option<BookFaceDto>,
+    pub text: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    /// The page as the document numbers it (`xiv`, `1234`), which a citation gives; `page` is
+    /// the page's position in the file. Absent where the source gave no label.
+    #[serde(default)]
+    pub page_label: Option<String>,
+    #[serde(default)]
+    pub chapter: Option<String>,
+    /// `null` for a passage with no position, and in a client's build for a form it does not
+    /// know.
+    #[serde(default, deserialize_with = "known_or_none")]
+    pub anchor: Option<AnchorDto>,
+    /// What kind of mark it is; absent where the source did not say, or names a kind a client's
+    /// build is too old to read.
+    #[serde(default, deserialize_with = "known_or_none")]
+    pub mark: Option<HighlightMarkDto>,
+    /// The app that made it, as stored: `koreader`, `apple_books`, `preview`, `kindle`,
+    /// `kindle_app`, `zotero`, `user`, or a word a newer build wrote.
+    pub origin: String,
+    /// As the source named it; `null` where it named none.
+    #[serde(default)]
+    pub colour: Option<String>,
+    #[serde(default)]
+    pub annotation: Option<String>,
+    /// The note the source carried with it.
+    #[serde(default)]
+    pub origin_note: Option<String>,
+    /// Unix seconds: the source's own stamp, else when Bookmole stored the passage. A KOReader or
+    /// Kindle stamp has no zone and is the reader's clock read as if in UTC.
+    pub marked_at: i64,
+}
+
+impl From<bookmole::passage::Passage> for PassageDto {
+    fn from(p: bookmole::passage::Passage) -> Self {
+        let bookmole::passage::Passage {
+            id,
+            reference,
+            book,
+            text,
+            page,
+            page_label,
+            chapter,
+            anchor,
+            mark,
+            origin,
+            colour,
+            annotation,
+            origin_note,
+            marked_at,
+        } = p;
+        PassageDto {
+            id,
+            reference: reference.map(|r| {
+                bookmole::refs::EntityUri::new(bookmole::refs::RefKind::Passage, r).to_string()
+            }),
+            book: book.map(Into::into),
+            text,
+            page,
+            page_label,
+            chapter,
+            anchor: anchor.map(Into::into),
+            mark: mark.map(Into::into),
+            origin,
+            colour,
+            annotation,
+            origin_note,
+            marked_at,
+        }
+    }
+}
+
+/// How a link is written in a note: `[[...]]`, `![[...]]` or `![...](bookmole://...)`,
+/// `[...](bookmole://...)`, or a word a newer build stored.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkFormDto {
+    Wikilink,
+    Embed,
+    Uri,
+    /// A word this build does not know, as it was stored.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl From<bookmole::links::LinkForm> for LinkFormDto {
+    fn from(f: bookmole::links::LinkForm) -> Self {
+        use bookmole::links::LinkForm as F;
+        match f {
+            F::Wikilink => LinkFormDto::Wikilink,
+            F::Embed => LinkFormDto::Embed,
+            F::Uri => LinkFormDto::Uri,
+            F::Other(word) => LinkFormDto::Other(word),
+        }
+    }
+}
+
+/// Bytes of a note's body, from `start` up to `end`.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteSpanDto {
+    pub start: i64,
+    pub end: i64,
+}
+
+impl From<std::ops::Range<usize>> for ByteSpanDto {
+    fn from(r: std::ops::Range<usize>) -> Self {
+        ByteSpanDto {
+            start: i64::try_from(r.start).unwrap_or(i64::MAX),
+            end: i64::try_from(r.end).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// What a link reaches in this library.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTargetDto {
+    pub kind: RefKindDto,
+    pub id: i64,
+}
+
+impl From<bookmole::refs::RefKind> for RefKindDto {
+    fn from(k: bookmole::refs::RefKind) -> Self {
+        match k {
+            bookmole::refs::RefKind::Item => RefKindDto::Item,
+            bookmole::refs::RefKind::Passage => RefKindDto::Passage,
+            bookmole::refs::RefKind::Note => RefKindDto::Note,
+            bookmole::refs::RefKind::List => RefKindDto::List,
+        }
+    }
+}
+
+/// One link in a note's body. `docs/links.md` describes the forms.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyLinkDto {
+    /// The note it is written in.
+    pub from_note_id: i64,
+    /// Its place among that note's links, from 0, in body order.
+    pub ordinal: i64,
+    pub form: LinkFormDto,
+    /// The note title a wikilink names, as written. `null` for a `bookmole://` link, and for
+    /// `[[#Heading]]`, which names a place in its own note.
+    #[serde(default)]
+    pub target_title: Option<String>,
+    /// What a `bookmole://` link names: `item`, `passage`, `note`, `list` or a kind a newer
+    /// build names; for `[[Title#^p-<ref>]]` and `bookmole://note/<note>#^p-<ref>`, `passage`.
+    #[serde(default)]
+    pub target_kind: Option<String>,
+    /// The reference it names, canonical where it reads as one, else as written.
+    #[serde(default)]
+    pub target_ref: Option<String>,
+    /// For `bookmole://note/<note>#^p-<ref>`, the note's reference as written; the passage is
+    /// `target_ref`.
+    #[serde(default)]
+    pub note_ref: Option<String>,
+    #[serde(default)]
+    pub fragment: Option<FragmentDto>,
+    /// Where it sits in its note's body; `null` only while a library upgraded from an earlier
+    /// version has not read the note's links again.
+    #[serde(default)]
+    pub span: Option<ByteSpanDto>,
+    /// The note it reaches: by title, by a note reference, or its own note for `[[#Heading]]`.
+    #[serde(default)]
+    pub to_note_id: Option<i64>,
+    /// What it names, resolved here: for a wikilink the note, for a `bookmole://` link (or a
+    /// passage block) what the reference names. `null` while that is not here (yet).
+    #[serde(default)]
+    pub resolved: Option<LinkTargetDto>,
+    /// For a `#^block` fragment, where that block sits in the body of the note reached.
+    #[serde(default)]
+    pub block_span: Option<ByteSpanDto>,
+}
+
+impl From<bookmole::storage::BodyLink> for BodyLinkDto {
+    fn from(l: bookmole::storage::BodyLink) -> Self {
+        let bookmole::storage::BodyLink {
+            from_note,
+            ordinal,
+            form,
+            title,
+            target,
+            note_ref,
+            fragment,
+            span,
+            note_id,
+            resolved,
+            block_span,
+        } = l;
+        let (target_kind, target_ref) = match target {
+            Some(t) => (Some(t.kind), Some(t.reference)),
+            None => (None, None),
+        };
+        BodyLinkDto {
+            from_note_id: from_note,
+            ordinal,
+            form: form.into(),
+            target_title: title,
+            target_kind,
+            target_ref,
+            note_ref,
+            fragment: fragment.map(Into::into),
+            span: span.map(Into::into),
+            to_note_id: note_id,
+            resolved: resolved.map(|(kind, id)| LinkTargetDto {
+                kind: kind.into(),
+                id,
+            }),
+            block_span: block_span.map(Into::into),
+        }
+    }
+}
+
+/// A link that reaches something, and the note it is written in.
+#[cfg_attr(
+    feature = "ts",
+    derive(ts_rs::TS),
+    ts(export, export_to = "bindings.ts")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacklinkDto {
+    pub note: NoteDto,
+    pub link: BodyLinkDto,
+}
+
+impl From<bookmole::storage::Backlink> for BacklinkDto {
+    fn from(b: bookmole::storage::Backlink) -> Self {
+        BacklinkDto {
+            note: b.note.into(),
+            link: b.link.into(),
         }
     }
 }

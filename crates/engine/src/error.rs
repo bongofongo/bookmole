@@ -104,6 +104,25 @@ pub enum EngineError {
     /// Nothing lists that tie, so a caller says how to take it back.
     #[error("{0}")]
     TiedThroughHidden(crate::storage::HiddenTie),
+    /// A note cannot take this kind: it lacks the reading or item the kind needs, or that
+    /// reading or item has its one note of the kind already.
+    #[error(transparent)]
+    NoteKindRefused(#[from] crate::notes::KindRefusal),
+    /// A query that cannot be read or run; the kind says why and the span where.
+    #[error(transparent)]
+    Query(#[from] crate::query::QueryError),
+    /// An event cursor whose events are no longer all kept, or that another library gave.
+    /// `oldest` is the earliest cursor this library's log reads from.
+    #[error(
+        "the events after that cursor are no longer kept, or it is another library's; \
+         the oldest cursor kept is {oldest}"
+    )]
+    CursorExpired { oldest: String },
+    #[error(
+        "the library's log of changes cannot be kept, so it is not opened: {0}; \
+         try again, and if it goes on, check that the disk has room"
+    )]
+    EventLog(String),
     #[error("{0}")]
     Other(String),
 }

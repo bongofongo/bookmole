@@ -2,7 +2,9 @@
 //! kernel before the one that checks the tables at install left it. The first open under this
 //! one reconciles each collection that declares identities, once; nothing it finds is sent.
 
-use super::engine_tests::{Device, add_book, converge, create, device, join, reopen, rows, sync};
+use super::engine_tests::{
+    Device, add_book, converge, converge_past_clashes, create, device, join, reopen, rows, sync,
+};
 use super::test_server::TestServer;
 use crate::storage::{NewHighlight, NewNoteMeta};
 
@@ -85,11 +87,12 @@ async fn fill(d: &Device, title: &str, isbn: &str, passage: &str, word: &str) {
             .await
             .unwrap()
     );
+    let reading = storage.open_reading(book, None, "manual").await.unwrap();
     let note = storage
         .insert_note(
             NewNoteMeta {
                 book_id: Some(book),
-                reading_id: None,
+                reading_id: Some(reading),
                 highlight_id: Some(highlight),
                 page: None,
                 location: None,
@@ -98,7 +101,6 @@ async fn fill(d: &Device, title: &str, isbn: &str, passage: &str, word: &str) {
                 kind: "review",
             },
             &format!("{title}, read again."),
-            &[],
         )
         .await
         .unwrap();
@@ -191,12 +193,22 @@ async fn a_library_synced_under_the_earlier_kernel_opens_sending_nothing_and_syn
         )
         .await;
     }
-    converge(&[&a, &b, &c], &server).await;
+    // Each opened a reading of it: the one made last stays open, by id within a second.
+    let held = converge_past_clashes(&[&a, &b, &c], &server).await;
+    assert!(held.iter().all(|r| r.collection == "readings"), "{held:?}");
     let synced = library(&a).await;
     assert_eq!(
         rows(&a, "SELECT title FROM books ORDER BY 1").await,
         ["Middlemarch", "Romola", "Silas Marner"]
     );
+    let of_silas = "SELECT r.status FROM readings r JOIN books b ON b.id = r.book_id
+                     WHERE b.title = 'Silas Marner' ORDER BY 1";
+    for d in [&a, &b, &c] {
+        assert_eq!(
+            rows(d, of_silas).await,
+            ["abandoned", "finished", "finished", "reading"]
+        );
+    }
     for d in [&b, &c] {
         assert_eq!(library(d).await, synced);
     }

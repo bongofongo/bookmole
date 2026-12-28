@@ -133,6 +133,15 @@ impl Standing {
 #[cfg(test)]
 pub(crate) static SAVE_PAUSE: std::sync::Mutex<Option<SavePause>> = std::sync::Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) async fn pause_save(path: &str) {
+    let pause = SAVE_PAUSE.lock().unwrap().take_if(|(p, ..)| p == path);
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.await;
+    }
+}
+
 /// The note's path, told when the save reaches its pause, and the answer that ends it.
 #[cfg(test)]
 pub(crate) type SavePause = (
@@ -203,28 +212,17 @@ impl Engine {
         Ok(body.to_owned())
     }
 
-    /// Replaces the note's file, read as `content`, with the same header over `body`, and brings
-    /// the index and the record of the file in line.
-    async fn put_note_text(
+    /// Replaces the note's file, whole, with `written`, only while it still holds `content`, which
+    /// was read from it.
+    pub(crate) async fn replace_file_read(
         &self,
-        tx: &mut SqliteConnection,
         note: &NoteRecord,
         file: &Path,
         content: &str,
-        body: &str,
+        written: &str,
     ) -> Result<()> {
         #[cfg(test)]
-        {
-            let pause = SAVE_PAUSE
-                .lock()
-                .unwrap()
-                .take_if(|(path, ..)| *path == note.file_path);
-            if let Some((_, reached, release)) = pause {
-                let _ = reached.send(());
-                let _ = release.await;
-            }
-        }
-        let written = notes::with_body(content, body);
+        pause_save(&note.file_path).await;
         if !crate::note_files::replace_note_file(
             &self.config.vault_dir,
             &note.file_path,
@@ -238,14 +236,23 @@ impl Engine {
                 now: Box::new(StoredNow::NoteBody(BasedBody::of(&notes::note_body(&now)))),
             });
         }
-        reindex_note_in(
-            &mut *tx,
-            note.id,
-            &note.title,
-            body,
-            &notes::extract_wikilinks(body),
-        )
-        .await?;
+        Ok(())
+    }
+
+    /// Replaces the note's file, read as `content`, with the same header over `body`, and brings
+    /// the index and the record of the file in line.
+    async fn put_note_text(
+        &self,
+        tx: &mut SqliteConnection,
+        note: &NoteRecord,
+        file: &Path,
+        content: &str,
+        body: &str,
+    ) -> Result<()> {
+        let written = notes::with_body(content, body);
+        self.replace_file_read(note, file, content, &written)
+            .await?;
+        reindex_note_in(&mut *tx, note.id, &note.title, body).await?;
         record_note_file_in(
             &mut *tx,
             &note.file_path,

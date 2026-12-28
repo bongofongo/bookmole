@@ -43,7 +43,67 @@ macro_rules! string_enum {
 
 pub(crate) use string_enum;
 
-string_enum! {
+/// A [`string_enum!`] for a synced column a newer build may write a new word into: a stored word
+/// this build does not know reads as `Unknown`, keeping the word, and is never an error.
+/// `FromStr` stays strict, for words this build is asked to write.
+macro_rules! open_string_enum {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$vm])* $var,)+
+            /// A word a newer build wrote. Read and kept, never written by this build.
+            Unknown(String),
+        }
+
+        impl $name {
+            /// The words this build knows.
+            pub const ALL: &'static [$name] = &[$($name::$var),+];
+
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $($name::$var => $s,)+
+                    $name::Unknown(word) => word,
+                }
+            }
+
+            /// A stored word, as it was written by any build.
+            pub fn from_stored(word: &str) -> $name {
+                match word {
+                    $($s => $name::$var,)+
+                    other => $name::Unknown(other.to_owned()),
+                }
+            }
+
+            pub fn is_known(&self) -> bool {
+                !matches!(self, $name::Unknown(_))
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = EngineError;
+            fn from_str(s: &str) -> Result<Self, EngineError> {
+                match $name::from_stored(s) {
+                    $name::Unknown(other) => Err(EngineError::InvalidInput(format!(
+                        "unknown {}: {other:?}", stringify!($name)
+                    ))),
+                    known => Ok(known),
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use open_string_enum;
+
+open_string_enum! {
+    /// What a copy is. Synced: a newer build may write a form this one does not know.
     CopyForm {
         File => "file",
         Print => "print",
@@ -51,7 +111,8 @@ string_enum! {
     }
 }
 
-string_enum! {
+open_string_enum! {
+    /// How a copy is held. Synced: a newer build may write a word this one does not know.
     Tenure {
         Own => "own",
         Borrowed => "borrowed",
@@ -200,7 +261,7 @@ pub struct BookStanding {
     pub read_without_copy: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
 pub struct CopyStanding {
     pub book_id: i64,
@@ -387,7 +448,7 @@ mod props {
             f in 0..CopyForm::ALL.len(), t in 0..Tenure::ALL.len(),
             p in 0..PlaceKind::ALL.len(), l in 0..LearnedFrom::ALL.len(),
         ) {
-            let (f, t, p, l) = (CopyForm::ALL[f], Tenure::ALL[t], PlaceKind::ALL[p], LearnedFrom::ALL[l]);
+            let (f, t, p, l) = (CopyForm::ALL[f].clone(), Tenure::ALL[t].clone(), PlaceKind::ALL[p], LearnedFrom::ALL[l]);
             prop_assert_eq!(f.as_str().parse::<CopyForm>().unwrap(), f);
             prop_assert_eq!(t.to_string().parse::<Tenure>().unwrap(), t);
             prop_assert_eq!(p.as_str().parse::<PlaceKind>().unwrap(), p);

@@ -471,10 +471,21 @@ mod tests {
     }
 
     async fn seed_note(s: &Storage) -> i64 {
+        let book = s
+            .upsert_book(
+                &crate::Book {
+                    title: Some("Middlemarch".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let reading = s.open_reading(book, None, "manual").await.unwrap();
         s.insert_note(
             super::super::NewNoteMeta {
-                book_id: None,
-                reading_id: None,
+                book_id: Some(book),
+                reading_id: Some(reading),
                 highlight_id: None,
                 page: None,
                 location: None,
@@ -483,7 +494,6 @@ mod tests {
                 kind: "review",
             },
             "body",
-            &[],
         )
         .await
         .unwrap()

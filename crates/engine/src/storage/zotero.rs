@@ -1292,6 +1292,69 @@ mod tests {
         }
     }
 
+    /// A highlight carried onto a book that holds its twin hands its references to the twin, as
+    /// every fold of a passage does.
+    #[tokio::test]
+    async fn a_carried_highlight_folded_into_its_twin_hands_it_its_references() {
+        use crate::refs::RefKind;
+        let (here, there) = (
+            "here/0a1b2c3d4e5f6071/items/ANNOTAT1",
+            "users/42/items/ANNOTAT1",
+        );
+        let named = |name: &str| {
+            let mut h = ImportedHighlight::new(HighlightOrigin::Zotero, name, "Miss Brooke");
+            h.origin_id = Some(name.into());
+            h
+        };
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        let mut books = Vec::new();
+        for title in ["Middlemarch", "Provincial Life in Middlemarch"] {
+            let book = Book {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            books.push(s.upsert_book(&book, None).await.unwrap());
+        }
+        let (from, to) = (books[0], books[1]);
+        s.write_zotero_highlights(
+            "library",
+            &[
+                ("ANNOTAT1".into(), from, named(here)),
+                ("ANNOTAT1".into(), to, named(there)),
+            ],
+        )
+        .await
+        .unwrap();
+        let on = async |book: i64| -> i64 {
+            sqlx::query_scalar("SELECT id FROM highlights WHERE book_id = ?")
+                .bind(book)
+                .fetch_one(s.pool())
+                .await
+                .unwrap()
+        };
+        let (carried, twin) = (on(from).await, on(to).await);
+        let refs = [
+            s.ensure_ref(RefKind::Passage, carried).await.unwrap(),
+            s.ensure_ref(RefKind::Passage, twin).await.unwrap(),
+        ];
+        let was = WrittenAt {
+            id: carried,
+            book: from,
+            name: here.into(),
+        };
+        let moved = s
+            .carry_zotero_highlight("library", "ANNOTAT1", &was, to, &named(there))
+            .await
+            .unwrap();
+        assert_eq!(moved, Some(twin));
+        for r in refs {
+            assert_eq!(
+                s.resolve_ref(Some(RefKind::Passage), r).await.unwrap(),
+                Some((RefKind::Passage, twin))
+            );
+        }
+    }
+
     /// Several folds at once, as one apply brings them: each record moves to the book that
     /// remains of its own book's fold, in one read of the records, and no other record moves.
     #[tokio::test]

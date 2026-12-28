@@ -8,10 +8,11 @@ pub(crate) mod clashes;
 mod copies;
 mod device_books;
 mod duplicates;
+pub(crate) mod events;
 mod field_provenance;
 mod flashcards;
 mod fts;
-mod highlights;
+pub(crate) mod highlights;
 mod history;
 pub(crate) mod identifiers;
 mod imported_highlights;
@@ -21,18 +22,24 @@ mod item_relations;
 mod lists;
 mod moments;
 mod note_files;
+mod note_links;
 pub(crate) use note_files::record_note_file_in;
-pub(crate) use notes::reindex_note_in;
-pub(crate) use reader_values::providers_kind_sql;
+#[cfg(test)]
+pub(crate) use note_links::backlinks_sql;
+pub(crate) use note_links::{Reached, reaching_sql};
+pub(crate) use notes::{KindTaken, reindex_note_in, take_kind_in};
+pub(crate) use reader_values::{SHOWN_DETAILS, kind_sql, providers_kind_sql};
 mod note_rows;
 mod notes;
 mod paired_devices;
 mod provenance;
 mod query;
+mod query_pages;
 mod ratings;
 mod reader_values;
 mod reading_events;
 mod readings;
+pub(crate) mod refs;
 mod removals;
 pub(crate) mod same_items;
 mod search_cache;
@@ -46,6 +53,8 @@ mod cancel_tests;
 #[cfg(test)]
 mod save_by_id_tests;
 pub(crate) mod synced;
+#[cfg(test)]
+mod upgrade_tests;
 #[cfg(test)]
 mod waits_tests;
 
@@ -72,6 +81,7 @@ pub use duplicates::{
 pub use field_provenance::{FieldSource, Source};
 pub use flashcards::FlashcardRow;
 pub use fts::{SearchHit, SearchSource};
+pub(crate) use fts::{fts_phrase, fts_query};
 pub(crate) use highlights::{DeviceDigest, Revision, is_ko_time};
 pub use highlights::{Highlight, HighlightPosition, NewHighlight};
 pub use history::{DayFact, MarkStamp, ReadFacts, ReadWindow};
@@ -87,6 +97,7 @@ pub(crate) use moments::run_cutoff;
 pub use moments::{Moment, MomentKind, RUN_MIN_DAYS, runs_of_days};
 pub(crate) use note_files::{Looked, NoteFileRecord, NoteToWrite, note_bodies_contested};
 pub use note_files::{NoteFileNotice, NoteFileNoticeKind};
+pub use note_links::{Backlink, BodyLink};
 pub use note_rows::{LinkEdge, NoteRowFacts, NoteRowFilter, NoteStamp};
 pub use notes::{
     NewNoteMeta, NoteCitations, NoteFile, NoteRecord, NoteScope, OutgoingLink, RESURFACE_REST_DAYS,
@@ -160,6 +171,13 @@ pub struct Storage {
     pool: SqlitePool,
     /// Every write of this storage is within a [`Chunk`]'s transaction.
     pinned: bool,
+    /// Counts the commits made through `pool`, from the moment each is made, so a wait for
+    /// events wakes at once on a write of this process.
+    commits: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    /// A connection of its own that a wait for events reads `PRAGMA data_version` on, to see
+    /// commits of other processes; opened when first asked for. `None` for a database in memory,
+    /// which no other connection can write.
+    watcher: Option<std::sync::Arc<tokio::sync::Mutex<Watcher>>>,
     /// Seconds this library's clock for removals runs ahead of the wall clock, for tests that
     /// let days pass. Shared by every clone, so the engine, its syncs and its listener agree.
     #[cfg(test)]
@@ -202,9 +220,10 @@ impl Storage {
         let in_memory = db_url.contains(":memory:");
         let file = (!in_memory).then(|| opts.get_filename().to_path_buf());
         let max = if in_memory { 1 } else { 5 };
-        let pool = pool_options()
+        let commits = std::sync::Arc::new(tokio::sync::watch::channel(0u64).0);
+        let pool = telling_commits(pool_options(), &commits)
             .max_connections(max)
-            .connect_with(opts)
+            .connect_with(opts.clone())
             .await?;
         {
             let mut conn = pool.acquire().await?;
@@ -212,21 +231,38 @@ impl Storage {
             if in_memory {
                 migrated::start_from(&mut conn).await?;
             }
-            if crate::sync::installed(&mut conn).await? {
+            let from = schema_version(&mut conn).await?;
+            let synced = crate::sync::installed(&mut conn).await?;
+            if synced {
                 open_synced(&mut conn, vault).await?;
             } else {
                 migrate(&mut conn).await?;
                 rehash(&mut conn).await;
-                #[cfg(test)]
-                if in_memory {
-                    migrated::keep(&mut conn).await?;
-                }
+            }
+            let to = schema_version(&mut conn).await?;
+            let upgraded = from.zip(to).filter(|(from, to)| from < to);
+            open_events(&mut conn, upgraded).await?;
+            // What is left stays queued for the next open; the links carried over serve meanwhile.
+            if let Err(error) = note_links::reindex_due(&mut conn).await {
+                tracing::warn!(%error, "could not read every note's links again");
+            }
+            #[cfg(test)]
+            if in_memory && !synced {
+                migrated::keep(&mut conn).await?;
             }
         }
         tracing::info!(max_connections = max, "storage connected and migrated");
+        let watcher = (!in_memory).then(|| {
+            std::sync::Arc::new(tokio::sync::Mutex::new(Watcher {
+                options: opts,
+                conn: None,
+            }))
+        });
         Ok(Storage {
             pool,
             pinned: false,
+            commits,
+            watcher,
             #[cfg(test)]
             clock_ahead: std::sync::Arc::default(),
             imports: std::sync::Arc::new(imported_highlights::Imports::beside(file.as_deref())),
@@ -253,6 +289,47 @@ impl Storage {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// Moves after each commit made through this storage's connections.
+    pub(crate) fn commits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.commits.subscribe()
+    }
+
+    /// `PRAGMA data_version` on a connection of its own, which moves when any other connection
+    /// commits; `None` for a database in memory.
+    pub(crate) async fn data_version(&self) -> Result<Option<i64>> {
+        let Some(watcher) = &self.watcher else {
+            return Ok(None);
+        };
+        let mut watcher = watcher.lock().await;
+        if watcher.conn.is_none() {
+            watcher.conn = Some(SqliteConnection::connect_with(&watcher.options).await?);
+        }
+        let conn = watcher.conn.as_mut().expect("opened above");
+        match events::data_version(conn).await {
+            Ok(version) => Ok(Some(version)),
+            Err(e) => {
+                watcher.conn = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs one statement with this build's `CHECK` vocabularies set aside, as a newer build's
+    /// schema would take it: how a test stands in for a row a newer build wrote. Rows changed.
+    #[cfg(any(test, feature = "internals"))]
+    #[doc(hidden)]
+    pub async fn write_as_newer_build(&self, sql: &str) -> Result<u64> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await?;
+        let done = sqlx::query(sql).execute(&mut *conn).await;
+        sqlx::query("PRAGMA ignore_check_constraints = OFF")
+            .execute(&mut *conn)
+            .await?;
+        Ok(done?.rows_affected())
+    }
 }
 
 #[cfg(test)]
@@ -273,10 +350,30 @@ impl Storage {
         Ok(Storage {
             pool,
             pinned: false,
+            commits: std::sync::Arc::new(tokio::sync::watch::channel(0u64).0),
+            watcher: None,
             clock_ahead: std::sync::Arc::default(),
             imports: std::sync::Arc::default(),
         })
     }
+}
+
+/// `options`, with every commit on a connection of the pool counted in `commits`.
+fn telling_commits(
+    options: SqlitePoolOptions,
+    commits: &std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+) -> SqlitePoolOptions {
+    let hook = commits.clone();
+    options.after_connect(move |conn, _| {
+        let hook = hook.clone();
+        Box::pin(async move {
+            conn.lock_handle().await?.set_commit_hook(move || {
+                hook.send_modify(|n| *n = n.wrapping_add(1));
+                true
+            });
+            Ok(())
+        })
+    })
 }
 
 /// The options every pool of the engine's starts from: a connection that comes back to its pool
@@ -706,20 +803,78 @@ async fn release_write_lock(conn: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-/// Repairs only the exact listed old checksums; any other mismatch is still refused.
+/// The connection a wait for events watches other processes' commits on.
+#[derive(Debug)]
+struct Watcher {
+    options: SqliteConnectOptions,
+    conn: Option<SqliteConnection>,
+}
+
+/// Brings the event log's triggers to this build's tables, tells of the migrations that ran
+/// (`upgraded`, from and to), clears a remote mark a crash left, and prunes the log. A library
+/// opens without them only while every table it tells of still has triggers (from before a
+/// change of columns): one left with a table uncaptured, as after a migration dropped them, is
+/// refused rather than changed unseen.
+async fn open_events(conn: &mut SqliteConnection, upgraded: Option<(i64, i64)>) -> Result<()> {
+    let mut installed = events::install(conn).await;
+    if installed.is_err() {
+        installed = events::install(conn).await;
+    }
+    if let Err(error) = installed {
+        if !events::covered(conn).await.unwrap_or(false) {
+            return Err(crate::error::EngineError::EventLog(error.to_string()));
+        }
+        tracing::warn!(%error, "could not bring the event log's triggers up to date");
+    }
+    if let Some((from, to)) = upgraded {
+        events::mark_upgraded(conn, from, to)
+            .await
+            .map_err(|e| crate::error::EngineError::EventLog(e.to_string()))?;
+    }
+    if let Err(error) = events::mark_remote(conn, false).await {
+        tracing::warn!(%error, "could not clear the event log's remote mark");
+    }
+    if let Err(error) = events::prune(conn, events::now_ms()).await {
+        tracing::warn!(%error, "could not prune the event log");
+    }
+    Ok(())
+}
+
+/// Repairs only the exact listed old checksums; any other mismatch is still refused. The event
+/// log's triggers are dropped first where a migration is due, since they name columns a
+/// migration may change, and so a migration's own rewrites tell nothing.
 async fn migrate(conn: &mut SqliteConnection) -> Result<()> {
     repair_amended_checksums(conn).await?;
+    if has_migrations_table(conn).await? && migrations_pending(conn).await? {
+        events::uninstall(conn).await?;
+    }
     MIGRATOR.run(&mut *conn).await?;
     Ok(())
 }
 
-async fn repair_amended_checksums(conn: &mut SqliteConnection) -> Result<()> {
+/// The newest migration applied, or `None` for a library not yet made.
+async fn schema_version(conn: &mut SqliteConnection) -> Result<Option<i64>> {
+    if !has_migrations_table(conn).await? {
+        return Ok(None);
+    }
+    Ok(
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success = 1")
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+async fn has_migrations_table(conn: &mut SqliteConnection) -> Result<bool> {
     let table: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
     )
     .fetch_optional(&mut *conn)
     .await?;
-    if table.is_none() {
+    Ok(table.is_some())
+}
+
+async fn repair_amended_checksums(conn: &mut SqliteConnection) -> Result<()> {
+    if !has_migrations_table(conn).await? {
         return Ok(());
     }
     for &(version, old, _) in AMENDED {
@@ -809,10 +964,9 @@ impl Survivors {
                 .fetch_one(&mut *conn)
                 .await?;
         let gid = match &self.replica {
-            Some(replica) => replica
-                .gid_of(&mut *conn, collection, id)
-                .await
-                .map_err(crate::sync::kernel)?,
+            Some(replica) => {
+                crate::sync::ids::gid_of_with(&mut *conn, replica, collection, id).await?
+            }
             None => None,
         };
         Ok((created, gid.is_none(), gid, id))
@@ -823,7 +977,8 @@ impl Survivors {
 pub(crate) type Rank = (i64, bool, Option<fongo_sync_sqlite::core::Gid>, i64);
 
 /// Ends a fold of the row `goes` of `table` into `stays`, once everything that names `goes` has
-/// been moved to `stays`. In a library that syncs, the two are declared one record, so every
+/// been moved to `stays`, but rows of the tables in `leave`, which sync finds one with their twins
+/// under `stays` by an identity. In a library that syncs, the two are declared one record, so every
 /// device folds them, what another device adds under `goes` before it hears of this included;
 /// the row `goes` is removed here without a delete being sent. Otherwise, wherever the sync
 /// kernel refuses (two books with different ISBNs, a row it holds back or does not show), and
@@ -834,8 +989,11 @@ pub(crate) async fn fold_away(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
-    if crate::sync::installed(&mut *conn).await? && declare_same(conn, table, stays, goes).await? {
+    if crate::sync::installed(&mut *conn).await?
+        && declare_same(conn, table, stays, goes, leave).await?
+    {
         return Ok(true);
     }
     sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
@@ -853,9 +1011,10 @@ pub(crate) async fn fold_away_unless_refused(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<Option<bool>> {
     if crate::sync::installed(&mut *conn).await? {
-        return Ok(declare_same(conn, table, stays, goes)
+        return Ok(declare_same(conn, table, stays, goes, leave)
             .await?
             .then_some(true));
     }
@@ -873,11 +1032,12 @@ async fn declare_same(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
     sqlx::query("SAVEPOINT bookmole_declare")
         .execute(&mut *conn)
         .await?;
-    let declared = declare_in(conn, table, stays, goes).await;
+    let declared = declare_in(conn, table, stays, goes, leave).await;
     if !matches!(declared, Ok(true)) {
         let rolled_back = sqlx::query("ROLLBACK TO bookmole_declare")
             .execute(&mut *conn)
@@ -899,9 +1059,9 @@ async fn declare_in(
     table: &str,
     stays: i64,
     goes: i64,
+    leave: &[&str],
 ) -> Result<bool> {
-    // What the delete would have done to rows still naming `goes`; the kernel would otherwise
-    // move them to `stays`, where a unique index may hold them back.
+    // As the delete would, or the kernel moves them to `stays`, where a unique index holds them.
     let children: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT m.name, f.\"from\", f.on_delete
            FROM sqlite_master m, pragma_foreign_key_list(m.name) f
@@ -911,6 +1071,9 @@ async fn declare_in(
     .fetch_all(&mut *conn)
     .await?;
     for (child, column, on_delete) in children {
+        if leave.contains(&child.as_str()) {
+            continue;
+        }
         let sql = match on_delete.as_str() {
             "CASCADE" => format!("DELETE FROM {child} WHERE {column} = ?"),
             "SET NULL" => format!("UPDATE {child} SET {column} = NULL WHERE {column} = ?"),
@@ -1134,7 +1297,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO highlights (book_id, text, source, origin, identity_hash, created_at)
              VALUES (?1, 'Who can quit young lives after being long in company with them?',
-                     'koreader', 'koreader', 'an earlier formula', 0)",
+                     'koreader', 'koreader', printf('%064x', 1), 0)",
         )
         .bind(book)
         .execute(&mut conn)

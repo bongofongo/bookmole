@@ -156,7 +156,9 @@ pub(crate) fn registry() -> Result<Registry> {
             .identity(&["file_path"])
             .local_default("last_modified", LocalDefault::Sql("unixepoch()".into()))
             .local_dependent("note_links", "from_note")
-            .local_dependent("note_links", "to_note"),
+            .local_dependent("note_links", "to_note")
+            .local_dependent("note_blocks", "note_id")
+            .local_dependent("note_links_due", "note_id"),
         Collection::natural("note_bodies", "note_bodies", &["note_id"])
             .owner("note_id", "notes")
             .field_reporting_conflicts("body"),
@@ -319,6 +321,27 @@ pub(crate) fn registry() -> Result<Registry> {
         .field("source")
         .field("created_at")
         .together(&["position", "locator"]),
+        // Permanent references: each goes with the row it names, through folds of that row too.
+        Collection::natural("item_refs", "item_refs", &["ref"])
+            .field("ref")
+            .owner("book_id", "books")
+            .field("created_at"),
+        Collection::natural("passage_refs", "passage_refs", &["ref"])
+            .field("ref")
+            .owner("highlight_id", "highlights")
+            .field("created_at"),
+        Collection::natural("note_refs", "note_refs", &["ref"])
+            .field("ref")
+            .owner("note_id", "notes")
+            .field("created_at"),
+        Collection::natural("list_refs", "list_refs", &["ref"])
+            .field("ref")
+            .owner("list_id", "book_lists")
+            .field("created_at"),
+        Collection::natural("folded_refs", "folded_refs", &["ref", "into_ref"])
+            .field("ref")
+            .field("into_ref")
+            .field("created_at"),
     ])
     .map_err(kernel)
 }
@@ -379,10 +402,8 @@ pub(crate) async fn book_gid(conn: &mut SqliteConnection, id: i64) -> Result<Opt
     if !installed(&mut *conn).await? {
         return Ok(None);
     }
-    Ok(replica()?
-        .gid_of(conn, "books", id)
-        .await
-        .map_err(kernel)?
+    Ok(ids::gid_of_with(conn, &replica()?, "books", id)
+        .await?
         .map(|g| g.to_hex()))
 }
 
@@ -434,10 +455,7 @@ pub(crate) async fn highlight_carries(
     if !installed(&mut *conn).await? {
         return Ok(true);
     }
-    let carried = replica()?
-        .gid_of(conn, "highlights", id)
-        .await
-        .map_err(kernel)?;
+    let carried = ids::gid_of_with(conn, &replica()?, "highlights", id).await?;
     Ok(carried.is_some_and(|g| g.to_hex().eq_ignore_ascii_case(gid)))
 }
 
@@ -452,11 +470,7 @@ pub(crate) async fn book_gids(
     }
     let replica = replica()?;
     for &id in ids {
-        if let Some(gid) = replica
-            .gid_of(&mut *conn, "books", id)
-            .await
-            .map_err(kernel)?
-        {
+        if let Some(gid) = ids::gid_of_with(&mut *conn, &replica, "books", id).await? {
             out.insert(id, gid.to_hex());
         }
     }
@@ -861,6 +875,67 @@ async fn apply_and_repair(
     vault: Option<&Path>,
     now: i64,
 ) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
+    as_remote(conn, async |conn| {
+        apply_and_repair_marked(conn, replica, changes, give_way, vault, now).await
+    })
+    .await
+}
+
+/// Runs `step` with every write it makes told in the event log as another device's, and closes
+/// what it wrote with one `applied` event. All of it is in the caller's transaction, so a
+/// rollback takes the events and the mark with the writes. Where the step ended the transaction,
+/// the close is marked uncertain and the step fails, to be tried again.
+async fn as_remote<T>(
+    conn: &mut SqliteConnection,
+    step: impl AsyncFnOnce(&mut SqliteConnection) -> std::result::Result<T, ClientError>,
+) -> std::result::Result<T, ClientError> {
+    use crate::storage::events;
+
+    let before = events::last_seq(conn).await.map_err(application)?;
+    events::mark_remote(conn, true).await.map_err(application)?;
+    let done = step(&mut *conn).await;
+    if let Some(before) = before
+        && !events::marked_remote(conn).await.unwrap_or(false)
+    {
+        let _ = events::mark_applied(conn, before, true).await;
+        return Err(done.err().unwrap_or(ClientError::TransactionEnded));
+    }
+    if done.is_err() {
+        let _ = events::mark_remote(conn, false).await;
+        return done;
+    }
+    if let Some(before) = before {
+        events::mark_applied(conn, before, false)
+            .await
+            .map_err(application)?;
+    }
+    events::mark_remote(conn, false)
+        .await
+        .map_err(application)?;
+    done
+}
+
+/// Fails once the transaction a step runs in has ended, which took the remote mark with it, so
+/// the step writes nothing more that would commit on its own.
+async fn still_marked(conn: &mut SqliteConnection) -> std::result::Result<(), ClientError> {
+    if crate::storage::events::marked_remote(conn)
+        .await
+        .map_err(application)?
+    {
+        Ok(())
+    } else {
+        Err(ClientError::TransactionEnded)
+    }
+}
+
+async fn apply_and_repair_marked(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    changes: &[Change],
+    give_way: bool,
+    vault: Option<&Path>,
+    now: i64,
+) -> std::result::Result<(Applied, Timing, AppliedHere), ClientError> {
     let started = std::time::Instant::now();
     synced::watch_covers(conn).await.map_err(application)?;
     let before = crate::storage::removals_before_apply(conn)
@@ -868,6 +943,7 @@ async fn apply_and_repair(
         .map_err(application)?;
     let departing = departures::before(conn, replica, changes, now).await?;
     let mut applied = replica.apply(conn, changes).await?;
+    still_marked(conn).await?;
     let mut touched = applied.touched.clone();
     let mut joined = same_items::Joined::default();
     if give_way {
@@ -970,6 +1046,20 @@ pub(crate) enum Step {
 /// apply: a step can write rows besides collecting them, a merge of entities found to be one
 /// or a row held back before that it can write at last.
 pub(crate) async fn step_and_repair(
+    conn: &mut SqliteConnection,
+    replica: &Replica,
+    step: Step,
+    rows: usize,
+    vault: Option<&Path>,
+    now: i64,
+) -> std::result::Result<(Collected, Timing, Arrived), ClientError> {
+    as_remote(conn, async |conn| {
+        step_and_repair_marked(conn, replica, step, rows, vault, now).await
+    })
+    .await
+}
+
+async fn step_and_repair_marked(
     conn: &mut SqliteConnection,
     replica: &Replica,
     step: Step,
@@ -1194,6 +1284,7 @@ mod files;
 mod hosted;
 pub(crate) mod http;
 pub(crate) mod identity;
+pub(crate) mod ids;
 pub(crate) mod keychain;
 mod moving;
 mod notices;
@@ -1237,6 +1328,8 @@ mod devices_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
+mod event_tests;
+#[cfg(test)]
 mod file_tests;
 #[cfg(test)]
 mod hosted_tests;
@@ -1247,15 +1340,23 @@ mod kept_notice_tests;
 #[cfg(test)]
 mod koreader_tests;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod move_tests;
+#[cfg(test)]
+mod newer_words_tests;
 #[cfg(test)]
 mod not_duplicates_tests;
 #[cfg(test)]
 mod note_file_tests;
 #[cfg(test)]
+mod note_kind_tests;
+#[cfg(test)]
 mod notice_tests;
 #[cfg(test)]
 mod part_scenario_tests;
+#[cfg(test)]
+mod ref_tests;
 #[cfg(test)]
 mod relation_tests;
 #[cfg(test)]
@@ -1649,11 +1750,12 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let reading = a.open_reading(book, None, "manual").await.unwrap();
         let review = a
             .insert_note(
                 crate::storage::NewNoteMeta {
                     book_id: Some(book),
-                    reading_id: None,
+                    reading_id: Some(reading),
                     highlight_id: None,
                     page: None,
                     location: None,
@@ -1662,7 +1764,6 @@ mod tests {
                     kind: "review",
                 },
                 "Her full nature spent itself in channels which had no great name on the earth.",
-                &[],
             )
             .await
             .unwrap();

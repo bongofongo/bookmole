@@ -2067,3 +2067,465 @@ async fn ties_between_items_arrive_empty_and_go_with_either_item() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+const OPEN_VOCABULARIES: i64 = 58;
+const REFS: i64 = 59;
+const MARKED_INDEX: i64 = 60;
+const EVENTS: i64 = 61;
+const NOTE_LINKS: i64 = 62;
+
+/// A library of `books` items as the schema stood before `0058`: per item a copy with a place, a
+/// reading, ten highlights (in its copy and reading), a note anchored on the first, citing it,
+/// a flashcard on it and an alternative annotation; the reading's card passage is the first; and
+/// one item in ten is in Recently deleted.
+async fn seed_library(conn: &mut SqliteConnection, books: i64) {
+    let n = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {books})"
+    );
+    let h = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})",
+        books * 10
+    );
+    for sql in [
+        format!(
+            "{n} INSERT INTO books (id, title, created_at, last_modified)
+                 SELECT i, 'Middlemarch ' || i, 1600000000 + i, 1600000000 + i FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO copies (id, book_id, form, tenure, learned_from, created_at, updated_at)
+                 SELECT i, i, 'file', 'own', 'koreader', 0, 0 FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO copy_places (copy_id, kind, ref)
+                 SELECT i, 'reader', 'md5-' || i FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO readings (id, book_id, status, created_at, last_modified)
+                 SELECT i, i, 'reading', 0, 0 FROM n"
+        ),
+        format!(
+            "{h} INSERT INTO highlights (id, book_id, text, chapter, page, pos0, pos1, ko_datetime,
+                                         source, origin, pos_kind, copy_id, reading_id,
+                                         identity_hash, created_at)
+                 SELECT i, (i - 1) / 10 + 1,
+                        'To be a meaning which is not a meaning ' || i, 'Finale', i % 800,
+                        '/body/DocFragment[' || (i % 90) || ']/p[1]/text().0',
+                        '/body/DocFragment[' || (i % 90) || ']/p[1]/text().9',
+                        '2024-03-0' || (i % 9 + 1) || ' 10:00:00',
+                        'koreader', 'koreader', 'koreader_xpointer', (i - 1) / 10 + 1,
+                        (i - 1) / 10 + 1, 'v2:' || i, 1600000000 + i
+                   FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO notes (id, book_id, highlight_id, file_path, title, kind, created_at,
+                                    last_modified)
+                 SELECT i, i, (i - 1) * 10 + 1, 'notes/' || i || '.md', 'Note ' || i, 'note', 0, 0
+                   FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO citations (note_id, highlight_id, created_at)
+                 SELECT i, (i - 1) * 10 + 1, 0 FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO flashcards (book_id, highlight_id, word, created_at)
+                 SELECT i, (i - 1) * 10 + 1, 'meaning', 0 FROM n"
+        ),
+        format!(
+            "{n} INSERT INTO annotation_alternatives (highlight_id, text, set_aside_at)
+                 SELECT (i - 1) * 10 + 1, 'an earlier thought ' || i, 0 FROM n"
+        ),
+        "UPDATE readings SET card_highlight_id = (id - 1) * 10 + 1".to_string(),
+        "UPDATE books SET removed_at = 1700000000 WHERE id % 10 = 0".to_string(),
+    ] {
+        sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
+/// Every row of every table, quoted, by table. The full-text index's own tables included.
+async fn every_row(conn: &mut SqliteConnection) -> std::collections::BTreeMap<String, Vec<String>> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema
+          WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'
+            AND name <> '_sqlx_migrations' ORDER BY name",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    for t in tables {
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
+            .bind(&t)
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        if columns.is_empty() {
+            continue;
+        }
+        let quoted: Vec<String> = columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT {} FROM \"{t}\" ORDER BY 1",
+            quoted.join(" || '|' || ")
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        out.insert(t, rows);
+    }
+    out
+}
+
+/// Every index, trigger and view, and every table's text but the two the migration edits.
+async fn schema_but(conn: &mut SqliteConnection, edited: &[&str]) -> Vec<(String, String, String)> {
+    let all: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    all.into_iter()
+        .filter(|(_, name, _)| !edited.contains(&name.as_str()))
+        .map(|(t, n, s)| (t, n, s.unwrap_or_default()))
+        .collect()
+}
+
+async fn sound(conn: &mut SqliteConnection) {
+    let fks: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        fks,
+        "the upgrade is tested as it runs, with foreign keys on"
+    );
+    let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(integrity, ["ok"]);
+    let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
+async fn table_sql(conn: &mut SqliteConnection, name: &str) -> String {
+    sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+}
+
+/// The tables `0058` changes: the one whose vocabularies it opens, and the scan cache.
+const EDITED: [&str; 2] = ["copies", "sidecar_seen"];
+
+#[tokio::test]
+async fn open_vocabularies_keep_every_row_key_trigger_and_index() {
+    let mut conn = migrated_below(OPEN_VOCABULARIES).await;
+    seed_library(&mut conn, 20).await;
+    let rows = every_row(&mut conn).await;
+    let schema = schema_but(&mut conn, &EDITED).await;
+    let copies = table_sql(&mut conn, "copies").await;
+
+    apply(&mut conn, OPEN_VOCABULARIES).await;
+
+    sound(&mut conn).await;
+    assert_eq!(every_row(&mut conn).await, rows);
+    assert_eq!(schema_but(&mut conn, &EDITED).await, schema);
+    let cut = |before: &str, clause: &str| before.replacen(clause, "", 1);
+    let after = table_sql(&mut conn, "copies").await;
+    assert_eq!(
+        after,
+        cut(
+            &cut(&copies, "CHECK (form IN ('file', 'print', 'app'))"),
+            "CHECK (tenure IN ('own', 'borrowed', 'rented', 'subscription', 'unrecorded'))"
+        )
+    );
+    assert!(
+        after.contains("CHECK (learned_from IN"),
+        "only the two vocabularies go"
+    );
+    assert!(after.contains("CHECK (have_now IN (0, 1))"));
+    assert!(
+        table_sql(&mut conn, "sidecar_seen")
+            .await
+            .contains("parsed_by")
+    );
+
+    // Keys out of the edited tables and into them still act.
+    sqlx::query("DELETE FROM highlights WHERE id = 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM copies WHERE id = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM books WHERE id = 3")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for (sql, want) in [
+        ("SELECT count(*) FROM citations WHERE highlight_id = 1", 0),
+        ("SELECT count(*) FROM flashcards WHERE highlight_id = 1", 0),
+        (
+            "SELECT count(*) FROM annotation_alternatives WHERE highlight_id = 1",
+            0,
+        ),
+        (
+            "SELECT count(*) FROM notes WHERE id = 1 AND highlight_id IS NULL",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM readings WHERE id = 1 AND card_highlight_id IS NULL",
+            1,
+        ),
+        ("SELECT count(*) FROM copy_places WHERE copy_id = 2", 0),
+        (
+            "SELECT count(*) FROM highlights WHERE book_id = 2 AND copy_id IS NOT NULL",
+            0,
+        ),
+        (
+            "SELECT (SELECT count(*) FROM highlights WHERE book_id = 3)
+                  + (SELECT count(*) FROM copies WHERE book_id = 3)",
+            0,
+        ),
+    ] {
+        let got: i64 = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(got, want, "{sql}");
+    }
+    sound(&mut conn).await;
+}
+
+/// After `0058` a newer build's words are stored, the other checks still hold, and the
+/// full-text index and Recently deleted's trigger still follow their tables.
+#[tokio::test]
+async fn open_vocabularies_store_a_newer_builds_words() {
+    let mut conn = migrated_below(OPEN_VOCABULARIES).await;
+    seed_library(&mut conn, 20).await;
+    apply(&mut conn, OPEN_VOCABULARIES).await;
+
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, source, origin, pos_kind, identity_hash, created_at)
+         VALUES (1, 'Who can quit young lives', 'scanned_margin', 'scanned_margin', 'pdf_quad',
+                 'newer', 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copies (book_id, form, tenure, learned_from, created_at, updated_at)
+         VALUES (1, 'audio', 'library_loan', 'user', 0, 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for refused in [
+        "UPDATE copies SET learned_from = 'nowhere' WHERE id = 1",
+        "UPDATE highlights SET text_unavailable = 2 WHERE id = 1",
+    ] {
+        assert!(
+            sqlx::query(refused).execute(&mut conn).await.is_err(),
+            "{refused}"
+        );
+    }
+
+    assert_eq!(fts_hits(&mut conn, "quit").await.len(), 1);
+    sqlx::query("UPDATE highlights SET text = 'zebra' WHERE id = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(fts_hits(&mut conn, "zebra").await, vec![2]);
+    let meaning: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM highlights_fts WHERE highlights_fts MATCH 'meaning'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(meaning, 199);
+
+    sqlx::query("UPDATE books SET removed_at = 1700000001 WHERE id = 4")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let removals: i64 = sqlx::query_scalar("SELECT count(*) FROM book_removals WHERE book_id = 4")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(removals, 1);
+    sound(&mut conn).await;
+}
+
+/// A library whose stored text holds a vocabulary in another form than the earlier migrations
+/// wrote: the edit cannot cut it, and the update fails rather than leave it enforced.
+#[tokio::test]
+async fn a_vocabulary_written_another_way_fails_the_update() {
+    for (table, from, to) in [
+        ("copies", "CHECK (form IN (", "CHECK  (form IN ("),
+        ("copies", "CHECK (tenure IN (", "check (tenure in ("),
+    ] {
+        let mut conn = migrated_below(OPEN_VOCABULARIES).await;
+        for sql in [
+            "PRAGMA writable_schema = ON",
+            &format!(
+                "UPDATE sqlite_schema SET sql = replace(sql, '{from}', '{to}')
+                  WHERE type = 'table' AND name = '{table}'"
+            ),
+            "PRAGMA writable_schema = RESET",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        assert!(table_sql(&mut conn, table).await.contains(to));
+        let update = MIGRATIONS
+            .iter()
+            .find(|m| m.version == OPEN_VOCABULARIES)
+            .unwrap();
+        let err = conn.apply(update).await.unwrap_err().to_string();
+        assert!(
+            err.contains("a CHECK vocabulary on copies is still in the schema"),
+            "{table}: {err}"
+        );
+    }
+}
+
+/// Another connection to the file read the schema before the upgrade: it takes the edited one
+/// before its next statement.
+#[tokio::test]
+async fn another_connection_takes_the_open_vocabularies() {
+    let (_dir, opts, mut conn) = file_migrated_below(OPEN_VOCABULARIES).await;
+    seed_library(&mut conn, 2).await;
+    let mut other = SqliteConnection::connect_with(&opts).await.unwrap();
+    let newer = "INSERT INTO copies (book_id, form, tenure, learned_from, created_at, updated_at)
+                 VALUES (1, 'audio', 'own', 'user', 0, 0)";
+    assert!(sqlx::query(newer).execute(&mut other).await.is_err());
+
+    apply(&mut conn, OPEN_VOCABULARIES).await;
+
+    sqlx::query(newer).execute(&mut other).await.unwrap();
+}
+
+/// [`migrated_below`] in a file, as a library is, with the options to open it again.
+async fn file_migrated_below(
+    version: i64,
+) -> (
+    tempfile::TempDir,
+    sqlx::sqlite::SqliteConnectOptions,
+    SqliteConnection,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("app.db").display());
+    let opts = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(&url)
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for m in MIGRATIONS.iter().filter(|m| m.version < version) {
+        conn.apply(m).await.unwrap();
+    }
+    (dir, opts, conn)
+}
+
+/// The migrations of this update, in order.
+const UPDATE: [i64; 5] = [OPEN_VOCABULARIES, REFS, MARKED_INDEX, EVENTS, NOTE_LINKS];
+
+/// The upgrade over a large library, timed: what a reader waits for when the update opens it.
+#[tokio::test]
+async fn the_upgrade_takes_a_large_library_whole() {
+    let (_dir, _, mut conn) = file_migrated_below(OPEN_VOCABULARIES).await;
+    seed_library(&mut conn, 10_000).await;
+    let counts = |rows: std::collections::BTreeMap<String, Vec<String>>| -> Vec<(String, usize)> {
+        rows.into_iter().map(|(t, r)| (t, r.len())).collect()
+    };
+    let before = counts(every_row(&mut conn).await);
+    let started = std::time::Instant::now();
+    for version in UPDATE {
+        apply(&mut conn, version).await;
+    }
+    eprintln!(
+        "the update over 10,000 items and 100,000 highlights: {:?}",
+        started.elapsed()
+    );
+    let had: std::collections::BTreeSet<&String> = before.iter().map(|(t, _)| t).collect();
+    let after: Vec<(String, usize)> = counts(every_row(&mut conn).await)
+        .into_iter()
+        .filter(|(t, _)| had.contains(t))
+        .collect();
+    assert_eq!(after, before);
+    let highlights: i64 = sqlx::query_scalar("SELECT count(*) FROM highlights")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(highlights, 100_000);
+    for index in ["highlights_fts", "notes_fts"] {
+        sqlx::query(&format!(
+            "INSERT INTO {index} ({index}) VALUES ('integrity-check')"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("{index}: {e}"));
+    }
+    sound(&mut conn).await;
+}
+
+/// `0060` indexes every stamp a library holds, `now` from an earlier build among them: the index
+/// is built, used, and orders a stamp that is no date by when its row was stored.
+#[tokio::test]
+async fn the_marked_index_is_built_over_stamps_that_are_no_date() {
+    let mut conn = migrated_below(MARKED_INDEX).await;
+    sqlx::query(
+        "INSERT INTO books (id, title, created_at, last_modified) VALUES (1, 'Middlemarch', 0, 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for (id, stamp, stored) in [
+        (1, Some("2024-03-01 10:00:00"), 1_500_000_000),
+        (2, Some("now"), 1_400_000_004),
+        (3, Some("NOW"), 1_400_000_003),
+        (4, Some(""), 1_400_000_002),
+        (5, Some("garbage"), 1_400_000_001),
+        (6, None, 1_400_000_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO highlights (id, book_id, text, source, ko_datetime, identity_hash,
+                                     created_at)
+             VALUES (?1, 1, 'passage ' || ?1, 'koreader', ?2, 'h' || ?1, ?3)",
+        )
+        .bind(id)
+        .bind(stamp)
+        .bind(stored)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    apply(&mut conn, MARKED_INDEX).await;
+    let marked = "COALESCE(CASE WHEN ko_datetime GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                  THEN CAST(strftime('%s', ko_datetime) AS INTEGER) END, created_at)";
+    let order = format!("SELECT id FROM highlights ORDER BY {marked} DESC, id DESC");
+    let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {order}"))
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get::<String, _>("detail").unwrap())
+        .collect();
+    assert!(
+        plan.iter().any(|l| l.contains("idx_highlights_marked"))
+            && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+        "{plan:#?}"
+    );
+    let ids: Vec<i64> = sqlx::query_scalar(&order)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    sqlx::query(
+        "INSERT INTO highlights (book_id, text, source, ko_datetime, identity_hash,
+                                         created_at)
+                 VALUES (1, 'later', 'koreader', 'now', 'h7', 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("a stamp that is no date is still written once the index is there");
+}

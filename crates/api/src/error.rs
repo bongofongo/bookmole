@@ -211,6 +211,21 @@ pub enum ErrorCode {
     /// lost or whose move was not made. `RemakeSyncLibrary` (or `StartHostedRemake`) again
     /// finishes it; `LeaveSyncLibrary` drops it.
     SyncRemakeUnfinished,
+    /// `SetNoteKind`, `CreateNote` or `OpenLiteratureNote`: the note cannot take that kind. A
+    /// reflection or review needs a reading and a literature note an item, and that reading or
+    /// item already has its one note of the kind; the message names that note. Nothing changed.
+    /// Older builds answered `invalid_input` or `database`.
+    NoteKindRefused,
+    /// `Query`: the query cannot be read (a field no scope has, a field of another scope, a value
+    /// of the wrong shape, a range that ends before it starts, unbalanced parentheses or quotes),
+    /// cannot be answered yet, or the request around it is wrong (sort, cursor, limit, today,
+    /// offset). `detail` is `query`: what is wrong and where.
+    InvalidQuery,
+    /// `EventsAfter`, `WaitForEvents`: the events after the cursor are no longer all kept (the
+    /// log keeps 30 days, and the newest 1,000 longer), or the cursor is another library's.
+    /// `detail` is `event_cursor`, naming the oldest cursor kept; read from it, or from
+    /// `EventCursorNow` to skip what was missed.
+    CursorExpired,
     /// Anything else, and anything a client's build is too old to name.
     #[serde(other)]
     Internal,
@@ -233,8 +248,9 @@ pub struct ApiError {
     pub detail: Option<ApiErrorDetail>,
 }
 
-/// What `changed_since_read` carries: the value stored now. The reader's own text is in it, so
-/// show it, never log it.
+/// What an error carries beyond its message: for `changed_since_read`, the value stored now, and
+/// for `invalid_query`, what is wrong with the query. The reader's own text is in both, so show
+/// it, never log it.
 #[cfg_attr(
     feature = "ts",
     derive(ts_rs::TS),
@@ -247,6 +263,10 @@ pub enum ApiErrorDetail {
     NoteBody { body: String, base: String },
     /// A highlight's annotation as stored now (`null` for none): give it as `was` to replace it.
     Annotation { annotation: Option<String> },
+    /// `invalid_query`: why the query was refused, and where in its text.
+    Query { error: Box<crate::QueryErrorDto> },
+    /// `cursor_expired`: the oldest cursor the event log reads from.
+    EventCursor { oldest: String },
     /// A detail this build does not know.
     #[serde(other)]
     Unknown,
@@ -285,6 +305,12 @@ impl From<EngineError> for ApiError {
                 bookmole::StoredNow::Annotation(a) => ApiErrorDetail::Annotation {
                     annotation: a.clone(),
                 },
+            }),
+            EngineError::Query(q) => Some(ApiErrorDetail::Query {
+                error: Box::new(q.clone().into()),
+            }),
+            EngineError::CursorExpired { oldest } => Some(ApiErrorDetail::EventCursor {
+                oldest: oldest.clone(),
             }),
             _ => None,
         };
@@ -332,6 +358,11 @@ fn code_for(e: &EngineError) -> ErrorCode {
         EngineError::StoreUnavailable { .. } => ErrorCode::StoreUnavailable,
         EngineError::StoreNeedsAdopting { .. } => ErrorCode::StoreNeedsAdopting,
         EngineError::ChangedSinceRead { .. } => ErrorCode::ChangedSinceRead,
+        EngineError::NoteKindRefused(bookmole::KindRefusal::Unknown(_)) => ErrorCode::InvalidInput,
+        EngineError::NoteKindRefused(_) => ErrorCode::NoteKindRefused,
+        EngineError::Query(_) => ErrorCode::InvalidQuery,
+        EngineError::CursorExpired { .. } => ErrorCode::CursorExpired,
+        EngineError::EventLog(_) => ErrorCode::Database,
     }
 }
 

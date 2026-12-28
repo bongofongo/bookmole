@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 bookmole = { path = "../engine" }
+# `query --json` prints the wire shape, so a script reads what an API client reads.
+bookmole-api = { path = "../api" }
+serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -22,7 +25,7 @@ rpassword.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 # The $EDITOR draft, and the subprocess tests' sandbox. Already a dependency of
 # the engine, so no new crate enters the tree.
 tempfile = "3"

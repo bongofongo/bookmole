@@ -66,16 +66,16 @@ fn identity_hash_of_bytes(ko_datetime: &[u8], pos0: &[u8], text: &[u8]) -> Strin
     format!("{IDENTITY_PREFIX}{:x}", hasher.finalize())
 }
 
-/// KOReader and user highlights still on the earlier formula; `?1` is `IDENTITY_PREFIX`. A NULL
-/// origin is a row `insert_highlight` wrote for a source naming no origin, on that formula too.
+/// KOReader and user highlights still on the earlier formula, which wrote 64 lower-case hex
+/// digits; a hash in any other form is a later build's, and stays as it is. A NULL origin is a
+/// row `insert_highlight` wrote for a source naming no origin, on that formula too.
 const ON_OLD_FORMULA: &str = "(origin IS NULL OR origin IN ('koreader', 'user'))
-     AND substr(identity_hash, 1, length(?1)) <> ?1";
+     AND length(identity_hash) = 64 AND identity_hash NOT GLOB '*[^0-9a-f]*'";
 
 pub(super) async fn rehash_pending(db: impl sqlx::SqliteExecutor<'_>) -> Result<bool> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM highlights WHERE {ON_OLD_FORMULA})"
     ))
-    .bind(IDENTITY_PREFIX)
     .fetch_one(db)
     .await?)
 }
@@ -89,7 +89,7 @@ pub(super) const REHASH_BATCH: i64 = 500;
 /// `merge_books` folds a duplicate. The older row (lower id) stays, whichever already holds the new
 /// hash: a holder with a higher id was written while an earlier rehash failed, and keeping it would
 /// replace the original's id, `created_at`, copy and reading.
-pub(super) async fn rehash_old_identities(
+pub(crate) async fn rehash_old_identities(
     conn: &mut SqliteConnection,
     batch: i64,
 ) -> Result<usize> {
@@ -107,10 +107,9 @@ pub(super) async fn rehash_old_identities(
         let sql = format!(
             "SELECT id, book_id, CAST(ko_datetime AS BLOB) AS ko_datetime,
                     CAST(pos0 AS BLOB) AS pos0, CAST(text AS BLOB) AS text
-               FROM highlights WHERE {ON_OLD_FORMULA} AND id > ?3 ORDER BY id LIMIT ?2"
+               FROM highlights WHERE {ON_OLD_FORMULA} AND id > ?2 ORDER BY id LIMIT ?1"
         );
         let rows = sqlx::query(&sql)
-            .bind(IDENTITY_PREFIX)
             .bind(batch)
             .bind(after)
             .fetch_all(&mut *tx)
@@ -154,10 +153,27 @@ pub(super) async fn rehash_old_identities(
     }
 }
 
-/// Folds a duplicate into the highlight that keeps the identity. Everything hanging off `dup` moves
-/// first: flashcards and citations would cascade away, note anchors and card passages would null,
-/// and no annotation the reader wrote is lost (`fold_annotations`).
+/// Folds a duplicate into the highlight that keeps the identity, deleting it once
+/// [`move_highlight_dependents`] has moved what hangs off it.
 pub(super) async fn fold_highlight(conn: &mut SqliteConnection, dup: i64, keep: i64) -> Result<()> {
+    move_highlight_dependents(conn, dup, keep).await?;
+    sqlx::query("DELETE FROM highlights WHERE id = ?")
+        .bind(dup)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Moves everything hanging off `dup` to `keep`, as a fold of the two must before `dup` goes:
+/// flashcards, citations and references would cascade away, note anchors and card passages would
+/// null, and no annotation the reader wrote is lost (`fold_annotations`). What `dup` still holds
+/// after (a citation `keep` already has, the alternatives copied to `keep`) is what its delete
+/// would remove, and is removed.
+pub(super) async fn move_highlight_dependents(
+    conn: &mut SqliteConnection,
+    dup: i64,
+    keep: i64,
+) -> Result<()> {
     for sql in [
         "UPDATE notes SET highlight_id = ?1 WHERE highlight_id = ?2",
         "UPDATE flashcards SET highlight_id = ?1 WHERE highlight_id = ?2",
@@ -172,10 +188,13 @@ pub(super) async fn fold_highlight(conn: &mut SqliteConnection, dup: i64, keep: 
             .await?;
     }
     fold_annotations(conn, dup, keep).await?;
-    sqlx::query("DELETE FROM highlights WHERE id = ?")
-        .bind(dup)
-        .execute(&mut *conn)
-        .await?;
+    super::refs::move_refs(conn, crate::refs::RefKind::Passage, dup, keep).await?;
+    for sql in [
+        "DELETE FROM citations WHERE highlight_id = ?",
+        "DELETE FROM annotation_alternatives WHERE highlight_id = ?",
+    ] {
+        sqlx::query(sql).bind(dup).execute(&mut *conn).await?;
+    }
     Ok(())
 }
 
@@ -282,10 +301,11 @@ pub struct HighlightPosition {
     pub highlight_id: i64,
     pub page: Option<i64>,
     pub pos_kind: Option<PosKind>,
-    /// The start: an xpointer, a CFI, a location; for `pdf_rect` `p{page}:{tag}:{numbers}`, the
-    /// marked quads or rectangle in PDF points; for `koreader_page` `{page}:{x},{y}`, the point
-    /// the selection began at, from the page's top left, followed by `@{turn}` where KOReader
-    /// wrote a turn other than 0, which says which way up the point was measured.
+    /// The start, read whole by [`crate::anchor::Anchor`]: an xpointer, a CFI, a location; for
+    /// `pdf_rect` `p{page}:{tag}:{numbers}`, the marked quads or rectangle in PDF points; for
+    /// `koreader_page` `{page}:{x},{y}`, the point the selection began at, from the page's top
+    /// left, followed by `@{turn}` where KOReader wrote a turn other than 0, which says which way
+    /// up the point was measured.
     pub pos0: Option<String>,
 }
 
@@ -305,16 +325,16 @@ pub(super) fn row_to_highlight(r: &sqlx::sqlite::SqliteRow) -> Result<Highlight>
         annotation: r.try_get("annotation")?,
         ko_datetime: r.try_get("ko_datetime")?,
         reading_id: r.try_get("reading_id")?,
-        origin: match r.try_get::<Option<String>, _>("origin")? {
-            Some(word) => word.parse().unwrap_or(HighlightOrigin::Other),
-            None => HighlightOrigin::from_source(&source),
-        },
+        origin: r
+            .try_get::<Option<String>, _>("origin")?
+            .map(|o| HighlightOrigin::from_stored(&o))
+            .unwrap_or_else(|| HighlightOrigin::from_source(&source)),
         source,
         copy_id: r.try_get("copy_id")?,
         origin_id: r.try_get("origin_id")?,
         pos_kind: r
             .try_get::<Option<String>, _>("pos_kind")?
-            .and_then(|k| k.parse().ok()),
+            .map(|k| PosKind::from_stored(&k)),
         text_unavailable: r.try_get::<i64, _>("text_unavailable")? != 0,
         created_at: r.try_get("created_at")?,
         page_label: r.try_get("page_label")?,
@@ -417,7 +437,7 @@ pub(crate) enum Revision {
 }
 
 /// The unit a highlight's `pos0` is in, from its origin: only KOReader's are known by shape.
-fn pos_kind_of(origin: Option<HighlightOrigin>, pos0: Option<&str>) -> Option<PosKind> {
+fn pos_kind_of(origin: Option<&HighlightOrigin>, pos0: Option<&str>) -> Option<PosKind> {
     match (origin, pos0) {
         (Some(HighlightOrigin::Koreader), Some(pos0)) if crate::koreader::is_page_point(pos0) => {
             Some(PosKind::KoreaderPage)
@@ -430,7 +450,7 @@ fn pos_kind_of(origin: Option<HighlightOrigin>, pos0: Option<&str>) -> Option<Po
 impl Storage {
     /// Some(id) only when newly inserted; the conflict clause stays `DO NOTHING` so counts stay exact.
     pub async fn insert_highlight(&self, book_id: i64, h: &NewHighlight) -> Result<Option<i64>> {
-        self.insert_highlight_in(book_id, h, None).await
+        self.insert_highlight_in(book_id, h, None, None).await
     }
 
     pub(crate) async fn insert_highlight_in(
@@ -438,16 +458,17 @@ impl Storage {
         book_id: i64,
         h: &NewHighlight,
         copy_id: Option<i64>,
+        mark: Option<HighlightMark>,
     ) -> Result<Option<i64>> {
         // A `source` naming no origin is stored with none rather than guessed to be KOReader's.
         let origin = h.source.parse::<HighlightOrigin>().ok();
-        let pos_kind = pos_kind_of(origin, h.pos0.as_deref());
+        let pos_kind = pos_kind_of(origin.as_ref(), h.pos0.as_deref());
         let row = sqlx::query(
             r#"INSERT INTO highlights
                 (book_id, text, chapter, page, pos0, pos1, ko_datetime, color, origin_note,
                  last_seen_origin_note, source, identity_hash, created_at,
-                 origin, copy_id, pos_kind, ko_datetime_updated)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 origin, copy_id, pos_kind, ko_datetime_updated, mark)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(book_id, identity_hash) DO NOTHING
                RETURNING id"#,
         )
@@ -465,10 +486,11 @@ impl Storage {
         .bind(&h.source)
         .bind(h.identity_hash())
         .bind(now_unix())
-        .bind(origin.map(|o| o.as_str()))
+        .bind(origin.as_ref().map(HighlightOrigin::as_str))
         .bind(copy_id)
-        .bind(pos_kind.map(|k| k.as_str()))
+        .bind(pos_kind.as_ref().map(PosKind::as_str))
         .bind(h.ko_datetime_updated.as_ref())
+        .bind(mark.map(|m| m.as_str()))
         .fetch_optional(self.pool())
         .await?;
         Ok(row.map(|r| r.try_get("id")).transpose()?)
@@ -560,7 +582,11 @@ impl Storage {
             .bind(&h.text)
             .bind(h.pos0.as_ref())
             .bind(h.pos1.as_ref())
-            .bind(pos_kind_of(origin, h.pos0.as_deref()).map(|k| k.as_str()))
+            .bind(
+                pos_kind_of(origin.as_ref(), h.pos0.as_deref())
+                    .as_ref()
+                    .map(PosKind::as_str),
+            )
             .bind(h.ko_datetime_updated.as_ref())
             .fetch_optional(self.pool())
             .await?)
@@ -780,7 +806,7 @@ impl Storage {
                     page: r.try_get("page")?,
                     pos_kind: r
                         .try_get::<Option<String>, _>("pos_kind")?
-                        .and_then(|k| k.parse().ok()),
+                        .map(|k| PosKind::from_stored(&k)),
                     pos0: r.try_get("pos0")?,
                 })
             })
@@ -1405,7 +1431,7 @@ mod tests {
             "INSERT INTO highlights (book_id, text, pos0, ko_datetime, source, origin,
                                      identity_hash, created_at)
              VALUES (?, CAST(x'4d6964646c656d61726368ff' AS TEXT), '/p[1]',
-                     '2025-01-01 00:00:00', 'koreader', 'koreader', 'deadbeef', 0)",
+                     '2025-01-01 00:00:00', 'koreader', 'koreader', printf('%064x', 1), 0)",
         )
         .bind(book)
         .execute(s.pool())
@@ -1416,6 +1442,19 @@ mod tests {
         let s = Storage::connect(&url).await.expect("the library opens");
         let want = identity_hash_of_bytes(b"2025-01-01 00:00:00", b"/p[1]", b"Middlemarch\xff");
         assert_eq!(hashes(&s).await[0].1, want);
+    }
+
+    /// A hash in a form a later build writes is not the earlier formula, and stays as it is.
+    #[tokio::test]
+    async fn a_hash_of_a_later_formula_is_left_as_it_is() {
+        let (_dir, url, s, book) = file_library().await;
+        let h = hl("a phrase worth keeping");
+        let later = format!("v3:{}", "0".repeat(64));
+        raw_row(&s, book, &h, "koreader", &later).await;
+        s.pool().close().await;
+
+        let s = Storage::connect(&url).await.unwrap();
+        assert_eq!(hashes(&s).await[0].1, later);
     }
 
     #[tokio::test]

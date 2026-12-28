@@ -143,7 +143,7 @@ pub(super) async fn note_on(d: &Device, book: i64, title: &str) -> i64 {
 /// Middlemarch on the first device with a copy, a reading, a passage, a card, a day read, a
 /// note, a place on a list and a file in the book store, synced to every device; every device
 /// holds the stored file.
-async fn furnished(server: &TestServer, devices: &[Device]) -> i64 {
+pub(super) async fn furnished(server: &TestServer, devices: &[Device]) -> i64 {
     let a = &devices[0];
     let book = a
         .engine

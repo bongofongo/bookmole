@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::copies::string_enum;
+use crate::copies::{open_string_enum, string_enum};
 use crate::diagnostic::Diagnostic;
 use crate::error::EngineError;
 use crate::storage::Highlight;
 
-string_enum! {
+open_string_enum! {
     /// Which app wrote a highlight; what that app wrote belongs to it, `annotation` is bookmole's.
     HighlightOrigin {
         Koreader => "koreader",
@@ -21,8 +21,6 @@ string_enum! {
         /// Zotero's annotations, read through its local API.
         Zotero => "zotero",
         User => "user",
-        /// An app this build does not know; the stored word is kept as it is and never written.
-        Other => "other",
     }
 }
 
@@ -39,7 +37,7 @@ string_enum! {
     }
 }
 
-string_enum! {
+open_string_enum! {
     /// The unit of a stored position. Show a page number only where the source gave one.
     PosKind {
         KoreaderXpointer => "koreader_xpointer",
@@ -53,6 +51,23 @@ string_enum! {
 }
 
 impl HighlightOrigin {
+    /// Whether this source's stamps are stored in UTC, as instants: its importer read a zone or an
+    /// epoch, or Bookmole wrote the stamp. (A PDF may date a mark with no zone; its importer stores
+    /// that as UTC.) KOReader and the Kindle write their own clock and no
+    /// zone, stored as written: that is the reader's wall clock.
+    pub(crate) fn stamps_in_utc(&self) -> bool {
+        match self {
+            HighlightOrigin::AppleBooks
+            | HighlightOrigin::Preview
+            | HighlightOrigin::Zotero
+            | HighlightOrigin::User => true,
+            HighlightOrigin::Koreader
+            | HighlightOrigin::Kindle
+            | HighlightOrigin::KindleApp
+            | HighlightOrigin::Unknown(_) => false,
+        }
+    }
+
     /// The origin implied by the legacy `highlights.source` word; unknown words mean KOReader.
     pub fn from_source(source: &str) -> HighlightOrigin {
         source.parse().unwrap_or(HighlightOrigin::Koreader)
@@ -224,6 +239,18 @@ mod tests {
             HighlightOrigin::Koreader
         );
     }
+
+    #[test]
+    fn a_stored_word_from_a_newer_build_is_kept_and_never_parsed_as_input() {
+        assert_eq!(
+            HighlightOrigin::from_stored("scanned_margin"),
+            HighlightOrigin::Unknown("scanned_margin".into())
+        );
+        assert_eq!(PosKind::from_stored("pdf_quad").as_str(), "pdf_quad");
+        assert!(!PosKind::from_stored("pdf_quad").is_known());
+        assert!("pdf_quad".parse::<PosKind>().is_err());
+        assert!("scanned_margin".parse::<HighlightOrigin>().is_err());
+    }
 }
 
 #[cfg(test)]
@@ -234,9 +261,11 @@ mod props {
     proptest! {
         #[test]
         fn origin_and_pos_kind_round_trip(o in 0..HighlightOrigin::ALL.len(), k in 0..PosKind::ALL.len()) {
-            let (o, k) = (HighlightOrigin::ALL[o], PosKind::ALL[k]);
-            prop_assert_eq!(o.as_str().parse::<HighlightOrigin>().unwrap(), o);
-            prop_assert_eq!(k.to_string().parse::<PosKind>().unwrap(), k);
+            let (o, k) = (&HighlightOrigin::ALL[o], &PosKind::ALL[k]);
+            prop_assert_eq!(&o.as_str().parse::<HighlightOrigin>().unwrap(), o);
+            prop_assert_eq!(&k.to_string().parse::<PosKind>().unwrap(), k);
+            prop_assert_eq!(&HighlightOrigin::from_stored(o.as_str()), o);
+            prop_assert_eq!(&PosKind::from_stored(k.as_str()), k);
         }
 
         #[test]

@@ -335,7 +335,7 @@ impl Storage {
                         rb.created_at AS reached_created_at,
                         min(max(r.created_at, t.created_at)) AS at
                    FROM notes r
-                   JOIN note_links l ON l.from_note = r.id
+                   JOIN note_links l ON l.from_note = r.id AND l.target_title IS NOT NULL
                    JOIN notes t ON t.id = l.to_note
                    JOIN books rb ON rb.id = t.book_id
                   WHERE r.kind = 'reflection'
@@ -458,12 +458,17 @@ mod tests {
 
     async fn note_on(s: &Storage, book: i64, title: &str, kind: &str, at: i64) -> i64 {
         let path = format!("vault/{}.md", crate::notes::slugify(title));
+        // A reflection or review is always of a reading.
+        let reading = match kind {
+            "reflection" | "review" => Some(s.open_reading(book, None, "manual").await.unwrap()),
+            _ => None,
+        };
         let id = s
             .insert_note(
                 NewNoteMeta {
                     book_id: Some(book),
                     highlight_id: None,
-                    reading_id: None,
+                    reading_id: reading,
                     file_path: &path,
                     title,
                     kind,
@@ -471,7 +476,6 @@ mod tests {
                     location: None,
                 },
                 "",
-                &[],
             )
             .await
             .unwrap();

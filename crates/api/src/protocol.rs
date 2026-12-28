@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::*;
 use crate::error::ApiError;
+use crate::event_dto::*;
+use crate::query_dto::*;
 
 /// Bumped when an existing request's fields or meaning change, or a request is removed. A new
 /// request does not bump it.
@@ -1736,6 +1738,114 @@ pub enum Request {
         site: Option<String>,
         library_id: String,
     },
+    /// Gives a note another kind. A reflection or review needs the note's reading and a literature
+    /// note its item, and each is one per reading or item: otherwise `note_kind_refused`, naming
+    /// the note that has it, and nothing changes. The file's header gets the new `kind:`.
+    /// Answered with `Note`.
+    SetNoteKind {
+        note_id: i64,
+        kind: NoteKindDto,
+    },
+    /// The item's literature note, made the first time (titled as the item, empty). Answered with
+    /// `Note`.
+    OpenLiteratureNote {
+        book_id: i64,
+    },
+    /// The item's literature note, or `null`. Where several arrived by sync, the oldest by
+    /// creation and then path, as every device answers. Answered with `Note`.
+    LiteratureNoteFor {
+        book_id: i64,
+    },
+    /// One page of what a query finds in one scope, in the language `docs/query.md` describes.
+    /// `today` (the reader's `YYYY-MM-DD`) and `utc_offset_minutes` (east of UTC; a browser sends
+    /// `-new Date().getTimezoneOffset()`) say where relative and calendar dates fall. `sort`
+    /// absent is relevance when the query has free text, else the scope's default. `limit` is
+    /// 1 to 500. `cursor` is the previous page's `next`, absent for the first page. A query that
+    /// cannot be read or run is `invalid_query`, whose `detail` says why and where (no place for
+    /// a tree). Answered with `QueryPage`.
+    Query {
+        scope: QueryScopeDto,
+        query: QueryInputDto,
+        #[serde(default)]
+        sort: Option<QuerySortDto>,
+        limit: i64,
+        #[serde(default)]
+        cursor: Option<String>,
+        today: String,
+        utc_offset_minutes: i32,
+    },
+    /// Reads `text` as a query of `scope` without running it: its canonical text and tree, or what
+    /// is wrong and where. Answered with `ParsedQuery`, never an error for the text itself.
+    ParseQuery {
+        scope: QueryScopeDto,
+        text: String,
+    },
+    /// The `bookmole://<kind>/<ref>` URI shown for an item, passage, note or list, or `null`
+    /// when nothing has asked for one; never makes one. No such row is `NotFound`. Answered with
+    /// `MaybeText`.
+    RefOf {
+        kind: RefKindDto,
+        id: i64,
+    },
+    /// The URI shown for a row, made now if it has none; the only request that makes one. It
+    /// names the row on every device and for good. No such row is `NotFound`. Answered with
+    /// `Text`.
+    EnsureRef {
+        kind: RefKindDto,
+        id: i64,
+    },
+    /// What a bare reference or a `bookmole://` URI names here. Text that is neither is
+    /// `InvalidInput`; one naming nothing here (yet) resolves with `exists` false. Answered with
+    /// `ResolvedRef`.
+    ResolveRef {
+        text: String,
+    },
+    /// One passage whole: its item, where it sits, and its reference if it has one. No such
+    /// passage is `NotFound`. Answered with `Passage`.
+    Passage {
+        id: i64,
+    },
+    /// The passage a bare reference or `bookmole://passage/` URI names. Text that is neither, or
+    /// names another kind, is `InvalidInput`; one naming no passage here is `NotFound`. Answered
+    /// with `Passage`.
+    PassageByRef {
+        text: String,
+    },
+    /// Up to `limit` (1 to 1,000) events after `cursor`, oldest first, or from the oldest kept
+    /// when `cursor` is absent. A cursor whose events are no longer all kept, or that another
+    /// library gave, is `cursor_expired`, whose detail names the oldest cursor kept. Answered
+    /// with `Events`; `docs/events.md` describes the feed.
+    EventsAfter {
+        #[serde(default)]
+        cursor: Option<String>,
+        limit: i64,
+    },
+    /// The cursor after the newest event, to read only what is written from now on. Answered
+    /// with `Text`.
+    EventCursorNow,
+    /// `EventsAfter` with a page of up to 1,000, waiting up to `timeout_ms` (at most 60,000) for
+    /// the first event when there is none yet; an empty page means none came. Answered with
+    /// `Events`.
+    WaitForEvents {
+        #[serde(default)]
+        cursor: Option<String>,
+        timeout_ms: i64,
+    },
+    /// Every link note `note_id`'s body holds, in body order: wikilinks, embeds and `bookmole://`
+    /// links, each with its fragment, where it sits in the body, and what it reaches here, or
+    /// nothing while what it names is not here (yet). No such note is `NotFound`. Answered with
+    /// `BodyLinks`.
+    NoteLinksOut {
+        note_id: i64,
+    },
+    /// Every link that reaches an item, passage, note or list, with the note it is written in:
+    /// newest note first, then in body order. A note is reached by its title, by any of its
+    /// references, or by `[[#Heading]]` in itself; anything else by any of its references. No
+    /// such row is `NotFound`. Answered with `Backlinks`.
+    BacklinksTo {
+        kind: RefKindDto,
+        id: i64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1948,6 +2058,14 @@ pub enum Response {
     ItemParts(Vec<ItemPartDto>),
     Bibliography(BibliographyDto),
     Quotes(QuotesDto),
+    QueryPage(QueryPageDto),
+    ParsedQuery(ParsedQueryDto),
+    MaybeText(Option<String>),
+    ResolvedRef(ResolvedRefDto),
+    Passage(PassageDto),
+    Events(EventPageDto),
+    BodyLinks(Vec<BodyLinkDto>),
+    Backlinks(Vec<BacklinkDto>),
 }
 
 /// A request with a client-chosen id, echoed back untouched so pipelined replies can be told apart.

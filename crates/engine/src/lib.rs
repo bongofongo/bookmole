@@ -2,6 +2,7 @@
 //! Does no terminal I/O; frontends drive it through [`Engine`].
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+pub mod anchor;
 pub mod apple_books;
 mod based;
 pub mod book;
@@ -21,6 +22,7 @@ pub mod edition;
 pub mod enrich;
 pub mod epub;
 pub mod error;
+pub mod events;
 pub mod files;
 pub mod flashcards;
 pub mod folders;
@@ -36,15 +38,18 @@ pub mod kinds;
 pub mod ko_statistics;
 pub mod koreader;
 pub mod library;
+pub mod links;
 pub mod lists;
 /// The one answer to "is this the book I already have"; internal, frontends use import paths.
 pub(crate) mod matching;
 pub mod names;
 mod note_files;
 pub mod note_graph;
+mod note_kinds;
 mod notebook;
 pub mod notes;
 pub mod partial_md5;
+pub mod passage;
 pub mod pdf;
 mod pdf_content;
 pub mod pdf_helper;
@@ -53,6 +58,8 @@ pub mod plugin;
 pub mod preview;
 pub mod progress;
 pub mod providers;
+pub mod query;
+pub mod refs;
 mod removal;
 pub mod search;
 pub mod sort;
@@ -109,6 +116,7 @@ pub use enrich::{
 };
 pub use epub::{TableOfContents, TocEntry};
 pub use error::{EngineError, Result};
+pub use events::{EVENTS_PAGE_MAX, Event, EventChange, EventKind, EventPage, EventStream};
 pub use files::{
     FileIdentity, FileImportReport, FileMatch, FileOutcome, ImportOptions as FileImportOptions,
     KeptCopy,
@@ -146,8 +154,8 @@ pub use notebook::{
     NoteRow, NoteRowQuery, ReadMark, ThreadSummary,
 };
 pub use notes::{
-    CreatedNote, EXCERPT_CAP, LINK_PARAGRAPH_CAP, LinkContext, LinkDirection, LinkParagraph,
-    NewNoteInput, NoteKind, NotePart, PartMarker, VaultReconcile,
+    CreatedNote, EXCERPT_CAP, KindRefusal, LINK_PARAGRAPH_CAP, LinkContext, LinkDirection,
+    LinkParagraph, NewNoteInput, NoteAnchor, NoteKind, NotePart, PartMarker, VaultReconcile,
 };
 pub use partial_md5::partial_md5;
 pub use pdf::{PdfInfo, pdf_info};
@@ -3256,6 +3264,23 @@ impl Engine {
         self.storage.backlinks(note_id).await
     }
 
+    /// Every link a note's body holds, in body order: wikilinks, embeds and `bookmole://` links,
+    /// each with its fragment, where it sits, and what it reaches here. A link to something not
+    /// here (yet) is listed unresolved, and resolves once it arrives. `NotFound` for no such note.
+    pub async fn note_links_out(&self, note_id: i64) -> Result<Vec<storage::BodyLink>> {
+        self.storage.note_links_out(note_id).await
+    }
+
+    /// Every link that reaches an item, passage, note or list, with the note it is written in,
+    /// newest note first. `NotFound` for no such row.
+    pub async fn backlinks_to(
+        &self,
+        kind: refs::RefKind,
+        id: i64,
+    ) -> Result<Vec<storage::Backlink>> {
+        self.storage.backlinks_to(kind, id).await
+    }
+
     /// Every link of a note in both directions, with the other note's book and, for incoming, the
     /// paragraph. Incoming first, then outgoing in body order; a self-link appears in neither.
     /// Paragraphs are the reader's writing, never above `trace!`. An unreadable source file gives
@@ -4246,6 +4271,102 @@ impl Engine {
         self.storage.highlight_positions(book_id).await
     }
 
+    /// The reference shown for a row, or `None` when nothing has asked for one. A row that is
+    /// not here is `NotFound`.
+    pub async fn ref_of(&self, kind: refs::RefKind, id: i64) -> Result<Option<refs::Ref>> {
+        if !self.storage.ref_owner_exists(kind, id).await? {
+            return Err(EngineError::NotFound(format!("{kind} id {id}")));
+        }
+        self.storage.ref_of(kind, id).await
+    }
+
+    /// The reference shown for a row, made now if it has none; the only call that makes one.
+    pub async fn ensure_ref(&self, kind: refs::RefKind, id: i64) -> Result<refs::Ref> {
+        self.storage.ensure_ref(kind, id).await
+    }
+
+    /// What a bare reference or a `bookmole://` URI names here. Text that is neither is
+    /// `InvalidInput`; one this library holds no row for resolves with no id.
+    pub async fn resolve_ref(&self, text: &str) -> Result<refs::ResolvedRef> {
+        use refs::{RefText, ResolvedKind, ResolvedRef, Uri};
+        let parsed = RefText::parse(text).ok_or_else(|| {
+            EngineError::InvalidInput("not a reference or bookmole:// URI".into())
+        })?;
+        let (kind, reference, fragment) = match parsed {
+            RefText::Bare(r) => (None, r, None),
+            RefText::Uri(Uri::Entity(u)) => (Some(u.kind), u.reference, u.fragment),
+            RefText::Uri(Uri::Other { kind, .. }) => {
+                return Ok(ResolvedRef {
+                    kind: Some(ResolvedKind::Other(kind)),
+                    id: None,
+                    fragment: None,
+                });
+            }
+        };
+        let found = self.storage.resolve_ref(kind, reference).await?;
+        Ok(ResolvedRef {
+            kind: found.map(|(k, _)| k).or(kind).map(ResolvedKind::Known),
+            id: found.map(|(_, id)| id),
+            fragment,
+        })
+    }
+
+    /// One passage whole. An unknown id is `NotFound`.
+    pub async fn passage(&self, id: i64) -> Result<passage::Passage> {
+        let Some(p) = self.storage.stored_passage(id).await? else {
+            return Err(EngineError::NotFound(format!("passage id {id}")));
+        };
+        let reference = self.storage.ref_of(refs::RefKind::Passage, id).await?;
+        let book = self.storage.get_book(p.book_id).await?;
+        let pos_kind = p.pos_kind.as_deref().map(PosKind::from_stored);
+        let anchor =
+            anchor::Anchor::from_row(pos_kind.as_ref(), p.pos0.as_deref(), p.pos1.as_deref());
+        Ok(passage::Passage {
+            id: p.id,
+            reference,
+            book,
+            text: p.text,
+            page: p.page,
+            page_label: p.page_label,
+            chapter: p.chapter,
+            anchor,
+            mark: p.mark.and_then(|m| m.parse().ok()),
+            origin: p.origin,
+            colour: p.colour,
+            annotation: p.annotation,
+            origin_note: p.origin_note,
+            marked_at: p.marked_at,
+        })
+    }
+
+    /// The passage a reference or `bookmole://passage/` URI names. Text that is neither, or a
+    /// URI of another kind, is `InvalidInput`; one naming no passage here is `NotFound`.
+    pub async fn passage_by_ref(&self, text: &str) -> Result<passage::Passage> {
+        use refs::{RefKind, RefText, Uri};
+        let reference = match RefText::parse(text) {
+            Some(RefText::Bare(r)) => r,
+            Some(RefText::Uri(Uri::Entity(u))) if u.kind == RefKind::Passage => u.reference,
+            Some(RefText::Uri(_)) => {
+                return Err(EngineError::InvalidInput(
+                    "the URI names something other than a passage".into(),
+                ));
+            }
+            None => {
+                return Err(EngineError::InvalidInput(
+                    "not a reference or bookmole:// URI".into(),
+                ));
+            }
+        };
+        match self
+            .storage
+            .resolve_ref(Some(RefKind::Passage), reference)
+            .await?
+        {
+            Some((_, id)) => self.passage(id).await,
+            None => Err(EngineError::NotFound(format!("passage {reference}"))),
+        }
+    }
+
     pub async fn highlight_origins(&self, book_id: i64) -> Result<Vec<HighlightOriginFact>> {
         let copies = self.storage.copies_for_book(book_id).await?;
         let mut by_copy = std::collections::HashMap::new();
@@ -4384,7 +4505,7 @@ impl Engine {
         }
         let mut groups = std::collections::BTreeMap::new();
         for h in self.storage.list_highlights(book_id).await? {
-            groups.insert((h.copy_id, h.origin.as_str()), h.origin);
+            groups.insert((h.copy_id, h.origin.as_str().to_owned()), h.origin);
         }
         let seen = |copy: &Copy, kind: PlaceKind, pdf_only: bool| {
             copy.places
@@ -4406,7 +4527,7 @@ impl Engine {
                     | HighlightOrigin::KindleApp
                     | HighlightOrigin::Zotero
                     | HighlightOrigin::User
-                    | HighlightOrigin::Other => None,
+                    | HighlightOrigin::Unknown(_) => None,
                 });
                 CopyHighlightSource {
                     copy_id,

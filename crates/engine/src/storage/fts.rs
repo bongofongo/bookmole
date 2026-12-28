@@ -82,11 +82,25 @@ impl SearchHit {
 /// Shared by both queries so their snippets are shaped identically.
 const SNIPPET_TOKENS: i64 = 12;
 
+/// The words of `raw`. A NUL parts them as a space does: fts5 reads its expression only up to one,
+/// which would leave a quote open.
+fn words(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|c: char| c.is_whitespace() || c == '\0')
+        .filter(|w| !w.is_empty())
+}
+
 /// Every token becomes a quoted phrase, because fts5 reads `-`, `*`, `:`, `'` and `NEAR` as syntax.
 /// Only a trailing `*` (prefix search) survives; tokens are ANDed.
-pub(super) fn fts_query(raw: &str) -> Option<String> {
+pub(crate) fn fts_query(raw: &str) -> Option<String> {
     let phrases = fts_phrases(raw);
     (!phrases.is_empty()).then(|| phrases.join(" "))
+}
+
+/// The whole of `raw` as one quoted phrase: its words, adjacent and in order. `None` when it holds
+/// nothing but whitespace.
+pub(crate) fn fts_phrase(raw: &str) -> Option<String> {
+    let words: Vec<&str> = words(raw).collect();
+    (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ").replace('"', "\"\"")))
 }
 
 fn fts_any(raw: &str) -> Option<String> {
@@ -96,7 +110,7 @@ fn fts_any(raw: &str) -> Option<String> {
 
 fn fts_phrases(raw: &str) -> Vec<String> {
     let mut phrases: Vec<String> = Vec::new();
-    for token in raw.split_whitespace() {
+    for token in words(raw) {
         let (body, prefix) = match token.strip_suffix('*') {
             Some(stem) => (stem, true),
             None => (token, false),
@@ -461,6 +475,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_nul_in_a_phrase_does_not_fail_the_search_for_mentions() {
+        let s = Storage::connect("sqlite::memory:").await.unwrap();
+        assert!(s.mention_candidates("mill\0s").await.unwrap().is_empty());
+        assert!(s.mention_candidates("\0").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_imported_highlight_is_findable() {
         let (s, book) = seeded().await;
         s.insert_highlight(book, &hl("we are all of us born in moral stupidity"))
@@ -499,7 +520,6 @@ mod tests {
                 kind: "note",
             },
             "What grief does to a family over four generations.",
-            &[],
         )
         .await
         .unwrap();
@@ -531,7 +551,6 @@ mod tests {
                 kind: "note",
             },
             "What grief does to a family.",
-            &[],
         )
         .await
         .unwrap();
@@ -781,7 +800,6 @@ mod tests {
                         kind: "note",
                     },
                     &body,
-                    &[],
                 )
                 .await
                 .unwrap();
@@ -800,7 +818,6 @@ mod tests {
                 kind: "note",
             },
             "grief, unattached to any book",
-            &[],
         )
         .await
         .unwrap();
@@ -863,7 +880,6 @@ mod tests {
                     kind: "note",
                 },
                 "What grief does to a family.",
-                &[],
             )
             .await
             .unwrap();

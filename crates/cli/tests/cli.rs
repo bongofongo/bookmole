@@ -193,6 +193,7 @@ fn the_subcommand_set_is_what_we_decided() {
     let expected = [
         "activity",
         "add",
+        "backlinks",
         "bib",
         "calibre",
         "cards",
@@ -202,6 +203,7 @@ fn the_subcommand_set_is_what_we_decided() {
         "covers",
         "enrich",
         "epub",
+        "events",
         "files",
         "find",
         "goodreads",
@@ -216,9 +218,12 @@ fn the_subcommand_set_is_what_we_decided() {
         "note",
         "notes",
         "part",
+        "passage",
         "progress",
+        "query",
         "quotes",
         "rating",
+        "ref",
         "reflect",
         "removed",
         "repl",
@@ -808,6 +813,105 @@ fn an_imported_highlight_is_findable_from_the_command_line() {
         .has("no notes match");
     cli.run(&["find", "passage", "--highlights"])
         .has(">>passage<<");
+}
+
+#[test]
+fn a_passage_link_is_listed_from_both_ends() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let uri = cli.run(&["ref", "passage", "1"]).stdout.trim().to_string();
+    let body = format!("It ends on [the passage]({uri}).");
+    cli.run(&["note", &body, "--title", "Finale"]);
+
+    cli.run(&["links", "Finale"])
+        .has("links out:")
+        .has("passage #1");
+    let out = cli.run(&["links", "Finale", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(json["out"][0]["form"], "uri");
+    assert_eq!(json["out"][0]["target_kind"], "passage");
+    assert_eq!(json["out"][0]["resolved"]["id"], 1);
+
+    cli.run(&["backlinks", "passage", &uri])
+        .has("passage #1")
+        .has("linked from:")
+        .has("“Finale”");
+    let back = cli.run(&["backlinks", "passage", "1", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&back.stdout).expect("json");
+    assert_eq!(rows[0]["note"]["title"], "Finale");
+    assert_eq!(rows[0]["link"]["span"]["start"], "It ends on ".len());
+
+    cli.run(&["backlinks", "item", "1"])
+        .has("nothing links here yet");
+    let wrong = cli.try_run(&["backlinks", "note", &uri]);
+    assert!(!wrong.ok);
+    wrong.has("names a passage, not a note");
+}
+
+/// A query string on a link is not part of its reference; a note's link to a passage block
+/// shows the note and the passage; a reference that does not read says so, with its kind.
+#[test]
+fn a_link_shows_what_it_reaches_whatever_form_it_takes() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    cli.run(&["note", "Who can quit young lives?", "--title", "Prelude"]);
+    let passage = cli.run(&["ref", "passage", "1"]).stdout.trim().to_string();
+    let note = cli.run(&["ref", "note", "1"]).stdout.trim().to_string();
+    let passage_ref = passage.trim_start_matches("bookmole://passage/");
+    let body = format!(
+        "[a]({passage}?from=x#Opening) and [b]({note}#^p-{passage_ref}) \
+         and [c](bookmole://passage/middlemarch)."
+    );
+    cli.run(&["note", &body, "--title", "Finale"]);
+
+    let shown = cli.run(&["links", "Finale"]);
+    shown
+        .has("passage #1")
+        .has("“Prelude”")
+        .has("bookmole://passage/middlemarch  (not a reference this version can read)");
+    let out = cli.run(&["links", "Finale", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(json["out"][0]["target_ref"], passage_ref);
+    assert_eq!(json["out"][0]["resolved"]["id"], 1);
+    assert_eq!(json["out"][1]["target_kind"], "passage");
+    assert_eq!(
+        json["out"][1]["note_ref"],
+        note.trim_start_matches("bookmole://note/")
+    );
+    assert_eq!(json["out"][1]["to_note_id"], 1);
+    cli.run(&["backlinks", "note", "1"]).has("“Finale”");
+}
+
+#[test]
+fn a_reference_made_from_the_command_line_opens_its_passage() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    let made = cli.run(&["ref", "passage", "1", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&made.stdout).expect("json");
+    let uri = json["uri"].as_str().unwrap().to_string();
+    assert!(uri.starts_with("bookmole://passage/"), "{uri}");
+    cli.run(&["ref", "passage", "1"]).has(&uri);
+
+    let shown = cli.run(&["passage", &uri, "--json"]);
+    let passage: serde_json::Value = serde_json::from_str(&shown.stdout).expect("json");
+    assert_eq!(passage["id"], 1);
+    assert_eq!(passage["ref"].as_str(), Some(uri.as_str()));
+    cli.run(&["passage", json["ref"].as_str().unwrap()])
+        .has("#1 ");
+
+    let wrong = cli.try_run(&["passage", "middlemarch"]);
+    assert!(!wrong.ok);
+    wrong.has("is not a passage id, reference or bookmole://passage/ link");
+    let missing = cli.try_run(&["passage", "9999"]);
+    assert!(!missing.ok);
+    missing.has("no passage here is `9999`");
 }
 
 #[test]
@@ -1831,4 +1935,282 @@ fn zotero_read_says_when_zotero_listed_nothing_or_the_read_stopped() {
     let out = cli.try_run(&["zotero", "read", "--base", &format!("{}/api", busy.uri())]);
     assert!(!out.ok);
     out.has("stopped part way").has("503");
+}
+
+#[test]
+fn a_highlight_a_newer_build_wrote_is_listed_and_found() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let book = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        let book = engine
+            .save_book(&bookmole::Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id
+            .unwrap();
+        engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "INSERT INTO highlights
+                    (book_id, text, page, pos0, source, identity_hash, created_at, origin, pos_kind)
+                 VALUES ({book}, 'a meaning which is not a meaning', 3, 'q1:0.5', 'scanned_margin',
+                         'newer-1', 1, 'scanned_margin', 'pdf_quad')"
+            ))
+            .await
+            .unwrap();
+        book
+    });
+    let book = book.to_string();
+    cli.run(&["highlights", &book])
+        .has("a meaning which is not a meaning");
+    cli.run(&["find", "meaning", "--highlights"])
+        .has("which is not a >>meaning<<");
+    cli.run(&["show", &book]);
+}
+
+#[test]
+fn a_note_of_a_kind_a_newer_build_wrote_is_listed_with_its_word() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let note = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        let note = engine
+            .create_note(bookmole::NewNoteInput {
+                title: Some("Dorothea's error".into()),
+                body: "She took him for a Locke.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        engine
+            .storage()
+            .write_as_newer_build(&format!(
+                "UPDATE notes SET kind = 'thesis' WHERE id = {note}"
+            ))
+            .await
+            .unwrap();
+        note
+    });
+    cli.run(&["notes"]).has("Dorothea's error [thesis]");
+    cli.run(&["links", &note.to_string()])
+        .has("Dorothea's error");
+    cli.run(&["find", "Locke", "--notes"]).has("Locke");
+}
+
+#[test]
+fn a_note_takes_a_kind_when_written_and_another_kind_later() {
+    let cli = Cli::new();
+    let data = cli.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let engine = bookmole::Engine::open(bookmole::EngineConfig::rooted_at(data))
+            .await
+            .unwrap();
+        engine
+            .save_book(&bookmole::Book {
+                title: Some("Middlemarch".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    });
+
+    cli.run(&[
+        "note",
+        "Why does she marry him?",
+        "--kind",
+        "question",
+        "--title",
+        "Why Casaubon",
+    ]);
+    cli.run(&["notes"]).has("Why Casaubon [question]");
+
+    let loose = cli.try_run(&["note", "Of the book as a whole.", "--kind", "literature"]);
+    assert!(
+        !loose.ok,
+        "a literature note with no book must not be saved"
+    );
+    loose.has("--kind literature --book <book>");
+
+    cli.run(&[
+        "note",
+        "Read as a study of vocation.",
+        "--kind",
+        "literature",
+        "--book",
+        "Middlemarch",
+        "--title",
+        "Middlemarch as a source",
+    ]);
+    let second = cli.try_run(&[
+        "note",
+        "Another source note.",
+        "--kind",
+        "literature",
+        "--book",
+        "Middlemarch",
+    ]);
+    assert!(
+        !second.ok,
+        "a second literature note for one item must be refused"
+    );
+    second
+        .has("already has a literature note")
+        .has("Middlemarch as a source");
+
+    cli.run(&["note", "kind", "Why Casaubon", "claim"])
+        .has("is now a claim (was a question)");
+    cli.run(&["note", "kind", "Why Casaubon", "claim"])
+        .has("is already a claim");
+    cli.run(&["notes"])
+        .has("Why Casaubon [claim]")
+        .has("Middlemarch as a source [literature]");
+    let refused = cli.try_run(&["note", "kind", "Why Casaubon", "literature"]);
+    assert!(!refused.ok);
+    refused.has("a literature note belongs to an item");
+    let unknown = cli.try_run(&["note", "kind", "Why Casaubon", "thesis"]);
+    assert!(!unknown.ok);
+    unknown.has("thesis");
+}
+
+#[test]
+fn a_query_runs_from_the_command_line_and_points_at_its_mistakes() {
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    cli.run(&["query", "--passages", "passage"]).has("passage");
+    cli.run(&["query", "-has:cover"]).has("#");
+
+    let json = cli.run(&["query", "--passages", "item:()", "--limit", "1", "--json"]);
+    assert!(
+        json.stdout.starts_with("{\"canonical\":\"item:()\""),
+        "{}",
+        json.stdout
+    );
+    assert!(
+        json.stdout.contains("\"scope\":\"passages\""),
+        "{}",
+        json.stdout
+    );
+
+    cli.run(&["query", "--notes", "kind:question"])
+        .has("nothing among notes matches `kind:question`");
+
+    let wrong = cli.try_run(&["query", "grief shelf:read"]);
+    assert!(!wrong.ok);
+    assert!(wrong.stdout.is_empty(), "{}", wrong.stdout);
+    wrong
+        .has("there is no field `shelf`")
+        .has("  grief shelf:read\n        ^^^^^");
+
+    let inverted = cli.try_run(&["query", "year:1880..1850"]);
+    assert!(!inverted.ok);
+    inverted
+        .has("the range given for `year` ends before it starts")
+        .has("  year:1880..1850\n       ^^^^^^^^^^");
+    let later = cli.try_run(&["query", "added:2999..7d"]);
+    assert!(!later.ok);
+    later.has("  added:2999..7d\n        ^^^^^^^^");
+}
+
+/// Ctrl-C while following prints the cursor to carry on from, after what was printed.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_follow_says_where_to_carry_on() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let cli = Cli::new();
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+    let mut child = cli
+        .command()
+        .args(["--data-dir", cli.data_dir().to_str().unwrap()])
+        .args(["events", "--follow"])
+        .current_dir(cli.data_dir())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("next:") {
+        line.clear();
+        assert!(
+            stderr.read_line(&mut line).unwrap() > 0,
+            "ended before a page"
+        );
+    }
+    let next = line
+        .split("--after ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap()
+        .to_owned();
+    sandbox::interrupt(&child);
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert!(
+        rest.contains(&format!(
+            "stopped — `bookmole events --after {next} --follow`"
+        )),
+        "{rest}"
+    );
+}
+
+#[test]
+fn events_print_what_changed_and_the_cursor_carries_on_from_there() {
+    let cli = Cli::new();
+    cli.run(&["events"])
+        .has("no events yet")
+        .has("bookmole events --follow");
+    let device = cli.root.path().join("device");
+    let sidecar = place(&device, "Gen-Summary.sdr");
+    cli.run(&["ko", "pull", sidecar.to_str().unwrap()]);
+
+    let all = cli.run(&["events"]);
+    assert!(all.stdout.contains("item added"), "{}", all.stdout);
+    assert!(all.stdout.contains("passage added"), "{}", all.stdout);
+    assert!(!all.stderr.contains("item added"), "data goes to stdout");
+    let next = all
+        .stderr
+        .split("bookmole events --after ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no next cursor:\n{}", all.stderr))
+        .to_owned();
+    cli.run(&["events", "--after", &next])
+        .has("nothing new")
+        .has(&format!("bookmole events --after {next} --follow"));
+
+    let json = cli.run(&["events", "--json", "--limit", "1"]);
+    let page: serde_json::Value = serde_json::from_str(json.stdout.trim()).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["kind"], "item_added");
+    assert!(
+        json.stderr.contains("bookmole events --after"),
+        "{}",
+        json.stderr
+    );
+
+    let (epoch, _) = next.split_once('.').unwrap();
+    let expired = cli.try_run(&["events", "--after", &format!("{epoch}.99999999")]);
+    assert!(!expired.ok);
+    expired.has("no longer kept").has("bookmole events --after");
+    let bad = cli.try_run(&["events", "--limit", "0"]);
+    assert!(!bad.ok);
+    bad.has("--limit takes 1 to 1000");
 }

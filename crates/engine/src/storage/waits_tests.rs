@@ -198,7 +198,6 @@ async fn a_note_indexed_on_a_new_connection_waits_for_another_writer() {
                 kind: "note",
             },
             "Saint Theresa.",
-            &[],
         )
         .await
         .unwrap();
@@ -246,7 +245,6 @@ async fn a_readers_writes_that_read_first_wait_for_another_writer() {
                 kind: "note",
             },
             "Saint Theresa.",
-            &[],
         ),
     )
     .await;

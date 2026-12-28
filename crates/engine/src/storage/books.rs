@@ -12,7 +12,7 @@ use super::begin;
 use super::copies;
 use super::duplicates::DuplicateKind;
 use super::field_provenance::{self, Source};
-use super::highlights::fold_highlight;
+use super::highlights::move_highlight_dependents;
 use super::query::{Bind, BookFilter, BookQuery, BookSummary, LibraryScope};
 use super::reader_values;
 use super::{Storage, now_unix};
@@ -2215,7 +2215,7 @@ pub(crate) async fn fold_books(
     let (stays, goes) = super::survivor(conn, "books", dst, src).await?;
     report.remains = stays;
     let covers = merged_covers(conn, dst, src).await?;
-    move_dependents(conn, goes, stays, dst, &mut report).await?;
+    let twins = move_dependents(conn, goes, stays, dst, &mut report).await?;
 
     move_field_claims(conn, (goes, stays, dst), &keep, &other, &user_wins).await?;
 
@@ -2237,12 +2237,8 @@ pub(crate) async fn fold_books(
     // The kept details are written over the remaining row below.
     give_up_isbns_spelt_otherwise(conn, goes, &isbns).await?;
     let mark = ids_gone_mark(conn).await?;
-    let declared = match how {
-        Fold::Manual => super::fold_away(conn, "books", stays, goes).await?,
-        Fold::Join => match super::fold_away_unless_refused(conn, "books", stays, goes).await? {
-            Some(declared) => declared,
-            None => return Ok(None),
-        },
+    let Some(declared) = fold_book_away(conn, how, stays, goes, &twins).await? else {
+        return Ok(None);
     };
 
     // `dst` wins and `src` fills only what `dst` lacks, whichever row remains. The user guard is
@@ -2521,21 +2517,59 @@ async fn only_user_owned(
     Ok(out)
 }
 
+/// Ends the fold of book `goes` into `stays` as `how` asks ([`super::fold_away`]): `Some(true)`
+/// where declared one, `None` where a join was refused. A highlight both books held (`twins`, each
+/// emptied into its twin) is left under `goes`: once the books are declared one, sync finds it one
+/// with its twin by their identity, on every device, so a reference made anywhere to either names
+/// the one kept, and keeps either row. Where it does not, it is deleted, as without sync.
+async fn fold_book_away(
+    conn: &mut SqliteConnection,
+    how: Fold,
+    stays: i64,
+    goes: i64,
+    twins: &[i64],
+) -> Result<Option<bool>> {
+    let leave = ["highlights"];
+    let declared = match how {
+        Fold::Manual => Some(super::fold_away(conn, "books", stays, goes, &leave).await?),
+        Fold::Join => super::fold_away_unless_refused(conn, "books", stays, goes, &leave).await?,
+    };
+    if declared.is_some() {
+        // Sync may have kept either row already; delete only a twin that still has its pair.
+        for twin in twins {
+            sqlx::query(
+                "DELETE FROM highlights WHERE id = ?1 AND EXISTS (
+                     SELECT 1 FROM highlights o, highlights t
+                      WHERE t.id = ?1 AND o.id <> t.id AND o.book_id = ?2
+                        AND o.identity_hash = t.identity_hash)",
+            )
+            .bind(twin)
+            .bind(stays)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(declared)
+}
+
 /// `merge_books`' first half: everything that names the book `goes` is moved to `stays`, before
 /// `goes` is deleted, because deleting first would cascade. `keep` is the book of the two whose
 /// details the fold keeps.
+/// Returns the highlights of `goes` that `stays` holds too, each emptied into its twin and left
+/// for the caller.
 async fn move_dependents(
     conn: &mut SqliteConnection,
     goes: i64,
     stays: i64,
     keep: i64,
     report: &mut MergeReport,
-) -> Result<()> {
+) -> Result<Vec<i64>> {
     // A highlight's hash does not name its book, so the same highlight on both books collides.
     let rows = sqlx::query("SELECT id, identity_hash FROM highlights WHERE book_id = ?")
         .bind(goes)
         .fetch_all(&mut *conn)
         .await?;
+    let mut twins = Vec::new();
     for r in &rows {
         let id: i64 = r.try_get("id")?;
         let hash: String = r.try_get("identity_hash")?;
@@ -2547,7 +2581,8 @@ async fn move_dependents(
                 .await?;
         match held {
             Some(keep) => {
-                fold_highlight(conn, id, keep).await?;
+                move_highlight_dependents(conn, id, keep).await?;
+                twins.push(id);
                 report.highlights_dropped += 1;
             }
             None => {
@@ -2653,11 +2688,14 @@ async fn move_dependents(
 
     // List entries cascade too: repoint them, keeping the earlier position.
     super::lists::repoint_entries(conn, goes, stays).await?;
+    // References too: a link to either book names the one that remains.
+    super::refs::move_refs(conn, crate::refs::RefKind::Item, goes, stays).await?;
 
     super::moments::repoint_book(conn, goes, stays).await?;
     super::duplicates::carry_marks(conn, DuplicateKind::Books, goes, stays).await?;
     super::zotero::follow_folds_in(conn, &[(goes, stays)]).await?;
-    super::item_fields::repoint_items(conn, goes, stays, keep).await
+    super::item_fields::repoint_items(conn, goes, stays, keep).await?;
+    Ok(twins)
 }
 
 /// Makes each record of the book store still on `goes`, which holds bytes `stays` holds too, a
@@ -4734,7 +4772,6 @@ mod tests {
                 kind: "note",
             },
             "a body",
-            &[],
         )
         .await
         .unwrap();

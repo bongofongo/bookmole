@@ -69,6 +69,27 @@ struct Cli {
     cmd: Cmd,
 }
 
+const QUERY_HELP: &str = "\
+Examples:
+  bookmole query 'author:eliot year:1850..1880'
+  bookmole query --passages 'item:(middlemarch) marked:30d'
+  bookmole query --notes 'kind:question -has:links'
+
+Sorts: items take relevance, changed, title, progress, author, year; passages take relevance,
+marked, item, page; notes take relevance, changed, created, title.
+
+The whole language, every field and its values: docs/query.md in the source.";
+
+const EVENTS_HELP: &str = "\
+Examples:
+  bookmole events
+  bookmole events --after 3f2a9c0d1e4b5a67.120.2611714437 --follow
+  bookmole events --follow --json
+
+Events are kept for 30 days, and the newest 1,000 longer. The cursor to carry on from is
+printed to stderr after each page, and when --follow is interrupted. The kinds and what each
+carries: docs/events.md in the source.";
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Search OpenLibrary + Google Books (fielded, merged, ranked)
@@ -224,14 +245,18 @@ enum Cmd {
         #[arg(long)]
         reread: bool,
     },
-    /// Write a note (opens $EDITOR when TEXT is omitted)
+    /// Write a note (opens $EDITOR when TEXT is omitted), or change a note's kind
+    #[command(args_conflicts_with_subcommands = true)]
     Note {
+        #[command(subcommand)]
+        cmd: Option<NoteCmd>,
         /// Note body; omit to compose in $EDITOR
         text: Option<String>,
         /// Attach to a book (id, ISBN, or title fragment)
         #[arg(long)]
         book: Option<String>,
-        /// note | session (reflections and reviews have their own commands)
+        /// note | session | question | claim | literature (literature needs --book;
+        /// reflections and reviews have their own commands)
         #[arg(long, default_value = "note")]
         kind: String,
         #[arg(long)]
@@ -265,6 +290,71 @@ enum Cmd {
         #[arg(long, default_value_t = commands::find::DEFAULT_LIMIT)]
         limit: i64,
     },
+    /// Find items, passages or notes with the query language, one page at a time
+    #[command(after_help = QUERY_HELP)]
+    Query {
+        /// What to find, e.g. 'author:eliot year:1850..1880 -state:finished'. Empty finds
+        /// everything.
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        query: String,
+        /// Look among passages instead of items
+        #[arg(long)]
+        passages: bool,
+        /// Look among notes instead of items
+        #[arg(long, conflicts_with = "passages")]
+        notes: bool,
+        /// Order of the rows; the default is relevance when the query has free text
+        #[arg(long)]
+        sort: Option<String>,
+        /// Rows per page, 1 to 500
+        #[arg(long, default_value_t = commands::query::DEFAULT_LIMIT)]
+        limit: i64,
+        /// Continue from where the previous page stopped
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Your zone as minutes east of UTC, for days like `today` and `2024-03` (default: UTC)
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        utc_offset: i32,
+        /// Print the page as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a permanent bookmole:// link to an item, passage, note or list, making it the
+    /// first time; it names the same thing on every device and for good
+    Ref {
+        /// What it names
+        #[arg(value_enum)]
+        kind: commands::refs::Kind,
+        /// Its id; an item may also be an ISBN or a title fragment
+        id: String,
+        /// Print the kind, id, reference and link as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one passage: by id, reference, or bookmole://passage/ link
+    Passage {
+        /// The passage's id, reference, or link
+        passage: String,
+        /// Print the passage as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// What changed in the library, oldest first, from a cursor on
+    #[command(after_help = EVENTS_HELP)]
+    Events {
+        /// Start after this cursor (from a previous run); without it, from the oldest event kept
+        #[arg(long)]
+        after: Option<String>,
+        /// Keep waiting and print events as they are written, until interrupted
+        #[arg(long)]
+        follow: bool,
+        /// Events per page, 1 to 1000
+        #[arg(long, default_value_t = commands::events::DEFAULT_LIMIT)]
+        limit: usize,
+        /// Print each page as one line of JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
     /// List notes, or full-text search them
     Notes {
         /// Restrict to a book (id, ISBN, or title fragment)
@@ -273,10 +363,25 @@ enum Cmd {
         #[arg(long)]
         search: Option<String>,
     },
-    /// Show what a note links to, and what links back to it
+    /// Show what a note links to (headings, blocks and passages too), and what links back to it
     Links {
         /// Note selector: id, or part of its title
         note: String,
+        /// Print the note, its links out and its links in as JSON on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the notes that link to an item, passage, note or list
+    Backlinks {
+        /// What the links reach
+        #[arg(value_enum)]
+        kind: commands::refs::Kind,
+        /// Its id, reference or bookmole:// link; an item may also be an ISBN or a title
+        /// fragment, and a note part of its title
+        id: String,
+        /// Print each link and the note it is written in as JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Open this reading's reflection — private, and it accretes as you read
     Reflect(ReflectArgs),
@@ -382,6 +487,17 @@ impl<'a> From<&'a ReflectArgs> for commands::reflect::ReflectOpts<'a> {
             rating: a.rating,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum NoteCmd {
+    /// Change a note's kind; its file's `kind:` line changes with it
+    Kind {
+        /// Note selector: id, or part of its title
+        note: String,
+        /// note | session | reflection | review | question | claim | literature
+        kind: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -815,6 +931,11 @@ async fn run() -> Result<()> {
             reread,
         } => commands::book::progress(&engine, &book, page, finished, reread).await?,
         Cmd::Note {
+            cmd: Some(NoteCmd::Kind { note, kind }),
+            ..
+        } => commands::note::set_kind(&engine, &note, &kind).await?,
+        Cmd::Note {
+            cmd: None,
             text,
             book,
             kind,
@@ -852,11 +973,68 @@ async fn run() -> Result<()> {
             };
             commands::find::find(&engine, &query, source, limit, cli.quiet).await?
         }
+        Cmd::Query {
+            query,
+            passages,
+            notes,
+            sort,
+            limit,
+            cursor,
+            utc_offset,
+            json,
+        } => {
+            let scope = match (passages, notes) {
+                (true, _) => bookmole::query::Scope::Passages,
+                (_, true) => bookmole::query::Scope::Notes,
+                _ => bookmole::query::Scope::Items,
+            };
+            commands::query::run(
+                &engine,
+                commands::query::Args {
+                    scope,
+                    text: query,
+                    sort,
+                    limit,
+                    cursor,
+                    utc_offset_minutes: utc_offset,
+                    json,
+                    quiet: cli.quiet,
+                },
+            )
+            .await?
+        }
+        Cmd::Ref { kind, id, json } => commands::refs::make(&engine, kind, &id, json).await?,
+        Cmd::Passage { passage, json } => {
+            commands::refs::show_passage(&engine, &passage, json).await?
+        }
+        Cmd::Events {
+            after,
+            follow,
+            limit,
+            json,
+        } => {
+            commands::events::run(
+                &engine,
+                commands::events::Args {
+                    after,
+                    follow,
+                    limit,
+                    json,
+                    quiet: cli.quiet,
+                },
+            )
+            .await?
+        }
         Cmd::Notes { book, search } => {
             commands::note::list_or_search(&engine, book.as_deref(), search.as_deref(), cli.quiet)
                 .await?
         }
-        Cmd::Links { note } => commands::note::links(&engine, &note, cli.quiet).await?,
+        Cmd::Links { note, json } => {
+            commands::links::links(&engine, &note, json, cli.quiet).await?
+        }
+        Cmd::Backlinks { kind, id, json } => {
+            commands::links::backlinks(&engine, kind, &id, json, cli.quiet).await?
+        }
         Cmd::Reflect(args) => commands::reflect::reflect(&engine, (&args).into()).await?,
         Cmd::Review(args) => commands::reflect::review(&engine, (&args).into()).await?,
         Cmd::Cite { note, highlight } => commands::reflect::cite(&engine, note, highlight).await?,
